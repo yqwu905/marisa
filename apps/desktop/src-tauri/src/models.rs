@@ -161,6 +161,24 @@ pub struct ImportSshServersResult {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SshDirectoryCandidate {
+    pub name: String,
+    pub path: String,
+    pub is_symlink: bool,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshPathCompletionResult {
+    pub server_id: String,
+    pub resolved_home: String,
+    pub search_dir: String,
+    pub prefix: String,
+    pub normalized_input: String,
+    pub entries: Vec<SshDirectoryCandidate>,
+    pub truncated: bool,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum FolderLocationType {
     #[serde(rename = "local")]
     Local,

@@ -16,9 +16,11 @@ import type {
   DiscoverModelsInput,
   Project,
   ProjectFolder,
+  ProjectFolderInput,
   ProjectTask,
   SshConfigDiscoveryResult,
   SshImportConflictStrategy,
+  SshPathCompletionResult,
   SshServer,
   SshServerInput,
   TauriCommandMap,
@@ -223,6 +225,159 @@ const mockState: {
 };
 
 let taskCounter = 2;
+let folderCounter = 1;
+
+function completeMockDirectory({
+  serverId,
+  pathInput,
+  limit,
+}: TauriCommandMap["complete_ssh_directory"]["args"]): SshPathCompletionResult {
+  const input = pathInput ?? "";
+  const requestedLimit = limit ?? 50;
+  if (!Number.isInteger(requestedLimit) || requestedLimit < 0 || requestedLimit > 0xffff_ffff) {
+    throw new Error("Expected an unsigned 32-bit directory completion limit");
+  }
+  if (input.includes("\0")) throw new Error("SSH directory path contains a NUL character");
+  const server = mockState.servers.find((entry) => entry.id === serverId);
+  if (!server) throw new Error("servers record not found");
+  const home = server.username === "root" ? "/root" : `/home/${server.username}`;
+  const directories = new Map<string, string[]>([
+    ["/", ["data", "home", "opt", "root", "tmp", "var"]],
+    ["/home", home === "/root" ? [] : [server.username]],
+    ["/root", []],
+    ["/data", ["datasets", "miniconda3", "models", "projects"]],
+    ["/data/datasets", ["documents", "images"]],
+    ["/data/datasets/documents", []],
+    ["/data/datasets/images", []],
+    ["/data/miniconda3", []],
+    ["/data/models", []],
+    ["/data/projects", ["inference", "trainer", "trainer-benchmarks", "Trainer-archive"]],
+    ["/data/projects/inference", ["configs", "src", "README.md"]],
+    ["/data/projects/inference/configs", []],
+    ["/data/projects/inference/src", []],
+    ["/data/projects/trainer", [".git", "configs", "src", "pyproject.toml"]],
+    ["/data/projects/trainer/.git", []],
+    ["/data/projects/trainer/configs", []],
+    ["/data/projects/trainer/src", []],
+    ["/data/projects/trainer-benchmarks", []],
+    ["/data/projects/Trainer-archive", []],
+    ["/opt", ["cuda", "tools"]],
+    ["/opt/cuda", []],
+    ["/opt/tools", []],
+    ["/tmp", []],
+    ["/var", []],
+    [home, [".cache", ".config", ".ssh", "datasets", "latest-training", "models", "projects", "README.md"]],
+    [`${home}/.cache`, []],
+    [`${home}/.config`, []],
+    [`${home}/.ssh`, []],
+    [`${home}/projects`, ["marisa", "notebooks"]],
+    [`${home}/projects/marisa`, []],
+    [`${home}/projects/notebooks`, []],
+  ]);
+  const symlinks = new Map([
+    [`${home}/datasets`, "/data/datasets"],
+    [`${home}/latest-training`, "/data/projects/trainer"],
+    [`${home}/models`, "/data/models"],
+  ]);
+  let normalizedInput = home;
+  let searchDir = home;
+  let prefix = "";
+  if (input.trim() && input !== "~") {
+    normalizedInput = (input.startsWith("/") ? input : `${home}/${input.replace(/^~\//, "")}`)
+      .replace(/\/{2,}/g, "/");
+    const split = normalizedInput.lastIndexOf("/");
+    searchDir = normalizedInput.slice(0, split) || "/";
+    prefix = normalizedInput.slice(split + 1);
+  }
+  const parts: string[] = [];
+  for (const part of searchDir.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      parts.pop();
+      continue;
+    }
+    parts.push(part);
+    const target = symlinks.get(`/${parts.join("/")}`);
+    if (target) parts.splice(0, parts.length, ...target.slice(1).split("/"));
+    if (!directories.has(`/${parts.join("/")}`)) {
+      throw new Error(`Could not list SSH directory ${searchDir}`);
+    }
+  }
+  const listedDir = `/${parts.join("/")}`;
+  const foldedPrefix = prefix.toLowerCase();
+  const candidates = directories.get(listedDir)!.flatMap((name) => {
+    if ((!prefix.startsWith(".") && name.startsWith(".")) || !name.toLowerCase().startsWith(foldedPrefix)) {
+      return [];
+    }
+    const resolvedPath = `${listedDir.replace(/\/$/, "")}/${name}`;
+    const target = symlinks.get(resolvedPath);
+    if (!directories.has(target ?? resolvedPath)) return [];
+    return [{ name, path: `${searchDir.replace(/\/$/, "")}/${name}`, isSymlink: target !== undefined }];
+  });
+  const compare = (a: string, b: string) => (a < b ? -1 : Number(a > b));
+  candidates.sort((a, b) =>
+    Number(b.name.startsWith(prefix)) - Number(a.name.startsWith(prefix)) ||
+    compare(a.name.toLowerCase(), b.name.toLowerCase()) || compare(a.name, b.name));
+  const count = Math.min(200, Math.max(1, requestedLimit));
+  return {
+    serverId,
+    resolvedHome: home,
+    searchDir,
+    prefix,
+    normalizedInput,
+    entries: candidates.slice(0, count),
+    truncated: candidates.length > count,
+  };
+}
+
+function isAbsoluteMockFolder(path: string, windows: boolean): boolean {
+  if (!windows) return path.startsWith("/");
+  if (/^(?:\\\\\?\\)?[a-z]:/i.test(path)) return /^(?:\\\\\?\\)?[a-z]:[\\/]/i.test(path);
+  return /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.test(path);
+}
+
+function trimMockFolderSeparators(path: string, windows: boolean): string {
+  const trimmed = path.replace(windows ? /[\\/]+$/ : /\/+$/, "");
+  if ((!trimmed && path) || (isAbsoluteMockFolder(path, windows) && !isAbsoluteMockFolder(trimmed, windows))) {
+    return path.slice(0, trimmed.length + 1);
+  }
+  return trimmed;
+}
+
+function checkedMockFolder(folder: ProjectFolder, previous?: ProjectFolder): ProjectFolder {
+  const local = folder.locationType === "local";
+  if (!local && folder.locationType !== "ssh") throw new Error("Invalid folder location type");
+  if (typeof folder.alias !== "string" || !folder.alias.trim()) throw new Error("Folder alias cannot be empty");
+  if (typeof folder.path !== "string") throw new Error("Expected an absolute folder path");
+  if (typeof folder.description !== "string") throw new Error("Expected a folder description string");
+  const isWindows = typeof navigator !== "undefined" && navigator.platform.startsWith("Win");
+  const windows = local && isWindows;
+  const alias = folder.alias !== previous?.alias ? folder.alias.trim() : folder.alias;
+  const path = folder.path !== previous?.path
+    ? trimMockFolderSeparators(folder.path, windows)
+    : folder.path;
+  if (!path.trim() || !isAbsoluteMockFolder(path, windows) || path.includes("\0")) {
+    throw new Error("Expected an absolute folder path");
+  }
+  if (local && folder.sshServerId !== null) throw new Error("Local folders cannot reference an SSH server");
+  if (!local && folder.sshServerId === null) throw new Error("SSH folders require an SSH server");
+  if (previous) {
+    const previousPath = trimMockFolderSeparators(previous.path, isWindows && previous.locationType === "local");
+    const locationChanged = folder.locationType !== previous.locationType ||
+      trimMockFolderSeparators(path, windows) !== previousPath || folder.sshServerId !== previous.sshServerId;
+    if (locationChanged && mockState.sessions.some((session) => session.folderId === folder.id)) {
+      throw new Error("Cannot change folder location or path while it has bound sessions");
+    }
+  }
+  if (!local && !mockState.servers.some((server) => server.id === folder.sshServerId)) {
+    throw new Error("SSH server not found");
+  }
+  if (alias !== previous?.alias && mockState.folders.some((entry) =>
+    entry.id !== previous?.id && entry.projectId === folder.projectId && entry.alias.trim() === alias)) {
+    throw new Error("A folder with this alias already exists in the project");
+  }
+  return { ...folder, alias, path };
+}
 
 async function mockInvoke<K extends keyof TauriCommandMap>(
   command: K,
@@ -723,6 +878,8 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       mockState.projects = mockState.projects.filter((p) => p.id !== id);
       return true as TauriCommandMap[K]["result"];
     }
+    case "complete_ssh_directory":
+      return completeMockDirectory(args as TauriCommandMap["complete_ssh_directory"]["args"]) as TauriCommandMap[K]["result"];
     case "list_folders": {
       const projectId = String(a.projectId);
       return mockState.folders.filter(
@@ -730,31 +887,42 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       ) as TauriCommandMap[K]["result"];
     }
     case "add_folder": {
-      const input = a.input as Record<string, unknown>;
-      const fld: ProjectFolder = {
-        id: `fld-${Date.now()}`,
-        projectId: String(input.projectId),
-        alias: String(input.alias),
-        locationType: (input.locationType as ProjectFolder["locationType"]) ?? "local",
-        sshServerId: (input.sshServerId as string | null) ?? null,
-        path: String(input.path),
-        description: String(input.description ?? ""),
+      const input = a.input as ProjectFolderInput;
+      if (!mockState.projects.some((project) => project.id === input.projectId)) {
+        throw new Error("Project not found");
+      }
+      const folder = checkedMockFolder({
+        ...input,
+        id: `fld-${folderCounter++}`,
+        sshServerId: input.sshServerId ?? null,
+        description: input.description ?? "",
         createdAt: nowIso(),
         updatedAt: nowIso(),
-      };
-      mockState.folders.push(fld);
-      return fld as TauriCommandMap[K]["result"];
+      });
+      mockState.folders.push(folder);
+      return folder as TauriCommandMap[K]["result"];
     }
     case "update_folder": {
       const id = String(a.id);
-      const idx = mockState.folders.findIndex((f) => f.id === id);
+      const idx = mockState.folders.findIndex((folder) => folder.id === id);
       if (idx < 0) throw new Error("Folder not found");
-      mockState.folders[idx] = {
-        ...mockState.folders[idx],
-        ...(a.input as Partial<ProjectFolder>),
+      const input = a.input as TauriCommandMap["update_folder"]["args"]["input"];
+      for (const key of Object.keys(input)) {
+        if (!["alias", "description", "locationType", "path", "sshServerId"].includes(key)) {
+          throw new Error(`unknown or immutable field ${key}`);
+        }
+      }
+      const previous = mockState.folders[idx];
+      const folder = checkedMockFolder({
+        ...previous,
+        ...Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)),
+        sshServerId: input.sshServerId === undefined
+          ? (input.locationType === "local" ? null : previous.sshServerId)
+          : input.sshServerId,
         updatedAt: nowIso(),
-      };
-      return mockState.folders[idx] as TauriCommandMap[K]["result"];
+      }, previous);
+      mockState.folders[idx] = folder;
+      return folder as TauriCommandMap[K]["result"];
     }
     case "remove_folder": {
       const id = String(a.id);

@@ -535,10 +535,10 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
       <div className="flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-[#101014] shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
-          <div className="flex items-center gap-2">
-            <Server className="h-4 w-4 text-sky-400" />
-            <h2 className="text-[14.5px] font-semibold text-zinc-100">
+        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <Server className="h-5 w-5 text-sky-400" />
+            <h2 className="text-[16px] font-semibold text-zinc-100">
               SSH 服务器与反向代理管理
             </h2>
           </div>
@@ -546,45 +546,45 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
             <button
               type="button"
               onClick={openImportView}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[13px] font-medium transition ${
                 panelMode.kind === "import"
                   ? "border-sky-500/60 bg-sky-500/20 text-sky-200"
                   : "border-zinc-700 bg-zinc-900 text-zinc-200 hover:border-sky-500/50 hover:bg-zinc-800"
               }`}
             >
-              <Download className="h-3.5 w-3.5 text-sky-400" />
+              <Download className="h-4 w-4 text-sky-400" />
               从 ~/.ssh/config 导入
             </button>
             <button
               type="button"
               onClick={startNew}
-              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[12px] font-medium text-white hover:bg-indigo-500"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[13px] font-medium text-white hover:bg-indigo-500"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="h-4 w-4" />
               添加服务器
             </button>
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
             >
-              <X className="h-4 w-4" />
+              <X className="h-5 w-5" />
             </button>
           </div>
         </div>
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* Left Server List */}
-          <div className="w-76 shrink-0 space-y-2 overflow-y-auto border-r border-zinc-800/80 p-3">
+          <div className="w-80 shrink-0 space-y-2.5 overflow-y-auto border-r border-zinc-800/80 p-3">
             {servers.length === 0 ? (
-              <div className="space-y-3 py-8 text-center text-[12px] text-zinc-500">
+              <div className="space-y-3 py-8 text-center text-[13px] text-zinc-400">
                 <div>尚未添加任何 SSH 服务器</div>
                 <button
                   type="button"
                   onClick={openImportView}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-[11.5px] font-medium text-sky-300 hover:bg-sky-500/20"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3.5 py-2 text-[12.5px] font-medium text-sky-300 hover:bg-sky-500/20"
                 >
-                  <Download className="h-3.5 w-3.5" />
+                  <Download className="h-4 w-4" />
                   导入 ~/.ssh/config
                 </button>
               </div>
@@ -596,35 +596,35 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                   <div
                     key={srv.id}
                     onClick={() => startEdit(srv)}
-                    className={`cursor-pointer rounded-xl border p-3 transition ${
+                    className={`cursor-pointer rounded-xl border p-3.5 transition ${
                       editingServerId === srv.id
                         ? "border-indigo-500/60 bg-indigo-500/10"
                         : "border-zinc-800 bg-zinc-900/50 hover:border-zinc-700"
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-semibold text-zinc-100">
+                      <span className="truncate text-[14px] font-semibold text-zinc-100">
                         {srv.name}
                       </span>
                       <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        className={`rounded px-2 py-0.5 text-[11px] font-medium ${
                           isConnected
                             ? "bg-emerald-500/20 text-emerald-300"
                             : srv.status === "error"
                             ? "bg-rose-500/20 text-rose-300"
-                            : "bg-zinc-800 text-zinc-400"
+                            : "bg-zinc-800 text-zinc-300"
                         }`}
                       >
                         {srv.status}
                       </span>
                     </div>
-                    <div className="mt-0.5 font-mono-code text-[11px] text-zinc-400">
+                    <div className="mt-1 font-mono-code text-[12px] text-zinc-400">
                       {srv.username}@{srv.host}:{srv.port}
                     </div>
-                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10.5px] text-zinc-500">
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11.5px] text-zinc-400">
                       {srv.proxyEnabled && (
-                        <span className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-300">
-                          <Globe className="h-2.5 w-2.5" />
+                        <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-300">
+                          <Globe className="h-3.5 w-3.5" />
                           反向代理
                         </span>
                       )}
@@ -641,7 +641,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                     </div>
                     {srv.lastError && (
                       <div
-                        className="mt-1.5 truncate text-[11px] text-rose-400"
+                        className="mt-1.5 truncate text-[12px] text-rose-400"
                         title={srv.lastError}
                       >
                         {srv.lastError}
@@ -649,7 +649,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                     )}
 
                     <div
-                      className="mt-2.5 flex items-center gap-1.5"
+                      className="mt-3 flex items-center gap-1.5"
                       onClick={(e) => e.stopPropagation()}
                     >
                       {isConnected ? (
@@ -659,9 +659,9 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                           onClick={() =>
                             void runAction(srv.id, () => onDisconnect(srv.id))
                           }
-                          className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                          className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[12px] font-medium text-zinc-200 hover:bg-zinc-700"
                         >
-                          <PowerOff className="h-3 w-3" />
+                          <PowerOff className="h-4 w-4" />
                           断开
                         </button>
                       ) : (
@@ -669,12 +669,12 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                           type="button"
                           disabled={isBusy}
                           onClick={() => void runAction(srv.id, () => onConnect(srv.id))}
-                          className="inline-flex items-center gap-1 rounded-md bg-emerald-600/90 px-2 py-1 text-[11px] text-white hover:bg-emerald-500"
+                          className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600/90 px-2.5 py-1 text-[12px] font-medium text-white hover:bg-emerald-500"
                         >
                           {isBusy ? (
-                            <Loader2 className="h-3 w-3 animate-spin" />
+                            <Loader2 className="h-4 w-4 animate-spin" />
                           ) : (
-                            <Plug className="h-3 w-3" />
+                            <Plug className="h-4 w-4" />
                           )}
                           连接
                         </button>
@@ -686,18 +686,18 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                           void runAction(srv.id, () => onDeploy(srv.id, true))
                         }
                         title="离线 SFTP 推送并部署 marisa-agent"
-                        className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 text-[11px] text-indigo-200 hover:bg-indigo-500/25"
+                        className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[12px] font-medium text-indigo-200 hover:bg-indigo-500/25"
                       >
-                        <Rocket className="h-3 w-3" />
+                        <Rocket className="h-4 w-4" />
                         部署 Agent
                       </button>
                       <button
                         type="button"
                         disabled={isBusy}
                         onClick={() => void handleDelete(srv.id)}
-                        className="ml-auto rounded-md p-1 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400"
+                        className="ml-auto rounded-md p-1.5 text-zinc-400 hover:bg-rose-500/15 hover:text-rose-400"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Trash2 className="h-4 w-4" />
                       </button>
                     </div>
                   </div>
@@ -714,13 +714,13 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                 <div className="flex items-start justify-between gap-3 border-b border-zinc-800/80 px-5 py-3.5">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
-                      <FileCode2 className="h-4 w-4 text-sky-400" />
-                      <h3 className="text-[13.5px] font-semibold text-zinc-100">
+                      <FileCode2 className="h-5 w-5 text-sky-400" />
+                      <h3 className="text-[14.5px] font-semibold text-zinc-100">
                         从 SSH Config 导入服务器
                       </h3>
                     </div>
                     <div
-                      className="mt-0.5 truncate font-mono-code text-[11px] text-zinc-400"
+                      className="mt-0.5 truncate font-mono-code text-[12px] text-zinc-400"
                       title={discovery?.configPath ?? "~/.ssh/config"}
                     >
                       {discovery?.configPath ?? "~/.ssh/config"}
@@ -730,10 +730,10 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                     type="button"
                     disabled={discovering}
                     onClick={() => void scanSshConfig()}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11.5px] text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-[12.5px] text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
                   >
                     <RefreshCw
-                      className={`h-3.5 w-3.5 ${discovering ? "animate-spin" : ""}`}
+                      className={`h-4 w-4 ${discovering ? "animate-spin" : ""}`}
                     />
                     重新扫描
                   </button>
@@ -742,8 +742,8 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                 {/* Banners: Error / Top-level Warnings / Import Result */}
                 <div className="space-y-2 px-5 pt-3 empty:hidden">
                   {discoverError && (
-                    <div className="flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-[12px] text-rose-200">
-                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                    <div className="flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 text-[13px] text-rose-200">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
                       <span className="min-w-0 flex-1 break-all">
                         {discoverError}
                         {discovery ? "（当前列表可能已过期，请重新扫描后再导入）" : ""}
@@ -752,9 +752,9 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                   )}
 
                   {discovery && discovery.warnings.length > 0 && (
-                    <div className="space-y-1 rounded-xl border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-[11.5px] text-amber-200">
+                    <div className="space-y-1 rounded-xl border border-amber-500/35 bg-amber-950/25 px-3.5 py-2.5 text-[12.5px] text-amber-200">
                       <div className="flex items-center gap-1.5 font-medium text-amber-300">
-                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <AlertTriangle className="h-4 w-4 shrink-0" />
                         解析提示 ({discovery.warnings.length})
                       </div>
                       <ul className="list-disc space-y-0.5 pl-5 text-amber-200/90">
@@ -769,7 +769,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
 
                   {importResult && (
                     <div
-                      className={`space-y-1 rounded-xl border px-3 py-2 text-[12px] ${
+                      className={`space-y-1 rounded-xl border px-3.5 py-2.5 text-[13px] ${
                         importResult.errors.length > 0
                           ? "border-amber-500/40 bg-amber-950/30 text-amber-100"
                           : "border-emerald-500/40 bg-emerald-950/30 text-emerald-100"
@@ -778,7 +778,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                       <div className="flex items-center justify-between gap-2">
                         <span className="inline-flex items-center gap-1.5 font-medium">
                           <CheckCircle2
-                            className={`h-3.5 w-3.5 shrink-0 ${
+                            className={`h-4 w-4 shrink-0 ${
                               importResult.errors.length > 0
                                 ? "text-amber-400"
                                 : "text-emerald-400"
@@ -798,13 +798,13 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                         <button
                           type="button"
                           onClick={() => setImportResult(null)}
-                          className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                          className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
                         >
-                          <X className="h-3 w-3" />
+                          <X className="h-4 w-4" />
                         </button>
                       </div>
                       {importResult.errors.length > 0 && (
-                        <ul className="list-disc space-y-0.5 pl-5 text-[11px] text-rose-300">
+                        <ul className="list-disc space-y-0.5 pl-5 text-[12px] text-rose-300">
                           {importResult.errors.map((err, i) => (
                             <li key={i}>
                               <span className="font-mono-code">{err.name}</span>:{" "}
@@ -819,17 +819,17 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
 
                 {/* Main Import Content */}
                 {discovering && !discovery ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2 text-[12.5px] text-zinc-400">
-                    <Loader2 className="h-5 w-5 animate-spin text-sky-400" />
+                  <div className="flex flex-1 flex-col items-center justify-center gap-2.5 text-[13.5px] text-zinc-400">
+                    <Loader2 className="h-6 w-6 animate-spin text-sky-400" />
                     正在读取并解析 ~/.ssh/config...
                   </div>
                 ) : discovery && !discovery.exists ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2 px-8 text-center">
-                    <FileCode2 className="h-8 w-8 text-zinc-600" />
-                    <div className="text-[13px] font-medium text-zinc-200">
+                  <div className="flex flex-1 flex-col items-center justify-center gap-2.5 px-8 text-center">
+                    <FileCode2 className="h-9 w-9 text-zinc-600" />
+                    <div className="text-[14px] font-medium text-zinc-200">
                       未找到 SSH 配置文件
                     </div>
-                    <div className="max-w-md text-[12px] text-zinc-400">
+                    <div className="max-w-md text-[13px] text-zinc-400">
                       本机路径{" "}
                       <span className="font-mono-code text-zinc-300">
                         {discovery.configPath}
@@ -839,19 +839,19 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                     <button
                       type="button"
                       onClick={startNew}
-                      className="mt-2 inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-indigo-500"
+                      className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-[13px] font-medium text-white hover:bg-indigo-500"
                     >
-                      <Plus className="h-3.5 w-3.5" />
+                      <Plus className="h-4 w-4" />
                       手动添加服务器
                     </button>
                   </div>
                 ) : discovery && discovery.hosts.length === 0 ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2 px-8 text-center">
-                    <Server className="h-8 w-8 text-zinc-600" />
-                    <div className="text-[13px] font-medium text-zinc-200">
+                  <div className="flex flex-1 flex-col items-center justify-center gap-2.5 px-8 text-center">
+                    <Server className="h-9 w-9 text-zinc-600" />
+                    <div className="text-[14px] font-medium text-zinc-200">
                       未发现可导入的具名 Host 条目
                     </div>
-                    <div className="max-w-md text-[12px] text-zinc-400">
+                    <div className="max-w-md text-[13px] text-zinc-400">
                       配置文件中仅包含通配符（如{" "}
                       <span className="font-mono-code text-zinc-300">Host *</span>
                       ）或为空。请添加具名 Host 后重新扫描。
@@ -862,21 +862,21 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                     {/* Search & Selection Bar */}
                     <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800/70 px-5 py-2.5">
                       <div className="relative min-w-44 flex-1">
-                        <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                        <Search className="pointer-events-none absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2 text-zinc-400" />
                         <input
                           value={searchQuery}
                           onChange={(e) => setSearchQuery(e.target.value)}
                           placeholder="搜索别名、Host、用户名或私钥..."
-                          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-1 pr-2.5 pl-8 text-[12px] text-zinc-100 outline-none focus:border-sky-500"
+                          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pr-3 pl-9 text-[13px] text-zinc-100 outline-none focus:border-sky-500"
                         />
                       </div>
-                      <div className="flex items-center gap-1.5 text-[11.5px]">
+                      <div className="flex items-center gap-1.5 text-[12px]">
                         <button
                           type="button"
                           disabled={isSnapshotStale}
                           onClick={selectDirectNewVisible}
                           title="仅选中新增且无兼容性警告、可直接连接的主机"
-                          className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                          className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
                         >
                           仅选可直连新增
                         </button>
@@ -884,7 +884,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                           type="button"
                           disabled={isSnapshotStale}
                           onClick={selectAllVisible}
-                          className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                          className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
                         >
                           全选
                         </button>
@@ -892,7 +892,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                           type="button"
                           disabled={isSnapshotStale}
                           onClick={clearVisibleSelection}
-                          className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-50"
+                          className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-50"
                         >
                           清空
                         </button>
@@ -906,7 +906,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                       }`}
                     >
                       {filteredCandidates.length === 0 ? (
-                        <div className="py-10 text-center text-[12px] text-zinc-500">
+                        <div className="py-10 text-center text-[13px] text-zinc-400">
                           没有匹配“{searchQuery}”的 SSH Host
                         </div>
                       ) : (
@@ -924,7 +924,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                             <div
                               key={c.alias}
                               onClick={() => toggleAlias(c.alias)}
-                              className={`rounded-xl border p-3 transition ${
+                              className={`rounded-xl border p-3.5 transition ${
                                 isSnapshotStale ? "cursor-not-allowed" : "cursor-pointer"
                               } ${
                                 checked
@@ -941,32 +941,32 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                                   checked={checked}
                                   onChange={() => toggleAlias(c.alias)}
                                   onClick={(e) => e.stopPropagation()}
-                                  className="mt-1 h-3.5 w-3.5 shrink-0 accent-sky-500"
+                                  className="mt-1 h-4 w-4 shrink-0 accent-sky-500"
                                 />
                                 <div className="min-w-0 flex-1">
                                   <div className="flex flex-wrap items-center gap-1.5">
-                                    <span className="font-semibold text-zinc-100">
+                                    <span className="text-[14px] font-semibold text-zinc-100">
                                       {c.alias}
                                     </span>
                                     {c.existingServerIdByName && (
-                                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-medium text-amber-300">
                                         同名已存在
                                       </span>
                                     )}
                                     {!c.existingServerIdByName &&
                                       c.existingServerNameByEndpoint && (
-                                        <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                        <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[11px] font-medium text-sky-300">
                                           同连接: {c.existingServerNameByEndpoint}
                                         </span>
                                       )}
                                     {c.authMethod === "password" && (
-                                      <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
+                                      <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[11px] font-medium text-violet-300">
                                         密码认证
                                       </span>
                                     )}
                                     {c.proxyJump && (
                                       <span
-                                        className="max-w-44 truncate rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                                        className="max-w-44 truncate rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-300"
                                         title={`ProxyJump: ${c.proxyJump}`}
                                       >
                                         ProxyJump: {c.proxyJump}
@@ -974,7 +974,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                                     )}
                                     {c.proxyCommand && (
                                       <span
-                                        className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                                        className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-300"
                                         title={`ProxyCommand: ${c.proxyCommand}`}
                                       >
                                         ProxyCommand
@@ -982,7 +982,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                                     )}
                                     {includeLabel && (
                                       <span
-                                        className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono-code text-[10px] text-zinc-400"
+                                        className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono-code text-[11px] text-zinc-400"
                                         title={c.sourceFile}
                                       >
                                         {includeLabel}
@@ -990,19 +990,19 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                                     )}
                                   </div>
 
-                                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono-code text-[11.5px] text-zinc-300">
+                                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono-code text-[12.5px] text-zinc-300">
                                     <span>
                                       {c.username}@{c.host}:{c.port}
                                     </span>
                                     {c.usernameInferred && (
-                                      <span className="font-sans text-[10.5px] text-zinc-500">
+                                      <span className="font-sans text-[11.5px] text-zinc-400">
                                         (默认本机用户)
                                       </span>
                                     )}
                                   </div>
 
-                                  <div className="mt-1 flex items-center gap-1.5 text-[11px] text-zinc-400">
-                                    <KeyRound className="h-3 w-3 shrink-0 text-zinc-500" />
+                                  <div className="mt-1 flex items-center gap-1.5 text-[12px] text-zinc-400">
+                                    <KeyRound className="h-4 w-4 shrink-0 text-zinc-400" />
                                     <span
                                       className="truncate font-mono-code"
                                       title={c.privateKeyPath ?? "默认私钥"}
@@ -1015,13 +1015,13 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                                   </div>
 
                                   {c.warnings.length > 0 && (
-                                    <div className="mt-1.5 space-y-0.5 rounded-lg border border-amber-500/25 bg-amber-950/20 px-2.5 py-1.5 text-[11px] text-amber-200/90">
+                                    <div className="mt-1.5 space-y-0.5 rounded-lg border border-amber-500/25 bg-amber-950/20 px-2.5 py-1.5 text-[12px] text-amber-200/90">
                                       {c.warnings.map((w, idx) => (
                                         <div
                                           key={idx}
                                           className="flex items-start gap-1.5"
                                         >
-                                          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-400" />
+                                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                                           <span className="break-all">{w}</span>
                                         </div>
                                       ))}
@@ -1037,9 +1037,9 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                                     prefillNewFromCandidate(c);
                                   }}
                                   title="将此主机信息填入右侧表单并自定义编辑路由/凭据"
-                                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-700/80 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:border-indigo-500/50 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-50"
+                                  className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-zinc-700/80 bg-zinc-900 px-2.5 py-1 text-[12px] text-zinc-200 hover:border-indigo-500/50 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-50"
                                 >
-                                  <PencilLine className="h-3 w-3" />
+                                  <PencilLine className="h-3.5 w-3.5" />
                                   填入表单
                                 </button>
                               </div>
@@ -1050,16 +1050,16 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                     </div>
 
                     {/* Collapsible Import Defaults */}
-                    <div className="border-t border-zinc-800/80 bg-zinc-950/50 px-5 py-2.5">
+                    <div className="border-t border-zinc-800/80 bg-zinc-950/50 px-5 py-3">
                       <button
                         type="button"
                         onClick={() => setShowImportDefaults((v) => !v)}
-                        className="flex w-full items-center justify-between text-left text-[11.5px] text-zinc-300 hover:text-zinc-100"
+                        className="flex w-full items-center justify-between text-left text-[12.5px] text-zinc-200 hover:text-zinc-100"
                       >
-                        <span className="inline-flex items-center gap-1.5 font-medium">
-                          <SlidersHorizontal className="h-3.5 w-3.5 text-sky-400" />
+                        <span className="inline-flex items-center gap-2 font-medium">
+                          <SlidersHorizontal className="h-4 w-4 text-sky-400" />
                           新导入默认配置
-                          <span className="font-normal text-zinc-500">
+                          <span className="font-normal text-zinc-400">
                             ·{" "}
                             {importDefaults.proxyEnabled
                               ? `反向代理开 (${proxyModeLabel(
@@ -1070,22 +1070,22 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                           </span>
                         </span>
                         {showImportDefaults ? (
-                          <ChevronUp className="h-3.5 w-3.5 text-zinc-400" />
+                          <ChevronUp className="h-4 w-4 text-zinc-400" />
                         ) : (
-                          <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+                          <ChevronDown className="h-4 w-4 text-zinc-400" />
                         )}
                       </button>
 
                       {customProxyUrlError && (
-                        <div className="mt-1.5 text-[11px] text-amber-300">
+                        <div className="mt-1.5 text-[12px] text-amber-300">
                           {customProxyUrlError}
                         </div>
                       )}
 
                       {showImportDefaults && (
-                        <div className="mt-2.5 space-y-2 border-t border-zinc-800/70 pt-2.5 text-[11.5px]">
+                        <div className="mt-2.5 space-y-2.5 border-t border-zinc-800/70 pt-2.5 text-[12.5px]">
                           <div className="flex flex-wrap items-center gap-4">
-                            <label className="flex items-center gap-1.5 text-zinc-200">
+                            <label className="flex items-center gap-2 text-zinc-200">
                               <input
                                 type="checkbox"
                                 checked={importDefaults.proxyEnabled}
@@ -1095,10 +1095,11 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                                     proxyEnabled: e.target.checked,
                                   })
                                 }
+                                className="h-4 w-4"
                               />
                               启用 SSH 反向代理与本地 LLM 网关
                             </label>
-                            <label className="flex items-center gap-1.5 text-zinc-300">
+                            <label className="flex items-center gap-2 text-zinc-300">
                               <input
                                 type="checkbox"
                                 disabled={!importDefaults.proxyEnabled}
@@ -1109,6 +1110,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                                     proxyBashEnabled: e.target.checked,
                                   })
                                 }
+                                className="h-4 w-4"
                               />
                               向远端 Bash 注入 HTTP_PROXY
                             </label>
@@ -1116,7 +1118,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
 
                           <div className="grid grid-cols-3 gap-2.5">
                             <label className="space-y-1">
-                              <span className="text-zinc-400">上游出口策略</span>
+                              <span className="text-zinc-300">上游出口策略</span>
                               <select
                                 value={importDefaults.upstreamProxyMode}
                                 onChange={(e) =>
@@ -1125,7 +1127,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                                     upstreamProxyMode: e.target.value as ProxyMode,
                                   })
                                 }
-                                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-zinc-100"
+                                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
                               >
                                 <option value="direct">本机直接出网</option>
                                 <option value="system">继承本机系统代理</option>
@@ -1133,7 +1135,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                               </select>
                             </label>
                             <label className="space-y-1">
-                              <span className="text-zinc-400">默认审批模式</span>
+                              <span className="text-zinc-300">默认审批模式</span>
                               <select
                                 value={importDefaults.defaultApprovalMode}
                                 onChange={(e) =>
@@ -1142,7 +1144,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                                     defaultApprovalMode: e.target.value as ApprovalMode,
                                   })
                                 }
-                                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-zinc-100"
+                                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
                               >
                                 <option value="smart">模型智能审批</option>
                                 <option value="ask">严格人工审批</option>
@@ -1151,7 +1153,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                             </label>
                             {importDefaults.upstreamProxyMode === "custom" ? (
                               <label className="space-y-1">
-                                <span className="text-zinc-400">上游代理 URL</span>
+                                <span className="text-zinc-300">上游代理 URL</span>
                                 <input
                                   value={importDefaults.upstreamProxyUrl}
                                   onChange={(e) =>
@@ -1161,7 +1163,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                                     })
                                   }
                                   placeholder="http://127.0.0.1:7890"
-                                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono-code text-zinc-100"
+                                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono-code text-zinc-100"
                                 />
                               </label>
                             ) : (
@@ -1175,13 +1177,14 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                     {/* Import Footer */}
                     <div className="space-y-2 border-t border-zinc-800 px-5 py-3">
                       {selectedConflictCount > 0 && conflictStrategy === "overwrite" && (
-                        <label className="flex items-center gap-1.5 text-[11.5px] text-amber-200/90">
+                        <label className="flex items-center gap-2 text-[12.5px] text-amber-200/90">
                           <input
                             type="checkbox"
                             checked={applyDefaultsOnOverwrite}
                             onChange={(e) =>
                               setApplyDefaultsOnOverwrite(e.target.checked)
                             }
+                            className="h-4 w-4"
                           />
                           覆盖同名服务器时同时用上方默认配置替换其代理与审批模式（未勾选则仅刷新
                           SSH 连接参数，保留原审批下限与代理策略）
@@ -1189,7 +1192,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                       )}
 
                       <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-zinc-400">
+                        <div className="flex flex-wrap items-center gap-2 text-[12.5px] text-zinc-300">
                           <span>
                             已选{" "}
                             <strong className="text-zinc-100">
@@ -1210,7 +1213,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                                     setApplyDefaultsOnOverwrite(false);
                                   }
                                 }}
-                                className="rounded-md border border-amber-500/40 bg-zinc-950 px-2 py-0.5 text-[11.5px] text-amber-200"
+                                className="rounded-md border border-amber-500/40 bg-zinc-950 px-2 py-0.5 text-[12.5px] text-amber-200"
                               >
                                 <option value="skip">跳过同名</option>
                                 <option value="overwrite">更新同名配置</option>
@@ -1224,7 +1227,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                           <button
                             type="button"
                             onClick={() => setPanelMode({ kind: "empty" })}
-                            className="rounded-lg border border-zinc-700 px-3 py-1.5 text-[12px] text-zinc-300 hover:bg-zinc-800"
+                            className="rounded-lg border border-zinc-700 px-3.5 py-1.5 text-[13px] text-zinc-200 hover:bg-zinc-800"
                           >
                             关闭导入
                           </button>
@@ -1237,12 +1240,12 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                               Boolean(customProxyUrlError)
                             }
                             onClick={() => void handleBatchImport()}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-[12px] font-medium text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-[13px] font-medium text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             {importing || discovering ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              <Loader2 className="h-4 w-4 animate-spin" />
                             ) : (
-                              <Download className="h-3.5 w-3.5" />
+                              <Download className="h-4 w-4" />
                             )}
                             {discovering
                               ? "扫描中..."
@@ -1258,60 +1261,60 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
               <div className="flex-1 overflow-y-auto p-5">
                 <form onSubmit={(e) => void handleSave(e)} className="space-y-4">
                   <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-[13.5px] font-semibold text-zinc-100">
+                    <h3 className="text-[14.5px] font-semibold text-zinc-100">
                       {panelMode.kind === "new" ? "新增 SSH 服务器" : "编辑服务器配置"}
                     </h3>
                     {panelMode.kind === "new" && (
                       <button
                         type="button"
                         onClick={openImportView}
-                        className="inline-flex items-center gap-1 text-[11.5px] text-sky-400 hover:text-sky-300"
+                        className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-sky-400 hover:text-sky-300"
                       >
-                        <Download className="h-3 w-3" />
+                        <Download className="h-4 w-4" />
                         或从 ~/.ssh/config 导入
                       </button>
                     )}
                   </div>
 
                   {formError && (
-                    <div className="flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-[12px] text-rose-200">
-                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                    <div className="flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 text-[13px] text-rose-200">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
                       <span className="break-all">{formError}</span>
                     </div>
                   )}
 
-                  <div className="grid grid-cols-2 gap-3">
-                    <label className="space-y-1 text-[12px]">
-                      <span className="text-zinc-400">服务器别名</span>
+                  <div className="grid grid-cols-2 gap-3.5">
+                    <label className="space-y-1.5 text-[13px]">
+                      <span className="font-medium text-zinc-300">服务器别名</span>
                       <input
                         required
                         value={form.name}
                         onChange={(e) => setForm({ ...form, name: e.target.value })}
                         placeholder="例如 gpu-a100-lab"
-                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-zinc-100 outline-none focus:border-indigo-500"
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13.5px] text-zinc-100 outline-none focus:border-indigo-500"
                       />
                     </label>
-                    <label className="space-y-1 text-[12px]">
-                      <span className="text-zinc-400">Host / IP</span>
+                    <label className="space-y-1.5 text-[13px]">
+                      <span className="font-medium text-zinc-300">Host / IP</span>
                       <input
                         required
                         value={form.host}
                         onChange={(e) => setForm({ ...form, host: e.target.value })}
                         placeholder="10.24.0.88"
-                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono-code text-zinc-100 outline-none focus:border-indigo-500"
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono-code text-[13.5px] text-zinc-100 outline-none focus:border-indigo-500"
                       />
                     </label>
-                    <label className="space-y-1 text-[12px]">
-                      <span className="text-zinc-400">用户名</span>
+                    <label className="space-y-1.5 text-[13px]">
+                      <span className="font-medium text-zinc-300">用户名</span>
                       <input
                         required
                         value={form.username}
                         onChange={(e) => setForm({ ...form, username: e.target.value })}
-                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono-code text-zinc-100 outline-none focus:border-indigo-500"
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono-code text-[13.5px] text-zinc-100 outline-none focus:border-indigo-500"
                       />
                     </label>
-                    <label className="space-y-1 text-[12px]">
-                      <span className="text-zinc-400">SSH 端口</span>
+                    <label className="space-y-1.5 text-[13px]">
+                      <span className="font-medium text-zinc-300">SSH 端口</span>
                       <input
                         type="number"
                         min={1}
@@ -1320,48 +1323,48 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                         onChange={(e) =>
                           setForm({ ...form, port: Number(e.target.value) || 22 })
                         }
-                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono-code text-zinc-100 outline-none focus:border-indigo-500"
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono-code text-[13.5px] text-zinc-100 outline-none focus:border-indigo-500"
                       />
                     </label>
                   </div>
 
                   {/* Auth */}
-                  <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-900/40 p-3.5">
-                    <div className="text-[12px] font-medium text-zinc-200">
+                  <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
+                    <div className="text-[13px] font-medium text-zinc-200">
                       认证方式（内置纯 Rust SSH 客户端，凭据严格本机隔离）
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <label className="space-y-1 text-[12px]">
-                        <span className="text-zinc-400">方式</span>
+                    <div className="grid grid-cols-2 gap-3.5">
+                      <label className="space-y-1.5 text-[13px]">
+                        <span className="font-medium text-zinc-300">方式</span>
                         <select
                           value={form.authMethod}
                           onChange={(e) =>
                             setForm({ ...form, authMethod: e.target.value as AuthMethod })
                           }
-                          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+                          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13.5px] text-zinc-100"
                         >
                           <option value="key">SSH 私钥文件</option>
                           <option value="password">密码认证</option>
                         </select>
                       </label>
                       {form.authMethod === "key" ? (
-                        <label className="space-y-1 text-[12px]">
-                          <span className="text-zinc-400">私钥路径</span>
+                        <label className="space-y-1.5 text-[13px]">
+                          <span className="font-medium text-zinc-300">私钥路径</span>
                           <input
                             value={form.privateKeyPath ?? ""}
                             onChange={(e) =>
                               setForm({ ...form, privateKeyPath: e.target.value })
                             }
                             placeholder="~/.ssh/id_ed25519"
-                            className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono-code text-zinc-100"
+                            className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono-code text-[13.5px] text-zinc-100"
                           />
                         </label>
                       ) : (
                         <div />
                       )}
                     </div>
-                    <label className="block space-y-1 text-[12px]">
-                      <span className="text-zinc-400">
+                    <label className="block space-y-1.5 text-[13px]">
+                      <span className="font-medium text-zinc-300">
                         {form.authMethod === "key"
                           ? "私钥密码（无密码或保持不变请留空）"
                           : "SSH 登录密码（编辑时留空则保持原密码）"}
@@ -1370,28 +1373,29 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                         type="password"
                         value={form.secret ?? ""}
                         onChange={(e) => setForm({ ...form, secret: e.target.value })}
-                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-zinc-100"
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13.5px] text-zinc-100"
                       />
                     </label>
                   </div>
 
                   {/* Reverse Proxy */}
-                  <div className="space-y-2.5 rounded-xl border border-sky-500/25 bg-sky-950/15 p-3.5">
-                    <div className="text-[12px] font-medium text-sky-200">
+                  <div className="space-y-3 rounded-xl border border-sky-500/25 bg-sky-950/15 p-4">
+                    <div className="text-[13px] font-medium text-sky-200">
                       SSH 反向代理与本地 LLM 网关（适用于无外网服务器）
                     </div>
-                    <label className="flex items-center gap-2 text-[12px] text-zinc-200">
+                    <label className="flex items-center gap-2 text-[13px] text-zinc-200">
                       <input
                         type="checkbox"
                         checked={Boolean(form.proxyEnabled)}
                         onChange={(e) =>
                           setForm({ ...form, proxyEnabled: e.target.checked })
                         }
+                        className="h-4 w-4"
                       />
                       启用反向隧道将远端 Agent 流量转发回本机（API Key
                       仅在本机网关注入，不落远端磁盘）
                     </label>
-                    <label className="flex items-center gap-2 text-[12px] text-zinc-300">
+                    <label className="flex items-center gap-2 text-[13px] text-zinc-300">
                       <input
                         type="checkbox"
                         disabled={!form.proxyEnabled}
@@ -1399,13 +1403,14 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                         onChange={(e) =>
                           setForm({ ...form, proxyBashEnabled: e.target.checked })
                         }
+                        className="h-4 w-4"
                       />
                       同时向远端 Bash 子进程注入 HTTP_PROXY / HTTPS_PROXY（支持 pip /
                       git / curl 联网）
                     </label>
-                    <div className="grid grid-cols-2 gap-3 pt-1">
-                      <label className="space-y-1 text-[12px]">
-                        <span className="text-zinc-400">本机上游出口策略</span>
+                    <div className="grid grid-cols-2 gap-3.5 pt-1">
+                      <label className="space-y-1.5 text-[13px]">
+                        <span className="font-medium text-zinc-300">本机上游出口策略</span>
                         <select
                           value={form.upstreamProxyMode}
                           onChange={(e) =>
@@ -1414,7 +1419,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                               upstreamProxyMode: e.target.value as ProxyMode,
                             })
                           }
-                          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+                          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13.5px] text-zinc-100"
                         >
                           <option value="direct">本机直接出网</option>
                           <option value="system">继承本机系统代理</option>
@@ -1422,15 +1427,15 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                         </select>
                       </label>
                       {form.upstreamProxyMode === "custom" && (
-                        <label className="space-y-1 text-[12px]">
-                          <span className="text-zinc-400">上游代理 URL</span>
+                        <label className="space-y-1.5 text-[13px]">
+                          <span className="font-medium text-zinc-300">上游代理 URL</span>
                           <input
                             value={form.upstreamProxyUrl ?? ""}
                             onChange={(e) =>
                               setForm({ ...form, upstreamProxyUrl: e.target.value })
                             }
                             placeholder="http://127.0.0.1:7890"
-                            className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono-code text-zinc-100"
+                            className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono-code text-[13.5px] text-zinc-100"
                           />
                         </label>
                       )}
@@ -1438,9 +1443,9 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                   </div>
 
                   {/* Approval & Notes */}
-                  <div className="grid grid-cols-2 gap-3">
-                    <label className="space-y-1 text-[12px]">
-                      <span className="text-zinc-400">该服务器默认审批模式</span>
+                  <div className="grid grid-cols-2 gap-3.5">
+                    <label className="space-y-1.5 text-[13px]">
+                      <span className="font-medium text-zinc-300">该服务器默认审批模式</span>
                       <select
                         value={form.defaultApprovalMode}
                         onChange={(e) =>
@@ -1449,7 +1454,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                             defaultApprovalMode: e.target.value as ApprovalMode,
                           })
                         }
-                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13.5px] text-zinc-100"
                       >
                         <option value="smart">模型智能审批 (推荐)</option>
                         <option value="ask">严格人工审批</option>
@@ -1458,8 +1463,8 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                     </label>
                   </div>
 
-                  <label className="block space-y-1 text-[12px]">
-                    <span className="text-zinc-400">
+                  <label className="block space-y-1.5 text-[13px]">
+                    <span className="font-medium text-zinc-300">
                       服务器备注（将通过 server_get Tool 提供给 Agent，请勿填写密码）
                     </span>
                     <textarea
@@ -1467,7 +1472,7 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                       value={form.notes ?? ""}
                       onChange={(e) => setForm({ ...form, notes: e.target.value })}
                       placeholder="例如：内网 8xA100 训练机，CUDA 12.4，数据盘挂载在 /data"
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-zinc-100 outline-none focus:border-indigo-500"
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13.5px] text-zinc-100 outline-none focus:border-indigo-500"
                     />
                   </label>
 
@@ -1475,32 +1480,32 @@ export const ServerManagerModal: React.FC<ServerManagerModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setPanelMode({ kind: "empty" })}
-                      className="rounded-lg border border-zinc-700 px-3.5 py-1.5 text-[12px] text-zinc-300 hover:bg-zinc-800"
+                      className="rounded-lg border border-zinc-700 px-4 py-2 text-[13px] font-medium text-zinc-200 hover:bg-zinc-800"
                     >
                       取消
                     </button>
                     <button
                       type="submit"
                       disabled={savingForm}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 text-[12px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-[13px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
                     >
-                      {savingForm && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      {savingForm && <Loader2 className="h-4 w-4 animate-spin" />}
                       保存服务器
                     </button>
                   </div>
                 </form>
               </div>
             ) : (
-              <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-[12.5px] text-zinc-500">
+              <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-[13.5px] text-zinc-400">
                 <div>
                   点击左侧服务器进行编辑/连接/部署，或点击右上角新增与导入 SSH 服务器
                 </div>
                 <button
                   type="button"
                   onClick={openImportView}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-[12px] text-zinc-200 hover:border-sky-500/50 hover:bg-zinc-800"
+                  className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-[13px] font-medium text-zinc-200 hover:border-sky-500/50 hover:bg-zinc-800"
                 >
-                  <Download className="h-3.5 w-3.5 text-sky-400" />
+                  <Download className="h-4 w-4 text-sky-400" />
                   从 ~/.ssh/config 导入服务器
                 </button>
               </div>

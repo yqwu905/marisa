@@ -79,6 +79,18 @@ pub async fn delete_server(c: App<'_>, id: String) -> Reply<bool> {
     Ok(c.delete_server(&id).await?)
 }
 #[tauri::command]
+pub async fn complete_ssh_directory(
+    c: App<'_>,
+    server_id: String,
+    path_input: Option<String>,
+    limit: Option<u32>,
+) -> Reply<SshPathCompletionResult> {
+    Ok(
+        c.complete_ssh_directory(&server_id, path_input.as_deref().unwrap_or_default(), limit)
+            .await?,
+    )
+}
+#[tauri::command]
 pub async fn connect_server(c: App<'_>, id: String) -> Reply<SshServer> {
     c.node(&id, false).await?;
     take(c.db.get(Servers, &id)?)

@@ -23,6 +23,7 @@ import {
   type SessionStreamEvent,
   type SshConfigDiscoveryResult,
   type SshImportConflictStrategy,
+  type SshPathCompletionResult,
   type SshServer,
   type SshServerInput,
   type UpdateState,
@@ -42,6 +43,8 @@ export interface SubagentRunSummary {
 
 export interface MarisaStore {
   loading: boolean;
+  projectDataLoading: boolean;
+  projectDataError: string | null;
   error: string | null;
   clearError: () => void;
   settings: AppSettings | null;
@@ -86,6 +89,11 @@ export interface MarisaStore {
   disconnectServer: (id: string) => Promise<SshServer>;
   deployServerAgent: (id: string, force?: boolean) => Promise<SshServer>;
   discoverSshConfigHosts: () => Promise<SshConfigDiscoveryResult>;
+  completeSshDirectory: (
+    serverId: string,
+    pathInput?: string,
+    limit?: number
+  ) => Promise<SshPathCompletionResult>;
   importSshConfigHosts: (
     inputs: SshServerInput[],
     conflictStrategy?: SshImportConflictStrategy,
@@ -140,6 +148,8 @@ export function useMarisaStore(): MarisaStore {
   const [servers, setServers] = useState<SshServer[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
+  const [projectDataError, setProjectDataError] = useState<string | null>(null);
   const [folders, setFolders] = useState<ProjectFolder[]>([]);
   const [tasks, setTasks] = useState<ProjectTask[]>([]);
   const [memoryFiles, setMemoryFiles] = useState<MemoryFileEntry[]>([]);
@@ -156,6 +166,7 @@ export function useMarisaStore(): MarisaStore {
 
   const activeProjectRef = useRef<string | null>(null);
   activeProjectRef.current = activeProjectId;
+  const projectRefreshSeqRef = useRef(0);
   const streamEpochRef = useRef<Record<string, number>>({});
 
   const clearError = useCallback(() => setError(null), []);
@@ -184,17 +195,71 @@ export function useMarisaStore(): MarisaStore {
   }, []);
 
   const refreshProjectData = useCallback(async (projectId: string) => {
-    const [flds, tks, mems, sess] = await Promise.all([
+    const seq = ++projectRefreshSeqRef.current;
+    setProjectDataError(null);
+    const [fldsRes, tksRes, memsRes, sessRes] = await Promise.allSettled([
       invokeCmd("list_folders", { projectId }),
       invokeCmd("list_tasks", { projectId }),
       invokeCmd("list_memory_files", { projectId }),
       invokeCmd("list_sessions", { projectId }),
     ]);
-    if (activeProjectRef.current !== projectId) return;
-    setFolders(flds);
-    setTasks(tks);
-    setMemoryFiles(mems);
-    setSessions(sess);
+    if (
+      activeProjectRef.current !== projectId ||
+      seq !== projectRefreshSeqRef.current
+    ) {
+      return;
+    }
+
+    const errors: string[] = [];
+    const flds = fldsRes.status === "fulfilled" ? fldsRes.value : [];
+    if (fldsRes.status === "fulfilled") {
+      setFolders(flds);
+    } else {
+      errors.push(
+        fldsRes.reason instanceof Error
+          ? fldsRes.reason.message
+          : String(fldsRes.reason)
+      );
+    }
+
+    if (tksRes.status === "fulfilled") {
+      setTasks(tksRes.value);
+    } else {
+      errors.push(
+        tksRes.reason instanceof Error ? tksRes.reason.message : String(tksRes.reason)
+      );
+    }
+
+    if (memsRes.status === "fulfilled") {
+      setMemoryFiles(memsRes.value);
+    } else {
+      errors.push(
+        memsRes.reason instanceof Error
+          ? memsRes.reason.message
+          : String(memsRes.reason)
+      );
+    }
+
+    const sess = sessRes.status === "fulfilled" ? sessRes.value : [];
+    if (sessRes.status === "fulfilled") {
+      setSessions(sess);
+    } else {
+      errors.push(
+        sessRes.reason instanceof Error
+          ? sessRes.reason.message
+          : String(sessRes.reason)
+      );
+    }
+
+    setLoadedProjectId(projectId);
+    if (errors.length > 0) {
+      const msg = errors.join("；");
+      setProjectDataError(msg);
+      setError(msg);
+    } else {
+      setProjectDataError(null);
+      setError(null);
+    }
 
     // Reconstruct subagent index from persisted child sessions
     const folderAliasById = new Map(flds.map((f) => [f.id, f.alias]));
@@ -282,13 +347,25 @@ export function useMarisaStore(): MarisaStore {
 
   useEffect(() => {
     if (!activeProjectId) {
+      projectRefreshSeqRef.current += 1;
+      setLoadedProjectId(null);
+      setProjectDataError(null);
       setFolders([]);
       setTasks([]);
       setMemoryFiles([]);
       setSessions([]);
+      setSubagentsByParent({});
       setActiveSessionId(null);
       return;
     }
+    setLoadedProjectId(null);
+    setProjectDataError(null);
+    setFolders([]);
+    setTasks([]);
+    setMemoryFiles([]);
+    setSessions([]);
+    setSubagentsByParent({});
+    setActiveSessionId(null);
     void refreshProjectData(activeProjectId);
   }, [activeProjectId, refreshProjectData]);
 
@@ -807,6 +884,13 @@ export function useMarisaStore(): MarisaStore {
     [wrapErr]
   );
 
+  const completeSshDirectory = useCallback(
+    async (serverId: string, pathInput?: string, limit?: number) => {
+      return invokeCmd("complete_ssh_directory", { serverId, pathInput, limit });
+    },
+    []
+  );
+
   const importSshConfigHosts = useCallback(
     (
       inputs: SshServerInput[],
@@ -887,7 +971,9 @@ export function useMarisaStore(): MarisaStore {
     (input: ProjectFolderInput) =>
       wrapErr(async () => {
         const fld = await invokeCmd("add_folder", { input });
-        setFolders((prev) => [...prev, fld]);
+        if (activeProjectRef.current === fld.projectId) {
+          setFolders((prev) => (prev.some((f) => f.id === fld.id) ? prev : [...prev, fld]));
+        }
         return fld;
       }),
     [wrapErr]
@@ -897,7 +983,9 @@ export function useMarisaStore(): MarisaStore {
     (id: string, input: Partial<Omit<ProjectFolderInput, "projectId">>) =>
       wrapErr(async () => {
         const fld = await invokeCmd("update_folder", { id, input });
-        setFolders((prev) => prev.map((f) => (f.id === id ? fld : f)));
+        if (activeProjectRef.current === fld.projectId) {
+          setFolders((prev) => prev.map((f) => (f.id === id ? fld : f)));
+        }
         return fld;
       }),
     [wrapErr]
@@ -982,9 +1070,13 @@ export function useMarisaStore(): MarisaStore {
     (input: CreateSessionInput) =>
       wrapErr(async () => {
         const rec = await invokeCmd("create_session", { input });
-        setSessions((prev) => [rec, ...prev]);
-        setMessagesBySession((prev) => ({ ...prev, [rec.id]: [] }));
-        setActiveSessionId(rec.id);
+        if (activeProjectRef.current === rec.projectId) {
+          setSessions((prev) =>
+            prev.some((s) => s.id === rec.id) ? prev : [rec, ...prev]
+          );
+          setMessagesBySession((prev) => ({ ...prev, [rec.id]: [] }));
+          setActiveSessionId(rec.id);
+        }
         return rec;
       }),
     [wrapErr]
@@ -994,14 +1086,55 @@ export function useMarisaStore(): MarisaStore {
     (sessionId: string) =>
       wrapErr(async () => {
         await invokeCmd("delete_session", { sessionId });
-        setSessions((prev) =>
-          prev.filter((s) => s.id !== sessionId && s.parentSessionId !== sessionId)
-        );
-        if (activeSessionId === sessionId) {
-          setActiveSessionId(null);
-        }
+        const deletedIds = new Set<string>([sessionId]);
+        setSessions((prev) => {
+          for (const s of prev) {
+            if (s.parentSessionId === sessionId) {
+              deletedIds.add(s.id);
+            }
+          }
+          for (const id of deletedIds) {
+            streamEpochRef.current[id] = (streamEpochRef.current[id] ?? 0) + 1;
+          }
+          return prev.filter((s) => !deletedIds.has(s.id));
+        });
+        setSubagentsByParent((prev) => {
+          const next: Record<string, SubagentRunSummary[]> = {};
+          for (const [parentId, list] of Object.entries(prev)) {
+            if (deletedIds.has(parentId)) {
+              for (const item of list) {
+                deletedIds.add(item.subSession.id);
+                streamEpochRef.current[item.subSession.id] =
+                  (streamEpochRef.current[item.subSession.id] ?? 0) + 1;
+              }
+              continue;
+            }
+            const filtered = list.filter(
+              (item) =>
+                !deletedIds.has(item.subSession.id) &&
+                (!item.subSession.parentSessionId ||
+                  !deletedIds.has(item.subSession.parentSessionId))
+            );
+            if (filtered.length > 0) {
+              next[parentId] = filtered;
+            }
+          }
+          return next;
+        });
+        setMessagesBySession((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const id of deletedIds) {
+            if (id in next) {
+              delete next[id];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+        setActiveSessionId((curr) => (curr && deletedIds.has(curr) ? null : curr));
       }),
-    [activeSessionId, wrapErr]
+    [wrapErr]
   );
 
   const sendPrompt = useCallback(
@@ -1079,8 +1212,13 @@ export function useMarisaStore(): MarisaStore {
     [wrapErr]
   );
 
+  const projectDataLoading =
+    Boolean(activeProjectId) && loadedProjectId !== activeProjectId;
+
   return {
     loading,
+    projectDataLoading,
+    projectDataError,
     error,
     clearError,
     settings,
@@ -1118,6 +1256,7 @@ export function useMarisaStore(): MarisaStore {
     disconnectServer,
     deployServerAgent,
     discoverSshConfigHosts,
+    completeSshDirectory,
     importSshConfigHosts,
     createProject,
     updateProject,

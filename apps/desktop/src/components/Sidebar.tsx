@@ -117,17 +117,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const connectedServersCount = servers.filter((s) => s.status === "connected").length;
 
   return (
-    <aside className="flex h-full w-68 shrink-0 flex-col border-r border-zinc-800/80 bg-[#0d0d10] select-none">
+    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-zinc-800/80 bg-[#0d0d10] select-none xl:w-72">
       {/* Top Header */}
-      <div className="flex items-center justify-between border-b border-zinc-800/80 px-3.5 py-2.5">
-        <div className="flex min-w-0 items-center gap-2">
-          <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-gradient-to-br from-indigo-500 to-violet-600 text-[12px] font-bold text-white shadow-sm">
+      <div className="flex items-center justify-between border-b border-zinc-800/80 px-3.5 py-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 text-[13.5px] font-bold text-white shadow-sm">
             M
           </div>
-          <span className="text-[14px] font-semibold tracking-tight text-zinc-100">
+          <span className="text-[15.5px] font-semibold tracking-tight text-zinc-100">
             Marisa
           </span>
-          <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
+          <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[11px] font-medium text-zinc-300">
             Pi
           </span>
         </div>
@@ -146,7 +146,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   ? `查看新版本 ${updateState.release.tagName}`
                   : "查看软件更新"
               }
-              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10.5px] font-medium transition ${
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition ${
                 updateState.status === "ready"
                   ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
                   : "bg-indigo-500/20 text-indigo-300 hover:bg-indigo-500/30"
@@ -155,9 +155,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {updateState.status === "downloading" ||
               updateState.status === "verifying" ||
               updateState.status === "installing" ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
+                <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
-                <ArrowUpCircle className="h-3 w-3" />
+                <ArrowUpCircle className="h-4 w-4" />
               )}
               <span>{updateState.status === "ready" ? "就绪" : "更新"}</span>
             </button>
@@ -166,7 +166,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               type="button"
               onClick={onOpenUpdates}
               title="软件更新与版本信息"
-              className="rounded-md px-1.5 py-1 font-mono-code text-[10.5px] text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
+              className="rounded-md px-2 py-1 font-mono-code text-[11.5px] text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
             >
               v{updateState?.currentVersion ?? "0.1.1"}
             </button>
@@ -177,15 +177,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             title="全局设置"
             className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
           >
-            <Settings className="h-3.5 w-3.5" />
+            <Settings className="h-[18px] w-[18px]" />
           </button>
         </div>
       </div>
 
       {/* Project Switcher */}
-      <div className="border-b border-zinc-800/80 p-2.5">
-        <div className="mb-1.5 flex items-center justify-between px-1">
-          <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500">
+      <div className="border-b border-zinc-800/80 p-3">
+        <div className="mb-2 flex items-center justify-between px-1">
+          <span className="text-[11.5px] font-semibold uppercase tracking-wider text-zinc-400">
             当前项目
           </span>
           <div className="flex items-center gap-1">
@@ -194,18 +194,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 type="button"
                 onClick={onOpenEditProject}
                 title="编辑项目与目录"
-                className="rounded p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+                className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
               >
-                <Edit3 className="h-3 w-3" />
+                <Edit3 className="h-4 w-4" />
               </button>
             )}
             <button
               type="button"
               onClick={onOpenNewProject}
               title="新建项目"
-              className="rounded p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+              className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="h-[18px] w-[18px]" />
             </button>
           </div>
         </div>
@@ -214,16 +214,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             type="button"
             onClick={onOpenNewProject}
-            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-zinc-700 py-2 text-[12px] text-zinc-400 transition hover:border-indigo-500/60 hover:text-indigo-300"
+            className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-700 py-2.5 text-[13px] font-medium text-zinc-300 transition hover:border-indigo-500/60 hover:text-indigo-300"
           >
-            <FolderPlus className="h-3.5 w-3.5" />
+            <FolderPlus className="h-[18px] w-[18px]" />
             创建第一个项目
           </button>
         ) : (
           <select
             value={activeProjectId ?? ""}
             onChange={(e) => onSelectProject(e.target.value)}
-            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-[12.5px] font-medium text-zinc-100 outline-none focus:border-indigo-500/60"
+            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-[13.5px] font-medium text-zinc-100 outline-none focus:border-indigo-500/60"
           >
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
@@ -235,33 +235,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Scrollable Sessions & Folders Tree */}
-      <div className="flex-1 space-y-4 overflow-y-auto p-2.5">
+      <div className="flex-1 space-y-4 overflow-y-auto p-3">
         {activeProjectId && (
           <>
             {/* Project-Level Coordinator Sessions */}
             <div>
-              <div className="mb-1.5 flex items-center justify-between px-1">
-                <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500">
-                  <Sparkles className="h-3 w-3 text-indigo-400" />
+              <div className="mb-2 flex items-center justify-between px-1">
+                <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold uppercase tracking-wider text-zinc-400">
+                  <Sparkles className="h-4 w-4 text-indigo-400" />
                   项目协调会话
                 </span>
                 <button
                   type="button"
                   onClick={onCreateProjectSession}
                   title="新建项目级会话（可协调所有文件夹）"
-                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-indigo-300 transition hover:bg-indigo-500/20"
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-indigo-300 transition hover:bg-indigo-500/20"
                 >
-                  <Plus className="h-3 w-3" />
+                  <Plus className="h-4 w-4" />
                   新建
                 </button>
               </div>
 
               {projectSessions.length === 0 ? (
-                <div className="px-2 py-1.5 text-[11.5px] text-zinc-500">
+                <div className="px-2 py-1.5 text-[12.5px] text-zinc-400">
                   可跨本地与 SSH 目录编排子 Agent
                 </div>
               ) : (
-                <div className="space-y-0.5">
+                <div className="space-y-1">
                   {projectSessions.map((s) => {
                     const active = s.id === activeSessionId;
                     const pendingCount = approvalCountByRoot.get(s.id) ?? 0;
@@ -269,17 +269,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <div
                         key={s.id}
                         onClick={() => onSelectSession(s.id)}
-                        className={`group flex cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-[12px] transition ${
+                        className={`group flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-[13px] transition ${
                           active
-                            ? "bg-indigo-500/20 text-indigo-100"
+                            ? "bg-indigo-500/20 font-medium text-indigo-100"
                             : "text-zinc-300 hover:bg-zinc-800/60"
                         }`}
                       >
-                        <div className="flex min-w-0 items-center gap-1.5">
+                        <div className="flex min-w-0 items-center gap-2">
                           {s.status === "running" || s.status === "starting" ? (
-                            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-indigo-400" />
+                            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-indigo-400" />
                           ) : (
-                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-400" />
+                            <span className="h-2 w-2 shrink-0 rounded-full bg-indigo-400" />
                           )}
                           <span className="truncate">{s.title}</span>
                         </div>
@@ -287,9 +287,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           {pendingCount > 0 && (
                             <span
                               title="待确认审批"
-                              className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 px-1 py-0.5 text-[10px] font-medium text-amber-300"
+                              className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-medium text-amber-300"
                             >
-                              <ShieldAlert className="h-2.5 w-2.5" />
+                              <ShieldAlert className="h-3.5 w-3.5" />
                               {pendingCount}
                             </span>
                           )}
@@ -300,9 +300,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               onDeleteSession(s.id);
                             }}
                             title="删除会话"
-                            className="hidden rounded p-0.5 text-zinc-500 hover:bg-zinc-700 hover:text-rose-300 group-hover:inline-flex"
+                            className="hidden rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-rose-300 group-hover:inline-flex"
                           >
-                            <Trash2 className="h-3 w-3" />
+                            <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
                       </div>
@@ -314,15 +314,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
             {/* Project Folders & Folder Sessions */}
             <div>
-              <div className="mb-1.5 flex items-center justify-between px-1">
-                <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500">
+              <div className="mb-2 flex items-center justify-between px-1">
+                <span className="text-[11.5px] font-semibold uppercase tracking-wider text-zinc-400">
                   项目文件夹 ({folders.length})
                 </span>
                 <button
                   type="button"
                   onClick={onOpenEditProject}
                   title="管理项目文件夹"
-                  className="rounded px-1.5 py-0.5 text-[11px] text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
+                  className="rounded-md px-2 py-0.5 text-[12px] font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-zinc-100"
                 >
                   管理
                 </button>
@@ -332,9 +332,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <button
                   type="button"
                   onClick={onOpenEditProject}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-zinc-800 py-2 text-[11.5px] text-zinc-500 hover:border-zinc-700 hover:text-zinc-300"
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-800 py-2.5 text-[12.5px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
                 >
-                  <FolderPlus className="h-3.5 w-3.5" />
+                  <FolderPlus className="h-[18px] w-[18px]" />
                   添加本地或 SSH 文件夹
                 </button>
               ) : (
@@ -349,26 +349,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     return (
                       <div
                         key={folder.id}
-                        className="rounded-lg border border-zinc-800/70 bg-zinc-900/40 p-1.5"
+                        className="rounded-xl border border-zinc-800/75 bg-zinc-900/45 p-2"
                       >
-                        <div className="group flex items-center justify-between gap-1 px-1 py-0.5">
-                          <div className="flex min-w-0 items-center gap-1.5" title={folder.path}>
-                            <Folder className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                            <span className="truncate font-mono-code text-[12px] font-medium text-zinc-200">
+                        <div className="group flex items-center justify-between gap-1.5 px-1 py-0.5">
+                          <div className="flex min-w-0 items-center gap-2" title={folder.path}>
+                            <Folder className="h-4 w-4 shrink-0 text-zinc-400" />
+                            <span className="truncate font-mono-code text-[13px] font-medium text-zinc-100">
                               {folder.alias}
                             </span>
                             {folder.locationType === "local" ? (
                               <Laptop
-                                className="h-3 w-3 shrink-0 text-emerald-400/80"
+                                className="h-4 w-4 shrink-0 text-emerald-400/90"
                                 aria-label="本地目录"
                               />
                             ) : (
                               <span
-                                className="inline-flex shrink-0 items-center gap-1 rounded bg-zinc-800/90 px-1 py-0.5 text-[10px] text-sky-300"
+                                className="inline-flex shrink-0 items-center gap-1 rounded bg-zinc-800/90 px-1.5 py-0.5 text-[11px] font-medium text-sky-300"
                                 title={srv ? `${srv.name} (${srv.status})` : "SSH"}
                               >
                                 <span
-                                  className={`h-1.5 w-1.5 rounded-full ${
+                                  className={`h-2 w-2 rounded-full ${
                                     srv ? statusDotClass(srv.status) : "bg-zinc-500"
                                   }`}
                                 />
@@ -382,31 +382,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               type="button"
                               onClick={() => onOpenFilePreview(folder)}
                               title="只读文件预览"
-                              className="rounded p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
+                              className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
                             >
-                              <Eye className="h-3 w-3" />
+                              <Eye className="h-4 w-4" />
                             </button>
                             <button
                               type="button"
                               onClick={() => onOpenTerminal(folder)}
                               title="打开终端 Tab"
-                              className="rounded p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
+                              className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
                             >
-                              <Terminal className="h-3 w-3" />
+                              <Terminal className="h-4 w-4" />
                             </button>
                             <button
                               type="button"
                               onClick={() => onCreateFolderSession(folder)}
                               title="在此目录新建会话"
-                              className="rounded p-1 text-zinc-400 transition hover:bg-indigo-500/20 hover:text-indigo-300"
+                              className="rounded-md p-1.5 text-zinc-300 transition hover:bg-indigo-500/20 hover:text-indigo-300"
                             >
-                              <MessageSquarePlus className="h-3 w-3" />
+                              <MessageSquarePlus className="h-4 w-4" />
                             </button>
                           </div>
                         </div>
 
                         {fSessions.length > 0 && (
-                          <div className="mt-1 space-y-0.5 border-t border-zinc-800/60 pt-1">
+                          <div className="mt-1.5 space-y-0.5 border-t border-zinc-800/60 pt-1.5">
                             {fSessions.map((s) => {
                               const active = s.id === activeSessionId;
                               const pendingCount = approvalCountByRoot.get(s.id) ?? 0;
@@ -414,23 +414,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                 <div
                                   key={s.id}
                                   onClick={() => onSelectSession(s.id)}
-                                  className={`group flex cursor-pointer items-center justify-between rounded-md px-2 py-1 text-[11.5px] transition ${
+                                  className={`group flex cursor-pointer items-center justify-between rounded-md px-2 py-1.5 text-[12.5px] transition ${
                                     active
-                                      ? "bg-zinc-800 text-white"
-                                      : "text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200"
+                                      ? "bg-zinc-800 font-medium text-white"
+                                      : "text-zinc-300 hover:bg-zinc-800/50 hover:text-zinc-100"
                                   }`}
                                 >
-                                  <div className="flex min-w-0 items-center gap-1.5">
+                                  <div className="flex min-w-0 items-center gap-2">
                                     {s.status === "running" || s.status === "starting" ? (
-                                      <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin text-emerald-400" />
+                                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-400" />
                                     ) : (
-                                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-600" />
+                                      <span className="h-2 w-2 shrink-0 rounded-full bg-zinc-500" />
                                     )}
                                     <span className="truncate">{s.title}</span>
                                   </div>
                                   <div className="flex items-center gap-1">
                                     {pendingCount > 0 && (
-                                      <span className="rounded bg-amber-500/20 px-1 text-[10px] text-amber-300">
+                                      <span className="rounded bg-amber-500/20 px-1.5 text-[11px] font-medium text-amber-300">
                                         {pendingCount}
                                       </span>
                                     )}
@@ -440,9 +440,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                         e.stopPropagation();
                                         onDeleteSession(s.id);
                                       }}
-                                      className="hidden rounded p-0.5 text-zinc-500 hover:text-rose-300 group-hover:inline-flex"
+                                      className="hidden rounded p-0.5 text-zinc-400 hover:text-rose-300 group-hover:inline-flex"
                                     >
-                                      <Trash2 className="h-2.5 w-2.5" />
+                                      <Trash2 className="h-3.5 w-3.5" />
                                     </button>
                                   </div>
                                 </div>
@@ -461,19 +461,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Footer SSH Server Manager Trigger */}
-      <div className="border-t border-zinc-800/80 p-2.5">
+      <div className="border-t border-zinc-800/80 p-3">
         <button
           type="button"
           onClick={onOpenServers}
-          className="flex w-full items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-[12px] text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-800/80"
+          className="flex w-full items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/75 px-3.5 py-2.5 text-[13px] font-medium text-zinc-100 transition hover:border-zinc-700 hover:bg-zinc-800/80"
         >
-          <span className="inline-flex items-center gap-2">
-            <Server className="h-3.5 w-3.5 text-sky-400" />
+          <span className="inline-flex items-center gap-2.5">
+            <Server className="h-[18px] w-[18px] text-sky-400" />
             <span>SSH 服务器管理</span>
           </span>
-          <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
+          <span className="inline-flex items-center gap-1.5 text-[12px] text-zinc-300">
             <span
-              className={`h-2 w-2 rounded-full ${
+              className={`h-2.5 w-2.5 rounded-full ${
                 connectedServersCount > 0 ? "bg-emerald-400" : "bg-zinc-600"
               }`}
             />

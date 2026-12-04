@@ -105,17 +105,17 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex items-center justify-between border-b border-zinc-800/80 px-3 py-2">
-        <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-300">
-          <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
+      <div className="flex items-center justify-between border-b border-zinc-800/80 px-3 py-2.5">
+        <span className="inline-flex items-center gap-2 text-[12.5px] font-medium text-zinc-200">
+          <BookOpen className="h-4 w-4 text-indigo-400" />
           项目共享 Memory
         </span>
         <button
           type="button"
           onClick={() => setCreating((v) => !v)}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
         >
-          <FilePlus2 className="h-3.5 w-3.5" />
+          <FilePlus2 className="h-4 w-4" />
           新建主题
         </button>
       </div>
@@ -123,18 +123,18 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
       {creating && (
         <form
           onSubmit={(e) => void handleCreate(e)}
-          className="flex items-center gap-1.5 border-b border-zinc-800 bg-zinc-900/70 p-2"
+          className="flex items-center gap-1.5 border-b border-zinc-800 bg-zinc-900/70 p-2.5"
         >
           <input
             type="text"
             value={newFileName}
             onChange={(e) => setNewFileName(e.target.value)}
             placeholder="例如 architecture.md"
-            className="flex-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono-code text-[11.5px] text-zinc-200 outline-none focus:border-indigo-500"
+            className="flex-1 rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono-code text-[12.5px] text-zinc-200 outline-none focus:border-indigo-500"
           />
           <button
             type="submit"
-            className="rounded bg-indigo-600 px-2 py-1 text-[11px] text-white"
+            className="rounded bg-indigo-600 px-2.5 py-1.5 text-[12px] font-medium text-white hover:bg-indigo-500"
           >
             创建
           </button>
@@ -142,12 +142,12 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
       )}
 
       {/* Memory file pills */}
-      <div className="flex flex-wrap gap-1 border-b border-zinc-800/80 bg-zinc-900/40 p-2">
+      <div className="flex flex-wrap gap-1.5 border-b border-zinc-800/80 bg-zinc-900/40 p-2.5">
         {sortedFiles.length === 0 ? (
           <button
             type="button"
             onClick={() => void onWriteFile(projectId, "MEMORY.md", "# Project Memory\n\n")}
-            className="rounded bg-zinc-800 px-2 py-0.5 font-mono-code text-[11px] text-indigo-300"
+            className="rounded bg-zinc-800 px-2.5 py-1 font-mono-code text-[12px] text-indigo-300"
           >
             初始化 MEMORY.md
           </button>
@@ -157,10 +157,10 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
             return (
               <div
                 key={f.path}
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono-code text-[11px] ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-mono-code text-[12px] ${
                   active
                     ? "bg-indigo-500/20 text-indigo-200 ring-1 ring-indigo-500/40"
-                    : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                    : "bg-zinc-900 text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
                 }`}
               >
                 <button type="button" onClick={() => setSelectedPath(f.path)}>
@@ -171,9 +171,9 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
                     type="button"
                     onClick={() => void onDeleteFile(projectId, f.path)}
                     title="删除该 Memory 文件"
-                    className="text-zinc-500 hover:text-rose-400"
+                    className="text-zinc-400 hover:text-rose-400"
                   >
-                    <Trash2 className="h-2.5 w-2.5" />
+                    <Trash2 className="h-3.5 w-3.5" />
                   </button>
                 )}
               </div>
@@ -183,8 +183,8 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
       </div>
 
       {/* Editor */}
-      <div className="flex flex-1 flex-col p-2.5">
-        <div className="mb-1.5 flex items-center justify-between text-[11px] text-zinc-500">
+      <div className="flex flex-1 flex-col p-3">
+        <div className="mb-2 flex items-center justify-between text-[12px] text-zinc-400">
           <span className="font-mono-code">
             {selectedPath}
             {loadingDoc ? " (加载中...)" : ""}
@@ -193,9 +193,9 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
             type="button"
             disabled={!dirty || saving || !docReadyForSave}
             onClick={() => void handleSave()}
-            className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1 text-[12px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
           >
-            <Save className="h-3 w-3" />
+            <Save className="h-4 w-4" />
             {saving ? "保存中..." : dirty ? "保存更改" : "已保存"}
           </button>
         </div>
@@ -204,7 +204,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
           disabled={loadingDoc}
           onChange={(e) => setContent(e.target.value)}
           placeholder="在此沉淀项目架构约定、服务器环境说明与跨会话记忆（MEMORY.md 索引会自动注入全部本地与 SSH 会话）..."
-          className="font-mono-code flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 text-[12px] leading-relaxed text-zinc-200 outline-none focus:border-indigo-500/50 disabled:opacity-50"
+          className="font-mono-code flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-[13px] leading-relaxed text-zinc-200 outline-none focus:border-indigo-500/50 disabled:opacity-50"
         />
       </div>
     </div>

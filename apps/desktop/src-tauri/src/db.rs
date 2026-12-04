@@ -1,6 +1,6 @@
 use anyhow::{anyhow, ensure, Result};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -242,17 +242,20 @@ impl Db {
         save_checked::<Project>(&c, Projects, v)
     }
     pub fn folder(&self, existing: Option<&str>, p: &Value) -> Result<Value> {
-        let c = self.0.lock();
-        let v = if let Some(id) = existing {
-            Self::read(&c, Folders, id)?
-        } else {
-            json!({"id":id(),"projectId":field(p,"projectId")?,"description":"","sshServerId":null,"createdAt":now()})
+        let mut connection = self.0.lock();
+        let c = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = existing.map(|id| Self::read(&c, Folders, id)).transpose()?;
+        let v = match &previous {
+            Some(v) => v.clone(),
+            None => {
+                json!({"id":id(),"projectId":field(p,"projectId")?,"description":"","sshServerId":null,"createdAt":now()})
+            }
         };
         let mut p = p.clone();
         if existing.is_none() {
             p.as_object_mut().unwrap().remove("projectId");
         }
-        let v = patch(
+        let mut v = patch(
             v,
             &p,
             &[
@@ -263,33 +266,73 @@ impl Db {
                 "sshServerId",
             ],
         )?;
-        let f: ProjectFolder = serde_json::from_value(with_updated(v.clone()))?;
-        let absolute = match f.location_type {
-            FolderLocationType::Local => Path::new(&f.path).is_absolute(),
-            FolderLocationType::Ssh => f.path.starts_with('/'),
+        if p["locationType"] == "local" && p.get("sshServerId").is_none() {
+            v["sshServerId"] = Value::Null;
+        }
+        let mut f: ProjectFolder = serde_json::from_value(with_updated(v))?;
+        let local = f.location_type == FolderLocationType::Local;
+        if p.get("alias").is_some() {
+            f.alias = f.alias.trim().to_owned();
+        }
+        if p.get("path").is_some() {
+            f.path = trim_folder_separators(&f.path, local).to_owned();
+        }
+        ensure!(!f.alias.trim().is_empty(), "Folder alias cannot be empty");
+        let absolute = if local {
+            Path::new(&f.path).is_absolute()
+        } else {
+            f.path.starts_with('/')
         };
         ensure!(
-            absolute && !f.path.contains('\0') && !f.alias.trim().is_empty(),
-            "expected absolute folder path and nonempty alias"
+            !f.path.trim().is_empty() && absolute && !f.path.contains('\0'),
+            "Expected an absolute folder path"
         );
-        ensure!(
-            matches!(f.location_type, FolderLocationType::Ssh) == f.ssh_server_id.is_some(),
-            "folder host mismatch"
-        );
-        if let Some(id) = existing {
-            let prev = Self::read(&c, Folders, id)?;
-            if ["locationType", "path", "sshServerId"]
-                .iter()
-                .any(|k| prev[*k] != v[*k])
+        match (local, &f.ssh_server_id) {
+            (true, Some(_)) => return Err(anyhow!("Local folders cannot reference an SSH server")),
+            (false, None) => return Err(anyhow!("SSH folders require an SSH server")),
+            _ => {}
+        }
+        if let Some(prev) = &previous {
+            let old_local = prev["locationType"] == "local";
+            if old_local != local
+                || trim_folder_separators(field(prev, "path")?, old_local)
+                    != trim_folder_separators(&f.path, local)
+                || prev.get("sshServerId").and_then(Value::as_str) != f.ssh_server_id.as_deref()
             {
-                let count: i64 =
-                    c.query_row("SELECT count(*) FROM sessions WHERE folder=?1", [id], |r| {
-                        r.get(0)
-                    })?;
-                ensure!(count == 0, "folder has bound sessions");
+                let bound: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE folder=?1)",
+                    [&f.id],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    !bound,
+                    "Cannot change folder location or path while it has bound sessions"
+                );
             }
         }
-        save_checked::<ProjectFolder>(&c, Folders, v)
+        if let Some(server) = &f.ssh_server_id {
+            let exists: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM servers WHERE id=?1)",
+                [server],
+                |row| row.get(0),
+            )?;
+            ensure!(exists, "SSH server not found");
+        }
+        if previous.as_ref().and_then(|prev| prev["alias"].as_str()) != Some(f.alias.as_str()) {
+            let mut aliases = c.prepare("SELECT alias FROM folders WHERE project=?1 AND id<>?2")?;
+            let aliases =
+                aliases.query_map([&f.project_id, &f.id], |row| row.get::<_, String>(0))?;
+            for alias in aliases {
+                ensure!(
+                    alias?.trim() != f.alias,
+                    "A folder with this alias already exists in the project"
+                );
+            }
+        }
+        let v = serde_json::to_value(&f)?;
+        Self::save(&c, Folders, &f.id, &v)?;
+        c.commit()?;
+        Ok(v)
     }
     pub fn task(&self, existing: Option<&str>, p: &Value, session: Option<&str>) -> Result<Value> {
         let mut c = self.0.lock();
@@ -423,7 +466,8 @@ impl Db {
         Self::approval_mode(&self.0.lock(), host, requested)
     }
     pub fn session(&self, input: &Value, parent: Option<&str>) -> Result<Value> {
-        let c = self.0.lock();
+        let mut connection = self.0.lock();
+        let c = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let project = field(input, "projectId")?;
         let p = Self::read(&c, Projects, project)?;
         let folder = input["folderId"]
@@ -480,7 +524,9 @@ impl Db {
             "nodeHost": host,
             "createdAt": now(),
         });
-        save_checked::<AgentSessionRecord>(&c, Sessions, v)
+        let session = save_checked::<AgentSessionRecord>(&c, Sessions, v)?;
+        c.commit()?;
+        Ok(session)
     }
     pub fn public_servers(&self, project: &str) -> Result<Vec<Value>> {
         let folders = self.list(Folders, Some(project))?;
@@ -500,6 +546,17 @@ fn strings(c: &Connection, sql: &str, id: &str) -> Result<Vec<String>> {
     let rows = q.query_map([id], |r| r.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
+fn trim_folder_separators(path: &str, local: bool) -> &str {
+    let windows = cfg!(windows) && local;
+    let trimmed = path.trim_end_matches(|ch| ch == '/' || (windows && ch == '\\'));
+    if (trimmed.is_empty() && !path.is_empty())
+        || (windows && Path::new(path).is_absolute() && !Path::new(trimmed).is_absolute())
+    {
+        return &path[..trimmed.len() + 1];
+    }
+    trimmed
+}
+
 fn with_updated(mut v: Value) -> Value {
     v["updatedAt"] = json!(now());
     v

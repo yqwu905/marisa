@@ -105,6 +105,22 @@ export interface ImportSshServersResult {
   errors: SshServerImportError[];
 }
 
+export interface SshDirectoryCandidate {
+  name: string;
+  path: string;
+  isSymlink: boolean;
+}
+
+export interface SshPathCompletionResult {
+  serverId: string;
+  resolvedHome: string;
+  searchDir: string;
+  prefix: string;
+  normalizedInput: string;
+  entries: SshDirectoryCandidate[];
+  truncated: boolean;
+}
+
 export type FolderLocationType = "local" | "ssh";
 
 export interface Project {

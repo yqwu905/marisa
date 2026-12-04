@@ -17,6 +17,8 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
     const el = containerRef.current;
     if (!el) return;
 
+    setStatusText("正在建立终端会话...");
+
     let terminalId: string | null = null;
     let disposed = false;
     const unlisteners: Array<() => void> = [];
@@ -25,8 +27,10 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
     const pendingCloseById = new Map<string, number | null>();
 
     const term = new Terminal({
-      fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
-      fontSize: 12.5,
+      fontFamily:
+        '"JetBrains Mono Variable", "JetBrains Mono", "SF Mono", "Cascadia Code", Menlo, monospace',
+      fontSize: 13.5,
+      fontWeight: "500",
       cursorBlink: true,
       scrollback: 2000,
       theme: {
@@ -132,6 +136,7 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
         }
         pendingCloseById.clear();
       } catch (e) {
+        if (disposed) return;
         const msg = e instanceof Error ? e.message : String(e);
         setStatusText(`连接失败: ${msg}`);
         term.writeln(`\x1b[31m终端打开失败: ${msg}\x1b[0m`);
@@ -151,15 +156,15 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
       }
       term.dispose();
     };
-  }, [folder.id, folder.locationType]);
+  }, [folder.id, folder.locationType, folder.sshServerId, folder.path]);
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-zinc-950">
-      <div className="flex items-center justify-between border-b border-zinc-800/80 bg-[#0d0d10] px-3.5 py-1.5 text-[11.5px] text-zinc-400">
+      <div className="flex items-center justify-between border-b border-zinc-800/80 bg-[#0d0d10] px-3.5 py-2 text-[12.5px] text-zinc-300">
         <span className="font-mono-code">
           {folder.alias} · {statusText}
         </span>
-        <span className="text-[10.5px] text-zinc-500">关闭标签页将立即释放 PTY 与内存</span>
+        <span className="text-[11.5px] text-zinc-400">关闭标签页将立即释放 PTY 与内存</span>
       </div>
       <div ref={containerRef} className="min-h-0 flex-1 p-2" />
     </div>

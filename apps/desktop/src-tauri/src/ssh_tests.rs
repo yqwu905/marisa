@@ -14,11 +14,16 @@ use russh::{
 };
 use russh_sftp::protocol::{self as sftp, StatusCode};
 use serde_json::json;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
+use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 struct Observed {
@@ -28,9 +33,37 @@ struct Observed {
     agent: Option<ChannelId>,
     terminated: bool,
     handle: Option<server::Handle>,
+    sftp_sessions: usize,
+    closed_sftp_sessions: HashSet<usize>,
+    reclaimed_directories: Vec<(usize, String)>,
+    stalled_listing: Option<usize>,
+    disconnected: usize,
+    exec_requests: usize,
+    fail_next_listing: bool,
+    link_stats: Vec<String>,
 }
 type Shared = Arc<Mutex<Observed>>;
-struct Sftp(Shared);
+struct Sftp {
+    observed: Shared,
+    session_id: usize,
+    channel_closed: CancellationToken,
+    directories: HashMap<String, bool>,
+}
+impl Drop for Sftp {
+    fn drop(&mut self) {
+        self.observed.lock().reclaimed_directories.extend(
+            self.directories
+                .drain()
+                .map(|(path, _)| (self.session_id, path)),
+        );
+    }
+}
+fn attributes(kind: u32) -> sftp::FileAttributes {
+    sftp::FileAttributes {
+        permissions: Some(kind | 0o755),
+        ..Default::default()
+    }
+}
 fn ok(id: u32) -> sftp::Status {
     sftp::Status {
         id,
@@ -55,15 +88,75 @@ impl russh_sftp::server::Handler for Sftp {
             files: vec![sftp::File::dummy(real)],
         })
     }
-    async fn stat(&mut self, id: u32, _: String) -> Result<sftp::Attrs, StatusCode> {
-        if self.0.lock().installed {
-            Ok(sftp::Attrs {
-                id,
-                attrs: Default::default(),
-            })
-        } else {
-            Err(StatusCode::NoSuchFile)
+    async fn stat(&mut self, id: u32, path: String) -> Result<sftp::Attrs, StatusCode> {
+        if path == "/home/test/.marisa/bin/marisa-agent" {
+            return if self.observed.lock().installed {
+                Ok(sftp::Attrs {
+                    id,
+                    attrs: attributes(0o100000),
+                })
+            } else {
+                Err(StatusCode::NoSuchFile)
+            };
         }
+        self.observed.lock().link_stats.push(path.clone());
+        let attrs = match path.as_str() {
+            "/home/test/apps-link" => attributes(0o040000),
+            "/home/test/apps-file-link" => attributes(0o100000),
+            "/home/test/apps-private-link" => return Err(StatusCode::PermissionDenied),
+            _ => return Err(StatusCode::NoSuchFile),
+        };
+        Ok(sftp::Attrs { id, attrs })
+    }
+    async fn opendir(&mut self, id: u32, path: String) -> Result<sftp::Handle, StatusCode> {
+        if std::mem::take(&mut self.observed.lock().fail_next_listing) {
+            return Err(StatusCode::ConnectionLost);
+        }
+        match path.as_str() {
+            "/forbidden" => return Err(StatusCode::PermissionDenied),
+            "/" | "/home/test" | "/many" | "/stall" => {}
+            _ => return Err(StatusCode::NoSuchFile),
+        }
+        self.directories.insert(path.clone(), false);
+        Ok(sftp::Handle { id, handle: path })
+    }
+    async fn readdir(&mut self, id: u32, handle: String) -> Result<sftp::Name, StatusCode> {
+        let listed = self
+            .directories
+            .get_mut(&handle)
+            .ok_or(StatusCode::Failure)?;
+        if handle == "/stall" {
+            self.observed.lock().stalled_listing = Some(self.session_id);
+            self.channel_closed.cancelled().await;
+            return Err(StatusCode::Failure);
+        }
+        if std::mem::replace(listed, true) {
+            return Err(StatusCode::Eof);
+        }
+        let files = match handle.as_str() {
+            "/" => vec![sftp::File::new("home", attributes(0o040000))],
+            "/many" => (0..205)
+                .map(|i| sftp::File::new(format!("dir{i:03}"), attributes(0o040000)))
+                .collect(),
+            _ => [
+                (".", 0o040000),
+                ("..", 0o040000),
+                (".cache", 0o040000),
+                ("Apps", 0o040000),
+                ("apps", 0o040000),
+                ("apps-link", 0o120000),
+                ("apps-file-link", 0o120000),
+                ("apps-private-link", 0o120000),
+                ("apps-dead-link", 0o120000),
+                ("other-link", 0o120000),
+                ("apps.txt", 0o100000),
+                ("apps-socket", 0o140000),
+            ]
+            .into_iter()
+            .map(|(name, kind)| sftp::File::new(name, attributes(kind)))
+            .collect(),
+        };
+        Ok(sftp::Name { id, files })
     }
     async fn open(
         &mut self,
@@ -84,14 +177,15 @@ impl russh_sftp::server::Handler for Sftp {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<sftp::Status, StatusCode> {
-        let mut s = self.0.lock();
+        let mut s = self.observed.lock();
         if offset != s.upload.len() as u64 {
             return Err(StatusCode::Failure);
         }
         s.upload.extend(data);
         Ok(ok(id))
     }
-    async fn close(&mut self, id: u32, _: String) -> Result<sftp::Status, StatusCode> {
+    async fn close(&mut self, id: u32, handle: String) -> Result<sftp::Status, StatusCode> {
+        self.directories.remove(&handle);
         Ok(ok(id))
     }
 }
@@ -99,6 +193,7 @@ struct Host {
     identity: russh::keys::PublicKey,
     observed: Shared,
     channels: HashMap<ChannelId, Channel<Msg>>,
+    sftp_channels: HashMap<ChannelId, (usize, CancellationToken)>,
     pty: Option<ChannelId>,
 }
 impl server::Handler for Host {
@@ -141,14 +236,33 @@ impl server::Handler for Host {
         ensure!(name == "sftp", "unexpected subsystem");
         s.channel_success(id)?;
         let stream = self.channels.remove(&id).unwrap().into_stream();
-        let fs = Sftp(self.observed.clone());
-        tokio::spawn(async move {
-            russh_sftp::server::run(stream, fs).await;
-        });
+        let session_id = {
+            let mut observed = self.observed.lock();
+            observed.sftp_sessions += 1;
+            observed.sftp_sessions
+        };
+        let channel_closed = CancellationToken::new();
+        self.sftp_channels
+            .insert(id, (session_id, channel_closed.clone()));
+        let fs = Sftp {
+            observed: self.observed.clone(),
+            session_id,
+            channel_closed,
+            directories: HashMap::new(),
+        };
+        russh_sftp::server::run(stream, fs).await;
+        Ok(())
+    }
+    async fn channel_close(&mut self, id: ChannelId, _: &mut Session) -> Result<()> {
+        if let Some((session_id, cancelled)) = self.sftp_channels.remove(&id) {
+            self.observed.lock().closed_sftp_sessions.insert(session_id);
+            cancelled.cancel();
+        }
         Ok(())
     }
     async fn exec_request(&mut self, id: ChannelId, cmd: &[u8], s: &mut Session) -> Result<()> {
         s.channel_success(id)?;
+        self.observed.lock().exec_requests += 1;
         let raw = std::str::from_utf8(cmd)?;
         let output = match raw {
             "uname -s" => Some("Linux\n"),
@@ -255,6 +369,7 @@ async fn run(method: &str) -> Result<()> {
         identity: identity.public_key().clone(),
         observed: state.clone(),
         channels: HashMap::new(),
+        sftp_channels: HashMap::new(),
         pty: None,
     };
     let server = tokio::spawn(async move {
@@ -279,6 +394,11 @@ async fn run(method: &str) -> Result<()> {
     let node = core.node(id, false).await?;
     let remote = node.remote.as_deref().unwrap();
     assert_eq!(remote.version, "fixture");
+    let completion = core.complete_ssh_directory(id, "~/app", Some(2)).await?;
+    assert_eq!(completion.resolved_home, "/home/test");
+    assert_eq!(completion.entries[0].name, "apps");
+    assert!(completion.entries[1].is_symlink && completion.truncated);
+    assert_eq!(state.lock().sftp_sessions, 2);
     assert_eq!(state.lock().upload, b"offline fixture");
     assert!(remote.contained("/work", "link").await.is_err());
     let config = remote.proxy.as_ref().unwrap();
@@ -356,4 +476,191 @@ async fn authenticated_ssh_upload_reverse_gateway_pty_and_disconnect() -> Result
 #[tokio::test]
 async fn ssh_key_authentication_and_offline_install() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(12), run("key")).await?
+}
+
+#[tokio::test]
+async fn directory_browser_reuses_sftp_without_deploying_and_reconnects_after_invalidation(
+) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let root = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let state = Shared::default();
+        let host_key: PrivateKey = Ed25519Keypair::from(Ed25519PrivateKey::from_bytes(&rand::random())).into();
+        let identity = host_key.public_key().clone();
+        let config = Arc::new(server::Config { keys: vec![host_key], ..Default::default() });
+        let observed = state.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let config = config.clone();
+                let host = Host {
+                    identity: identity.clone(), observed: observed.clone(), channels: HashMap::new(), sftp_channels: HashMap::new(), pty: None,
+                };
+                let observed = observed.clone();
+                tokio::spawn(async move {
+                    if let Ok(session) = server::run_stream(config, stream, host).await {
+                        let _ = session.await;
+                        observed.lock().disconnected += 1;
+                    }
+                });
+            }
+        });
+        let core = coordinator::Core::new(root.path().into(), root.path().into(), Arc::new(|_, _| Ok(())))?;
+        let create = || core.save_server(None, json!({"name":"browser","host":"127.0.0.1","port":port,"username":"tester","authMethod":"password","secret":"test-only"}));
+        let server_row = create().await?;
+        let id = server_row["id"].as_str().unwrap();
+        assert!(core.complete_ssh_directory(id, "bad\0path", None).await.unwrap_err().to_string().contains("NUL"));
+        assert_eq!(state.lock().sftp_sessions, 0);
+        let result = core.complete_ssh_directory(id, "~//app", None).await?;
+        assert_eq!(result.server_id, id);
+        assert_eq!(result.search_dir, "/home/test");
+        assert_eq!(result.prefix, "app");
+        assert_eq!(result.normalized_input, "/home/test/app");
+        assert_eq!(result.entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), ["apps", "apps-link", "Apps"]);
+        assert!(!result.truncated);
+        assert_eq!(state.lock().sftp_sessions, 1);
+        assert_eq!(state.lock().link_stats.len(), 4);
+        assert!(!state.lock().link_stats.iter().any(|path| path.ends_with("other-link")));
+        let hidden = core.complete_ssh_directory(id, "~/.c", None).await?;
+        assert_eq!(hidden.entries[0].path, "/home/test/.cache");
+        assert_eq!(state.lock().sftp_sessions, 2);
+        let limited = core.complete_ssh_directory(id, "/many/", None).await?;
+        assert_eq!(limited.entries.len(), 50);
+        assert!(limited.truncated);
+        assert_eq!(core.complete_ssh_directory(id, "/many/", Some(999)).await?.entries.len(), 200);
+        assert_eq!(core.complete_ssh_directory(id, "/many/", Some(0)).await?.entries.len(), 1);
+        assert_eq!(state.lock().sftp_sessions, 2);
+        let forbidden = core.complete_ssh_directory(id, "/forbidden/", None).await.unwrap_err();
+        assert!(format!("{forbidden:#}").contains("Permission denied"));
+        assert_eq!(state.lock().sftp_sessions, 3);
+        core.complete_ssh_directory(id, "/", None).await?;
+        assert_eq!(state.lock().sftp_sessions, 4);
+        core.save_server(Some(id), json!({"notes":"no connection change"})).await?;
+        core.complete_ssh_directory(id, "/", None).await?;
+        assert_eq!(state.lock().sftp_sessions, 5);
+        assert_eq!(core.db.get(db::Table::Servers, id)?["status"], "disconnected");
+        assert_eq!(state.lock().exec_requests, 0);
+
+        core.reap_sftp_browsers(Instant::now() + Duration::from_secs(60)).await;
+        core.complete_ssh_directory(id, "/", None).await?;
+        assert_eq!(state.lock().sftp_sessions, 5);
+        core.reap_sftp_browsers(Instant::now() + Duration::from_secs(121)).await;
+        core.complete_ssh_directory(id, "/", None).await?;
+        assert_eq!(state.lock().sftp_sessions, 6);
+
+        state.lock().fail_next_listing = true;
+        assert_eq!(core.complete_ssh_directory(id, "/", None).await?.entries[0].path, "/home");
+        assert_eq!(state.lock().sftp_sessions, 7);
+        core.save_server(Some(id), json!({"privateKeyPath":"/unused-identity"})).await?;
+        core.complete_ssh_directory(id, "", None).await?;
+        assert_eq!(state.lock().sftp_sessions, 8);
+        core.disconnect(id).await?;
+        core.complete_ssh_directory(id, "", None).await?;
+        assert_eq!(state.lock().sftp_sessions, 9);
+        assert!(core.delete_server(id).await?);
+        assert!(core.complete_ssh_directory(id, "", None).await.is_err());
+        let next = create().await?;
+        let id = next["id"].as_str().unwrap();
+        core.complete_ssh_directory(id, "", None).await?;
+        core.shutdown().await;
+        assert!(core.complete_ssh_directory(id, "", None).await.is_err());
+        while state.lock().disconnected < 10 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.lock().sftp_sessions, 10);
+        assert_eq!(state.lock().exec_requests, 0);
+        server.abort();
+        Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn directory_browser_timeout_closes_its_channel_without_closing_the_agent_sftp() -> Result<()>
+{
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let root = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let state = Arc::new(Mutex::new(Observed {
+            installed: true,
+            ..Observed::default()
+        }));
+        let key: PrivateKey =
+            Ed25519Keypair::from(Ed25519PrivateKey::from_bytes(&rand::random())).into();
+        let host = Host {
+            identity: key.public_key().clone(),
+            observed: state.clone(),
+            channels: HashMap::new(),
+            sftp_channels: HashMap::new(),
+            pty: None,
+        };
+        let server = tokio::spawn(async move {
+            // Only the Agent connection is accepted. Browsing must reuse its transport.
+            let (stream, _) = listener.accept().await?;
+            let config = Arc::new(server::Config {
+                keys: vec![key],
+                ..Default::default()
+            });
+            server::run_stream(config, stream, host).await?.await
+        });
+        let core = coordinator::Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let row = core
+            .save_server(
+                None,
+                json!({"name":"stalled browser","host":"127.0.0.1","port":port,"username":"tester",
+                    "authMethod":"password","secret":"test-only","proxyEnabled":false}),
+            )
+            .await?;
+        let id = row["id"].as_str().unwrap();
+        let node = core.node(id, false).await?;
+        let remote = node.remote.as_deref().unwrap();
+        core.complete_ssh_directory(id, "/", None).await?;
+        assert_eq!(state.lock().sftp_sessions, 2);
+
+        let error = core
+            .complete_ssh_directory(id, "/stall/", None)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Timed out listing SSH directories"),
+            "{error:#}"
+        );
+        assert_eq!(state.lock().stalled_listing, Some(2));
+        assert_eq!(state.lock().sftp_sessions, 2);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                {
+                    let observed = state.lock();
+                    if observed.closed_sftp_sessions.contains(&2)
+                        && observed
+                            .reclaimed_directories
+                            .iter()
+                            .any(|(id, path)| *id == 2 && path == "/stall")
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
+        let recovered = core.complete_ssh_directory(id, "/", None).await?;
+        assert_eq!(recovered.entries[0].path, "/home");
+        assert_eq!(state.lock().sftp_sessions, 3);
+        assert!(!state.lock().closed_sftp_sessions.contains(&1));
+        assert_eq!(
+            remote.sftp.read_dir("/").await?.next().unwrap().file_name(),
+            "home"
+        );
+        assert!(node.peer.alive());
+        core.shutdown().await;
+        server.await??;
+        Ok(())
+    })
+    .await?
 }

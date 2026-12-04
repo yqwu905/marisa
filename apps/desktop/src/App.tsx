@@ -172,8 +172,17 @@ export const App: React.FC = () => {
 
   const activeProject =
     store.projects.find((p) => p.id === store.activeProjectId) ?? null;
+  const activeProjectFolders = activeProject
+    ? store.folders.filter((f) => f.projectId === activeProject.id)
+    : [];
+  const activeProjectSessions = activeProject
+    ? store.sessions.filter((s) => s.projectId === activeProject.id)
+    : [];
+  const activeProjectTasks = activeProject
+    ? store.tasks.filter((t) => t.projectId === activeProject.id)
+    : [];
   const activeSession =
-    store.sessions.find((s) => s.id === store.activeSessionId) ?? null;
+    activeProjectSessions.find((s) => s.id === store.activeSessionId) ?? null;
 
   const openFilePreview = (folder: ProjectFolder) => {
     const id = `preview-${folder.id}`;
@@ -195,6 +204,31 @@ export const App: React.FC = () => {
       setActiveTabId("chat");
     }
   };
+
+  // Keep open file preview / terminal tab metadata synced when folders are edited
+  useEffect(() => {
+    if (store.folders.length === 0) return;
+    const byId = new Map(store.folders.map((f) => [f.id, f]));
+    setAuxTabs((prev) => {
+      let changed = false;
+      const next = prev.map((tab) => {
+        const latest = byId.get(tab.folder.id);
+        if (
+          latest &&
+          (latest.alias !== tab.folder.alias ||
+            latest.path !== tab.folder.path ||
+            latest.locationType !== tab.folder.locationType ||
+            latest.sshServerId !== tab.folder.sshServerId ||
+            latest.updatedAt !== tab.folder.updatedAt)
+        ) {
+          changed = true;
+          return { ...tab, folder: latest };
+        }
+        return tab;
+      });
+      return changed ? next : prev;
+    });
+  }, [store.folders]);
 
   const handleCreateProjectSession = async () => {
     if (!activeProject) return;
@@ -274,8 +308,8 @@ export const App: React.FC = () => {
         updateState={store.updateState}
         onOpenUpdates={() => setUpdateModalOpen(true)}
         servers={store.servers}
-        folders={store.folders}
-        sessions={store.sessions}
+        folders={activeProjectFolders}
+        sessions={activeProjectSessions}
         activeSessionId={store.activeSessionId}
         pendingApprovals={store.pendingApprovals}
         onSelectSession={(id) => {
@@ -293,17 +327,17 @@ export const App: React.FC = () => {
       <main className="flex min-w-0 flex-1 flex-col">
         {/* Global Error Toast Banner */}
         {store.error && (
-          <div className="flex items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-950/50 px-4 py-2 text-[12px] text-rose-200">
+          <div className="flex items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-950/50 px-4 py-2 text-[13px] text-rose-200">
             <span className="inline-flex items-center gap-2">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
               {store.error}
             </span>
             <button
               type="button"
               onClick={store.clearError}
-              className="rounded p-0.5 text-rose-300 hover:bg-rose-500/20"
+              className="rounded p-1 text-rose-300 hover:bg-rose-500/20"
             >
-              <X className="h-3.5 w-3.5" />
+              <X className="h-4 w-4" />
             </button>
           </div>
         )}
@@ -330,18 +364,18 @@ export const App: React.FC = () => {
         )}
 
         {/* Top Workbench Tab Bar */}
-        <div className="flex items-center justify-between border-b border-zinc-800/80 bg-[#0b0b0e] px-2 pt-1.5">
+        <div className="flex items-center justify-between border-b border-zinc-800/80 bg-[#0b0b0e] px-2.5 pt-1.5">
           <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
             <button
               type="button"
               onClick={() => setActiveTabId("chat")}
-              className={`inline-flex items-center gap-1.5 rounded-t-lg border-x border-t px-3 py-1.5 text-[12px] transition ${
+              className={`inline-flex items-center gap-2 rounded-t-lg border-x border-t px-3.5 py-2 text-[13px] transition ${
                 activeTabId === "chat"
                   ? "border-zinc-800 bg-zinc-950 font-medium text-zinc-100"
                   : "border-transparent text-zinc-400 hover:text-zinc-200"
               }`}
             >
-              <MessageSquare className="h-3.5 w-3.5 text-indigo-400" />
+              <MessageSquare className="h-4 w-4 text-indigo-400" />
               Agent 对话
             </button>
 
@@ -351,18 +385,18 @@ export const App: React.FC = () => {
                 <div
                   key={tab.id}
                   onClick={() => setActiveTabId(tab.id)}
-                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-t-lg border-x border-t px-2.5 py-1.5 text-[12px] transition ${
+                  className={`inline-flex cursor-pointer items-center gap-2 rounded-t-lg border-x border-t px-3 py-2 text-[13px] transition ${
                     active
                       ? "border-zinc-800 bg-zinc-950 font-medium text-zinc-100"
                       : "border-transparent text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
                   {tab.kind === "preview" ? (
-                    <Eye className="h-3.5 w-3.5 text-amber-400" />
+                    <Eye className="h-4 w-4 text-amber-400" />
                   ) : (
-                    <TerminalIcon className="h-3.5 w-3.5 text-emerald-400" />
+                    <TerminalIcon className="h-4 w-4 text-emerald-400" />
                   )}
-                  <span className="font-mono-code text-[11.5px]">
+                  <span className="font-mono-code text-[12.5px]">
                     {tab.folder.alias}
                   </span>
                   <button
@@ -371,9 +405,9 @@ export const App: React.FC = () => {
                       e.stopPropagation();
                       closeAuxTab(tab.id);
                     }}
-                    className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                    className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
                   >
-                    <X className="h-3 w-3" />
+                    <X className="h-3.5 w-3.5" />
                   </button>
                 </div>
               );
@@ -387,9 +421,9 @@ export const App: React.FC = () => {
             className="mb-1 rounded-md p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
           >
             {rightDrawerOpen ? (
-              <PanelRightClose className="h-4 w-4" />
+              <PanelRightClose className="h-5 w-5" />
             ) : (
-              <PanelRightOpen className="h-4 w-4" />
+              <PanelRightOpen className="h-5 w-5" />
             )}
           </button>
         </div>
@@ -407,9 +441,9 @@ export const App: React.FC = () => {
                 activeSession ? store.subagentsByParent[activeSession.id] ?? [] : []
               }
               pendingApprovals={store.pendingApprovals}
-              folders={store.folders}
+              folders={activeProjectFolders}
               servers={store.servers}
-              tasks={store.tasks}
+              tasks={activeProjectTasks}
               models={store.models}
               modelCatalog={store.modelCatalog}
               projectModel={activeProject?.defaultModel ?? null}
@@ -437,7 +471,7 @@ export const App: React.FC = () => {
                 <Suspense
                   fallback={
                     <div className="flex flex-1 items-center justify-center text-zinc-400">
-                      <Loader2 className="h-5 w-5 animate-spin" />
+                      <Loader2 className="h-6 w-6 animate-spin" />
                     </div>
                   }
                 >
@@ -455,30 +489,30 @@ export const App: React.FC = () => {
 
       {/* Right Collapsible Drawer: Tasks & Project Memory */}
       {rightDrawerOpen && activeProject && (
-        <aside className="flex h-full w-84 shrink-0 flex-col border-l border-zinc-800/80 bg-[#0d0d10]">
+        <aside className="flex h-full w-80 shrink-0 flex-col border-l border-zinc-800/80 bg-[#0d0d10] xl:w-90">
           <div className="grid grid-cols-2 border-b border-zinc-800/80 p-1.5">
             <button
               type="button"
               onClick={() => setRightTab("tasks")}
-              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-[12px] font-medium transition ${
+              className={`inline-flex items-center justify-center gap-2 rounded-lg py-2 text-[13px] font-medium transition ${
                 rightTab === "tasks"
                   ? "bg-zinc-800 text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200"
               }`}
             >
-              <CheckSquare className="h-3.5 w-3.5 text-indigo-400" />
-              任务 ({store.tasks.length})
+              <CheckSquare className="h-4 w-4 text-indigo-400" />
+              任务 ({activeProjectTasks.length})
             </button>
             <button
               type="button"
               onClick={() => setRightTab("memory")}
-              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-[12px] font-medium transition ${
+              className={`inline-flex items-center justify-center gap-2 rounded-lg py-2 text-[13px] font-medium transition ${
                 rightTab === "memory"
                   ? "bg-zinc-800 text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200"
               }`}
             >
-              <BookOpen className="h-3.5 w-3.5 text-violet-400" />
+              <BookOpen className="h-4 w-4 text-violet-400" />
               Memory ({store.memoryFiles.length})
             </button>
           </div>
@@ -487,8 +521,8 @@ export const App: React.FC = () => {
             {rightTab === "tasks" ? (
               <TaskBoardPanel
                 projectId={activeProject.id}
-                tasks={store.tasks}
-                folders={store.folders}
+                tasks={activeProjectTasks}
+                folders={activeProjectFolders}
                 focusedTaskId={focusedTaskId}
                 onSelectTask={setFocusedTaskId}
                 onCreateTask={store.createTask}
@@ -529,18 +563,54 @@ export const App: React.FC = () => {
 
       {projectModalMode && (
         <ProjectModal
+          key={
+            projectModalMode === "edit"
+              ? `edit-${activeProject?.id ?? "none"}`
+              : "create"
+          }
           mode={projectModalMode}
           project={activeProject}
-          folders={store.folders}
+          projectDataLoading={store.projectDataLoading}
+          projectDataError={store.projectDataError}
+          onRetryProjectData={
+            activeProject
+              ? () => store.refreshProjectData(activeProject.id)
+              : undefined
+          }
+          folders={activeProjectFolders}
+          sessions={activeProjectSessions}
           servers={store.servers}
           models={store.models}
           modelCatalog={store.modelCatalog}
           onClose={() => setProjectModalMode(null)}
           onCreateProject={store.createProject}
           onUpdateProject={store.updateProject}
-          onDeleteProject={store.deleteProject}
+          onDeleteProject={async (id) => {
+            await store.deleteProject(id);
+            setAuxTabs((prev) => {
+              const removedIds = new Set(
+                prev.filter((t) => t.folder.projectId === id).map((t) => t.id)
+              );
+              if (removedIds.size === 0) return prev;
+              setActiveTabId((curr) => (removedIds.has(curr) ? "chat" : curr));
+              return prev.filter((t) => t.folder.projectId !== id);
+            });
+          }}
           onAddFolder={store.addFolder}
-          onRemoveFolder={store.removeFolder}
+          onUpdateFolder={store.updateFolder}
+          onRemoveFolder={async (id) => {
+            await store.removeFolder(id);
+            setAuxTabs((prev) => {
+              const removedIds = new Set(
+                prev.filter((t) => t.folder.id === id).map((t) => t.id)
+              );
+              if (removedIds.size === 0) return prev;
+              setActiveTabId((curr) => (removedIds.has(curr) ? "chat" : curr));
+              return prev.filter((t) => t.folder.id !== id);
+            });
+          }}
+          onDeleteSession={store.deleteSession}
+          onCompleteSshDirectory={store.completeSshDirectory}
         />
       )}
 

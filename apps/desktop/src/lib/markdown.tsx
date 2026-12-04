@@ -42,7 +42,7 @@ function renderInline(text: string): React.ReactNode[] {
       tokens.push(
         <code
           key={key++}
-          className="font-mono-code rounded bg-zinc-800/90 px-1.5 py-0.5 text-[12px] text-indigo-300"
+          className="font-mono-code rounded bg-zinc-800/90 px-1.5 py-0.5 text-[13px] text-indigo-300"
         >
           {raw.slice(1, -1)}
         </code>
@@ -68,7 +68,7 @@ export const LightweightMarkdown: React.FC<{ content: string; className?: string
     const blocks = React.useMemo(() => splitCodeBlocks(content), [content]);
 
     return (
-      <div className={`space-y-2 break-words text-zinc-200 ${className}`}>
+      <div className={`space-y-2 break-words text-[14px] text-zinc-200 ${className}`}>
         {blocks.map((block, idx) => {
           if (block.type === "code") {
             return (
@@ -77,11 +77,11 @@ export const LightweightMarkdown: React.FC<{ content: string; className?: string
                 className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950/90"
               >
                 {block.lang && (
-                  <div className="border-b border-zinc-800/80 bg-zinc-900/70 px-3 py-1 text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+                  <div className="border-b border-zinc-800/80 bg-zinc-900/70 px-3 py-1.5 text-[12px] font-medium uppercase tracking-wider text-zinc-400">
                     {block.lang}
                   </div>
                 )}
-                <pre className="font-mono-code overflow-x-auto p-3 text-[12px] leading-relaxed text-zinc-200">
+                <pre className="font-mono-code overflow-x-auto p-3.5 text-[13px] leading-relaxed text-zinc-200">
                   <code>{block.content}</code>
                 </pre>
               </div>
@@ -90,28 +90,28 @@ export const LightweightMarkdown: React.FC<{ content: string; className?: string
 
           const lines = block.content.split("\n");
           return (
-            <div key={idx} className="space-y-1">
+            <div key={idx} className="space-y-1.5">
               {lines.map((line, lIdx) => {
                 if (!line.trim()) {
                   return <div key={lIdx} className="h-1.5" />;
                 }
                 if (line.startsWith("### ")) {
                   return (
-                    <h4 key={lIdx} className="pt-1 text-sm font-semibold text-zinc-100">
+                    <h4 key={lIdx} className="pt-1 text-[15px] font-semibold text-zinc-100">
                       {renderInline(line.slice(4))}
                     </h4>
                   );
                 }
                 if (line.startsWith("## ")) {
                   return (
-                    <h3 key={lIdx} className="pt-1.5 text-[15px] font-semibold text-zinc-50">
+                    <h3 key={lIdx} className="pt-1.5 text-[16px] font-semibold text-zinc-50">
                       {renderInline(line.slice(3))}
                     </h3>
                   );
                 }
                 if (line.startsWith("# ")) {
                   return (
-                    <h2 key={lIdx} className="pt-2 text-base font-bold text-white">
+                    <h2 key={lIdx} className="pt-2 text-[17px] font-bold text-white">
                       {renderInline(line.slice(2))}
                     </h2>
                   );
@@ -120,7 +120,7 @@ export const LightweightMarkdown: React.FC<{ content: string; className?: string
                   const clean = line.replace(/^\s*[-*]\s+/, "");
                   return (
                     <div key={lIdx} className="flex gap-2 pl-1">
-                      <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-500" />
+                      <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400" />
                       <span>{renderInline(clean)}</span>
                     </div>
                   );
@@ -144,7 +144,7 @@ LightweightMarkdown.displayName = "LightweightMarkdown";
 export const DiffViewer: React.FC<{ diff: string }> = React.memo(({ diff }) => {
   const lines = React.useMemo(() => diff.split("\n"), [diff]);
   return (
-    <pre className="font-mono-code max-h-80 overflow-auto rounded-md border border-zinc-800 bg-zinc-950 p-2 text-[11.5px] leading-5">
+    <pre className="font-mono-code max-h-80 overflow-auto rounded-md border border-zinc-800 bg-zinc-950 p-2.5 text-[12.5px] leading-5">
       {lines.map((line, idx) => {
         let cls = "text-zinc-300";
         if (line.startsWith("+") && !line.startsWith("+++")) cls = "diff-line-add";

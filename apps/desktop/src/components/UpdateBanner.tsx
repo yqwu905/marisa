@@ -85,15 +85,15 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
 
   return (
     <div
-      className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5 text-[12px] ${bannerTone}`}
+      className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-[13px] ${bannerTone}`}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
         {status === "downloading" || status === "verifying" || status === "installing" ? (
-          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-300" />
+          <Loader2 className="h-[18px] w-[18px] shrink-0 animate-spin text-indigo-300" />
         ) : isReady ? (
-          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+          <CheckCircle2 className="h-[18px] w-[18px] shrink-0 text-emerald-400" />
         ) : (
-          <ArrowUpCircle className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+          <ArrowUpCircle className="h-[18px] w-[18px] shrink-0 text-indigo-400" />
         )}
 
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -103,11 +103,11 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
                 发现新版本 <span className="font-mono-code">{release.tagName}</span>
               </span>
               {release.prerelease && (
-                <span className="rounded bg-amber-500/20 px-1.5 py-0.2 text-[10px] font-medium text-amber-300">
+                <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-medium text-amber-300">
                   Pre-release
                 </span>
               )}
-              <span className="text-zinc-300/80">
+              <span className="text-zinc-300/85">
                 （当前 v{updateState.currentVersion}）
               </span>
             </>
@@ -118,7 +118,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
               <span className="font-medium">
                 正在下载 <span className="font-mono-code">{release.tagName}</span>
               </span>
-              <span className="font-mono-code text-[11px] text-indigo-200/80">
+              <span className="font-mono-code text-[12px] text-indigo-200/85">
                 {progress
                   ? progress.totalBytes
                     ? `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}${percent !== null ? ` (${percent}%)` : ""}`
@@ -138,7 +138,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
 
           {status === "verifying" && (
             <span className="inline-flex items-center gap-1.5 font-medium">
-              <ShieldCheck className="h-3.5 w-3.5 text-indigo-300" />
+              <ShieldCheck className="h-4 w-4 text-indigo-300" />
               正在校验 <span className="font-mono-code">{release.tagName}</span> SHA-256 完整性...
             </span>
           )}
@@ -157,11 +157,11 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
         </div>
       </div>
 
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className="flex shrink-0 items-center gap-2">
         <button
           type="button"
           onClick={onOpenModal}
-          className="rounded-md border border-white/15 px-2.5 py-1 text-[11.5px] text-zinc-100 transition hover:bg-white/10"
+          className="rounded-md border border-white/15 px-2.5 py-1 text-[12.5px] text-zinc-100 transition hover:bg-white/10"
         >
           查看详情
         </button>
@@ -171,18 +171,18 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
             <button
               type="button"
               onClick={onDownloadAndInstall}
-              className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:bg-indigo-500"
+              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1 text-[12.5px] font-medium text-white transition hover:bg-indigo-500"
             >
-              <Download className="h-3 w-3" />
+              <Download className="h-4 w-4" />
               立即更新
             </button>
           ) : (
             <button
               type="button"
               onClick={onOpenReleasePage}
-              className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:bg-indigo-500"
+              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1 text-[12.5px] font-medium text-white transition hover:bg-indigo-500"
             >
-              <ExternalLink className="h-3 w-3" />
+              <ExternalLink className="h-4 w-4" />
               前往 GitHub
             </button>
           ))}
@@ -191,7 +191,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
           <button
             type="button"
             onClick={onCancelDownload}
-            className="rounded-md border border-rose-400/40 bg-rose-500/15 px-2.5 py-1 text-[11.5px] text-rose-200 transition hover:bg-rose-500/25"
+            className="rounded-md border border-rose-400/40 bg-rose-500/15 px-3 py-1 text-[12.5px] text-rose-200 transition hover:bg-rose-500/25"
           >
             取消
           </button>
@@ -201,7 +201,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
           <button
             type="button"
             onClick={onInstall}
-            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:bg-emerald-500"
+            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1 text-[12.5px] font-medium text-white transition hover:bg-emerald-500"
           >
             {installActionLabel(release.asset?.installKind)}
           </button>
@@ -212,9 +212,9 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
             type="button"
             onClick={() => onDismiss(release.tagName)}
             title="暂时隐藏此版本提示"
-            className="rounded p-1 text-indigo-200/70 transition hover:bg-white/10 hover:text-white"
+            className="rounded p-1 text-indigo-200/75 transition hover:bg-white/10 hover:text-white"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-4 w-4" />
           </button>
         )}
       </div>

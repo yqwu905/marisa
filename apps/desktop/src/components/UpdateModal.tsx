@@ -106,72 +106,72 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
       <div className="flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-[#101014] shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
-          <div className="flex items-center gap-2">
+        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
+          <div className="flex items-center gap-2.5">
             {status === "ready" || status === "up_to_date" ? (
-              <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+              <CheckCircle2 className="h-5 w-5 text-emerald-400" />
             ) : status === "error" ? (
-              <AlertTriangle className="h-4 w-4 text-rose-400" />
+              <AlertTriangle className="h-5 w-5 text-rose-400" />
             ) : (
-              <ArrowUpCircle className="h-4 w-4 text-indigo-400" />
+              <ArrowUpCircle className="h-5 w-5 text-indigo-400" />
             )}
-            <h2 className="text-[14.5px] font-semibold text-zinc-100">
+            <h2 className="text-[16px] font-semibold text-zinc-100">
               软件更新
             </h2>
-            <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono-code text-[10.5px] text-zinc-400">
+            <span className="rounded bg-zinc-800/90 px-2 py-0.5 font-mono-code text-[11.5px] text-zinc-300">
               {repository}
             </span>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
           >
-            <X className="h-4 w-4" />
+            <X className="h-5 w-5" />
           </button>
         </div>
 
         {/* Body */}
-        <div className="flex-1 space-y-4 overflow-y-auto p-5 text-[12.5px]">
+        <div className="flex-1 space-y-4 overflow-y-auto p-5 text-[13.5px]">
           {/* Version summary card */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 px-4 py-3">
             <div className="flex items-center gap-2">
-              <span className="rounded-md bg-zinc-800 px-2 py-0.5 font-mono-code text-[12px] text-zinc-200">
+              <span className="rounded-md bg-zinc-800 px-2.5 py-0.5 font-mono-code text-[13px] text-zinc-200">
                 v{currentVersion}
               </span>
               {release && (
                 <>
-                  <ArrowRight className="h-3.5 w-3.5 text-zinc-500" />
-                  <span className="rounded-md bg-indigo-500/20 px-2 py-0.5 font-mono-code text-[12px] font-semibold text-indigo-300">
+                  <ArrowRight className="h-4 w-4 text-zinc-400" />
+                  <span className="rounded-md bg-indigo-500/20 px-2.5 py-0.5 font-mono-code text-[13px] font-semibold text-indigo-300">
                     {release.tagName}
                   </span>
                   {release.prerelease && (
-                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-medium text-amber-300">
                       Pre-release
                     </span>
                   )}
                 </>
               )}
             </div>
-            <div className="text-[11px] text-zinc-500">
+            <div className="text-[12px] text-zinc-400">
               上次检查：{formatDateTime(lastCheckedAt)}
             </div>
           </div>
 
           {/* Checking / Up-to-date / Idle states when no release */}
           {!release && status === "checking" && (
-            <div className="flex items-center gap-2.5 rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-5 text-zinc-300">
-              <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+            <div className="flex items-center gap-2.5 rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-5 text-zinc-200">
+              <Loader2 className="h-5 w-5 animate-spin text-indigo-400" />
               正在连接 GitHub Releases 检测最新版本...
             </div>
           )}
 
           {!release && status === "up_to_date" && (
             <div className="flex items-center gap-2.5 rounded-xl border border-emerald-500/25 bg-emerald-950/20 px-4 py-4 text-emerald-200">
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+              <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-400" />
               <div>
                 <div className="font-medium">当前已是最新版本</div>
-                <div className="mt-0.5 text-[11.5px] text-emerald-200/70">
+                <div className="mt-0.5 text-[12.5px] text-emerald-200/75">
                   Marisa v{currentVersion} 已与 GitHub 最新发布保持一致。
                 </div>
               </div>
@@ -179,15 +179,15 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           )}
 
           {!release && status === "idle" && (
-            <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 px-4 py-4 text-zinc-400">
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 px-4 py-4 text-zinc-300">
               点击下方「检查更新」即可从 GitHub Releases 获取最新安装包与发布说明。
             </div>
           )}
 
           {/* Error banner */}
           {status === "error" && error && (
-            <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-950/35 px-3.5 py-3 text-[12px] text-rose-200">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+            <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-950/35 px-3.5 py-3 text-[13px] text-rose-200">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
               <div className="min-w-0 break-words">
                 <div className="font-medium">更新过程中发生错误</div>
                 <div className="mt-0.5 text-rose-200/85">{error}</div>
@@ -200,16 +200,16 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             <>
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
-                  <span className="text-[11.5px] font-semibold text-zinc-300">
+                  <span className="text-[12.5px] font-semibold text-zinc-200">
                     {release.name || release.tagName}
                   </span>
                   {release.publishedAt && (
-                    <span className="text-[11px] text-zinc-500">
+                    <span className="text-[12px] text-zinc-400">
                       发布于 {formatDateTime(release.publishedAt)}
                     </span>
                   )}
                 </div>
-                <div className="max-h-56 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950/80 p-3.5 text-[12px]">
+                <div className="max-h-56 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950/80 p-3.5 text-[13px]">
                   <LightweightMarkdown
                     content={release.notes?.trim() || "本次发布未附带更新说明。"}
                   />
@@ -217,41 +217,41 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               </div>
 
               {/* Asset & SHA-256 details */}
-              <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/45 p-3.5 text-[12px]">
+              <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/45 p-3.5 text-[13px]">
                 {release.asset ? (
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate font-mono-code text-zinc-200" title={release.asset.name}>
                         {release.asset.name}
                       </span>
-                      <span className="shrink-0 font-mono-code text-[11px] text-zinc-400">
+                      <span className="shrink-0 font-mono-code text-[12px] text-zinc-400">
                         {formatBytes(release.asset.sizeBytes)}
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                       {release.asset.sha256 ? (
                         <span
-                          className={`inline-flex items-center gap-1 ${
+                          className={`inline-flex items-center gap-1.5 ${
                             sha256Verified ? "text-emerald-300" : "text-zinc-400"
                           }`}
                           title={release.asset.sha256}
                         >
-                          <ShieldCheck className="h-3.5 w-3.5" />
+                          <ShieldCheck className="h-4 w-4" />
                           {sha256Verified ? "已通过 SHA-256 校验" : "SHA-256"}：
                           <span className="font-mono-code">
                             {shortHash(release.asset.sha256)}
                           </span>
                         </span>
                       ) : (
-                        <span className="inline-flex items-center gap-1 text-amber-300">
-                          <AlertTriangle className="h-3.5 w-3.5" />
+                        <span className="inline-flex items-center gap-1.5 text-amber-300">
+                          <AlertTriangle className="h-4 w-4" />
                           该发布未附带 SHA-256 校验摘要，请前往 GitHub 手动确认后下载
                         </span>
                       )}
                     </div>
                   </div>
                 ) : (
-                  <div className="text-[11.5px] text-zinc-400">
+                  <div className="text-[12.5px] text-zinc-400">
                     当前系统平台在该 Release 中未匹配到自动安装包，可点击左下角按钮前往 GitHub Release 页面手动下载。
                   </div>
                 )}
@@ -264,15 +264,15 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             status === "verifying" ||
             status === "installing") && (
             <div className="space-y-2 rounded-xl border border-indigo-500/30 bg-indigo-950/25 p-3.5">
-              <div className="flex items-center justify-between text-[12px]">
+              <div className="flex items-center justify-between text-[13px]">
                 <span className="inline-flex items-center gap-2 font-medium text-indigo-200">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                  <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
                   {status === "downloading" && "正在下载安装包..."}
                   {status === "verifying" && "正在校验文件 SHA-256 完整性..."}
                   {status === "installing" && "正在关闭会话并启动安装程序..."}
                 </span>
                 {status === "downloading" && progress && (
-                  <span className="font-mono-code text-[11px] text-indigo-200/80">
+                  <span className="font-mono-code text-[12px] text-indigo-200/85">
                     {progress.totalBytes
                       ? `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}${percent !== null ? ` (${percent}%)` : ""}`
                       : formatBytes(progress.downloadedBytes)}
@@ -298,8 +298,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
           {/* Other Marisa instance guard notice */}
           {blockedByOtherInstance && status === "ready" && (
-            <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-950/30 px-3.5 py-2.5 text-[11.5px] text-rose-200">
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+            <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-950/30 px-3.5 py-2.5 text-[12.5px] text-rose-200">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
               <span>
                 检测到另一个 Marisa 窗口正在运行。为避免安装程序强制关闭其他窗口中的终端或会话，请先关闭其他
                 Marisa 实例后再重试安装。
@@ -314,8 +314,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             release &&
             canAutoInstall &&
             (status === "available" || status === "ready") && (
-              <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-950/25 px-3.5 py-2.5 text-[11.5px] text-amber-200">
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-950/25 px-3.5 py-2.5 text-[12.5px] text-amber-200">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                 <span>
                   {confirmedActiveWorkCount !== null && confirmedActiveWorkCount > 0 ? (
                     <>
@@ -338,13 +338,13 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         </div>
 
         {/* Footer Actions */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 px-5 py-3.5 text-[12px]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 px-5 py-3.5 text-[13px]">
           <button
             type="button"
             onClick={() => void onOpenReleasePage()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/90 px-3 py-1.5 text-zinc-300 transition hover:bg-zinc-800 hover:text-zinc-100"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/90 px-3 py-1.5 text-zinc-200 transition hover:bg-zinc-800 hover:text-zinc-100"
           >
-            <ExternalLink className="h-3.5 w-3.5" />
+            <ExternalLink className="h-4 w-4" />
             在 GitHub 查看
           </button>
 
@@ -356,13 +356,13 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   onClick={() => void onCheckForUpdates()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 font-medium text-white transition hover:bg-indigo-500"
                 >
-                  <RefreshCw className="h-3.5 w-3.5" />
+                  <RefreshCw className="h-4 w-4" />
                   检查更新
                 </button>
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-lg border border-zinc-700 px-3.5 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                  className="rounded-lg border border-zinc-700 px-3.5 py-1.5 text-zinc-200 hover:bg-zinc-800"
                 >
                   关闭
                 </button>
@@ -375,7 +375,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 disabled
                 className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg bg-zinc-800 px-3.5 py-1.5 text-zinc-400"
               >
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <Loader2 className="h-4 w-4 animate-spin" />
                 检查中...
               </button>
             )}
@@ -388,7 +388,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     onClick={() => void onDownloadOnly()}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 font-medium text-white transition hover:bg-indigo-500"
                   >
-                    <Download className="h-3.5 w-3.5" />
+                    <Download className="h-4 w-4" />
                     下载更新包
                   </button>
                 ) : (
@@ -405,7 +405,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       onClick={() => void onDownloadAndInstall()}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 font-medium text-white transition hover:bg-indigo-500"
                     >
-                      <Download className="h-3.5 w-3.5" />
+                      <Download className="h-4 w-4" />
                       立即下载并更新
                     </button>
                   </>
@@ -416,7 +416,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   onClick={() => void onOpenReleasePage()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 font-medium text-white transition hover:bg-indigo-500"
                 >
-                  <ExternalLink className="h-3.5 w-3.5" />
+                  <ExternalLink className="h-4 w-4" />
                   前往 GitHub 下载
                 </button>
               ))}
@@ -437,7 +437,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 disabled
                 className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg bg-zinc-800 px-3.5 py-1.5 text-zinc-400"
               >
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <Loader2 className="h-4 w-4 animate-spin" />
                 校验中...
               </button>
             )}
@@ -457,7 +457,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 }
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 font-medium text-white transition hover:bg-emerald-500"
               >
-                <CheckCircle2 className="h-3.5 w-3.5" />
+                <CheckCircle2 className="h-4 w-4" />
                 {blockedByOtherInstance
                   ? `重试${installActionLabel(release?.asset?.installKind)}`
                   : confirmedActiveWorkCount !== null && confirmedActiveWorkCount > 0
@@ -472,7 +472,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 disabled
                 className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg bg-emerald-900/50 px-4 py-1.5 text-emerald-200"
               >
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <Loader2 className="h-4 w-4 animate-spin" />
                 正在启动安装...
               </button>
             )}
@@ -485,7 +485,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   onClick={() => void onCheckForUpdates()}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 px-3 py-1.5 text-zinc-200 transition hover:bg-zinc-800"
                 >
-                  <RefreshCw className="h-3.5 w-3.5" />
+                  <RefreshCw className="h-4 w-4" />
                   重新检查
                 </button>
                 {release && canAutoInstall && (
@@ -494,7 +494,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     onClick={() => void onDownloadOnly()}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 font-medium text-white transition hover:bg-indigo-500"
                   >
-                    <Download className="h-3.5 w-3.5" />
+                    <Download className="h-4 w-4" />
                     重试下载
                   </button>
                 )}

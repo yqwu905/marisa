@@ -106,24 +106,24 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   if (!session) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500/20 to-violet-600/20 text-indigo-400 ring-1 ring-indigo-500/30">
-          <Sparkles className="h-6 w-6" />
+        <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500/20 to-violet-600/20 text-indigo-400 ring-1 ring-indigo-500/30">
+          <Sparkles className="h-7 w-7" />
         </div>
-        <div className="max-w-md space-y-1.5">
-          <h2 className="text-base font-semibold text-zinc-100">
+        <div className="max-w-md space-y-2">
+          <h2 className="text-[18px] font-semibold text-zinc-100">
             Marisa 多主机 Pi Agent 工作台
           </h2>
-          <p className="text-[12.5px] text-zinc-400">
-            选择左侧已有会话，或新建<strong>项目协调会话</strong>（跨本机与多台无外网 SSH
+          <p className="text-[13.5px] leading-relaxed text-zinc-400">
+            选择左侧已有会话，或新建<strong className="text-zinc-200">项目协调会话</strong>（跨本机与多台无外网 SSH
             服务器编排子 Agent），也可以在任意单个目录上发起原生 Pi 会话。
           </p>
         </div>
         <button
           type="button"
           onClick={onCreateQuickProjectSession}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-[12.5px] font-medium text-white transition hover:bg-indigo-500"
+          className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-[13.5px] font-medium text-white transition hover:bg-indigo-500"
         >
-          <Sparkles className="h-3.5 w-3.5" />
+          <Sparkles className="h-4 w-4" />
           新建项目协调会话
         </button>
       </div>
@@ -167,24 +167,24 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-zinc-950">
       {/* Session Control Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-[#0d0d10]/90 px-4 py-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-[13.5px] font-semibold text-zinc-100">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-zinc-800/80 bg-[#0d0d10]/90 px-4 py-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="truncate text-[14.5px] font-semibold text-zinc-100">
             {session.title}
           </span>
           {session.scope === "project" ? (
-            <span className="inline-flex items-center gap-1 rounded-md bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-300 ring-1 ring-indigo-500/25">
-              <Sparkles className="h-3 w-3" />
+            <span className="inline-flex items-center gap-1.5 rounded-md bg-indigo-500/15 px-2.5 py-0.5 text-[12px] font-medium text-indigo-300 ring-1 ring-indigo-500/25">
+              <Sparkles className="h-3.5 w-3.5" />
               项目主协调
             </span>
           ) : session.nodeHost === "local" ? (
-            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
-              <Laptop className="h-3 w-3" />
+            <span className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500/15 px-2.5 py-0.5 text-[12px] font-medium text-emerald-300">
+              <Laptop className="h-3.5 w-3.5" />
               {folder?.alias ?? "本机目录"}
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1 rounded-md bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-300">
-              <Server className="h-3 w-3" />
+            <span className="inline-flex items-center gap-1.5 rounded-md bg-sky-500/15 px-2.5 py-0.5 text-[12px] font-medium text-sky-300">
+              <Server className="h-3.5 w-3.5" />
               {sshServer?.name ?? session.nodeHost} · {folder?.alias ?? "SSH"}
             </span>
           )}
@@ -193,9 +193,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             <button
               type="button"
               onClick={() => onFocusTask(linkedTask.id)}
-              className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:border-indigo-500/50 hover:text-indigo-200"
+              className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-0.5 text-[12px] font-medium text-zinc-200 hover:border-indigo-500/50 hover:text-indigo-200"
             >
-              <CheckSquare className="h-3 w-3 text-indigo-400" />
+              <CheckSquare className="h-3.5 w-3.5 text-indigo-400" />
               {linkedTask.key}
             </button>
           )}
@@ -208,7 +208,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             value={session.model ?? ""}
             defaultLabel={projectModel ? "项目默认模型" : "默认 Pi 模型"}
             label="切换会话模型"
-            className="max-w-[200px] text-[11.5px]"
+            className="max-w-[220px] text-[12.5px]"
             onChange={value => {
               void onUpdateConfig(session.id, { model: value || null, thinkingLevel: null }).catch(() => {});
             }}
@@ -220,7 +220,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             onChange={event => {
               void onUpdateConfig(session.id, { thinkingLevel: event.target.value }).catch(() => {});
             }}
-            className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-300 outline-none focus:border-indigo-500/60"
+            className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-[12.5px] text-zinc-200 outline-none focus:border-indigo-500/60"
+            title="思考深度"
           >
             {levels.map(level => (
               <option key={level} value={level}>思考 · {level}</option>
@@ -228,8 +229,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           </select>
 
           {/* Approval Mode */}
-          <div className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1">
-            <Shield className="h-3 w-3 text-amber-400" />
+          <div className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5">
+            <Shield className="h-4 w-4 text-amber-400" />
             <select
               value={session.approvalMode}
               onChange={(e) =>
@@ -237,7 +238,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   approvalMode: e.target.value as ApprovalMode,
                 })
               }
-              className="bg-transparent text-[11.5px] text-zinc-200 outline-none"
+              className="bg-transparent text-[12.5px] text-zinc-200 outline-none"
               title="工具安全审批策略"
             >
               <option value="smart">模型智能审批</option>
@@ -251,7 +252,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       {/* Messages & Subagents Stream */}
       <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
         {messages.length === 0 && (
-          <div className="rounded-xl border border-zinc-800/70 bg-zinc-900/40 p-4 text-[12.5px] text-zinc-400">
+          <div className="rounded-xl border border-zinc-800/70 bg-zinc-900/40 p-4 text-[13.5px] text-zinc-300">
             {session.scope === "project" ? (
               <p>
                 这是<strong>项目主协调会话</strong>：可读取项目 Memory、创建/更新项目任务，并并行委派给本机与各
@@ -260,7 +261,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             ) : (
               <p>
                 当前会话绑定至{" "}
-                <span className="font-mono-code text-zinc-200">
+                <span className="font-mono-code text-zinc-100">
                   {folder?.path ?? "目标目录"}
                 </span>
                 ，直接运行原生 Pi Agent Loop，并共享项目级任务与 Memory。
@@ -280,7 +281,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}
             >
               <div
-                className={`max-w-[88%] rounded-xl px-3.5 py-2.5 ${
+                className={`max-w-[88%] rounded-xl px-4 py-3 ${
                   isUser
                     ? "bg-indigo-600/25 text-zinc-100 ring-1 ring-indigo-500/35"
                     : isSystem
@@ -298,18 +299,18 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                           [msg.id]: !prev[msg.id],
                         }))
                       }
-                      className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+                      className="inline-flex items-center gap-1.5 text-[12px] font-medium text-zinc-400 hover:text-zinc-200"
                     >
                       {showThinking ? (
-                        <ChevronDown className="h-3 w-3" />
+                        <ChevronDown className="h-4 w-4" />
                       ) : (
-                        <ChevronRight className="h-3 w-3" />
+                        <ChevronRight className="h-4 w-4" />
                       )}
-                      <Brain className="h-3 w-3 text-violet-400" />
+                      <Brain className="h-4 w-4 text-violet-400" />
                       思考过程
                     </button>
                     {showThinking && (
-                      <pre className="mt-1.5 whitespace-pre-wrap rounded-lg border border-zinc-800/70 bg-zinc-950/70 p-2.5 text-[11.5px] text-zinc-400">
+                      <pre className="mt-1.5 whitespace-pre-wrap rounded-lg border border-zinc-800/70 bg-zinc-950/70 p-3 text-[12.5px] text-zinc-400">
                         {msg.thinking}
                       </pre>
                     )}
@@ -319,19 +320,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 {msg.content && <LightweightMarkdown content={msg.content} />}
 
                 {msg.toolCalls && msg.toolCalls.length > 0 && (
-                  <div className="mt-2.5 space-y-2">
+                  <div className="mt-3 space-y-2">
                     {msg.toolCalls.map((tc) => (
                       <div
                         key={tc.toolCallId}
-                        className="rounded-lg border border-zinc-800 bg-zinc-950/80 p-2.5"
+                        className="rounded-lg border border-zinc-800 bg-zinc-950/80 p-3"
                       >
-                        <div className="flex items-center justify-between gap-2 text-[11.5px]">
-                          <span className="inline-flex items-center gap-1.5 font-mono-code font-medium text-zinc-200">
-                            <Wrench className="h-3 w-3 text-indigo-400" />
+                        <div className="flex items-center justify-between gap-2 text-[12.5px]">
+                          <span className="inline-flex items-center gap-2 font-mono-code font-medium text-zinc-200">
+                            <Wrench className="h-4 w-4 text-indigo-400" />
                             {tc.toolName}
                           </span>
                           <span
-                            className={`text-[11px] ${
+                            className={`text-[12px] font-medium ${
                               tc.status === "running"
                                 ? "text-amber-400"
                                 : tc.isError
@@ -348,7 +349,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                         </div>
 
                         {tc.args && Object.keys(tc.args).length > 0 && (
-                          <pre className="font-mono-code mt-1.5 max-h-24 overflow-auto rounded bg-zinc-900/80 px-2 py-1 text-[11px] text-zinc-400">
+                          <pre className="font-mono-code mt-2 max-h-24 overflow-auto rounded bg-zinc-900/80 px-2.5 py-1.5 text-[12px] text-zinc-400">
                             {JSON.stringify(tc.args)}
                           </pre>
                         )}
@@ -360,7 +361,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                         )}
 
                         {!tc.diff && tc.output && (
-                          <pre className="font-mono-code mt-2 max-h-48 overflow-auto rounded bg-zinc-900/70 p-2 text-[11px] text-zinc-300">
+                          <pre className="font-mono-code mt-2 max-h-48 overflow-auto rounded bg-zinc-900/70 p-2.5 text-[12px] text-zinc-300">
                             {tc.output}
                           </pre>
                         )}
@@ -376,7 +377,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         {/* Reusable Inspectable Folder Subagent Runs (Project Coordinator Sessions) */}
         {session.scope === "project" && subagentRuns.length > 0 && (
           <div className="space-y-2 pt-1">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+            <div className="text-[12px] font-semibold uppercase tracking-wider text-zinc-400">
               已委派的目录子 Agent ({subagentRuns.length})
             </div>
             {subagentRuns.map((run) => (
@@ -415,8 +416,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       </div>
 
       {/* Composer */}
-      <div className="border-t border-zinc-800/80 bg-[#0d0d10] p-3">
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900/75 p-2 focus-within:border-indigo-500/60">
+      <div className="border-t border-zinc-800/80 bg-[#0d0d10] p-3.5">
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/75 p-2.5 focus-within:border-indigo-500/60">
           <textarea
             rows={3}
             value={input}
@@ -432,19 +433,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 ? "Agent 正在运行：输入新指令按 Enter 插队引导 (Steer)，或点击下方追加..."
                 : "输入任务或提问（Enter 发送，Shift+Enter 换行）..."
             }
-            className="w-full resize-none bg-transparent px-2 py-1 text-[13px] text-zinc-100 placeholder-zinc-500 outline-none"
+            className="w-full resize-none bg-transparent px-2 py-1 text-[14px] text-zinc-100 placeholder-zinc-500 outline-none"
           />
 
-          <div className="mt-1.5 flex items-center justify-between px-1">
-            <div className="flex items-center gap-2 text-[11px] text-zinc-500">
+          <div className="mt-2 flex items-center justify-between px-1">
+            <div className="flex items-center gap-2 text-[12px] text-zinc-400">
               {session.status === "waiting_approval" ? (
                 <span className="inline-flex items-center gap-1.5 text-amber-300">
-                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <Loader2 className="h-4 w-4 animate-spin" />
                   等待审批确认（仍可停止或插队引导）
                 </span>
               ) : isRunning ? (
                 <span className="inline-flex items-center gap-1.5 text-indigo-300">
-                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <Loader2 className="h-4 w-4 animate-spin" />
                   Pi Agent 运行中
                 </span>
               ) : (
@@ -452,32 +453,32 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-2">
               {isRunning ? (
                 <>
                   <button
                     type="button"
                     onClick={() => void handleSubmit("steer")}
                     disabled={!input.trim()}
-                    className="inline-flex items-center gap-1 rounded-lg bg-amber-600/80 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-amber-500 disabled:opacity-40"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600/85 px-3 py-1.5 text-[12.5px] font-medium text-white hover:bg-amber-500 disabled:opacity-40"
                   >
-                    <CornerDownLeft className="h-3 w-3" />
+                    <CornerDownLeft className="h-4 w-4" />
                     插队引导
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleSubmit("followUp")}
                     disabled={!input.trim()}
-                    className="inline-flex items-center gap-1 rounded-lg bg-zinc-700 px-2.5 py-1 text-[11.5px] font-medium text-zinc-100 hover:bg-zinc-600 disabled:opacity-40"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-700 px-3 py-1.5 text-[12.5px] font-medium text-zinc-100 hover:bg-zinc-600 disabled:opacity-40"
                   >
                     排队追问
                   </button>
                   <button
                     type="button"
                     onClick={() => void onAbort(session.id)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11.5px] font-medium text-rose-200 hover:bg-rose-500/25"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-[12.5px] font-medium text-rose-200 hover:bg-rose-500/25"
                   >
-                    <Square className="h-3 w-3 fill-current" />
+                    <Square className="h-3.5 w-3.5 fill-current" />
                     停止
                   </button>
                 </>
@@ -486,9 +487,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   type="button"
                   onClick={() => void handleSubmit()}
                   disabled={!input.trim() || sending}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[12px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-[13px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-40"
                 >
-                  <Send className="h-3 w-3" />
+                  <Send className="h-4 w-4" />
                   发送
                 </button>
               )}

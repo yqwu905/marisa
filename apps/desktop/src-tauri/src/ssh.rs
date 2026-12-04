@@ -6,21 +6,32 @@ use crate::{
     ssh_config::expand_home,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use futures_util::{stream, StreamExt};
 use parking_lot::RwLock;
 use russh::{
     client,
     keys::{self, PrivateKeyWithHashAlg},
     Channel, ChannelMsg, Disconnect, Sig,
 };
-use russh_sftp::client::SftpSession;
+use russh_sftp::{
+    client::{error::Error as SftpError, SftpSession},
+    protocol::{FileType, StatusCode},
+};
 use std::{
     collections::HashMap,
+    future::Future,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio::io::{self, AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio_util::{
+    sync::CancellationToken,
+    task::{AbortOnDropHandle, TaskTracker},
+};
 type Routes = Arc<RwLock<HashMap<u32, (Arc<Proxy>, bool)>>>;
 pub struct ClientHandler {
     host: String,
@@ -165,8 +176,372 @@ fn verify_known_hosts(
     ensure!(!known || trusted, "SSH host key did not match known_hosts");
     Ok(())
 }
+async fn connect_ssh(
+    server: &SshServer,
+    secret: Option<String>,
+    root: &Path,
+    routes: Routes,
+) -> Result<client::Handle<ClientHandler>> {
+    let port = u16::try_from(server.port)?;
+    let pins = root.join("host-keys");
+    credentials::private_dir(&pins)?;
+    let handler_ssh = ClientHandler {
+        host: server.host.clone(),
+        port,
+        pin: pins.join(format!("{}-{port}", hex::encode(server.host.as_bytes()))),
+        routes,
+        known_hosts: dirs::home_dir()
+            .context("missing home")?
+            .join(".ssh/known_hosts"),
+    };
+    let cfg = client::Config {
+        keepalive_interval: Some(Duration::from_secs(20)),
+        keepalive_max: 3,
+        ..Default::default()
+    };
+    let mut client = tokio::time::timeout(
+        Duration::from_secs(25),
+        client::connect(Arc::new(cfg), (server.host.as_str(), port), handler_ssh),
+    )
+    .await??;
+    let auth = match server.auth_method {
+        AuthMethod::Password => {
+            client
+                .authenticate_password(&server.username, secret.context("missing SSH password")?)
+                .await?
+        }
+        AuthMethod::Key => {
+            let home = dirs::home_dir().context("home directory unavailable")?;
+            let path = match &server.private_key_path {
+                Some(p) => expand_home(p, &home),
+                None => ["id_ed25519", "id_rsa"]
+                    .into_iter()
+                    .map(|s| home.join(".ssh").join(s))
+                    .find(|p| p.is_file())
+                    .context("no default SSH key found")?,
+            };
+            let key = keys::load_secret_key(path, secret.as_deref())?;
+            let hash = client.best_supported_rsa_hash().await?.flatten();
+            client
+                .authenticate_publickey(
+                    &server.username,
+                    PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                )
+                .await?
+        }
+    };
+    ensure!(auth.success(), "SSH authentication rejected");
+    Ok(client)
+}
+
+async fn sftp_stream(
+    client: &client::Handle<ClientHandler>,
+) -> Result<russh::ChannelStream<client::Msg>> {
+    let ch = client.channel_open_session().await?;
+    let request = ch.request_subsystem(true, "sftp").await;
+    let stream = ch.into_stream();
+    request?;
+    Ok(stream)
+}
+
+async fn sftp_stream_cancellable(
+    client: Arc<client::Handle<ClientHandler>>,
+) -> Result<russh::ChannelStream<client::Msg>> {
+    // Spawn the CHANNEL_OPEN + subsystem request with a bounded upper deadline so that:
+    // 1. If the caller times out before confirmation arrives, any late-opened channel
+    //    is immediately closed on drop instead of leaking on a shared SSH connection.
+    // 2. If the peer never answers CHANNEL_OPEN at all, the helper task still exits
+    //    boundedly and never accumulates across retries.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let hard_deadline = SFTP_BROWSE_TIMEOUT + Duration::from_secs(5);
+        let result = match tokio::time::timeout(hard_deadline, async {
+            let ch = client.channel_open_session().await?;
+            let request = ch.request_subsystem(true, "sftp").await;
+            let stream = ch.into_stream();
+            request?;
+            Ok::<_, anyhow::Error>(stream)
+        })
+        .await
+        {
+            Ok(inner) => inner,
+            Err(_) => Err(anyhow!("Timed out opening the SSH SFTP channel")),
+        };
+        if let Err(Ok(stream)) = tx.send(result) {
+            drop(stream);
+        }
+    });
+    rx.await.context("SSH SFTP channel open task cancelled")?
+}
+
+async fn init_sftp(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    timeout_secs: u64,
+) -> Result<(SftpSession, String)> {
+    let sftp = SftpSession::new(stream).await?;
+    sftp.set_timeout(timeout_secs);
+    let home = sftp.canonicalize(".").await?;
+    ensure!(
+        home.starts_with('/') && !home.contains('\0'),
+        "Invalid SFTP home directory"
+    );
+    Ok((sftp, home))
+}
+
+pub(crate) const SFTP_BROWSE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SYMLINK_CHECKS: usize = 256;
+
+pub(crate) struct SftpBrowser {
+    client: Arc<client::Handle<ClientHandler>>,
+    owns_connection: bool,
+    channel: AbortOnDropHandle<()>,
+    sftp: SftpSession,
+    home: String,
+}
+
+impl SftpBrowser {
+    pub(crate) async fn connect(
+        server: &SshServer,
+        secret: Option<String>,
+        root: &Path,
+    ) -> Result<Self> {
+        tokio::time::timeout(SFTP_BROWSE_TIMEOUT, async {
+            let client = connect_ssh(server, secret, root, Routes::default()).await?;
+            Self::open(Arc::new(client), true).await
+        })
+        .await
+        .context("Timed out opening the SSH directory browser")?
+    }
+
+    async fn open(
+        client: Arc<client::Handle<ClientHandler>>,
+        owns_connection: bool,
+    ) -> Result<Self> {
+        let mut stream = sftp_stream_cancellable(client.clone()).await?;
+        let (sftp_io, mut channel_io) = io::duplex(65536);
+        // Dropping the SSH stream sends CHANNEL_CLOSE even when an SFTP request
+        // is stuck. Owning this task lets us drop the stream independently of SFTP.
+        let channel = AbortOnDropHandle::new(tokio::spawn(async move {
+            let _ = io::copy_bidirectional(&mut stream, &mut channel_io).await;
+        }));
+        // Let the browser's deadline govern the entire listing, including all
+        // READDIR requests and link lookups.
+        let (sftp, home) = init_sftp(sftp_io, 30).await?;
+        Ok(Self {
+            client,
+            owns_connection,
+            channel,
+            sftp,
+            home,
+        })
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.client.is_closed() || self.channel.is_finished()
+    }
+
+    pub(crate) async fn close(self) {
+        self.channel.abort();
+        let _ = self.channel.await;
+        if self.owns_connection {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1500),
+                self.client.disconnect(
+                    Disconnect::ByApplication,
+                    "Marisa directory browser closed",
+                    "en",
+                ),
+            )
+            .await;
+        }
+    }
+}
+
+pub(crate) fn sftp_timed_out(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<tokio::time::error::Elapsed>()
+        .is_some()
+        || matches!(error.downcast_ref::<SftpError>(), Some(SftpError::Timeout))
+}
+
+fn sftp_transport_error(error: &SftpError) -> bool {
+    match error {
+        SftpError::Status(status) => matches!(
+            status.status_code,
+            StatusCode::NoConnection | StatusCode::ConnectionLost
+        ),
+        SftpError::IO(_)
+        | SftpError::Timeout
+        | SftpError::UnexpectedPacket
+        | SftpError::UnexpectedBehavior(_) => true,
+        _ => false,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CompletionPath {
+    search_dir: String,
+    prefix: String,
+    normalized_input: String,
+}
+
+fn completion_path(home: &str, input: &str) -> CompletionPath {
+    if input.trim().is_empty() || input == "~" {
+        return CompletionPath {
+            search_dir: home.to_owned(),
+            prefix: String::new(),
+            normalized_input: home.to_owned(),
+        };
+    }
+    let mut normalized_input = if input.starts_with('/') {
+        String::new()
+    } else {
+        format!("{}/", home.trim_end_matches('/'))
+    };
+    for ch in input.strip_prefix("~/").unwrap_or(input).chars() {
+        if ch != '/' || !normalized_input.ends_with('/') {
+            normalized_input.push(ch);
+        }
+    }
+    let (dir, prefix) = normalized_input
+        .rsplit_once('/')
+        .expect("absolute SFTP path");
+    CompletionPath {
+        search_dir: if dir.is_empty() { "/" } else { dir }.to_owned(),
+        prefix: prefix.to_owned(),
+        normalized_input,
+    }
+}
+
+fn matching_directories(
+    path: &CompletionPath,
+    items: impl IntoIterator<Item = (String, FileType)>,
+) -> Vec<SshDirectoryCandidate> {
+    let folded_prefix = path.prefix.to_lowercase();
+    let mut entries: Vec<_> = items
+        .into_iter()
+        .filter_map(|(name, kind)| {
+            if matches!(name.as_str(), "" | "." | "..")
+                || name.contains(['/', '\0'])
+                || (name.starts_with('.') && !path.prefix.starts_with('.'))
+                || !name.to_lowercase().starts_with(&folded_prefix)
+                || !matches!(kind, FileType::Dir | FileType::Symlink)
+            {
+                return None;
+            }
+            Some(SshDirectoryCandidate {
+                path: format!("{}/{name}", path.search_dir.trim_end_matches('/')),
+                name,
+                is_symlink: kind == FileType::Symlink,
+            })
+        })
+        .collect();
+    entries.sort_by_cached_key(|entry| {
+        (
+            !entry.name.starts_with(&path.prefix),
+            entry.name.to_lowercase(),
+            entry.name.clone(),
+        )
+    });
+    entries
+}
+
+async fn resolve_directories<F: Future<Output = Result<bool>>>(
+    candidates: Vec<SshDirectoryCandidate>,
+    limit: usize,
+    follow: impl Fn(String) -> F,
+) -> Result<(Vec<SshDirectoryCandidate>, bool)> {
+    let mut checks = 0;
+    let mut unchecked_links = false;
+    let to_check = candidates.into_iter().filter(|candidate| {
+        if !candidate.is_symlink {
+            return true;
+        }
+        checks += 1;
+        unchecked_links |= checks > MAX_SYMLINK_CHECKS;
+        checks <= MAX_SYMLINK_CHECKS
+    });
+    let mut resolved = stream::iter(to_check)
+        .map(|candidate| {
+            let follow = &follow;
+            async move {
+                let is_dir = !candidate.is_symlink || follow(candidate.path.clone()).await?;
+                Ok::<_, anyhow::Error>(is_dir.then_some(candidate))
+            }
+        })
+        .buffered(8);
+    let mut entries = Vec::new();
+    while let Some(candidate) = resolved.next().await {
+        if let Some(candidate) = candidate? {
+            if entries.len() == limit {
+                return Ok((entries, true));
+            }
+            entries.push(candidate);
+        }
+    }
+    drop(resolved);
+    Ok((entries, unchecked_links))
+}
+
+impl SftpBrowser {
+    pub(crate) async fn complete_directory(
+        &self,
+        server_id: &str,
+        input: &str,
+        limit: Option<u32>,
+    ) -> Result<(SshPathCompletionResult, bool)> {
+        let sftp = &self.sftp;
+        let path = completion_path(&self.home, input);
+        let limit = limit.unwrap_or(50).clamp(1, 200) as usize;
+        tokio::time::timeout(SFTP_BROWSE_TIMEOUT, async {
+            let entries = sftp
+                .read_dir(&path.search_dir)
+                .await
+                .with_context(|| format!("Could not list SSH directory {}", path.search_dir))?;
+            let matches = matching_directories(
+                &path,
+                entries.map(|entry| (entry.file_name(), entry.file_type())),
+            );
+            let link_lookup_failed = AtomicBool::new(false);
+            let (entries, truncated) = resolve_directories(matches, limit, |path| {
+                let link_lookup_failed = &link_lookup_failed;
+                async move {
+                    match sftp.metadata(&path).await {
+                        Ok(metadata) => Ok(metadata.file_type().is_dir()),
+                        Err(error) => {
+                            if sftp_transport_error(&error) {
+                                return Err(error).with_context(|| {
+                                    format!("Could not inspect SSH directory link {path}")
+                                });
+                            }
+                            // Omit inaccessible links and retire the channel after this listing.
+                            link_lookup_failed.store(true, Ordering::Relaxed);
+                            Ok(false)
+                        }
+                    }
+                }
+            })
+            .await?;
+            Ok((
+                SshPathCompletionResult {
+                    server_id: server_id.to_owned(),
+                    resolved_home: self.home.clone(),
+                    search_dir: path.search_dir,
+                    prefix: path.prefix,
+                    normalized_input: path.normalized_input,
+                    entries,
+                    truncated,
+                },
+                !link_lookup_failed.into_inner(),
+            ))
+        })
+        .await
+        .context("Timed out listing SSH directories")?
+    }
+}
+
 pub struct Remote {
-    client: client::Handle<ClientHandler>,
+    client: Arc<client::Handle<ClientHandler>>,
     pub sftp: SftpSession,
     pub peer: Peer,
     process: russh::ChannelWriteHalf<client::Msg>,
@@ -189,59 +564,8 @@ impl Remote {
         force: bool,
         on_deploy: impl FnOnce(),
     ) -> Result<Self> {
-        let port = u16::try_from(server.port)?;
-        let pins = root.join("host-keys");
-        credentials::private_dir(&pins)?;
         let routes = Routes::default();
-        let handler_ssh = ClientHandler {
-            host: server.host.clone(),
-            port,
-            pin: pins.join(format!("{}-{port}", hex::encode(server.host.as_bytes()))),
-            routes: routes.clone(),
-            known_hosts: dirs::home_dir()
-                .context("missing home")?
-                .join(".ssh/known_hosts"),
-        };
-        let cfg = client::Config {
-            keepalive_interval: Some(Duration::from_secs(20)),
-            keepalive_max: 3,
-            ..Default::default()
-        };
-        let mut client = tokio::time::timeout(
-            Duration::from_secs(25),
-            client::connect(Arc::new(cfg), (server.host.as_str(), port), handler_ssh),
-        )
-        .await??;
-        let auth = match server.auth_method {
-            AuthMethod::Password => {
-                client
-                    .authenticate_password(
-                        &server.username,
-                        secret.context("missing SSH password")?,
-                    )
-                    .await?
-            }
-            AuthMethod::Key => {
-                let home = dirs::home_dir().context("home directory unavailable")?;
-                let path = match &server.private_key_path {
-                    Some(p) => expand_home(p, &home),
-                    None => ["id_ed25519", "id_rsa"]
-                        .into_iter()
-                        .map(|s| home.join(".ssh").join(s))
-                        .find(|p| p.is_file())
-                        .context("no default SSH key found")?,
-                };
-                let key = keys::load_secret_key(path, secret.as_deref())?;
-                let hash = client.best_supported_rsa_hash().await?.flatten();
-                client
-                    .authenticate_publickey(
-                        &server.username,
-                        PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-                    )
-                    .await?
-            }
-        };
-        ensure!(auth.success(), "SSH authentication rejected");
+        let client = connect_ssh(server, secret, root, routes.clone()).await?;
         on_deploy();
         let os = run(&client, "uname -s").await?.to_ascii_lowercase();
         let raw = run(&client, "uname -m").await?;
@@ -255,11 +579,7 @@ impl Remote {
             matches!(os.as_str(), "linux" | "darwin"),
             "unsupported remote OS {os}"
         );
-        let ch = client.channel_open_session().await?;
-        ch.request_subsystem(true, "sftp").await?;
-        let sftp = SftpSession::new(ch.into_stream()).await?;
-        sftp.set_timeout(30);
-        let home = sftp.canonicalize(".").await?;
+        let (sftp, home) = init_sftp(sftp_stream(&client).await?, 30).await?;
         let bin = format!("{home}/.marisa/bin/marisa-agent");
         let mut candidates = Vec::new();
         for arch_name in [&arch, &raw] {
@@ -392,7 +712,7 @@ impl Remote {
             }
         };
         Ok(Self {
-            client,
+            client: Arc::new(client),
             sftp,
             peer,
             process,
@@ -408,6 +728,14 @@ impl Remote {
     }
     pub async fn channel(&self) -> Result<Channel<client::Msg>> {
         Ok(self.client.channel_open_session().await?)
+    }
+    pub(crate) async fn open_sftp_browser(&self) -> Result<SftpBrowser> {
+        tokio::time::timeout(
+            SFTP_BROWSE_TIMEOUT,
+            SftpBrowser::open(self.client.clone(), false),
+        )
+        .await
+        .context("Timed out opening the SSH directory browser")?
     }
     pub async fn close(&self) {
         self.closing.cancel();
@@ -481,6 +809,127 @@ mod tests {
     use super::*;
     const KEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILIG2T/B0l0gaqj3puu510tu9N1OkQ4znY3LYuEm5zCF";
+
+    #[test]
+    fn directory_completion_resolves_home_prefix_and_trailing_slash() {
+        for (home, input, dir, prefix, normalized) in [
+            ("/home/u", "", "/home/u", "", "/home/u"),
+            ("/home/u", " \t\n", "/home/u", "", "/home/u"),
+            ("/home/u", "~", "/home/u", "", "/home/u"),
+            ("/home/u", "~/", "/home/u", "", "/home/u/"),
+            ("/home/u", "~/foo", "/home/u", "foo", "/home/u/foo"),
+            ("/home/u", "~//foo//", "/home/u/foo", "", "/home/u/foo/"),
+            (
+                "/home/u",
+                "foo bar",
+                "/home/u",
+                "foo bar",
+                "/home/u/foo bar",
+            ),
+            ("/home/u", "foo ", "/home/u", "foo ", "/home/u/foo "),
+            ("/home/u", "~other", "/home/u", "~other", "/home/u/~other"),
+            (
+                "/home/u",
+                "foo//bar",
+                "/home/u/foo",
+                "bar",
+                "/home/u/foo/bar",
+            ),
+            ("/home/u", "../foo", "/home/u/..", "foo", "/home/u/../foo"),
+            ("/home/u", "//a///b//", "/a/b", "", "/a/b/"),
+            ("/home/u", "/foo", "/", "foo", "/foo"),
+            ("/home/u", "///", "/", "", "/"),
+            ("/", "~/foo", "/", "foo", "/foo"),
+            ("/", "~/", "/", "", "/"),
+        ] {
+            let path = completion_path(home, input);
+            assert_eq!(path.search_dir, dir, "{input:?}");
+            assert_eq!(path.prefix, prefix, "{input:?}");
+            assert_eq!(path.normalized_input, normalized, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn directory_completion_filters_and_sorts_candidates() {
+        use FileType::{Dir, File, Symlink};
+        let items = [
+            ("Apps", Dir),
+            (".", Dir),
+            ("..", Dir),
+            ("", Dir),
+            (".apps", Dir),
+            ("app", Symlink),
+            ("ap/file", Dir),
+            ("apple\0", Dir),
+            ("apples", File),
+            ("apricot", Dir),
+            ("APP", Dir),
+            ("bin", Dir),
+        ];
+        let entries = |input| {
+            matching_directories(
+                &completion_path("/home/u", input),
+                items.into_iter().map(|(name, kind)| (name.into(), kind)),
+            )
+        };
+        let matches = entries("/ap");
+        assert_eq!(
+            matches
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["app", "apricot", "APP", "Apps"]
+        );
+        assert!(matches[0].is_symlink);
+        assert_eq!(matches[0].path, "/app");
+        let root = entries("/");
+        assert_eq!(
+            root.iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["APP", "app", "Apps", "apricot", "bin"]
+        );
+        let hidden = entries("~/.");
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].path, "/home/u/.apps");
+    }
+
+    #[tokio::test]
+    async fn directory_completion_limits_symlink_checks_and_counts_only_directories() -> Result<()>
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let checks = AtomicUsize::new(0);
+        let candidates = (0..=MAX_SYMLINK_CHECKS)
+            .map(|i| SshDirectoryCandidate {
+                name: format!("link{i}"),
+                path: format!("/link{i}"),
+                is_symlink: true,
+            })
+            .collect();
+        let (entries, truncated) = resolve_directories(candidates, 50, |_| {
+            checks.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(Ok(false))
+        })
+        .await?;
+        assert!(entries.is_empty() && truncated);
+        assert_eq!(checks.load(Ordering::Relaxed), MAX_SYMLINK_CHECKS);
+        let candidates = matching_directories(
+            &completion_path("/home/u", "/"),
+            [
+                ("a-broken".into(), FileType::Symlink),
+                ("b-dir".into(), FileType::Dir),
+                ("c-link".into(), FileType::Symlink),
+            ],
+        );
+        let follow = |path: String| std::future::ready(Ok(path == "/c-link"));
+        let (entries, truncated) = resolve_directories(candidates.clone(), 1, follow).await?;
+        assert_eq!(entries[0].name, "b-dir");
+        assert!(truncated);
+        let (entries, truncated) = resolve_directories(candidates, 2, follow).await?;
+        assert_eq!(entries.len(), 2);
+        assert!(entries[1].is_symlink && !truncated);
+        Ok(())
+    }
 
     #[test]
     fn revoked_host_key_overrides_trusted_entries() -> Result<()> {

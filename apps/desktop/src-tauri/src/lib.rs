@@ -60,6 +60,7 @@ pub fn run() {
             commands::create_server,
             commands::update_server,
             commands::delete_server,
+            commands::complete_ssh_directory,
             commands::connect_server,
             commands::disconnect_server,
             commands::deploy_server_agent,

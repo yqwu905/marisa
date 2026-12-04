@@ -7,7 +7,7 @@ use crate::{
     rpc_peer::{Handler, Peer},
     session_store::SessionStore,
     sidecar,
-    ssh::Remote,
+    ssh::{self, Remote, SftpBrowser},
     ssh_config,
     terminal::Terminals,
     Events,
@@ -52,6 +52,17 @@ struct Turn {
     error: Option<String>,
     reply: oneshot::Sender<(String, bool)>,
 }
+struct CachedSftpBrowser {
+    session: SftpBrowser,
+    last_used: Instant,
+}
+#[derive(Default)]
+struct SftpBrowserCache {
+    browsers: HashMap<String, CachedSftpBrowser>,
+    epochs: HashMap<String, u64>,
+}
+const SSH_BROWSER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub struct Core {
     pub db: Db,
     pub memory: Memory,
@@ -63,6 +74,7 @@ pub struct Core {
     pub updater: crate::updater::Updater,
     work_admission: RwLock<()>,
     shutting_down_for_update: AtomicBool,
+    exiting: AtomicBool,
     instance_lock: Mutex<std::fs::File>,
     credentials_gate: Mutex<()>,
     ssh_imports: AsyncMutex<()>,
@@ -70,6 +82,8 @@ pub struct Core {
     resources: PathBuf,
     events: Events,
     nodes: Mutex<HashMap<String, Arc<Node>>>,
+    sftp_browsers: Mutex<SftpBrowserCache>,
+    sftp_admission: RwLock<()>,
     local_sidecar_exits: Mutex<Vec<watch::Receiver<bool>>>,
     bindings: Mutex<HashMap<String, Binding>>,
     locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
@@ -236,6 +250,7 @@ impl Core {
             updater: crate::updater::Updater::new(&root, version, events.clone()),
             work_admission: Default::default(),
             shutting_down_for_update: AtomicBool::new(false),
+            exiting: AtomicBool::new(false),
             instance_lock: Mutex::new(instance_lock),
             credentials_gate: Default::default(),
             ssh_imports: Default::default(),
@@ -243,6 +258,8 @@ impl Core {
             resources,
             events,
             nodes: Default::default(),
+            sftp_browsers: Default::default(),
+            sftp_admission: Default::default(),
             local_sidecar_exits: Default::default(),
             bindings: Default::default(),
             locks: Default::default(),
@@ -370,6 +387,7 @@ impl Core {
                     return Err(e);
                 }
             };
+            self.close_sftp_browser(host).await;
             self.server_state(host,json!({"status":"connected","os":r.os,"arch":r.arch,"deployedAgentVersion":r.version,"lastError":null}))?;
             Node {
                 peer: r.peer.clone(),
@@ -404,12 +422,152 @@ impl Core {
         });
         Ok(n)
     }
+    pub async fn complete_ssh_directory(
+        &self,
+        server_id: &str,
+        input: &str,
+        limit: Option<u32>,
+    ) -> Result<SshPathCompletionResult> {
+        ensure!(
+            !input.contains('\0'),
+            "SSH directory path contains a NUL character"
+        );
+        // Serialize only concurrent directory-browse requests per server so a slow or
+        // stalled SFTP listing never blocks agent prompts, terminals, or file previews
+        // that synchronize on `node/{server_id}`.
+        let lock = self.lock(format!("sftp-browse/{server_id}"));
+        let _browse_guard = tokio::time::timeout(ssh::SFTP_BROWSE_TIMEOUT, lock.lock())
+            .await
+            .context("Timed out waiting to browse the SSH server")?;
+        let _permit = self.sftp_admission.read().await;
+        self.ensure_accepting_work()?;
+        ensure!(
+            !self.exiting.load(Ordering::SeqCst),
+            "Marisa is shutting down"
+        );
+        loop {
+            // Atomically snapshot epoch and pop any cached browser under one lock.
+            // If the caller is cancelled, dropping the browser closes its channel.
+            let (epoch, cached) = {
+                let mut cache = self.sftp_browsers.lock();
+                let epoch = *cache.epochs.get(server_id).unwrap_or(&0);
+                let cached = cache.browsers.remove(server_id);
+                (epoch, cached)
+            };
+            let reused = cached.is_some();
+            let browser = match cached {
+                Some(browser) if browser.session.is_closed() => {
+                    browser.session.close().await;
+                    continue;
+                }
+                Some(browser) => browser.session,
+                None => {
+                    let remote = self
+                        .nodes
+                        .lock()
+                        .get(server_id)
+                        .filter(|node| node.peer.alive())
+                        .and_then(|node| node.remote.clone());
+                    if let Some(remote) = remote {
+                        remote.open_sftp_browser().await?
+                    } else {
+                        let server = serde_json::from_value(self.db.get(Servers, server_id)?)?;
+                        let secret = self.vault.read(server_id)?;
+                        SftpBrowser::connect(&server, secret, &self.root).await?
+                    }
+                }
+            };
+            match browser.complete_directory(server_id, input, limit).await {
+                Ok((result, reusable)) => {
+                    let dropped_browser = {
+                        let mut cache = self.sftp_browsers.lock();
+                        let still_valid = reusable
+                            && !self.exiting.load(Ordering::SeqCst)
+                            && *cache.epochs.get(server_id).unwrap_or(&0) == epoch;
+                        if still_valid {
+                            cache.browsers.insert(
+                                server_id.to_owned(),
+                                CachedSftpBrowser {
+                                    session: browser,
+                                    last_used: Instant::now(),
+                                },
+                            );
+                            None
+                        } else {
+                            Some(browser)
+                        }
+                    };
+                    if let Some(browser) = dropped_browser {
+                        browser.close().await;
+                    }
+                    return Ok(result);
+                }
+                Err(error) => {
+                    let retry = reused && !browser.is_closed() && !ssh::sftp_timed_out(&error);
+                    browser.close().await;
+                    if !retry {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn close_sftp_browser(&self, server_id: &str) {
+        let browser = {
+            let mut cache = self.sftp_browsers.lock();
+            cache
+                .epochs
+                .entry(server_id.to_owned())
+                .and_modify(|e| *e = e.wrapping_add(1))
+                .or_insert(1);
+            cache.browsers.remove(server_id)
+        };
+        if let Some(browser) = browser {
+            browser.session.close().await;
+        }
+    }
+
+    pub(crate) async fn reap_sftp_browsers(&self, now: Instant) {
+        let Ok(_permit) = self.sftp_admission.try_read() else {
+            return;
+        };
+        let expired: Vec<_> = self
+            .sftp_browsers
+            .lock()
+            .browsers
+            .iter()
+            .filter(|(_, browser)| {
+                now.duration_since(browser.last_used) >= SSH_BROWSER_IDLE_TIMEOUT
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            let lock = self.lock(format!("sftp-browse/{id}"));
+            let Ok(_browse_guard) = lock.try_lock() else {
+                continue;
+            };
+            let expired = self
+                .sftp_browsers
+                .lock()
+                .browsers
+                .get(&id)
+                .is_some_and(|browser| {
+                    now.duration_since(browser.last_used) >= SSH_BROWSER_IDLE_TIMEOUT
+                });
+            if expired {
+                self.close_sftp_browser(&id).await;
+            }
+        }
+    }
+
     pub fn start_reaper(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(c) = weak.upgrade() else { break };
+                c.reap_sftp_browsers(Instant::now()).await;
                 let lock = c.lock("node/local".into());
                 let _g = lock.lock().await;
                 let timeout = c.settings.lock().sidecar_idle_timeout_sec;
@@ -430,6 +588,7 @@ impl Core {
         });
     }
     async fn stop_node(&self, host: &str) -> Result<()> {
+        self.close_sftp_browser(host).await;
         let n = self.nodes.lock().get(host).cloned();
         if let Some(n) = n {
             n.peer.close();
@@ -583,18 +742,18 @@ impl Core {
                 PersistResult::Skipped => return Ok(None),
             };
         if let Some(old) = previous {
+            self.close_sftp_browser(id).await;
             let old_mode: ApprovalMode =
                 serde_json::from_value(old["defaultApprovalMode"].clone())?;
             let new_mode: ApprovalMode =
                 serde_json::from_value(saved["defaultApprovalMode"].clone())?;
-            let invalidate = secret_changed
+            let ssh_changed = secret_changed
+                || ["host", "port", "username", "authMethod", "privateKeyPath"]
+                    .iter()
+                    .any(|key| old[key] != saved[key]);
+            let invalidate = ssh_changed
                 || new_mode > old_mode
                 || [
-                    "host",
-                    "port",
-                    "username",
-                    "authMethod",
-                    "privateKeyPath",
                     "proxyEnabled",
                     "proxyBashEnabled",
                     "upstreamProxyMode",
@@ -779,12 +938,23 @@ impl Core {
         }
     }
     pub async fn shutdown(&self) {
+        self.exiting.store(true, Ordering::SeqCst);
         if let Err(error) = self.shutdown_services().await {
             log::error!("Could not shut down Marisa services: {error}");
         }
     }
 
     pub(crate) async fn shutdown_services(&self) -> Result<()> {
+        {
+            let _exclusive = self.sftp_admission.write().await;
+            let browsers = std::mem::take(&mut self.sftp_browsers.lock().browsers);
+            futures_util::future::join_all(
+                browsers
+                    .into_values()
+                    .map(|browser| browser.session.close()),
+            )
+            .await;
+        }
         self.terminals.shutdown().await;
         // A local spawn or idle reap may already hold the lifecycle lock before
         // its child is visible in the map. Join it before handing off the bundle.

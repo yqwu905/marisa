@@ -573,3 +573,217 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
     upstream.abort();
     Ok(())
 }
+
+#[test]
+fn folder_updates_normalize_paths_validate_hosts_and_preserve_session_bindings() -> Result<()> {
+    let root = tempdir()?;
+    let db = Db::open(&root.path().join("marisa.db"))?;
+    let project = db.project(None, &json!({"name":"app"}), &ApprovalMode::Ask)?;
+    let other = db.project(None, &json!({"name":"other"}), &ApprovalMode::Ask)?;
+    let local_root = if cfg!(windows) { "C:\\" } else { "/" };
+    let local_input = if cfg!(windows) { r"C:\\\" } else { "///" };
+    for host in ["build", "deploy"] {
+        db.server(
+            host,
+            false,
+            &json!({"name":host,"host":"example.test","username":"user","authMethod":"key"}),
+            false,
+            &defaults(),
+        )?;
+    }
+    let folder = db.folder(None, &json!({"projectId":project["id"],"alias":" api ","path":local_input,"locationType":"local"}))?;
+    assert_eq!(folder["alias"], "api");
+    assert_eq!(folder["path"], local_root);
+    let id = folder["id"].as_str().unwrap();
+    assert!(db.folder(None, &json!({"projectId":project["id"],"alias":"api","path":local_root,"locationType":"local"})).unwrap_err().to_string().contains("alias already exists"));
+    db.folder(
+        None,
+        &json!({"projectId":other["id"],"alias":"api","path":local_root,"locationType":"local"}),
+    )?;
+    db.folder(
+        None,
+        &json!({"projectId":project["id"],"alias":"ops","path":local_root,"locationType":"local"}),
+    )?;
+    for (input, error) in [
+        (json!({"alias":" \t "}), "alias cannot be empty"),
+        (json!({"alias":" ops "}), "alias already exists"),
+        (json!({"path":"relative"}), "absolute folder path"),
+        (json!({"path":" \t "}), "absolute folder path"),
+        (
+            json!({"path":format!("{local_root}a\0b")}),
+            "absolute folder path",
+        ),
+        (
+            json!({"sshServerId":"build"}),
+            "Local folders cannot reference",
+        ),
+        (
+            json!({"locationType":"ssh","path":"/app"}),
+            "SSH folders require",
+        ),
+        (
+            json!({"locationType":"ssh","path":"/app","sshServerId":"missing"}),
+            "SSH server not found",
+        ),
+        (
+            json!({"projectId":other["id"]}),
+            "immutable field projectId",
+        ),
+    ] {
+        assert!(
+            db.folder(Some(id), &input)
+                .unwrap_err()
+                .to_string()
+                .contains(error),
+            "{input}"
+        );
+        assert_eq!(db.get(Folders, id)?, folder);
+    }
+    let remote = db.folder(
+        Some(id),
+        &json!({"locationType":"ssh","sshServerId":"build","path":"/data/app///"}),
+    )?;
+    assert_eq!(remote["path"], "/data/app");
+    assert_eq!(remote["sshServerId"], "build");
+    let session = db.session(
+        &json!({"projectId":project["id"],"scope":"folder","folderId":id}),
+        None,
+    )?;
+    let edited = db.folder(
+        Some(id),
+        &json!({"alias":" service ","description":"new details"}),
+    )?;
+    assert_eq!(edited["alias"], "service");
+    assert_eq!(edited["description"], "new details");
+    let normalized_noop = db.folder(Some(id), &json!({"path":"/data/app/"}))?;
+    assert_eq!(normalized_noop["path"], "/data/app");
+    for change in [
+        json!({"path":"/data/new"}),
+        json!({"sshServerId":"deploy"}),
+        json!({"locationType":"local","path":local_root}),
+    ] {
+        assert!(
+            db.folder(Some(id), &change)
+                .unwrap_err()
+                .to_string()
+                .contains("bound sessions"),
+            "{change}"
+        );
+        assert_eq!(db.get(Folders, id)?, normalized_noop);
+    }
+    db.delete(Sessions, session["id"].as_str().unwrap())?;
+    let local = db.folder(Some(id), &json!({"locationType":"local","path":local_root}))?;
+    assert_eq!(local["locationType"], "local");
+    assert_eq!(local["path"], local_root);
+    assert!(local["sshServerId"].is_null());
+    assert_eq!(local["createdAt"], folder["createdAt"]);
+    Ok(())
+}
+
+#[test]
+fn folder_edits_preserve_legacy_paths_with_bound_sessions() -> Result<()> {
+    let root = tempdir()?;
+    let path = root.path().join("marisa.db");
+    let db = Db::open(&path)?;
+    let project = db.project(None, &json!({"name":"legacy"}), &ApprovalMode::Ask)?;
+    let local = if cfg!(windows) { "C:/work" } else { "/work" };
+    let folder = db.folder(
+        None,
+        &json!({"projectId":project["id"],"alias":"api","path":local,"locationType":"local"}),
+    )?;
+    let id = folder["id"].as_str().unwrap();
+    let legacy_path = format!("{local}/with space ");
+    rusqlite::Connection::open(&path)?.execute(
+        "UPDATE folders SET doc=json_set(doc, '$.path', ?1, '$.alias', ' api ') WHERE id=?2",
+        [&legacy_path, id],
+    )?;
+    let _session = db.session(
+        &json!({"projectId":project["id"],"scope":"folder","folderId":id}),
+        None,
+    )?;
+    let duplicate = db
+        .folder(
+            None,
+            &json!({"projectId":project["id"],"alias":"api","path":local,"locationType":"local"}),
+        )
+        .unwrap_err();
+    assert!(duplicate.to_string().contains("alias already exists"));
+    let edited = db.folder(Some(id), &json!({"alias":"api","description":"renamed"}))?;
+    assert_eq!(edited["alias"], "api");
+    assert_eq!(edited["path"], legacy_path);
+    let unchanged = db.folder(Some(id), &json!({"path":legacy_path}))?;
+    assert_eq!(unchanged["path"], legacy_path);
+    let changed = db
+        .folder(Some(id), &json!({"path":legacy_path.trim_end()}))
+        .unwrap_err();
+    assert!(changed.to_string().contains("bound sessions"));
+    Ok(())
+}
+
+#[test]
+fn folder_paths_preserve_trailing_spaces_and_posix_backslashes() -> Result<()> {
+    let root = tempdir()?;
+    let db = Db::open(&root.path().join("marisa.db"))?;
+    let project = db.project(None, &json!({"name":"paths"}), &ApprovalMode::Ask)?;
+    db.server(
+        "build",
+        false,
+        &json!({"name":"Build","host":"example.test","username":"user","authMethod":"key"}),
+        false,
+        &defaults(),
+    )?;
+    let local = if cfg!(windows) {
+        "C:/work/repo "
+    } else {
+        "/work/repo "
+    };
+    let paths = [
+        ("ssh", Some("build"), "/home/u/repo ", "/home/u/repo "),
+        ("ssh", Some("build"), "/home/u/repo\\///", "/home/u/repo\\"),
+        ("ssh", Some("build"), "///", "/"),
+        ("local", None, local, local),
+        #[cfg(not(windows))]
+        ("local", None, "/work/repo\\///", "/work/repo\\"),
+    ];
+    for (index, (location, server, input, expected)) in paths.into_iter().enumerate() {
+        let folder = db.folder(
+            None,
+            &json!({"projectId":project["id"],"alias":format!("folder-{index}"),
+                "locationType":location,"sshServerId":server,"path":input}),
+        )?;
+        assert_eq!(folder["path"], expected);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn local_folder_paths_keep_windows_drive_roots_absolute() -> Result<()> {
+    let root = tempdir()?;
+    let db = Db::open(&root.path().join("marisa.db"))?;
+    let project = db.project(None, &json!({"name":"drives"}), &ApprovalMode::Ask)?;
+    for (index, (input, expected)) in [
+        (r"C:\", r"C:\"),
+        (r"C:\\\", r"C:\"),
+        ("C:/", "C:/"),
+        ("C:///\\", "C:/"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let folder = db.folder(
+            None,
+            &json!({"projectId":project["id"],"alias":format!("drive-{index}"),
+                "locationType":"local","path":input}),
+        )?;
+        assert_eq!(folder["path"], expected);
+    }
+    assert!(db
+        .folder(
+            None,
+            &json!({"projectId":project["id"],"alias":"relative",
+        "locationType":"local","path":"C:"})
+        )
+        .is_err());
+    Ok(())
+}

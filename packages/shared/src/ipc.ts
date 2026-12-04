@@ -26,6 +26,7 @@ import type {
   ServerStatus,
   SshConfigDiscoveryResult,
   SshImportConflictStrategy,
+  SshPathCompletionResult,
   SshServer,
   SshServerInput,
   TaskStatus,
@@ -89,6 +90,10 @@ export interface TauriCommandMap {
   create_server: { args: { input: SshServerInput }; result: SshServer };
   update_server: { args: { id: string; input: Partial<SshServerInput> }; result: SshServer };
   delete_server: { args: { id: string }; result: boolean };
+  complete_ssh_directory: {
+    args: { serverId: string; pathInput?: string; limit?: number };
+    result: SshPathCompletionResult;
+  };
   connect_server: { args: { id: string }; result: SshServer };
   disconnect_server: { args: { id: string }; result: SshServer };
   deploy_server_agent: { args: { id: string; force?: boolean }; result: SshServer };

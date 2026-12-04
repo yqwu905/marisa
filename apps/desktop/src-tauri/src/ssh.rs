@@ -554,6 +554,16 @@ pub struct Remote {
     pub os: String,
     pub arch: String,
 }
+async fn during_setup<T, E: Into<anyhow::Error>>(
+    stop: &CancellationToken,
+    operation: impl Future<Output = Result<T, E>>,
+) -> Result<T> {
+    tokio::select! { biased;
+        _ = stop.cancelled() => bail!("Delegation aborted"),
+        result = operation => result.map_err(Into::into),
+    }
+}
+
 impl Remote {
     pub async fn connect(
         server: &SshServer,
@@ -570,9 +580,39 @@ impl Remote {
             _ = stop.cancelled() => bail!("Delegation aborted"),
             result = connect_ssh(server, secret, root, routes.clone()) => result?,
         };
+        let client = Arc::new(client);
+        let closing = CancellationToken::new();
         on_deploy();
-        let os = run(&client, "uname -s").await?.to_ascii_lowercase();
-        let raw = run(&client, "uname -m").await?;
+        let result = Self::setup(
+            server, &client, routes, root, resources, handler, force, stop, &closing,
+        )
+        .await;
+        if result.is_err() {
+            closing.cancel();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.disconnect(Disconnect::ByApplication, "Agent setup ended", "en"),
+            )
+            .await;
+        }
+        result
+    }
+
+    async fn setup(
+        server: &SshServer,
+        client: &Arc<client::Handle<ClientHandler>>,
+        routes: Routes,
+        root: &Path,
+        resources: &Path,
+        handler: Handler,
+        force: bool,
+        stop: &CancellationToken,
+        closing: &CancellationToken,
+    ) -> Result<Self> {
+        let os = during_setup(stop, run(client, "uname -s"))
+            .await?
+            .to_ascii_lowercase();
+        let raw = during_setup(stop, run(client, "uname -m")).await?;
         let arch = match raw.as_str() {
             "arm64" | "aarch64" => "arm64",
             "x86_64" | "amd64" => "x64",
@@ -583,7 +623,10 @@ impl Remote {
             matches!(os.as_str(), "linux" | "darwin"),
             "unsupported remote OS {os}"
         );
-        let (sftp, home) = init_sftp(sftp_stream(&client).await?, 30).await?;
+        let (sftp, home) = during_setup(stop, async {
+            init_sftp(sftp_stream(client).await?, 30).await
+        })
+        .await?;
         let bin = format!("{home}/.marisa/bin/marisa-agent");
         let mut candidates = Vec::new();
         for arch_name in [&arch, &raw] {
@@ -604,8 +647,7 @@ impl Remote {
         }
         let mut unique = std::collections::HashSet::new();
         candidates.retain(|path| unique.insert(path.clone()));
-        let exists = sftp.try_exists(&bin).await?;
-        let closing = CancellationToken::new();
+        let exists = during_setup(stop, sftp.try_exists(&bin)).await?;
         let proxy = if server.proxy_enabled {
             let proxy = Arc::new(
                 Proxy::new(
@@ -621,13 +663,13 @@ impl Remote {
                 )?,
             );
             let http_proxy_url = if server.proxy_bash_enabled {
-                let port = client.tcpip_forward("127.0.0.1", 0).await?;
+                let port = during_setup(stop, client.tcpip_forward("127.0.0.1", 0)).await?;
                 routes.write().insert(port, (proxy.clone(), false));
                 Some(proxy.forward_url(port))
             } else {
                 None
             };
-            let b = client.tcpip_forward("127.0.0.1", 0).await?;
+            let b = during_setup(stop, client.tcpip_forward("127.0.0.1", 0)).await?;
             routes.write().insert(b, (proxy.clone(), true));
             Some(RemoteProxyConfig {
                 http_proxy_url,
@@ -639,56 +681,47 @@ impl Remote {
         } else {
             None
         };
-        let mut artifacts = candidates.iter().filter(|p| p.is_file());
-        let mut needs_install = force || !exists;
-        let (peer, process, agent_exited, version, custom_models) = loop {
-            ensure!(!stop.is_cancelled(), "Delegation aborted");
-            if needs_install {
-                let path = artifacts.next().with_context(|| format!(
-                    "Install an updated marisa-agent-{os}-{arch} with agentTools support in {} and reconnect",
-                    root.join("cache/agents").display()
-                ))?;
-                install_agent(&client, &sftp, &bin, path)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "Could not deploy {}. Check SSH write access to {bin} and reconnect",
-                            path.display()
-                        )
-                    })?;
+        // None probes the existing installation before deploying each available artifact.
+        let artifacts = (!force && exists)
+            .then_some(None)
+            .into_iter()
+            .chain(candidates.iter().filter(|p| p.is_file()).map(Some));
+        let mut failures = Vec::new();
+        for artifact in artifacts {
+            let attempt = async {
+                if let Some(path) = artifact {
+                    install_agent(client, &sftp, &bin, path, stop).await?;
+                }
+                start_agent(client, handler.clone(), stop).await
             }
-            let (peer, process, exited, ping) = start_agent(&client, handler.clone()).await.with_context(|| format!(
-                "Could not start marisa-agent on {os}-{arch}. Check the executable at {bin} or deploy an updated agent"
-            ))?;
-            if ping["agentTools"] == true {
-                break (
-                    peer,
-                    process,
-                    exited,
-                    ping["version"].as_str().unwrap().to_owned(),
-                    ping["customModels"] == true,
-                );
+            .await;
+            match attempt {
+                Ok((peer, process, agent_exited, ping)) => {
+                    return Ok(Self {
+                        client: client.clone(),
+                        sftp,
+                        peer,
+                        process,
+                        agent_exited,
+                        closing: closing.clone(),
+                        pty_tasks: Default::default(),
+                        proxy,
+                        custom_models: ping["customModels"] == true,
+                        version: ping["version"].as_str().unwrap().to_owned(),
+                        os,
+                        arch,
+                    })
+                }
+                Err(error) => {
+                    ensure!(!stop.is_cancelled(), "Delegation aborted");
+                    let candidate =
+                        artifact.map_or_else(|| bin.clone(), |p| p.display().to_string());
+                    failures.push(format!("{candidate}: {error:#}"));
+                }
             }
-            peer.close();
-            let _ = process.eof().await;
-            let _ = process.signal(Sig::TERM).await;
-            let _ = process.close().await;
-            needs_install = true;
-        };
-        Ok(Self {
-            client: Arc::new(client),
-            sftp,
-            peer,
-            process,
-            agent_exited,
-            closing,
-            pty_tasks: Default::default(),
-            proxy,
-            custom_models,
-            version,
-            os,
-            arch,
-        })
+        }
+        bail!("Install an updated marisa-agent-{os}-{arch} with agentTools and turnIds support in {} and check SSH execute/write access to {bin}. Attempts: {}",
+            root.join("cache/agents").display(), failures.join(", "))
     }
     pub async fn channel(&self) -> Result<Channel<client::Msg>> {
         Ok(self.client.channel_open_session().await?)
@@ -751,10 +784,15 @@ async fn install_agent(
     sftp: &SftpSession,
     bin: &str,
     path: &Path,
+    stop: &CancellationToken,
 ) -> Result<()> {
-    run(client, "umask 077 && mkdir -p \"$HOME/.marisa/bin\"").await?;
+    during_setup(
+        stop,
+        run(client, "umask 077 && mkdir -p \"$HOME/.marisa/bin\""),
+    )
+    .await?;
     let tmp = format!("{bin}.{}", db::id());
-    let deploy = async {
+    let deploy = during_setup(stop, async {
         let mut src = tokio::fs::File::open(path).await?;
         let mut dest = sftp.create(&tmp).await?;
         tokio::io::copy(&mut src, &mut dest).await?;
@@ -770,10 +808,24 @@ async fn install_agent(
         )
         .await?;
         Ok::<_, anyhow::Error>(())
-    }
+    })
     .await;
     if deploy.is_err() {
-        let _ = sftp.remove_file(&tmp).await;
+        // Queue removal behind any outstanding SFTP open/write. A stalled SFTP subsystem
+        // can still be cleaned up over an independent SSH command channel.
+        if !matches!(
+            tokio::time::timeout(Duration::from_millis(250), sftp.remove_file(&tmp)).await,
+            Ok(Ok(()))
+        ) {
+            let cleanup = tokio::time::timeout(
+                Duration::from_secs(1),
+                run(client, &format!("rm -f {}", quote(&tmp))),
+            )
+            .await;
+            if !matches!(cleanup, Ok(Ok(_))) {
+                log::warn!("Could not remove temporary agent {tmp}: {cleanup:?}");
+            }
+        }
     }
     deploy
 }
@@ -781,18 +833,26 @@ async fn install_agent(
 async fn start_agent(
     client: &client::Handle<ClientHandler>,
     handler: Handler,
+    stop: &CancellationToken,
 ) -> Result<(
     Peer,
     russh::ChannelWriteHalf<client::Msg>,
     CancellationToken,
     serde_json::Value,
 )> {
-    let ch = client.channel_open_session().await?;
-    ch.exec(
-        true,
-        "exec \"$HOME/.marisa/bin/marisa-agent\" --mode remote-agent",
+    let ch = during_setup(stop, client.channel_open_session()).await?;
+    if let Err(error) = during_setup(
+        stop,
+        ch.exec(
+            true,
+            "exec \"$HOME/.marisa/bin/marisa-agent\" --mode remote-agent",
+        ),
     )
-    .await?;
+    .await
+    {
+        let _ = tokio::time::timeout(Duration::from_secs(1), ch.close()).await;
+        return Err(error);
+    }
     let (mut rx, process) = ch.split();
     let (reader, mut bridge) = tokio::io::duplex(65536);
     let agent_exited = CancellationToken::new();
@@ -813,20 +873,34 @@ async fn start_agent(
         exited.cancel();
     });
     let peer = Peer::spawn(reader, process.make_writer(), handler);
-    let check = tokio::time::timeout(
-        Duration::from_secs(20),
-        peer.request("runtime.ping", serde_json::json!({})),
-    )
+    let check = during_setup(stop, async {
+        let v = tokio::time::timeout(
+            Duration::from_secs(20),
+            peer.request("runtime.ping", serde_json::json!({})),
+        )
+        .await
+        .context("runtime.ping timed out")??;
+        ensure!(
+            v["mode"] == "remote-agent" && v["version"].is_string(),
+            "invalid remote runtime.ping"
+        );
+        ensure!(
+            v["agentTools"] == true && v["turnIds"] == true,
+            "remote agent lacks agentTools or turnIds"
+        );
+        Ok::<_, anyhow::Error>(v)
+    })
     .await;
     match check {
-        Ok(Ok(v)) if v["mode"] == "remote-agent" && v["version"].is_string() => {
-            Ok((peer, process, agent_exited, v))
-        }
-        _ => {
+        Ok(ping) => Ok((peer, process, agent_exited, ping)),
+        Err(error) => {
             peer.close();
-            let _ = process.signal(Sig::TERM).await;
-            let _ = process.close().await;
-            bail!("remote agent did not answer runtime.ping")
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                let _ = process.signal(Sig::TERM).await;
+                let _ = process.close().await;
+            })
+            .await;
+            Err(error)
         }
     }
 }

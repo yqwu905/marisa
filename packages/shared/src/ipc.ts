@@ -6,6 +6,7 @@ import type {
   ApprovalRequest, AskUserQuestionRequest, AskUserQuestionResponse, SessionTodoState,
   ChatMessageView,
   CreateSessionInput,
+  DeleteCascadeResult,
   CreateTaskInput,
   FileContentPreview,
   FileEntry,
@@ -123,14 +124,14 @@ export interface TauriCommandMap {
   list_projects: { args: Record<string, never>; result: Project[] };
   create_project: { args: { input: ProjectInput }; result: Project };
   update_project: { args: { id: string; input: Partial<ProjectInput> }; result: Project };
-  delete_project: { args: { id: string }; result: boolean };
+  delete_project: { args: { id: string }; result: DeleteCascadeResult };
   list_folders: { args: { projectId: string }; result: ProjectFolder[] };
   add_folder: { args: { input: ProjectFolderInput }; result: ProjectFolder };
   update_folder: {
     args: { id: string; input: Partial<Omit<ProjectFolderInput, "projectId">> };
     result: ProjectFolder;
   };
-  remove_folder: { args: { id: string }; result: boolean };
+  remove_folder: { args: { id: string }; result: DeleteCascadeResult };
 
   // Tasks
   list_tasks: {
@@ -153,7 +154,7 @@ export interface TauriCommandMap {
   // Sessions & Approvals
   list_sessions: { args: { projectId: string }; result: AgentSessionRecord[] };
   create_session: { args: { input: CreateSessionInput }; result: AgentSessionRecord };
-  delete_session: { args: { sessionId: string }; result: boolean };
+  delete_session: { args: { sessionId: string }; result: DeleteCascadeResult };
   get_session_messages: { args: { sessionId: string }; result: ChatMessageView[] };
   send_session_prompt: {
     args: {

@@ -50,6 +50,7 @@ fn session(
             generation: "peer".into(),
             project: id(project).into(),
             active_turn: None,
+            latest_turn: 0,
             busy: false,
             closing: false,
         },

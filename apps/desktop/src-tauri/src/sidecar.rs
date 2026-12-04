@@ -21,8 +21,35 @@ pub async fn spawn(
     root: &Path,
     resources: &Path,
     handler: Handler,
-    on_started: impl FnOnce(watch::Receiver<bool>),
+    on_started: impl FnMut(watch::Receiver<bool>),
 ) -> Result<(Peer, watch::Receiver<bool>)> {
+    spawn_candidates(
+        root,
+        resources,
+        std::env::var_os("MARISA_AGENT_BINARY").map(PathBuf::from),
+        handler,
+        on_started,
+    )
+    .await
+}
+
+async fn spawn_candidates(
+    root: &Path,
+    resources: &Path,
+    override_bin: Option<PathBuf>,
+    handler: Handler,
+    mut on_started: impl FnMut(watch::Receiver<bool>),
+) -> Result<(Peer, watch::Receiver<bool>)> {
+    if let Some(bin) = override_bin {
+        return start(Command::new(&bin), handler, &mut on_started)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Could not start MARISA_AGENT_BINARY {}: {error:#}",
+                    bin.display()
+                )
+            });
+    }
     let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../packages/agent-runtime");
     let (os, arch) = crate::binaries::native_target();
     let name = crate::binaries::binary_name(os, arch);
@@ -31,32 +58,49 @@ pub async fn spawn(
     } else {
         "marisa-agent"
     };
-    let installed = std::env::var_os("MARISA_AGENT_BINARY")
-        .map(PathBuf::from)
-        .into_iter()
-        .chain([
-            root.join("cache/agents").join(&name),
-            resources.join("agents").join(&name),
-            resources.join(unqualified),
-        ])
-        .find(|p| p.is_file());
-    let mut cmd = if let Some(bin) = installed {
-        Command::new(bin)
-    } else if runtime.join("src/cli.ts").is_file() && runtime.join("node_modules/tsx").exists() {
+    let mut commands: Vec<_> = [
+        root.join("cache/agents").join(&name),
+        resources.join("agents").join(&name),
+        resources.join(unqualified),
+    ]
+    .into_iter()
+    .filter(|p| p.is_file())
+    .map(Command::new)
+    .collect();
+    if runtime.join("src/cli.ts").is_file() && runtime.join("node_modules/tsx").exists() {
         let mut c = Command::new("node");
         c.current_dir(&runtime)
             .args(["--import", "tsx", "src/cli.ts"]);
-        c
-    } else if runtime.join("dist/cli.js").is_file() {
+        commands.push(c);
+    }
+    if runtime.join("dist/cli.js").is_file() {
         let mut c = Command::new("node");
         c.arg(runtime.join("dist/cli.js"));
-        c
-    } else {
-        Command::new(
-            crate::binaries::dev_binary(os, arch)
-                .context("local marisa-agent binary or development runtime missing")?,
-        )
-    };
+        commands.push(c);
+    }
+    if let Some(bin) = crate::binaries::dev_binary(os, arch) {
+        commands.push(Command::new(bin));
+    }
+
+    let mut failures = Vec::new();
+    for cmd in commands {
+        let name = format!("{:?}", cmd.as_std());
+        match start(cmd, handler.clone(), &mut on_started).await {
+            Ok(node) => return Ok(node),
+            Err(error) => failures.push(format!("{name}: {error:#}")),
+        }
+    }
+    anyhow::bail!(
+        "Install an updated local marisa-agent with agentTools and turnIds support. Attempts: {}",
+        failures.join(", ")
+    )
+}
+
+async fn start(
+    mut cmd: Command,
+    handler: Handler,
+    on_started: &mut impl FnMut(watch::Receiver<bool>),
+) -> Result<(Peer, watch::Receiver<bool>)> {
     #[cfg(windows)]
     {
         // The sidecar uses stdio pipes for RPC and needs no Windows console.
@@ -107,8 +151,8 @@ pub async fn spawn(
     )
     .await;
     let error = match health {
-        Ok(Ok(r)) if r["mode"] == "local-sidecar" && r["agentTools"] == true => None,
-        Ok(Ok(r)) if r["mode"] == "local-sidecar" => Some("Update the local marisa-agent binary to a version with agentTools support and reconnect"),
+        Ok(Ok(r)) if r["mode"] == "local-sidecar" && r["agentTools"] == true && r["turnIds"] == true => None,
+        Ok(Ok(r)) if r["mode"] == "local-sidecar" => Some("Update the local marisa-agent binary to a version with agentTools and turnIds support and reconnect"),
         _ => Some("local sidecar failed runtime.ping"),
     };
     if let Some(error) = error {
@@ -120,4 +164,55 @@ pub async fn spawn(
         anyhow::bail!(error)
     }
     Ok((guard.0.take().unwrap(), exited))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn failed_cache_is_reaped_before_packaged_fallback_and_override_is_exclusive(
+    ) -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (os, arch) = crate::binaries::native_target();
+        let name = crate::binaries::binary_name(os, arch);
+        let cached = root.path().join("cache/agents").join(&name);
+        let packaged = root.path().join("agents").join(&name);
+        for (path, compatible) in [(&cached, false), (&packaged, true)] {
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            let reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"turnIds":compatible}});
+            std::fs::write(
+                path,
+                format!("#!/bin/sh\nread -r ping\necho '{reply}'\ncat >/dev/null\n"),
+            )?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let handler: Handler =
+            std::sync::Arc::new(|_, _| async { anyhow::bail!("unexpected callback") }.boxed());
+        let mut exits = Vec::new();
+        let (peer, mut exited) =
+            spawn_candidates(root.path(), root.path(), None, handler.clone(), |exit| {
+                exits.push(exit)
+            })
+            .await?;
+        assert_eq!(exits.len(), 2);
+        assert!(*exits[0].borrow() && peer.alive());
+        peer.close();
+        exited.wait_for(|done| *done).await?;
+        for (bin, expected_processes) in [(cached, 1), (root.path().join("missing"), 0)] {
+            let mut starts = 0;
+            let err =
+                spawn_candidates(root.path(), root.path(), Some(bin), handler.clone(), |_| {
+                    starts += 1
+                })
+                .await
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("MARISA_AGENT_BINARY"));
+            assert_eq!(starts, expected_processes);
+        }
+        Ok(())
+    }
 }

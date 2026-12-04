@@ -497,6 +497,15 @@ impl Db {
         Ok(self.lineage(id)?.pop().expect("lineage includes session"))
     }
 
+    pub fn container_sessions(&self, table: Table, id: &str) -> Result<Vec<String>> {
+        let sql = match table {
+            Projects => "SELECT id FROM sessions WHERE project=?1 ORDER BY rowid",
+            Folders => "SELECT id FROM sessions WHERE folder=?1 ORDER BY rowid",
+            _ => anyhow::bail!("expected project or folder"),
+        };
+        strings(&self.0.lock(), sql, id)
+    }
+
     // Close descendants before SQLite cascades their rows. The path guard
     // also terminates traversal if an older database contains a parent cycle.
     pub fn subtree(&self, id: &str) -> Result<Vec<String>> {

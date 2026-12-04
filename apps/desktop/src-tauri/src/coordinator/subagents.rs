@@ -135,6 +135,11 @@ impl Core {
             );
             let (child, alias) = if let Some(id) = existing {
                 let (child, _, alias) = self.child_context(id)?;
+                Self::check_container(
+                    &self.deleting_container.lock(),
+                    field(&child, "projectId")?,
+                    child["folderId"].as_str(),
+                )?;
                 ensure!(
                     matches!(child["status"].as_str(), Some("paused" | "idle" | "error")),
                     "subagent already working or closed"
@@ -152,7 +157,7 @@ impl Core {
                     .into_iter()
                     .find(|f| f["id"] == key || f["alias"] == key)
                     .context("folder not found")?;
-                let child = self.db.session(&json!({"projectId":project,"scope":"subagent","folderId":folder["id"],
+                let child = self.reserve_session(&json!({"projectId":project,"scope":"subagent","folderId":folder["id"],
                     "model":p["model"].as_str().or(parent["model"].as_str()),
                     "thinkingLevel":p["thinkingLevel"].as_str().or(parent["thinkingLevel"].as_str()),
                     "title":p["title"].as_str().or(folder["alias"].as_str()),"linkedTaskId":parent["linkedTaskId"]}), Some(pid))?;
@@ -336,7 +341,16 @@ impl Core {
     }
 
     pub async fn steer_subagent(self: &Arc<Self>, id: &str, text: &str) -> Result<bool> {
-        ensure!(!text.trim().is_empty(), "steer requires prompt");
+        self.queue_subagent(id, text, "steer").await
+    }
+
+    pub(super) async fn queue_subagent(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        mode: &str,
+    ) -> Result<bool> {
+        ensure!(!text.trim().is_empty(), "expected prompt text");
         let (child, parent, alias) = self.child_context(id)?;
         ensure!(active(&child), "subagent is not active; use resume");
         let (mut ready, stop) = self
@@ -366,10 +380,18 @@ impl Core {
             .context("subagent disconnected; use resume")?;
         let accepted = node
             .peer
-            .request("session.steer", json!({"sessionId":id,"text":text}))
+            .request(
+                if mode == "steer" {
+                    "session.steer"
+                } else {
+                    "session.followUp"
+                },
+                json!({"sessionId":id,"text":text}),
+            )
             .await?["accepted"]
             == true;
-        if accepted {
+        ensure!(accepted, "subagent stopped; use resume");
+        if mode == "steer" {
             self.stream(&parent,json!({"kind":"subagent_updated","subSession":self.db.get(Sessions,id)?,"folderAlias":alias,"steerText":text}))?;
         }
         Ok(accepted)

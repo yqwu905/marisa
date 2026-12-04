@@ -30,6 +30,11 @@ struct Observed {
     upload: Vec<u8>,
     installed: bool,
     legacy_agent: bool,
+    fail_ping_once: bool,
+    stall_upload: bool,
+    upload_started: CancellationToken,
+    temporary_upload: Option<String>,
+    cleaned_upload: bool,
     launches: usize,
     ports: Vec<u32>,
     agent: Option<ChannelId>,
@@ -170,6 +175,9 @@ impl russh_sftp::server::Handler for Sftp {
         if !path.starts_with("/home/test/.marisa/bin/marisa-agent.") {
             return Err(StatusCode::PermissionDenied);
         }
+        let mut observed = self.observed.lock();
+        observed.upload.clear();
+        observed.temporary_upload = Some(path.clone());
         Ok(sftp::Handle { id, handle: path })
     }
     async fn write(
@@ -179,6 +187,15 @@ impl russh_sftp::server::Handler for Sftp {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<sftp::Status, StatusCode> {
+        let stall = {
+            let observed = self.observed.lock();
+            observed.upload_started.cancel();
+            observed.stall_upload
+        };
+        if stall {
+            self.channel_closed.cancelled().await;
+            return Err(StatusCode::Failure);
+        }
         let mut s = self.observed.lock();
         if offset != s.upload.len() as u64 {
             return Err(StatusCode::Failure);
@@ -270,6 +287,16 @@ impl server::Handler for Host {
             "uname -s" => Some("Linux\n"),
             "uname -m" => Some("aarch64\n"),
             c if c.starts_with("umask 077 && mkdir") => None,
+            c if c.starts_with("rm -f ") => {
+                let mut observed = self.observed.lock();
+                let path = observed.temporary_upload.take().unwrap();
+                ensure!(
+                    c == format!("rm -f {}", ssh::quote(&path)),
+                    "unexpected cleanup path"
+                );
+                observed.cleaned_upload = true;
+                None
+            }
             c if c.starts_with("chmod 700 ") && c.contains("mv -f") => {
                 let mut observed = self.observed.lock();
                 observed.installed = true;
@@ -277,11 +304,14 @@ impl server::Handler for Host {
                 None
             }
             "exec \"$HOME/.marisa/bin/marisa-agent\" --mode remote-agent" => {
-                let legacy = {
+                let (legacy, fail_ping) = {
                     let mut observed = self.observed.lock();
                     observed.agent = Some(id);
                     observed.launches += 1;
-                    observed.legacy_agent
+                    (
+                        observed.legacy_agent,
+                        std::mem::take(&mut observed.fail_ping_once),
+                    )
                 };
                 let stream = self.channels.remove(&id).unwrap().into_stream();
                 let (r, w) = tokio::io::split(stream);
@@ -290,9 +320,10 @@ impl server::Handler for Host {
                     w,
                     Arc::new(move |m, _| {
                         async move {
+                            ensure!(!fail_ping, "agent startup error");
                             ensure!(m == "runtime.ping", "unknown mock method");
                             let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true});
-                            if !legacy { result["agentTools"] = json!(true); }
+                            if !legacy { result["agentTools"] = json!(true); result["turnIds"] = json!(true); }
                             Ok(result)
                         }.boxed()
                     }),
@@ -360,16 +391,25 @@ impl server::Handler for Host {
         Ok(())
     }
 }
-async fn run(method: &str) -> Result<()> {
+async fn run(method: &str, fail_ping: bool, stall_upload: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
     let cache = root.path().join("cache/agents");
     std::fs::create_dir_all(&cache)?;
     std::fs::write(cache.join("marisa-agent-linux-arm64"), b"offline fixture")?;
+    if fail_ping {
+        std::fs::create_dir_all(root.path().join("agents"))?;
+        std::fs::write(
+            root.path().join("agents/marisa-agent-linux-arm64"),
+            b"packaged fixture",
+        )?;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let reuse_legacy = method == "password";
     let state = Arc::new(Mutex::new(Observed {
         installed: reuse_legacy,
+        fail_ping_once: fail_ping,
+        stall_upload,
         legacy_agent: reuse_legacy,
         ..Default::default()
     }));
@@ -410,16 +450,55 @@ async fn run(method: &str) -> Result<()> {
         )
         .await?;
     let id = saved["id"].as_str().unwrap();
+    if stall_upload {
+        let project = core
+            .db
+            .project(None, &json!({"name":"P"}), &models::ApprovalMode::Auto)?;
+        let parent = core
+            .db
+            .session(&json!({"projectId":project["id"],"scope":"project"}), None)?;
+        let folder = core.db.folder(None, &json!({"projectId":project["id"],"alias":"remote","locationType":"ssh","sshServerId":id,"path":"/app"}))?;
+        let child = core.db.session(
+            &json!({"projectId":project["id"],"scope":"subagent","folderId":folder["id"]}),
+            parent["id"].as_str(),
+        )?;
+        let child_id = child["id"].as_str().unwrap();
+        let started = state.lock().upload_started.clone();
+        assert_eq!(
+            core.resume_subagent(child_id, &json!({"prompt":"work"}))
+                .await?["status"],
+            "starting"
+        );
+        started.cancelled().await;
+        let paused =
+            tokio::time::timeout(Duration::from_secs(3), core.pause_subagent(child_id)).await??;
+        assert_eq!(paused["status"], "paused");
+        let _ = server.await?;
+        let observed = state.lock();
+        assert!(observed.cleaned_upload && observed.temporary_upload.is_none());
+        assert_eq!(observed.launches, 0);
+        return Ok(());
+    }
     let node = core.node(id, false).await?;
     let remote = node.remote.as_deref().unwrap();
     assert_eq!(remote.version, "fixture");
-    assert_eq!(state.lock().launches, if reuse_legacy { 2 } else { 1 });
+    assert_eq!(
+        state.lock().launches,
+        if reuse_legacy || fail_ping { 2 } else { 1 }
+    );
     let completion = core.complete_ssh_directory(id, "~/app", Some(2)).await?;
     assert_eq!(completion.resolved_home, "/home/test");
     assert_eq!(completion.entries[0].name, "apps");
     assert!(completion.entries[1].is_symlink && completion.truncated);
     assert_eq!(state.lock().sftp_sessions, 2);
-    assert_eq!(state.lock().upload, b"offline fixture");
+    assert_eq!(
+        state.lock().upload,
+        if fail_ping {
+            &b"packaged fixture"[..]
+        } else {
+            &b"offline fixture"[..]
+        }
+    );
     assert!(remote.contained("/work", "link").await.is_err());
     let config = remote.proxy.as_ref().unwrap();
     let gateway_port = if bash {
@@ -490,12 +569,22 @@ async fn run(method: &str) -> Result<()> {
 }
 #[tokio::test]
 async fn legacy_ssh_agent_is_redeployed_before_gateway_and_pty_use() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(12), run("password")).await?
+    tokio::time::timeout(Duration::from_secs(12), run("password", false, false)).await?
+}
+
+#[tokio::test]
+async fn pause_during_active_ssh_upload_removes_temporary_file_and_disconnects() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(12), run("key", false, true)).await?
+}
+
+#[tokio::test]
+async fn ssh_failed_cached_ping_retries_packaged_agent() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(12), run("key", true, false)).await?
 }
 
 #[tokio::test]
 async fn ssh_key_authentication_and_offline_install() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(12), run("key")).await?
+    tokio::time::timeout(Duration::from_secs(12), run("key", false, false)).await?
 }
 
 #[tokio::test]

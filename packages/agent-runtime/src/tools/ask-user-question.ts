@@ -67,7 +67,7 @@ export class Questions {
     return !!resolve;
   }
 
-  tool(host: HostClient, context: Pick<AskUserQuestionRequest, "sessionId" | "rootSessionId" | "cwd" | "nodeHost">) {
+  tool(host: HostClient, context: Pick<AskUserQuestionRequest, "sessionId" | "rootSessionId" | "cwd" | "nodeHost">, currentTurn: () => number) {
     return defineTool({
       name: "ask_user_question", label: "Ask user", description: "Ask the user one to four questions and wait for answers.",
       parameters: questionSchema,
@@ -87,7 +87,7 @@ export class Questions {
         try {
           wait.throwIfAborted();
           const separate = new Promise<AskUserQuestionResponse>(resolve => this.pending.set(id, resolve));
-          const { requestId, ...answer } = await Promise.race([separate, host.call("host.question.request", { request }, wait)]);
+          const { requestId, ...answer } = await Promise.race([separate, host.call("host.question.request", { request, turnId: currentTurn() }, wait)]);
           return buildQuestionnaireResponse(requestId === id ? answer : null, { questions });
         } catch (error) {
           if (!wait.aborted && !/abort|cancel|interrupt|disconnect|closed|paused/i.test(String(error))) throw error;

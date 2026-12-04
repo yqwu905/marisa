@@ -333,7 +333,7 @@ async fn workspace_sidecar_rpc_smoke() -> Result<()> {
             .count(),
         1
     );
-    assert!(core.delete_session(sid).await?);
+    assert!(core.delete_session(sid).await?.deleted);
     core.shutdown().await;
     Ok(())
 }

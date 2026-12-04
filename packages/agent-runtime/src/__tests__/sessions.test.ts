@@ -28,6 +28,7 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
   let completed!: () => void;
   const settled = new Promise<void>(r => { completed = r; });
   let approval: any;
+  const inputTurns: number[] = [];
   const send = (frame: object) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
   const frames = createInterface({ input: child.stdout, crlfDelay: Infinity });
   frames.on("line", line => {
@@ -39,11 +40,13 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
       events.push(f.params);
       if (f.params.payload.kind === "agent_end") completed();
     } else if (f.method === "host.question.request") {
+      inputTurns.push(f.params.turnId);
       const q = f.params.request;
       send({ id: f.id, result: { requestId: q.id, cancelled: false, answers: [
         { questionIndex: 0, question: q.questions[0].question, kind: "option", answer: "Yes" },
       ] } });
     } else if (f.method === "host.approval.request") {
+      inputTurns.push(f.params.turnId);
       approval = f.params.request;
       if (autoApprove) send({ id: f.id, result: { approved: true, requestId: approval.id } });
     } else if (f.id) {
@@ -57,7 +60,7 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
   });
   let counter = 0;
   return {
-    events, lines, batches, get approval() { return approval; }, get stderr() { return stderr; }, settled, exited, child,
+    events, lines, batches, inputTurns, get approval() { return approval; }, get stderr() { return stderr; }, settled, exited, child,
     call<K extends keyof RuntimeRpcMethods>(method: K, params: RuntimeRpcMethods[K]["params"]): Promise<RuntimeRpcMethods[K]["result"]> {
       const id = "host-" + ++counter;
       return new Promise((resolve, reject) => {
@@ -142,6 +145,9 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     expect(JSON.stringify(requests[0].body.system)).toContain("Folder Subagent [source]");
     expect(requests[0].body.tools.map((t: { name: string }) => t.name)).toContain("grep");
     expect(await readFile(join(cwd, "sample.txt"), "utf8")).toBe("after\n");
+    const running = rt.events.map(e => e.payload).find(e => e.kind === "status_changed" && e.status === "running");
+    expect(running).toMatchObject({ turnId: expect.any(Number) });
+    expect(rt.inputTurns).toEqual(Array(3).fill(running?.kind === "status_changed" && running.turnId));
     expect(rt.approval).toMatchObject({ source: "ask_mode", nodeHost: "ssh-1", rootSessionId: "parent" });
     expect(rt.events.every(e => e.sessionId === "s" && e.rootSessionId === "parent")).toBe(true);
     expect(rt.events.map(e => e.payload)).toEqual(expect.arrayContaining([
@@ -193,7 +199,9 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     expect(history.map(l => JSON.parse(l).message)).toContainEqual(expect.objectContaining({
       role: "toolResult", toolName: "ask_user_question", isError: false, details: invalidQuestion,
     }));
-    await expect(rt.call("session.prompt", { sessionId: "s", text: "late steer", streamingBehavior: "steer" })).rejects.toThrow("use resume");
+    for (const streamingBehavior of ["steer", "followUp"] as const) {
+      expect(await rt.call("session.prompt", { sessionId: "s", text: "late", streamingBehavior })).toEqual({ accepted: false });
+    }
     expect(rt.lines).toEqual(history);
     expect((await rt.call("runtime.ping", {})).activeSessions).toBe(1);
     await rt.call("session.abort", { sessionId: "s" });
@@ -289,11 +297,74 @@ it("rejects a steer received during Pi's agent_end notification without launchin
     p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (gateway.address() as AddressInfo).port,
       llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
     await host.request("session.open", p);
-    const rejected = expect(late).rejects.toThrow("use resume");
+    const rejected = expect(late).resolves.toEqual({ accepted: false });
     await host.request("session.prompt", { sessionId: "s", text: "finish" });
     await Promise.all([rejected, idle]);
+    expect(await host.request("session.followUp", { sessionId: "s", text: "late" })).toEqual({ accepted: false });
     expect(starts).toBe(1);
     expect(modelCalls).toBe(1);
+  } finally {
+    await hub.shutdown();
+    transport.close();
+    host.close();
+    gateway.closeAllConnections();
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("assigns a new turn to a folder follow-up crossing settlement and tags both input callbacks", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-turns-"));
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const transport = new RpcTransport(input, output);
+  const host = new RpcTransport(output, input);
+  const hub = new SessionHub("remote-agent", transport, home);
+  const statuses: [string, number][] = [];
+  const callbacks: [string, number][] = [];
+  let next: Promise<unknown> | undefined;
+  host.on("event.jsonlAppend", () => {});
+  host.on("event.session", params => {
+    const { payload } = params as SessionStreamEvent;
+    if (payload.kind !== "status_changed" || payload.turnId === undefined) return;
+    statuses.push([payload.status, payload.turnId]);
+    if (payload.status === "idle" && !next) {
+      next = host.request("session.prompt", { sessionId: "s", text: "follow", streamingBehavior: "followUp" });
+    }
+  });
+  for (const method of ["host.question.request", "host.approval.request"]) {
+    host.on(method, params => {
+      const { request, turnId } = params as { request: { id: string }; turnId: number };
+      callbacks.push([method, turnId]);
+      return { requestId: request.id, approved: true, cancelled: true, answers: [] };
+    });
+  }
+  let requests = 0;
+  const tools: (ToolUse | undefined)[] = [undefined, edit, { name: "ask_user_question", input: {
+    questions: [{ question: "Proceed?", header: "Go", options: [
+      { label: "Yes", description: "Continue" }, { label: "No", description: "Stop" },
+    ] }],
+  } }];
+  const gateway = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(anthropicStream(tools[requests++]));
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  try {
+    const p = openParams("folder");
+    p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.session.approvalMode = "ask";
+    p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (gateway.address() as AddressInfo).port,
+      llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+    await writeFile(join(home, "sample.txt"), "before");
+    await host.request("session.open", p);
+    await host.request("session.prompt", { sessionId: "s", text: "first" });
+    await vi.waitFor(() => expect(statuses).toEqual([["running", 1], ["idle", 1], ["running", 2], ["idle", 2]]));
+    expect(await next).toEqual({ accepted: true });
+    expect(callbacks).toEqual([["host.approval.request", 2], ["host.question.request", 2]]);
+    expect(await readFile(join(home, "sample.txt"), "utf8")).toBe("after");
   } finally {
     await hub.shutdown();
     transport.close();
@@ -336,12 +407,14 @@ it.each(["abort", "SIGINT", "SIGTERM", "EOF"] as const)("cancels an in-flight ap
       // insertion point only after the preceding abort has settled that turn.
       const abort = rt.call("session.abort", { sessionId: "s" });
       const lateSteer = rt.call("session.steer", { sessionId: "s", text: "late steer" });
-      await expect(lateSteer).rejects.toThrow("use resume");
+      expect(await lateSteer).toEqual({ accepted: false });
       expect(await abort).toEqual({ aborted: true });
       expect(rt.events.filter(e => e.payload.kind === "status_changed" && e.payload.status === "running")).toHaveLength(1);
       expect(bodies).toHaveLength(1);
       await rt.call("session.prompt", { sessionId: "s", text: "fresh prompt" });
       await vi.waitFor(() => expect(rt.events.filter(e => e.payload.kind === "agent_end")).toHaveLength(2));
+      const turns = rt.events.flatMap(({ payload }) => payload.kind === "status_changed" && payload.turnId ? [[payload.status, payload.turnId]] : []);
+      expect(turns).toEqual([["running", 1], ["idle", 1], ["running", 2], ["idle", 2]]);
       expect(bodies).toHaveLength(2);
       expect(bodies[1]).toContain("fresh prompt");
       expect(bodies.join("")).not.toContain("queued-");

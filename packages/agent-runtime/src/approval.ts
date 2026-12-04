@@ -84,7 +84,7 @@ export function modelClassifier(runtime: ModelRuntime, selectModel: () => Model<
 export class ApprovalPolicy {
   private pending = new Map<string, (decision: ApprovalDecision) => void>();
 
-  constructor(private host: HostClient, private context: Context, private classify: Classifier) {}
+  constructor(private host: HostClient, private context: Context, private classify: Classifier, private currentTurn: () => number) {}
 
   resolve(decision: ApprovalDecision) {
     const finish = this.pending.get(decision.requestId);
@@ -97,6 +97,7 @@ export class ApprovalPolicy {
     if (!["bash", "write", "edit"].includes(call.toolName) || mode === "auto") return;
     let riskSummary: string | null = null;
     try {
+      const turnId = this.currentTurn();
       if (mode === "smart") {
         riskSummary = obviousRisk(call, this.context.cwd) ?? null;
         if (!riskSummary) {
@@ -126,7 +127,7 @@ export class ApprovalPolicy {
       const wait = signal ? AbortSignal.any([signal, cancel.signal]) : cancel.signal;
       try {
         const separate = new Promise<ApprovalDecision>(resolve => this.pending.set(request.id, resolve));
-        const decision = await Promise.race([separate, this.host.call("host.approval.request", { request }, wait)]);
+        const decision = await Promise.race([separate, this.host.call("host.approval.request", { request, turnId }, wait)]);
         signal?.throwIfAborted();
         if (decision.requestId !== request.id || decision.approved !== true) {
           return { block: true, reason: decision.reason || "Approval denied" };

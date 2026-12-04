@@ -22,7 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Weak,
     },
     time::{Duration, Instant},
@@ -42,6 +42,7 @@ struct Binding {
     project: String,
     busy: bool,
     active_turn: Option<u64>,
+    latest_turn: u64,
     closing: bool,
 }
 struct PendingQuestion {
@@ -84,7 +85,9 @@ pub struct Core {
     pub model_settings: Arc<ModelSettings>,
     pub updater: crate::updater::Updater,
     work_admission: Arc<RwLock<()>>,
-    next_turn: AtomicU64,
+    deleting_container: Mutex<Option<(db::Table, String)>>,
+    deletion_lock: AsyncMutex<()>,
+    notification_gate: Mutex<()>,
     shutting_down_for_update: AtomicBool,
     exiting: AtomicBool,
     instance_lock: Mutex<std::fs::File>,
@@ -273,7 +276,9 @@ impl Core {
             model_settings: Arc::new(ModelSettings::new(&root)?),
             updater: crate::updater::Updater::new(&root, version, events.clone()),
             work_admission: Default::default(),
-            next_turn: AtomicU64::new(1),
+            deleting_container: Default::default(),
+            deletion_lock: Default::default(),
+            notification_gate: Default::default(),
             shutting_down_for_update: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
             instance_lock: Mutex::new(instance_lock),
@@ -353,27 +358,8 @@ impl Core {
         let weak = Arc::downgrade(self);
         Arc::new(move |method, p| {
             let c = weak.upgrade();
-            // Snapshot the turn in wire order before the RPC reader spawns the request.
-            let input_turn = if matches!(
-                method.as_str(),
-                "host.question.request" | "host.approval.request"
-            ) {
-                c.as_ref().and_then(|core| {
-                    core.bindings
-                        .lock()
-                        .get(p["request"]["sessionId"].as_str()?)?
-                        .active_turn
-                })
-            } else {
-                None
-            };
             let g = gen.clone();
-            async move {
-                c.context("desktop closed")?
-                    .callback(&g, &method, p, input_turn)
-                    .await
-            }
-            .boxed()
+            async move { c.context("desktop closed")?.callback(&g, &method, p).await }.boxed()
         })
     }
     pub async fn node(self: &Arc<Self>, host: &str, force: bool) -> Result<Arc<Node>> {
@@ -1054,6 +1040,7 @@ impl Core {
         Ok(())
     }
     fn release(&self, id: &str) {
+        let _events = self.notification_gate.lock();
         let _gate = self.input_gate.lock();
         self.bindings.lock().remove(id);
         self.pending_timings.lock().remove(id);
@@ -1195,12 +1182,36 @@ impl Core {
         Ok(json!({"llmGatewayUrl":url, "llmGatewayToken":token, "providers":providers}))
     }
 
+    fn check_container(
+        target: &Option<(db::Table, String)>,
+        project: &str,
+        folder: Option<&str>,
+    ) -> Result<()> {
+        let deleting = match target {
+            Some((Projects, id)) => project == id,
+            Some((Folders, id)) => folder == Some(id.as_str()),
+            _ => false,
+        };
+        ensure!(!deleting, "Session container is being deleted");
+        Ok(())
+    }
+
+    fn reserve_session(&self, input: &Value, parent: Option<&str>) -> Result<Value> {
+        let deleting = self.deleting_container.lock();
+        Self::check_container(
+            &deleting,
+            field(input, "projectId")?,
+            input["folderId"].as_str(),
+        )?;
+        self.db.session(input, parent)
+    }
+
     pub async fn create_session(
         self: &Arc<Self>,
         input: &CreateSessionInput,
     ) -> Result<AgentSessionRecord> {
         let _permit = self.admit_work().await?;
-        let session = self.db.session(&json!(input), None)?;
+        let session = self.reserve_session(&json!(input), None)?;
         let id = field(&session, "id")?;
         if let Err(error) = self.open_admitted(id, &CancellationToken::new()).await {
             self.delete_session(id).await?;
@@ -1251,6 +1262,12 @@ impl Core {
             _ = stop.cancelled() => bail!("Delegation aborted"),
             guard = lock.lock() => guard,
         };
+        // A cancelled open can still be completing remotely. Order its close before a reopen.
+        let cleanup_lock = self.lock(format!("open-cleanup/{id}"));
+        let cleanup = tokio::select! { biased;
+            _ = stop.cancelled() => bail!("Delegation aborted"),
+            guard = cleanup_lock.lock_owned() => guard,
+        };
         let mut s = self.db.get(Sessions, id)?;
         let host = field(&s, "nodeHost")?.to_owned();
         let node = self.node_unless_cancelled(&host, false, stop).await?;
@@ -1294,11 +1311,18 @@ impl Core {
             .transpose()?;
         let mut proxy = node.remote.as_ref().and_then(|r| r.proxy.clone());
         if let Some(p) = &mut proxy {
-            let catalog = node.peer.request("runtime.listModels", json!({})).await?;
+            let catalog = stop
+                .run_until_cancelled(node.peer.request("runtime.listModels", json!({})))
+                .await
+                .context("Delegation aborted")??;
             let models = serde_json::from_value(catalog["models"].clone())?;
             p.available_models = Some(
-                crate::proxy::hydrate_catalog(models, &dirs::home_dir().context("missing home")?)
-                    .await?,
+                stop.run_until_cancelled(crate::proxy::hydrate_catalog(
+                    models,
+                    &dirs::home_dir().context("missing home")?,
+                ))
+                .await
+                .context("Delegation aborted")??,
             );
         }
         let project_record = self.db.get(Projects, project)?;
@@ -1307,7 +1331,10 @@ impl Core {
         } else {
             &s["model"]
         };
-        let custom_gateway = self.custom_model_gateway(&node, model).await?;
+        let custom_gateway = stop
+            .run_until_cancelled(self.custom_model_gateway(&node, model))
+            .await
+            .context("Delegation aborted")??;
         let params = json!({
             "session": s,
             "rootSessionId": self.db.root_session_id(id)?,
@@ -1326,10 +1353,25 @@ impl Core {
                 project: project.into(),
                 busy: false,
                 active_turn: None,
+                latest_turn: 0,
                 closing: false,
             },
         );
-        let result = node.peer.request("session.open", params).await;
+        let result = tokio::select! { biased;
+            _ = stop.cancelled() => {
+                self.release(id);
+                let peer = node.peer.clone();
+                let id = id.to_owned();
+                tokio::spawn(async move {
+                    let _cleanup = cleanup;
+                    if let Err(error) = peer.request("session.close", json!({"sessionId":id})).await {
+                        log::warn!("Could not close cancelled session {id}: {error}");
+                    }
+                });
+                bail!("Delegation aborted");
+            }
+            result = node.peer.request("session.open", params) => result,
+        };
         match result {
             // A null configured model means the runtime selects its current default
             // on every open. Pi can return a placeholder when no accounts are set up.
@@ -1382,16 +1424,13 @@ impl Core {
         self.ensure_accepting_work()?;
         let session = self.db.get(Sessions, id)?;
         if session["scope"] == "subagent" {
-            if behavior == Some("steer") {
-                return self.steer_subagent(id, text).await;
-            }
-            match session["status"].as_str() {
-                Some("paused" | "idle" | "error") => {
-                    let child = self.resume_subagent(id, &json!({"prompt":text})).await?;
-                    return Ok(child["status"] != "error");
-                }
-                _ => {}
-            }
+            return match behavior {
+                Some(mode @ ("steer" | "followUp")) => self.queue_subagent(id, text, mode).await,
+                None => Ok(
+                    self.resume_subagent(id, &json!({"prompt":text})).await?["status"] != "error",
+                ),
+                Some(_) => bail!("invalid streaming behavior"),
+            };
         }
         let permit = self.admit_work().await?;
         self.prompt_admitted(id, text, behavior, &Default::default(), permit)
@@ -1423,14 +1462,13 @@ impl Core {
             let _pausing = self.pausing.lock();
             let _gate = self.input_gate.lock();
             ensure!(!stop.is_cancelled(), "Delegation aborted");
-            let mut bindings = self.bindings.lock();
+            let bindings = self.bindings.lock();
             let binding = bindings
-                .get_mut(id)
+                .get(id)
                 .filter(|b| b.generation == n.generation)
                 .context("session disconnected")?;
-            let already_running = binding.active_turn.is_some();
+            let already_running = binding.busy;
             if !already_running {
-                binding.active_turn = Some(self.next_turn.fetch_add(1, Ordering::Relaxed));
                 drop(bindings);
                 self.set_status_locked(id, "running")?;
             }
@@ -1486,13 +1524,7 @@ impl Core {
                     .and_then(|v| {
                         let aborted = v["aborted"] == true;
                         let _gate = self.input_gate.lock();
-                        if aborted
-                            && self
-                                .bindings
-                                .lock()
-                                .get(sid)
-                                .is_some_and(|b| b.active_turn.is_some())
-                        {
+                        if aborted && self.bindings.lock().get(sid).is_some_and(|b| b.busy) {
                             self.set_status_locked(sid, "idle")?;
                         }
                         Ok(aborted)
@@ -1564,12 +1596,45 @@ impl Core {
             &["model", "thinkingLevel", "approvalMode"],
         )
     }
-    pub async fn delete_session(&self, id: &str) -> Result<bool> {
+    pub async fn delete_project(&self, id: &str) -> Result<DeleteCascadeResult> {
+        self.delete_container(Projects, id).await
+    }
+
+    pub async fn remove_folder(&self, id: &str) -> Result<DeleteCascadeResult> {
+        self.delete_container(Folders, id).await
+    }
+
+    async fn delete_container(&self, table: db::Table, id: &str) -> Result<DeleteCascadeResult> {
+        let _serial = self.deletion_lock.lock().await;
+        *self.deleting_container.lock() = Some((table, id.to_owned()));
+        let _guard = ContainerTeardown(self);
+        let mut removed = Vec::new();
+        for session in self.db.container_sessions(table, id)? {
+            removed.extend(
+                self.delete_session_tree(&session)
+                    .await?
+                    .deleted_session_ids,
+            );
+        }
+        let deleted = self.db.delete(table, id)?;
+        if deleted && matches!(table, Projects) {
+            self.memory.remove_project(id)?;
+        }
+        Ok(DeleteCascadeResult {
+            deleted,
+            deleted_session_ids: removed,
+        })
+    }
+
+    pub async fn delete_session(&self, id: &str) -> Result<DeleteCascadeResult> {
+        let _serial = self.deletion_lock.lock().await;
+        self.delete_session_tree(id).await
+    }
+
+    async fn delete_session_tree(&self, id: &str) -> Result<DeleteCascadeResult> {
         let _gate = AbortGuard::enter(self, id);
         let ids = self.db.subtree(id)?;
-        if ids.is_empty() {
-            return Ok(false);
-        }
+        let mut removed = Vec::new();
         let _child_gates: Vec<_> = ids
             .iter()
             .filter(|sid| sid.as_str() != id)
@@ -1602,10 +1667,15 @@ impl Core {
                 }
             }
             self.release(child);
-            self.db.delete(Sessions, child)?;
+            if self.db.delete(Sessions, child)? {
+                removed.push(child.clone());
+            }
             self.history.remove(child)?;
         }
-        Ok(true)
+        Ok(DeleteCascadeResult {
+            deleted: !removed.is_empty(),
+            deleted_session_ids: removed,
+        })
     }
     pub fn approval_list(&self) -> Vec<ApprovalRequest> {
         self.approvals
@@ -1726,6 +1796,11 @@ impl Core {
     }
     fn incoming(&self, gen: &str, method: &str, p: Value) -> Result<Value> {
         let id = field(&p, "sessionId")?;
+        let _events = self.notification_gate.lock();
+        if !self.bindings.lock().contains_key(id) {
+            // The close reply can precede trailing notifications on a shared node.
+            return Ok(Value::Null);
+        }
         let s = self.owned(gen, id)?;
         if s["nodeHost"] == "local" {
             *self.last_local.lock() = Instant::now();
@@ -1787,6 +1862,7 @@ impl Core {
             let mut pausing = self.pausing.lock();
             // Opening reports idle before the first prompt is accepted.
             if payload["status"] == "idle"
+                && payload["turnId"].is_null()
                 && self
                     .turns
                     .lock()
@@ -1829,11 +1905,26 @@ impl Core {
     }
     // Serialize both normal settlement and replay after a failed pause with input cards.
     fn apply_runtime_status(&self, event: &SessionStreamEvent) -> Result<()> {
-        let SessionEventPayload::StatusChanged { status, .. } = &event.payload else {
+        let SessionEventPayload::StatusChanged {
+            status, turn_id, ..
+        } = &event.payload
+        else {
             unreachable!()
         };
         let id = &event.session_id;
         let _gate = self.input_gate.lock();
+        if let Some(b) = self.bindings.lock().get_mut(id) {
+            if *status == SessionStatus::Running {
+                let new_turn = turn_id.context("Running event missing turnId")?;
+                if b.closing || new_turn <= b.latest_turn {
+                    return Ok(());
+                }
+                b.latest_turn = new_turn;
+                b.active_turn = Some(new_turn);
+            } else if turn_id.is_some() && *turn_id != b.active_turn {
+                return Ok(());
+            }
+        }
         self.db.update::<AgentSessionRecord>(
             Sessions,
             id,
@@ -1872,13 +1963,7 @@ impl Core {
         self.emit("marisa://session-stream", serde_json::to_value(event)?)
     }
 
-    async fn callback(
-        self: &Arc<Self>,
-        gen: &str,
-        m: &str,
-        mut p: Value,
-        input_turn: Option<u64>,
-    ) -> Result<Value> {
+    async fn callback(self: &Arc<Self>, gen: &str, m: &str, mut p: Value) -> Result<Value> {
         if matches!(
             m,
             "host.subagent.create" | "host.subagent.resume" | "host.subagent.steer"
@@ -1903,7 +1988,7 @@ impl Core {
                 let aborting = self.aborting.lock();
                 let _gate = self.input_gate.lock();
                 ensure!(!aborting.contains_key(&q.session_id), "Session aborting");
-                let turn_id = self.input_turn(gen, &q.session_id, input_turn)?;
+                let turn_id = self.input_turn(gen, &q.session_id, p["turnId"].as_u64())?;
                 ensure!(
                     self.db.get(Sessions, &q.session_id)?["status"] != "paused",
                     "Session paused"
@@ -1946,7 +2031,7 @@ impl Core {
                 );
                 ensure!(!aborting.contains_key(&a.session_id), "Session aborting");
                 let mut pending = self.approvals.lock();
-                let turn_id = self.input_turn(gen, &a.session_id, input_turn)?;
+                let turn_id = self.input_turn(gen, &a.session_id, p["turnId"].as_u64())?;
                 ensure!(!pending.contains_key(&a.id), "duplicate approval");
                 pending.insert(
                     a.id.clone(),
@@ -2157,6 +2242,13 @@ impl Drop for UpdateShutdown<'_> {
     }
 }
 
+struct ContainerTeardown<'a>(&'a Core);
+impl Drop for ContainerTeardown<'_> {
+    fn drop(&mut self) {
+        self.0.deleting_container.lock().take();
+    }
+}
+
 struct AbortGuard<'a> {
     core: &'a Core,
     id: &'a str,
@@ -2205,6 +2297,7 @@ mod tests {
                     Ok(match m.as_str() {
                         "session.open" => json!({"sessionId":p["session"]["id"],"model":null}),
                         "session.prompt" | "session.steer" => json!({"accepted":true}),
+                        "session.followUp" => json!({"accepted":false}),
                         "session.close" => json!({"closed":true}),
                         "session.abort" => json!({"aborted":true}),
                         "session.updateConfig" => json!({"ok":true}),
@@ -2895,7 +2988,7 @@ mod tests {
             assert_eq!(core.db.get(Sessions, id)?["status"], "error");
             let resumed = core.subagent(&parent, "resume", &resume).await?;
             assert_eq!(resumed["subSessionId"], id);
-            assert!(core.delete_session(id).await?);
+            assert!(core.delete_session(id).await?.deleted);
             assert!(core.db.get(Sessions, id).is_err());
             assert!(core.turns.lock().is_empty());
             assert_eq!(core.active_work_count(), 0);
@@ -3148,6 +3241,11 @@ mod tests {
             .is_err());
         let generation = core.bindings.lock()[leaf].generation.clone();
         let event = |payload: Value| json!({"sessionId":leaf,"rootSessionId":"forged","timestamp":"now","payload":payload});
+        core.incoming(
+            &generation,
+            "event.session",
+            event(json!({"kind":"status_changed","status":"running","turnId":1})),
+        )?;
         let state = json!({"tasks":[{"id":1,"subject":"A","status":"pending"}],"nextId":2});
         let history = [
             json!({"type":"custom","customType":"rpiv-todo-state","data":state}),
@@ -3196,10 +3294,10 @@ mod tests {
             }
         }
         assert!(token_event);
-        let approval = json!({"request":{"id":"approval","sessionId":leaf,"rootSessionId":"foreign","toolCallId":"tc","toolName":"edit","args":{},
+        let approval = json!({"turnId":1,"request":{"id":"approval","sessionId":leaf,"rootSessionId":"foreign","toolCallId":"tc","toolName":"edit","args":{},
             "cwd":"/","nodeHost":"forged","source":"ask_mode","createdAt":"now"}});
         let ask = |rid: &str| {
-            json!({"request":{"id":rid,"sessionId":leaf,"rootSessionId":"foreign","toolCallId":"tc","cwd":"/",
+            json!({"turnId":if rid == "third" {2} else {1},"request":{"id":rid,"sessionId":leaf,"rootSessionId":"foreign","toolCallId":"tc","cwd":"/",
             "nodeHost":"forged","sessionTitle":"forged","folderAlias":"forged","createdAt":"now","questions":[{"question":"Go?","header":"Go","options":[{"label":"Yes","description":"Proceed"},{"label":"No","description":"Stop"}]}]}})
         };
         let approval_wait = tokio::spawn({
@@ -3274,6 +3372,11 @@ mod tests {
                     peer.request("host.subagent.steer", steer).await?["accepted"],
                     true
                 );
+                core.incoming(
+                    &generation,
+                    "event.session",
+                    event(json!({"kind":"status_changed","status":"running","turnId":2})),
+                )?;
                 let configured = core.db.get(Sessions, leaf)?;
                 assert_eq!(configured["model"], "other/model");
                 assert_eq!(configured["thinkingLevel"], "low");
@@ -3347,7 +3450,7 @@ mod tests {
                 .to_string()
                 .contains("host-owned event"));
         }
-        assert!(core.delete_session(root).await?);
+        assert!(core.delete_session(root).await?.deleted);
         for id in &ids {
             assert!(core.db.get(Sessions, id).is_err());
             assert!(core.history.lines(id)?.is_empty());
@@ -3414,7 +3517,13 @@ mod tests {
                 "riskSummary": null,
                 "createdAt": "now",
             });
-            let approval = remote.request("host.approval.request", json!({"request":a}));
+            remote
+                .notify(
+                    "event.session",
+                    e(json!({"kind":"status_changed","status":"running","turnId":1})),
+                )
+                .await?;
+            let approval = remote.request("host.approval.request", json!({"turnId":1,"request":a}));
             let respond = async {
                 loop {
                     let (name, v) = ui.recv().await.unwrap();
@@ -3437,12 +3546,22 @@ mod tests {
             assert!(res?);
             assert_eq!(decision?["approved"], true);
             assert!(core.approval_list().is_empty());
+            // The monitor still sees a running child while Pi has already closed its queue.
+            assert!(core
+                .prompt(sid, "late follow-up", Some("followUp"))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("resume"));
+            let (method, _) = remote_calls.recv().await.unwrap();
+            assert_eq!(method, "session.followUp");
+            assert!(core.prompt(sid, "fresh", None).await.is_err());
             let line=json!({"type":"message","id":"a","timestamp":"now","message":{"role":"assistant","content":"Tests pass"}}).to_string();
             remote
                 .notify("event.jsonlAppend", json!({"sessionId":sid,"lines":[line]}))
                 .await?;
             for payload in [
-                json!({"kind":"status_changed","status":"running"}),
+                json!({"kind":"status_changed","status":"running","turnId":1}),
                 json!({"kind":"message_start","messageId":"a","role":"assistant"}),
                 json!({"kind":"message_end","messageId":"a","text":"Tests pass"}),
                 json!({"kind":"agent_end"}),
@@ -3468,6 +3587,15 @@ mod tests {
             "timestamp":"now","payload":{"kind":"status_changed","status":"idle"}}),
         )?;
         assert!(!core.bindings.lock()[&id].busy);
+        for mode in ["steer", "followUp"] {
+            assert!(core
+                .prompt(&id, "late", Some(mode))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("resume"));
+        }
+        assert!(remote_calls.try_recv().is_err());
         let config = core.config(&id, json!({"approvalMode":"auto"})).await?;
         assert_eq!(config["approvalMode"], "ask");
         let (method, config_rpc) = remote_calls.recv().await.unwrap();
@@ -3494,7 +3622,7 @@ mod tests {
             )
             .await
             .is_err());
-        assert!(core.delete_session(pid).await?);
+        assert!(core.delete_session(pid).await?.deleted);
         assert!(core.db.list(Sessions, Some(project))?.is_empty());
         core.shutdown().await;
         Ok(())
@@ -3601,6 +3729,215 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), abort_during_delegation()).await?
     }
 
+    #[tokio::test]
+    async fn cancelling_an_inflight_open_closes_only_that_session() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let parent = remote_child_fixture(&core)?;
+        let opened = CancellationToken::new();
+        let close_sent = CancellationToken::new();
+        let live = Arc::new(Mutex::new(HashSet::from(["other".to_owned()])));
+        let finish = CancellationToken::new();
+        let peer = attach_with(
+            &core,
+            "remote",
+            Arc::new({
+                let live = live.clone();
+                let (opened, close_sent, finish) =
+                    (opened.clone(), close_sent.clone(), finish.clone());
+                move |method, params| {
+                    let live = live.clone();
+                    let (opened, close_sent, finish) =
+                        (opened.clone(), close_sent.clone(), finish.clone());
+                    async move {
+                        match method.as_str() {
+                            "session.open" => {
+                                live.lock()
+                                    .insert(field(&params["session"], "id")?.to_owned());
+                                opened.cancel();
+                                finish.cancelled().await;
+                                Ok(json!({"sessionId":params["session"]["id"]}))
+                            }
+                            "session.close" => {
+                                assert!(live.lock().remove(field(&params, "sessionId")?));
+                                close_sent.cancel();
+                                finish.cancelled().await;
+                                Ok(json!({"closed":true}))
+                            }
+                            _ => bail!("unexpected {method}"),
+                        }
+                    }
+                    .boxed()
+                }
+            }),
+        );
+        let child = core
+            .subagent(
+                &parent,
+                "create",
+                &json!({"prompt":"go","folderIdOrAlias":"work"}),
+            )
+            .await?;
+        let id = field(&child, "subSessionId")?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            opened.cancelled().await;
+            assert_eq!(core.pause_subagent(id).await?["status"], "paused");
+            close_sent.cancelled().await;
+            assert_eq!(*live.lock(), HashSet::from(["other".to_owned()]));
+            assert!(!core.bindings.lock().contains_key(id));
+            assert!(core.turns.lock().is_empty());
+            assert!(peer.alive());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        finish.cancel();
+        let lock = core.lock(format!("open-cleanup/{id}"));
+        drop(lock.lock().await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn container_teardown_rejects_reservations_and_reports_exact_cross_folder_cascades(
+    ) -> Result<()> {
+        for operation in ["folder", "project", "session"] {
+            let tmp = tempfile::tempdir()?;
+            let core = Core::new(
+                tmp.path().into(),
+                tmp.path().into(),
+                Arc::new(|_, _| Ok(())),
+            )?;
+            let project = core
+                .db
+                .project(None, &json!({"name":"p"}), &ApprovalMode::Auto)?;
+            let project = field(&project, "id")?;
+            let folder = |alias| {
+                core.db.folder(None,&json!({"projectId":project,"alias":alias,"locationType":"local","path":tmp.path().join(alias)}))
+            };
+            let a = folder("a")?;
+            let b = folder("b")?;
+            let root = core.db.session(
+                &json!({"projectId":project,"scope":"folder","folderId":a["id"]}),
+                None,
+            )?;
+            let child = core.db.session(
+                &json!({"projectId":project,"scope":"subagent","folderId":b["id"]}),
+                root["id"].as_str(),
+            )?;
+            let leaf = core.db.session(
+                &json!({"projectId":project,"scope":"subagent","folderId":a["id"]}),
+                child["id"].as_str(),
+            )?;
+            let other = core
+                .db
+                .session(&json!({"projectId":project,"scope":"project"}), None)?;
+            let entered = CancellationToken::new();
+            let finish = CancellationToken::new();
+            let live = Arc::new(Mutex::new(HashSet::new()));
+            let peer = attach_with(
+                &core,
+                "local",
+                Arc::new({
+                    let (entered, finish, live) = (entered.clone(), finish.clone(), live.clone());
+                    move |method, p| {
+                        let (entered, finish, live) =
+                            (entered.clone(), finish.clone(), live.clone());
+                        async move {
+                            match method.as_str() {
+                                "session.open" => {
+                                    let id = field(&p["session"], "id")?;
+                                    live.lock().insert(id.to_string());
+                                    Ok(json!({"sessionId":id}))
+                                }
+                                "session.close" => {
+                                    entered.cancel();
+                                    finish.cancelled().await;
+                                    assert!(live.lock().remove(field(&p, "sessionId")?));
+                                    Ok(json!({"closed":true}))
+                                }
+                                _ => bail!("unexpected {method}"),
+                            }
+                        }
+                        .boxed()
+                    }
+                }),
+            );
+            for s in [&root, &child, &leaf] {
+                core.open(field(s, "id")?).await?;
+            }
+            let deleting = async {
+                match operation {
+                    "project" => core.delete_project(project).await,
+                    "folder" => core.remove_folder(field(&a, "id")?).await,
+                    _ => core.delete_session(field(&root, "id")?).await,
+                }
+            };
+            let concurrent = async {
+                entered.cancelled().await;
+                if operation != "session" {
+                    let input = serde_json::from_value(
+                        json!({"projectId":project,"scope":"folder","folderId":a["id"]}),
+                    )?;
+                    assert!(core
+                        .create_session(&input)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("being deleted"));
+                    assert!(core
+                        .subagent(
+                            &other,
+                            "create",
+                            &json!({"prompt":"late","folderIdOrAlias":"a"})
+                        )
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("being deleted"));
+                }
+                finish.cancel();
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::try_join!(deleting, concurrent)
+            })
+            .await??;
+            let mut expected = vec![
+                field(&root, "id")?,
+                field(&child, "id")?,
+                field(&leaf, "id")?,
+            ];
+            if operation == "project" {
+                expected.push(field(&other, "id")?);
+            }
+            assert!(result.deleted);
+            assert_eq!(result.deleted_session_ids.len(), expected.len());
+            assert!(expected
+                .iter()
+                .all(|id| result.deleted_session_ids.iter().any(|s| s == id)));
+            assert!(live.lock().is_empty());
+            assert!(core.turns.lock().is_empty());
+            peer.notify(
+                "event.jsonlAppend",
+                json!({"sessionId":leaf["id"],"lines":[]}),
+            )
+            .await?;
+            peer.notify("event.session",json!({"sessionId":leaf["id"],"payload":{"kind":"status_changed","status":"closed"}})).await?;
+            // A subsequent RPC on the same stream proves both orphan notifications were consumed.
+            assert!(peer
+                .request("host.memory.read", json!({"projectId":project,"path":"x"}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("not bound"));
+            assert!(peer.alive());
+        }
+        Ok(())
+    }
+
     async fn cleanup_approvals(action: &str) -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let (events, mut ui) = mpsc::unbounded_channel();
@@ -3653,8 +3990,10 @@ mod tests {
             }),
         );
         core.prompt(id, "work", None).await?;
+        let status = |state, turn| json!({"sessionId":id,"rootSessionId":id,"timestamp":"now","payload":{"kind":"status_changed","status":state,"turnId":turn}});
+        agent.notify("event.session", status("running", 1)).await?;
         let request = |rid: &str| {
-            json!({"request":{"id":rid,"sessionId":id,"rootSessionId":id,
+            json!({"turnId":1,"request":{"id":rid,"sessionId":id,"rootSessionId":id,
             "toolCallId":"call","toolName":"edit","args":{},"cwd":"/f","nodeHost":"remote","source":"ask_mode","createdAt":"now"}})
         };
         let mut waiters = vec![];
@@ -3669,7 +4008,7 @@ mod tests {
             {}
         }
         let question = || {
-            json!({"request":{"id":"question","sessionId":id,"rootSessionId":"foreign","toolCallId":"tc","cwd":"/f",
+            json!({"turnId":1,"request":{"id":"question","sessionId":id,"rootSessionId":"foreign","toolCallId":"tc","cwd":"/f",
             "nodeHost":"remote","questions":[],"createdAt":"now"}})
         };
         let question_wait = tokio::spawn({
@@ -3691,6 +4030,7 @@ mod tests {
                     core.abort(id).await?;
                 }
                 "settle" => {
+                    assert!(core.prompt(id, "cross boundary", Some("followUp")).await?);
                     let gen = core.bindings.lock()[id].generation.clone();
                     core.incoming(&gen,"event.session",json!({"sessionId":id,"rootSessionId":id,"timestamp":"now","payload":{"kind":"status_changed","status":"idle"}}))?;
                 }
@@ -3760,7 +4100,15 @@ mod tests {
                 json!({"requestId":"question","cancelled":true,"answers":[]})
             )?)?);
             assert_eq!(core.db.get(Sessions, id)?["status"], "idle");
-            core.prompt(id, "next turn", None).await?;
+            if action == "abort" {
+                core.prompt(id, "next turn", None).await?;
+            }
+            agent.notify("event.session", status("running", 2)).await?;
+            // A reply on this stream orders the queued notification before the local DB checks.
+            assert!(agent
+                .request("host.question.request", question())
+                .await
+                .is_err());
             assert!(delayed_question
                 .await
                 .unwrap_err()
@@ -3773,6 +4121,38 @@ mod tests {
                 .contains("settled"));
             assert_eq!(core.db.get(Sessions, id)?["status"], "running");
             assert!(core.question_list().is_empty() && core.approval_list().is_empty());
+            // Delayed starts, settles and callbacks for the old turn cannot affect the new one.
+            agent.notify("event.session", status("running", 1)).await?;
+            agent.notify("event.session", status("idle", 1)).await?;
+            for (method, mut params) in [
+                ("host.question.request", question()),
+                ("host.approval.request", request("next")),
+            ] {
+                assert!(agent.request(method, params.clone()).await.is_err());
+                params["turnId"] = json!(2);
+                let request = agent.request(method, params);
+                let resolve = async {
+                    let kind = if method == "host.question.request" {
+                        "question_required"
+                    } else {
+                        "approval_required"
+                    };
+                    while ui.recv().await.context("events closed")?["payload"]["kind"] != kind {}
+                    if kind == "question_required" {
+                        core.respond_question(serde_json::from_value(
+                            json!({"requestId":"question","cancelled":true,"answers":[]}),
+                        )?)
+                    } else {
+                        core.approve(ApprovalDecision {
+                            request_id: "next".into(),
+                            approved: true,
+                            reason: None,
+                        })
+                    }
+                };
+                let (_, resolved) = tokio::try_join!(request, resolve)?;
+                assert!(resolved);
+            }
         }
         Ok(())
     }

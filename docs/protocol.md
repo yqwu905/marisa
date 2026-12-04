@@ -36,7 +36,9 @@ When Rust Core connects to an SSH server with `proxyEnabled: true`:
 
 ## 3. Sessions and agent tools
 
-The desktop requires `runtime.ping` to advertise `agentTools: true` for local and SSH agents. It redeploys an available agent binary and repeats the handshake when the installed binary lacks this capability.
+The desktop requires local and SSH agents to advertise both `agentTools: true` and `turnIds: true` in `runtime.ping`. Startup, handshake, or capability failures advance to the next available binary after cleanup. Setting `MARISA_AGENT_BINARY` selects a single local executable.
+
+Each Pi `agent_start` allocates a strictly increasing numeric `turnId` within its runtime process. The runtime includes it in the running and settled `status_changed` payloads and alongside `request` in `host.question.request` and `host.approval.request`. The host accepts these callbacks only for the active turn of the bound session and peer. Opening and closing an idle session can emit status without a turn ID.
 
 Project sessions run on the local sidecar. Folder and subagent sessions run in the selected folder on its local or SSH host, with Pi file and shell tools. All three scopes have access to project, folder, server, task and memory tools, plus the following session tools.
 
@@ -48,7 +50,9 @@ Project sessions run on the local sidecar. Folder and subagent sessions run in t
 
 Create and resume accept optional `model` and `thinkingLevel`. By default both return the reserved session, its ID, folder alias and `starting` status before runtime startup. The parent receives subsequent updates and completion on its stream. With `wait: true` they also return the final status, summary, error flag and pause flag. Read returns recent messages (default 20, maximum 1000) and the child's todos. List returns descendant records with absolute depth and the latest assistant summary when available.
 
-The host emits `subagent_spawned`, `subagent_updated` and `subagent_completed` on the direct parent's stream. Every stream event carries its originating `sessionId` and top-level `rootSessionId`. Approvals, questions and token usage also use this root. Desktop can call `pause_subagent`, `resume_subagent` and `steer_subagent` with `sessionId`. Pause retains JSONL history, resume starts a new turn, and `session.steer` synchronously queues literal input on the active Pi turn. A late steer returns an error directing the caller to resume. Aborting or deleting a parent covers its full subtree.
+The host emits `subagent_spawned`, `subagent_updated` and `subagent_completed` on the direct parent's stream. Every stream event carries its originating `sessionId` and top-level `rootSessionId`. Approvals, questions and token usage also use this root. Desktop can call `pause_subagent`, `resume_subagent` and `steer_subagent` with `sessionId`. Pause retains JSONL history, resume starts a new turn, and `session.steer` and `session.followUp` synchronously queue literal input on the active Pi turn. Both RPCs return `{ accepted: false }` after the queue closes. The desktop reports a resume error for late queued input. Fresh subagent prompts use the monitored resume lifecycle. Aborting or deleting a parent covers its full subtree.
+
+The desktop commands `delete_project`, `remove_folder`, and `delete_session` return `{ deleted, deletedSessionIds }`. The array contains each removed session once, including descendants in other folders. Folder and project teardown block new sessions targeting that container until deletion finishes.
 
 Session statuses are `idle`, `starting`, `running`, `waiting_approval`, `waiting_input`, `paused`, `error` and `closed`. Both waiting states count as active work. Paused sessions are settled. Object-valued tool `details` are available on live `tool_end` events and replayed `ChatToolCallView` records.
 

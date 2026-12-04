@@ -397,6 +397,12 @@ pub enum CreateSessionInputScope {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DeleteCascadeResult {
+    pub deleted: bool,
+    pub deleted_session_ids: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateSessionInput {
     pub project_id: String,
     pub scope: CreateSessionInputScope,
@@ -805,6 +811,8 @@ pub enum SessionEventPayload {
     #[serde(rename = "status_changed")]
     StatusChanged {
         status: SessionStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },

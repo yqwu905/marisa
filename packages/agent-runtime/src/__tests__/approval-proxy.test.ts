@@ -21,7 +21,7 @@ function policy(classify: Classifier = allow, approved = true) {
   const call = vi.fn(async (_method: string, { request }: { request: ApprovalRequest }) => ({
     requestId: request.id, approved, reason: "UI decision",
   }));
-  return { instance: new ApprovalPolicy({ call } as unknown as HostClient, context, classify), call };
+  return { instance: new ApprovalPolicy({ call } as unknown as HostClient, context, classify, () => 1), call };
 }
 it("always passes reads and auto mode; ask waits for the UI decision", async () => {
   const { instance, call } = policy(allow, false);
@@ -114,7 +114,7 @@ it("resolves existing and future write targets against the real workspace", asyn
     await symlink(join(outside, "missing"), join(cwd, "dangling"));
     const { call } = policy();
     const judge = vi.fn<Classifier>(async () => ({ decision: "allow", reason: "safe" }));
-    const instance = new ApprovalPolicy({ call } as unknown as HostClient, { ...context, cwd }, judge);
+    const instance = new ApprovalPolicy({ call } as unknown as HostClient, { ...context, cwd }, judge, () => 1);
     for (const path of ["linked-dir/new/child", "linked-file", "dangling"]) {
       await instance.check("smart", { ...tool, toolName: "write", input: { path } });
       expect(call.mock.lastCall?.[1].request.source).toBe("smart_escalated");
@@ -148,7 +148,7 @@ it("escalates on deadline even when the classifier ignores cancellation", async 
 it("accepts approval.resolve for the matching pending request and releases its callback", async () => {
   const call = vi.fn((_method: string, _params: { request: ApprovalRequest }, signal: AbortSignal) =>
     new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true })));
-  const policy = new ApprovalPolicy({ call } as unknown as HostClient, context, allow);
+  const policy = new ApprovalPolicy({ call } as unknown as HostClient, context, allow, () => 1);
   const checking = policy.check("ask", tool);
   const id = call.mock.calls[0][1].request.id;
   expect(policy.resolve({ requestId: "unknown", approved: true })).toBe(false);

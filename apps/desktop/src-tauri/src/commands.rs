@@ -150,15 +150,8 @@ pub async fn update_project(c: App<'_>, id: String, input: Value) -> Reply<Proje
     take(c.db.project(Some(&id), &input, &c.settings.lock().default_approval_mode)?)
 }
 #[tauri::command]
-pub async fn delete_project(c: App<'_>, id: String) -> Reply<bool> {
-    for s in c.db.list(Sessions, Some(&id))? {
-        c.delete_session(field(&s, "id")?).await?;
-    }
-    let removed = c.db.delete(Projects, &id)?;
-    if removed {
-        c.memory.remove_project(&id)?
-    }
-    Ok(removed)
+pub async fn delete_project(c: App<'_>, id: String) -> Reply<DeleteCascadeResult> {
+    Ok(c.delete_project(&id).await?)
 }
 #[tauri::command]
 pub async fn list_folders(c: App<'_>, project_id: String) -> Reply<Vec<ProjectFolder>> {
@@ -173,18 +166,8 @@ pub async fn update_folder(c: App<'_>, id: String, input: Value) -> Reply<Projec
     take(c.db.folder(Some(&id), &input)?)
 }
 #[tauri::command]
-pub async fn remove_folder(c: App<'_>, id: String) -> Reply<bool> {
-    let Ok(f) = c.folder(&id) else {
-        return Ok(false);
-    };
-    for s in
-        c.db.list(Sessions, Some(&f.project_id))?
-            .into_iter()
-            .filter(|s| s["folderId"] == id)
-    {
-        c.delete_session(field(&s, "id")?).await?;
-    }
-    Ok(c.db.delete(Folders, &id)?)
+pub async fn remove_folder(c: App<'_>, id: String) -> Reply<DeleteCascadeResult> {
+    Ok(c.remove_folder(&id).await?)
 }
 #[tauri::command]
 pub async fn list_tasks(
@@ -257,7 +240,7 @@ pub async fn create_session(c: App<'_>, input: CreateSessionInput) -> Reply<Agen
     Ok(c.create_session(&input).await?)
 }
 #[tauri::command]
-pub async fn delete_session(c: App<'_>, session_id: String) -> Reply<bool> {
+pub async fn delete_session(c: App<'_>, session_id: String) -> Reply<DeleteCascadeResult> {
     Ok(c.delete_session(&session_id).await?)
 }
 #[tauri::command]

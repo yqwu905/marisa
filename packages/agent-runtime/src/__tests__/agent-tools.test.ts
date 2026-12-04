@@ -19,7 +19,7 @@ const question: AskUserQuestionItem = {
 const option = (label: string) => ({ label, description: "choice" });
 const context = { sessionId: "s", rootSessionId: "root", nodeHost: "local", cwd: "/work" };
 function ask(questions: AskUserQuestionItem[], call = vi.fn(), signal?: AbortSignal) {
-  return new Questions().tool({ call } as unknown as HostClient, context)
+  return new Questions().tool({ call } as unknown as HostClient, context, () => 1)
     .execute("tc", { questions }, signal, undefined, {} as never);
 }
 describe("ask_user_question", () => {
@@ -41,7 +41,7 @@ describe("ask_user_question", () => {
   it("normalizes display text before dispatch and awaits the separate resolution", async () => {
     const session = new Questions();
     const call = vi.fn().mockImplementation(() => new Promise(() => {}));
-    const tool = session.tool({ call } as unknown as HostClient, context);
+    const tool = session.tool({ call } as unknown as HostClient, context, () => 1);
     const q = { question: "a\rb", header: "a\r\nb", options: [option("1"), { label: "2", description: "x\ry", preview: "a\r\nb" }] };
     const result = tool.execute("tc", { questions: [q] }, undefined, undefined, {} as never);
     const [method, { request }] = call.mock.calls[0];

@@ -1,4 +1,4 @@
-import type { AgentSessionRecord } from "@marisa/shared";
+import type { AgentSessionRecord, Project, ProjectFolder } from "@marisa/shared";
 
 export interface SubagentLinkLike {
   subSession: AgentSessionRecord;
@@ -659,4 +659,158 @@ export function reconcileSubagentsByParentSnapshot<
   }
 
   return merged;
+}
+
+export function reconcileFolderSnapshot(
+  tracker: SessionStatusTracker,
+  snapshotFolders: ProjectFolder[]
+): ProjectFolder[] {
+  return snapshotFolders.filter(
+    (f) =>
+      !tracker.deletedSeqByFolder.has(f.id) &&
+      !tracker.deletedSeqByProject.has(f.projectId)
+  );
+}
+
+export function reconcileProjectSnapshot(
+  tracker: SessionStatusTracker,
+  snapshotProjects: Project[]
+): Project[] {
+  return snapshotProjects.filter((p) => !tracker.deletedSeqByProject.has(p.id));
+}
+
+export interface KeyedSerialQueue {
+  enqueue<T>(key: string, task: () => Promise<T>): Promise<T>;
+  size(): number;
+}
+
+/**
+ * Serializes asynchronous tasks per key (e.g. sessionId) so overlapping writes
+ * execute and apply projections in strict submission order, cleaning up idle keys.
+ */
+export function createKeyedSerialQueue(): KeyedSerialQueue {
+  const tails = new Map<string, Promise<void>>();
+  return {
+    enqueue<T>(key: string, task: () => Promise<T>): Promise<T> {
+      const prev = tails.get(key) ?? Promise.resolve();
+      const run = prev.then(task, task);
+      const tail = run.then(
+        () => undefined,
+        () => undefined
+      );
+      tails.set(key, tail);
+      void tail.finally(() => {
+        if (tails.get(key) === tail) {
+          tails.delete(key);
+        }
+      });
+      return run;
+    },
+    size() {
+      return tails.size;
+    },
+  };
+}
+
+export interface InFlightEpochGuard {
+  begin(key: string, supersedePrevious?: boolean): number;
+  isCurrent(key: string, startEpoch: number): boolean;
+  invalidate(key: string): void;
+  invalidateMany(keys: Iterable<string>): void;
+  end(key: string): void;
+  size(): number;
+}
+
+/**
+ * Tracks invalidation epochs ONLY while at least one request for `key` is in flight.
+ * Reclaims map entries immediately when the last in-flight request finishes,
+ * preventing permanent memory retention during bulk session evictions.
+ */
+export function createInFlightEpochGuard(): InFlightEpochGuard {
+  const inFlightCount = new Map<string, number>();
+  const epochByKey = new Map<string, number>();
+  return {
+    begin(key: string, supersedePrevious = false): number {
+      const nextCount = (inFlightCount.get(key) ?? 0) + 1;
+      inFlightCount.set(key, nextCount);
+      const prevEpoch = epochByKey.get(key) ?? 0;
+      const startEpoch = supersedePrevious ? prevEpoch + 1 : prevEpoch;
+      epochByKey.set(key, startEpoch);
+      return startEpoch;
+    },
+    isCurrent(key: string, startEpoch: number): boolean {
+      return inFlightCount.has(key) && epochByKey.get(key) === startEpoch;
+    },
+    invalidate(key: string): void {
+      if (!inFlightCount.has(key)) return;
+      epochByKey.set(key, (epochByKey.get(key) ?? 0) + 1);
+    },
+    invalidateMany(keys: Iterable<string>): void {
+      for (const key of keys) {
+        if (!inFlightCount.has(key)) continue;
+        epochByKey.set(key, (epochByKey.get(key) ?? 0) + 1);
+      }
+    },
+    end(key: string): void {
+      const count = inFlightCount.get(key);
+      if (count === undefined) return;
+      if (count <= 1) {
+        inFlightCount.delete(key);
+        epochByKey.delete(key);
+      } else {
+        inFlightCount.set(key, count - 1);
+      }
+    },
+    size(): number {
+      return Math.max(inFlightCount.size, epochByKey.size);
+    },
+  };
+}
+
+export interface CommitBoundReleaseQueue {
+  schedule(commitGen: number, release: () => void): void;
+  drainCommitted(committedGen: number): void;
+  drainAll(): void;
+  pendingCount(): number;
+}
+
+/**
+ * Binds snapshot lease releases to the specific React commit generation that
+ * applied their queued state updaters, preventing an unrelated earlier commit
+ * from releasing a newer snapshot's lease before its updater runs.
+ */
+export function createCommitBoundReleaseQueue(): CommitBoundReleaseQueue {
+  let entries: Array<{ gen: number; release: () => void }> = [];
+  return {
+    schedule(commitGen: number, release: () => void): void {
+      entries.push({ gen: commitGen, release });
+    },
+    drainCommitted(committedGen: number): void {
+      if (entries.length === 0) return;
+      const remaining: Array<{ gen: number; release: () => void }> = [];
+      const ready: Array<() => void> = [];
+      for (const item of entries) {
+        if (item.gen <= committedGen) {
+          ready.push(item.release);
+        } else {
+          remaining.push(item);
+        }
+      }
+      entries = remaining;
+      for (const release of ready) {
+        release();
+      }
+    },
+    drainAll(): void {
+      if (entries.length === 0) return;
+      const all = entries;
+      entries = [];
+      for (const item of all) {
+        item.release();
+      }
+    },
+    pendingCount(): number {
+      return entries.length;
+    },
+  };
 }

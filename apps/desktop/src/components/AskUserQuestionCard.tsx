@@ -315,18 +315,6 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
     );
   }
 
-  const currentQuestion = activeTab < questionCount ? request.questions[activeTab] : null;
-  const currentDraft = activeTab < questionCount ? drafts[activeTab] : null;
-  const hasPreview = Boolean(
-    currentQuestion &&
-      !currentQuestion.multiSelect &&
-      currentQuestion.options.some((o) => Boolean(o.preview?.trim()))
-  );
-  const previewOption =
-    currentQuestion && !currentQuestion.multiSelect && currentDraft
-      ? currentQuestion.options[currentDraft.optionIndex ?? 0] ?? null
-      : null;
-
   return (
     <div
       tabIndex={-1}
@@ -337,7 +325,10 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <HelpCircle className="h-4 w-4 shrink-0 text-[var(--warning-text)]" />
-          <span className="text-[13px] font-medium text-[var(--warning-text)]">
+          <span
+            id={`${tabIdPrefix}-heading`}
+            className="text-[13px] font-medium text-[var(--warning-text)]"
+          >
             {isBubbled ? "子 Agent 待确认" : "待确认"}
           </span>
           <span className="font-mono-code rounded-[5px] border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--fg-2)]">
@@ -382,6 +373,7 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
       <div
         role="tablist"
         aria-orientation="horizontal"
+        aria-labelledby={`${tabIdPrefix}-heading`}
         className="mt-2.5 flex flex-wrap items-center gap-1 border-b border-[var(--border)] pb-2"
       >
         {request.questions.map((q, idx) => {
@@ -439,223 +431,243 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
         </button>
       </div>
 
-      {/* Body */}
-      {currentQuestion && currentDraft ? (
-        <div
-          id={`${tabIdPrefix}-panel-${activeTab}`}
-          role="tabpanel"
-          aria-labelledby={`${tabIdPrefix}-tab-${activeTab}`}
-          className="mt-3 space-y-2.5"
-        >
-          <div className="flex items-baseline justify-between gap-2">
-            <div className="text-[13.5px] font-semibold text-[var(--fg)]">
-              {currentQuestion.question}
-            </div>
-            <span className="shrink-0 text-[11.5px] text-[var(--fg-3)]">
-              {currentQuestion.multiSelect ? "多选" : "单选"} · {activeTab + 1}/
-              {questionCount}
-            </span>
-          </div>
+      {/* Body Panels (all mounted so every tab's aria-controls target exists) */}
+      {request.questions.map((question, qIdx) => {
+        const draft = drafts[qIdx] ?? {
+          optionIndex: null,
+          selectedIndexes: [],
+          customText: "",
+          note: "",
+        };
+        const isActivePanel = activeTab === qIdx;
+        const hasPreview = Boolean(
+          !question.multiSelect &&
+            question.options.some((o) => Boolean(o.preview?.trim()))
+        );
+        const previewOption = !question.multiSelect
+          ? question.options[draft.optionIndex ?? 0] ?? null
+          : null;
 
+        return (
           <div
-            className={
-              hasPreview
-                ? "grid grid-cols-1 gap-2.5 md:grid-cols-[1.04fr_0.96fr]"
-                : "space-y-1.5"
-            }
+            key={`${question.header}-${qIdx}`}
+            id={`${tabIdPrefix}-panel-${qIdx}`}
+            role="tabpanel"
+            aria-labelledby={`${tabIdPrefix}-tab-${qIdx}`}
+            hidden={!isActivePanel}
+            className="mt-3 space-y-2.5"
           >
-            <div className="space-y-1.5">
-              {currentQuestion.options.map((opt, oi) => {
-                const selected = currentQuestion.multiSelect
-                  ? currentDraft.selectedIndexes.includes(oi)
-                  : currentDraft.optionIndex === oi &&
-                    currentDraft.customText.trim().length === 0;
-                const { text, recommended } = stripRecommended(opt.label);
+            <div className="flex items-baseline justify-between gap-2">
+              <div className="text-[13.5px] font-semibold text-[var(--fg)]">
+                {question.question}
+              </div>
+              <span className="shrink-0 text-[11.5px] text-[var(--fg-3)]">
+                {question.multiSelect ? "多选" : "单选"} · {qIdx + 1}/
+                {questionCount}
+              </span>
+            </div>
 
-                return (
-                  <button
-                    key={`${opt.label}-${oi}`}
-                    type="button"
-                    onClick={() => handleSelectOption(activeTab, oi)}
-                    className={`flex w-full items-start gap-2.5 rounded-[8px] border px-2.5 py-2 text-left transition ${
-                      selected
-                        ? "border-[var(--fg)] bg-[var(--surface-2)]"
-                        : "border-[var(--border)] bg-[var(--code-bg)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]"
-                    }`}
-                  >
-                    {currentQuestion.multiSelect ? (
-                      <span
-                        className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border text-[10px] ${
-                          selected
-                            ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-fg)]"
-                            : "border-[var(--border-strong)] bg-[var(--surface)] text-transparent"
-                        }`}
-                      >
-                        <Check className="h-3 w-3" />
-                      </span>
-                    ) : (
-                      <span
-                        className={`font-mono-code mt-0.5 inline-flex h-[19px] w-[19px] shrink-0 items-center justify-center rounded-[5px] border text-[11px] font-semibold ${
-                          selected
-                            ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-fg)]"
-                            : "border-[var(--border-strong)] bg-[var(--surface)] text-[var(--fg-3)]"
-                        }`}
-                      >
-                        {oi + 1}
-                      </span>
-                    )}
-                    <span className="min-w-0 flex-1">
-                      <span className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-[var(--fg)]">
-                        <span>{text}</span>
-                        {recommended && (
-                          <span className="rounded-[4px] bg-[var(--success-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--success-text)]">
-                            推荐
+            <div
+              className={
+                hasPreview
+                  ? "grid grid-cols-1 gap-2.5 md:grid-cols-[1.04fr_0.96fr]"
+                  : "space-y-1.5"
+              }
+            >
+              <div className="space-y-1.5">
+                {question.options.map((opt, oi) => {
+                  const selected = question.multiSelect
+                    ? draft.selectedIndexes.includes(oi)
+                    : draft.optionIndex === oi &&
+                      draft.customText.trim().length === 0;
+                  const { text, recommended } = stripRecommended(opt.label);
+
+                  return (
+                    <button
+                      key={`${opt.label}-${oi}`}
+                      type="button"
+                      onClick={() => handleSelectOption(qIdx, oi)}
+                      className={`flex w-full items-start gap-2.5 rounded-[8px] border px-2.5 py-2 text-left transition ${
+                        selected
+                          ? "border-[var(--fg)] bg-[var(--surface-2)]"
+                          : "border-[var(--border)] bg-[var(--code-bg)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]"
+                      }`}
+                    >
+                      {question.multiSelect ? (
+                        <span
+                          className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border text-[10px] ${
+                            selected
+                              ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-fg)]"
+                              : "border-[var(--border-strong)] bg-[var(--surface)] text-transparent"
+                          }`}
+                        >
+                          <Check className="h-3 w-3" />
+                        </span>
+                      ) : (
+                        <span
+                          className={`font-mono-code mt-0.5 inline-flex h-[19px] w-[19px] shrink-0 items-center justify-center rounded-[5px] border text-[11px] font-semibold ${
+                            selected
+                              ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-fg)]"
+                              : "border-[var(--border-strong)] bg-[var(--surface)] text-[var(--fg-3)]"
+                          }`}
+                        >
+                          {oi + 1}
+                        </span>
+                      )}
+                      <span className="min-w-0 flex-1">
+                        <span className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-[var(--fg)]">
+                          <span>{text}</span>
+                          {recommended && (
+                            <span className="rounded-[4px] bg-[var(--success-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--success-text)]">
+                              推荐
+                            </span>
+                          )}
+                        </span>
+                        {opt.description && (
+                          <span className="mt-0.5 block text-[11.5px] leading-snug text-[var(--fg-3)]">
+                            {opt.description}
                           </span>
                         )}
                       </span>
-                      {opt.description && (
-                        <span className="mt-0.5 block text-[11.5px] leading-snug text-[var(--fg-3)]">
-                          {opt.description}
-                        </span>
-                      )}
-                    </span>
-                  </button>
-                );
-              })}
+                    </button>
+                  );
+                })}
 
-              {/* Custom Answer Row */}
-              <div
-                className={`rounded-[8px] border px-2.5 py-2 transition ${
-                  currentDraft.customText.trim()
-                    ? "border-[var(--fg)] bg-[var(--surface-2)]"
-                    : "border-dashed border-[var(--border-strong)] bg-[var(--code-bg)]"
-                }`}
-              >
-                <div className="mb-1 text-[11px] text-[var(--fg-3)]">自定义回答</div>
-                <textarea
-                  rows={1}
-                  value={currentDraft.customText}
-                  onChange={(e) => {
-                    const value = e.target.value;
-                    updateDraft(activeTab, {
-                      customText: value,
-                      ...(!currentQuestion.multiSelect && value.trim()
-                        ? { optionIndex: null }
-                        : {}),
-                    });
-                  }}
-                  placeholder="输入回答…"
-                  className="w-full resize-none bg-transparent text-[12.5px] text-[var(--fg)] placeholder-[var(--fg-4)] outline-none"
-                />
-              </div>
-            </div>
-
-            {/* Side-by-Side Preview Pane */}
-            {hasPreview && previewOption?.preview && (
-              <div className="flex flex-col overflow-hidden rounded-[8px] border border-[var(--border)] bg-[var(--code-bg)]">
-                <div className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px] text-[var(--fg-3)]">
-                  <span className="truncate">
-                    {stripRecommended(previewOption.label).text}
-                  </span>
-                  <span className="font-mono-code shrink-0">preview</span>
-                </div>
-                <pre className="font-mono-code m-0 flex-1 overflow-auto whitespace-pre-wrap p-2.5 text-[11.5px] leading-relaxed text-[var(--fg-2)]">
-                  {previewOption.preview}
-                </pre>
-              </div>
-            )}
-          </div>
-
-          <input
-            type="text"
-            value={currentDraft.note}
-            onChange={(e) => updateDraft(activeTab, { note: e.target.value })}
-            placeholder="本题备注"
-            className="orca-input h-8 w-full px-2.5 text-[12.5px]"
-          />
-        </div>
-      ) : (
-        /* Submit Review Tab */
-        <div
-          id={`${tabIdPrefix}-panel-${submitTabIndex}`}
-          role="tabpanel"
-          aria-labelledby={`${tabIdPrefix}-tab-${submitTabIndex}`}
-          className="mt-3 space-y-2.5"
-        >
-          <div className="flex items-baseline justify-between gap-2">
-            <span className="text-[13.5px] font-semibold text-[var(--fg)]">
-              核对并提交
-            </span>
-            <span className="font-mono-code text-[11.5px] text-[var(--fg-3)]">
-              {answeredCount}/{questionCount}
-            </span>
-          </div>
-
-          {unansweredIndexes.length > 0 && (
-            <div className="flex items-center justify-between gap-2 rounded-[7px] bg-[var(--warning-bg)] px-2.5 py-1.5 text-[12px] text-[var(--warning-text)]">
-              <span className="truncate">
-                未作答：
-                {unansweredIndexes
-                  .map((idx) => request.questions[idx]?.header)
-                  .join("、")}
-              </span>
-              <button
-                type="button"
-                onClick={() => setActiveTab(unansweredIndexes[0])}
-                className="orca-btn-ghost h-6 shrink-0 px-2 text-[11.5px]"
-              >
-                去补答
-              </button>
-            </div>
-          )}
-
-          <div className="space-y-1.5">
-            {request.questions.map((q, idx) => {
-              const summary = drafts[idx] ? summarizeDraft(q, drafts[idx]) : null;
-              const note = drafts[idx]?.note.trim();
-              return (
+                {/* Custom Answer Row */}
                 <div
-                  key={`${q.header}-${idx}`}
-                  className="flex items-start justify-between gap-2 rounded-[8px] border border-[var(--border)] bg-[var(--code-bg)] px-2.5 py-2"
+                  className={`rounded-[8px] border px-2.5 py-2 transition ${
+                    draft.customText.trim()
+                      ? "border-[var(--fg)] bg-[var(--surface-2)]"
+                      : "border-dashed border-[var(--border-strong)] bg-[var(--code-bg)]"
+                  }`}
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[11.5px] text-[var(--fg-3)]">
-                      {q.header} · {q.question}
-                    </div>
-                    <div
-                      className={`mt-0.5 text-[12.5px] font-medium ${
-                        summary ? "text-[var(--fg)]" : "text-[var(--warning-text)]"
-                      }`}
-                    >
-                      {summary || "未作答"}
-                    </div>
-                    {note && (
-                      <div className="mt-0.5 text-[11.5px] text-[var(--fg-3)]">
-                        {note}
-                      </div>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab(idx)}
-                    className="orca-btn-ghost h-6 shrink-0 px-2 text-[11.5px]"
-                  >
-                    修改
-                  </button>
+                  <div className="mb-1 text-[11px] text-[var(--fg-3)]">自定义回答</div>
+                  <textarea
+                    rows={1}
+                    value={draft.customText}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      updateDraft(qIdx, {
+                        customText: value,
+                        ...(!question.multiSelect && value.trim()
+                          ? { optionIndex: null }
+                          : {}),
+                      });
+                    }}
+                    placeholder="输入回答…"
+                    className="w-full resize-none bg-transparent text-[12.5px] text-[var(--fg)] placeholder-[var(--fg-4)] outline-none"
+                  />
                 </div>
-              );
-            })}
-          </div>
+              </div>
 
-          <input
-            type="text"
-            value={globalNote}
-            onChange={(e) => setGlobalNote(e.target.value)}
-            placeholder="全局备注"
-            className="orca-input h-8 w-full px-2.5 text-[12.5px]"
-          />
+              {/* Side-by-Side Preview Pane */}
+              {hasPreview && previewOption?.preview && (
+                <div className="flex flex-col overflow-hidden rounded-[8px] border border-[var(--border)] bg-[var(--code-bg)]">
+                  <div className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px] text-[var(--fg-3)]">
+                    <span className="truncate">
+                      {stripRecommended(previewOption.label).text}
+                    </span>
+                    <span className="font-mono-code shrink-0">preview</span>
+                  </div>
+                  <pre className="font-mono-code m-0 flex-1 overflow-auto whitespace-pre-wrap p-2.5 text-[11.5px] leading-relaxed text-[var(--fg-2)]">
+                    {previewOption.preview}
+                  </pre>
+                </div>
+              )}
+            </div>
+
+            <input
+              type="text"
+              value={draft.note}
+              onChange={(e) => updateDraft(qIdx, { note: e.target.value })}
+              placeholder="本题备注"
+              className="orca-input h-8 w-full px-2.5 text-[12.5px]"
+            />
+          </div>
+        );
+      })}
+
+      {/* Submit Review Panel */}
+      <div
+        id={`${tabIdPrefix}-panel-${submitTabIndex}`}
+        role="tabpanel"
+        aria-labelledby={`${tabIdPrefix}-tab-${submitTabIndex}`}
+        hidden={activeTab !== submitTabIndex}
+        className="mt-3 space-y-2.5"
+      >
+        <div className="flex items-baseline justify-between gap-2">
+          <span className="text-[13.5px] font-semibold text-[var(--fg)]">
+            核对并提交
+          </span>
+          <span className="font-mono-code text-[11.5px] text-[var(--fg-3)]">
+            {answeredCount}/{questionCount}
+          </span>
         </div>
-      )}
+
+        {unansweredIndexes.length > 0 && (
+          <div className="flex items-center justify-between gap-2 rounded-[7px] bg-[var(--warning-bg)] px-2.5 py-1.5 text-[12px] text-[var(--warning-text)]">
+            <span className="truncate">
+              未作答：
+              {unansweredIndexes
+                .map((idx) => request.questions[idx]?.header)
+                .join("、")}
+            </span>
+            <button
+              type="button"
+              onClick={() => selectTab(unansweredIndexes[0])}
+              className="orca-btn-ghost h-6 shrink-0 px-2 text-[11.5px]"
+            >
+              去补答
+            </button>
+          </div>
+        )}
+
+        <div className="space-y-1.5">
+          {request.questions.map((q, idx) => {
+            const summary = drafts[idx] ? summarizeDraft(q, drafts[idx]) : null;
+            const note = drafts[idx]?.note.trim();
+            return (
+              <div
+                key={`${q.header}-${idx}`}
+                className="flex items-start justify-between gap-2 rounded-[8px] border border-[var(--border)] bg-[var(--code-bg)] px-2.5 py-2"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="text-[11.5px] text-[var(--fg-3)]">
+                    {q.header} · {q.question}
+                  </div>
+                  <div
+                    className={`mt-0.5 text-[12.5px] font-medium ${
+                      summary ? "text-[var(--fg)]" : "text-[var(--warning-text)]"
+                    }`}
+                  >
+                    {summary || "未作答"}
+                  </div>
+                  {note && (
+                    <div className="mt-0.5 text-[11.5px] text-[var(--fg-3)]">
+                      {note}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => selectTab(idx)}
+                  className="orca-btn-ghost h-6 shrink-0 px-2 text-[11.5px]"
+                >
+                  修改
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        <input
+          type="text"
+          value={globalNote}
+          onChange={(e) => setGlobalNote(e.target.value)}
+          placeholder="全局备注"
+          className="orca-input h-8 w-full px-2.5 text-[12.5px]"
+        />
+      </div>
 
       {/* Footer */}
       <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border)] pt-2.5">

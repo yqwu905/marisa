@@ -45,6 +45,9 @@ import {
   collectCascadeSessionIds,
   collectFolderSeedSessionIds,
   collectProjectSeedSessionIds,
+  createCommitBoundReleaseQueue,
+  createInFlightEpochGuard,
+  createKeyedSerialQueue,
   createPendingReconcileTracker,
   createSessionStatusTracker,
   endPendingSnapshot,
@@ -53,7 +56,9 @@ import {
   isSessionRecordDeleted,
   pruneSessionList,
   pruneSubagentsByParent,
+  reconcileFolderSnapshot,
   reconcilePendingSnapshot,
+  reconcileProjectSnapshot,
   reconcileSessionSnapshot,
   reconcileSubagentsByParentSnapshot,
   recordPendingArrived,
@@ -288,31 +293,33 @@ export function useMarisaStore(): MarisaStore {
   subagentsByParentRef.current = subagentsByParent;
   const todosBySessionRef = useRef<Record<string, SessionTodoState>>(todosBySession);
   todosBySessionRef.current = todosBySession;
-  const streamEpochRef = useRef<Record<string, number>>({});
-  const todoEpochRef = useRef<Record<string, number>>({});
+  const [snapshotCommitGen, setSnapshotCommitGen] = useState(0);
+  const snapshotCommitGenRef = useRef(0);
+  const streamEpochGuardRef = useRef(createInFlightEpochGuard());
+  const todoEpochGuardRef = useRef(createInFlightEpochGuard());
+  const statsEpochGuardRef = useRef(createInFlightEpochGuard());
+  const configQueueRef = useRef(createKeyedSerialQueue());
   const refreshAllSeqRef = useRef(0);
   const questionTrackerRef = useRef(createPendingReconcileTracker());
   const approvalTrackerRef = useRef(createPendingReconcileTracker());
   const statusTrackerRef = useRef(createSessionStatusTracker());
-  const pendingSnapshotReleasesRef = useRef<Array<() => void>>([]);
+  const commitBoundReleasesRef = useRef(createCommitBoundReleaseQueue());
   const speedTrackersRef = useRef<Record<string, StreamSpeedTracker>>({});
   const sessionStatsLoadedRef = useRef<Set<string>>(new Set());
-  const sessionStatsSeqRef = useRef<Record<string, number>>({});
+
+  const scheduleCommitBoundRelease = useCallback((release: () => void) => {
+    const targetGen = ++snapshotCommitGenRef.current;
+    commitBoundReleasesRef.current.schedule(targetGen, release);
+    setSnapshotCommitGen(targetGen);
+  }, []);
 
   useEffect(() => {
-    if (pendingSnapshotReleasesRef.current.length === 0) return;
-    const releases = pendingSnapshotReleasesRef.current.splice(0);
-    for (const release of releases) {
-      release();
-    }
-  });
+    commitBoundReleasesRef.current.drainCommitted(snapshotCommitGen);
+  }, [snapshotCommitGen]);
 
   useEffect(() => {
     return () => {
-      const releases = pendingSnapshotReleasesRef.current.splice(0);
-      for (const release of releases) {
-        release();
-      }
+      commitBoundReleasesRef.current.drainAll();
     };
   }, []);
 
@@ -363,8 +370,19 @@ export function useMarisaStore(): MarisaStore {
       const errors: string[] = [];
       const flds = fldsRes.status === "fulfilled" ? fldsRes.value : [];
       if (fldsRes.status === "fulfilled") {
-        setFolders(flds);
-        setFoldersByProject((prev) => ({ ...prev, [projectId]: flds }));
+        setFolders(() => reconcileFolderSnapshot(statusTrackerRef.current, flds));
+        setFoldersByProject((prev) => {
+          if (statusTrackerRef.current.deletedSeqByProject.has(projectId)) {
+            if (!(projectId in prev)) return prev;
+            const next = { ...prev };
+            delete next[projectId];
+            return next;
+          }
+          return {
+            ...prev,
+            [projectId]: reconcileFolderSnapshot(statusTrackerRef.current, flds),
+          };
+        });
       } else {
         errors.push(
           fldsRes.reason instanceof Error
@@ -402,16 +420,24 @@ export function useMarisaStore(): MarisaStore {
             statusSnap.startSeq
           )
         );
-        setSessionsByProject((prev) => ({
-          ...prev,
-          [projectId]: reconcileSessionSnapshot(
-            statusTrackerRef.current,
-            prev[projectId] ?? [],
-            sess,
-            projectId,
-            statusSnap.startSeq
-          ),
-        }));
+        setSessionsByProject((prev) => {
+          if (statusTrackerRef.current.deletedSeqByProject.has(projectId)) {
+            if (!(projectId in prev)) return prev;
+            const next = { ...prev };
+            delete next[projectId];
+            return next;
+          }
+          return {
+            ...prev,
+            [projectId]: reconcileSessionSnapshot(
+              statusTrackerRef.current,
+              prev[projectId] ?? [],
+              sess,
+              projectId,
+              statusSnap.startSeq
+            ),
+          };
+        });
       } else {
         errors.push(
           sessRes.reason instanceof Error
@@ -432,7 +458,12 @@ export function useMarisaStore(): MarisaStore {
 
       // Reconstruct subagent index from persisted child sessions (supports arbitrary nesting depth)
       if (sessRes.status === "fulfilled") {
-        const folderAliasById = new Map(flds.map((f) => [f.id, f.alias]));
+        const folderAliasById = new Map(
+          reconcileFolderSnapshot(statusTrackerRef.current, flds).map((f) => [
+            f.id,
+            f.alias,
+          ])
+        );
         setSubagentsByParent((prev) =>
           reconcileSubagentsByParentSnapshot(
             statusTrackerRef.current,
@@ -453,7 +484,7 @@ export function useMarisaStore(): MarisaStore {
       }
 
       releaseDeferred = true;
-      pendingSnapshotReleasesRef.current.push(() => {
+      scheduleCommitBoundRelease(() => {
         endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
       });
     } finally {
@@ -461,62 +492,76 @@ export function useMarisaStore(): MarisaStore {
         endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
       }
     }
-  }, []);
+  }, [scheduleCommitBoundRelease]);
 
-  const refreshAllProjectsTree = useCallback(async (projs: Project[]) => {
-    if (projs.length === 0) {
-      setFoldersByProject({});
-      setSessionsByProject({});
-      return;
-    }
-    const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
-    let releaseDeferred = false;
-    try {
-      const entries = await Promise.all(
-        projs.map(async (p) => {
-          const [fRes, sRes] = await Promise.allSettled([
-            invokeCmd("list_folders", { projectId: p.id }),
-            invokeCmd("list_sessions", { projectId: p.id }),
-          ]);
-          return {
-            projectId: p.id,
-            folders: fRes.status === "fulfilled" ? fRes.value : null,
-            sessions: sRes.status === "fulfilled" ? sRes.value : null,
-          };
-        })
-      );
-      setFoldersByProject((prev) => {
-        const next: Record<string, ProjectFolder[]> = {};
-        for (const e of entries) {
-          next[e.projectId] = e.folders ?? prev[e.projectId] ?? [];
-        }
-        return next;
-      });
-      setSessionsByProject((prev) => {
-        const next: Record<string, AgentSessionRecord[]> = {};
-        for (const e of entries) {
-          next[e.projectId] = e.sessions
-            ? reconcileSessionSnapshot(
-                statusTrackerRef.current,
-                prev[e.projectId] ?? [],
-                e.sessions,
-                e.projectId,
-                statusSnap.startSeq
-              )
-            : prev[e.projectId] ?? [];
-        }
-        return next;
-      });
-      releaseDeferred = true;
-      pendingSnapshotReleasesRef.current.push(() => {
-        endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
-      });
-    } finally {
-      if (!releaseDeferred) {
-        endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
+  const refreshAllProjectsTree = useCallback(
+    async (projs: Project[]) => {
+      if (projs.length === 0) {
+        setFoldersByProject({});
+        setSessionsByProject({});
+        return;
       }
-    }
-  }, []);
+      const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
+      let releaseDeferred = false;
+      try {
+        const entries = await Promise.all(
+          projs.map(async (p) => {
+            const [fRes, sRes] = await Promise.allSettled([
+              invokeCmd("list_folders", { projectId: p.id }),
+              invokeCmd("list_sessions", { projectId: p.id }),
+            ]);
+            return {
+              projectId: p.id,
+              folders: fRes.status === "fulfilled" ? fRes.value : null,
+              sessions: sRes.status === "fulfilled" ? sRes.value : null,
+            };
+          })
+        );
+        setFoldersByProject((prev) => {
+          const next: Record<string, ProjectFolder[]> = {};
+          for (const e of entries) {
+            if (statusTrackerRef.current.deletedSeqByProject.has(e.projectId)) {
+              continue;
+            }
+            next[e.projectId] = e.folders
+              ? reconcileFolderSnapshot(statusTrackerRef.current, e.folders)
+              : reconcileFolderSnapshot(
+                  statusTrackerRef.current,
+                  prev[e.projectId] ?? []
+                );
+          }
+          return next;
+        });
+        setSessionsByProject((prev) => {
+          const next: Record<string, AgentSessionRecord[]> = {};
+          for (const e of entries) {
+            if (statusTrackerRef.current.deletedSeqByProject.has(e.projectId)) {
+              continue;
+            }
+            next[e.projectId] = e.sessions
+              ? reconcileSessionSnapshot(
+                  statusTrackerRef.current,
+                  prev[e.projectId] ?? [],
+                  e.sessions,
+                  e.projectId,
+                  statusSnap.startSeq
+                )
+              : prev[e.projectId] ?? [];
+          }
+          return next;
+        });
+        releaseDeferred = true;
+        scheduleCommitBoundRelease(() => {
+          endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
+        });
+      } finally {
+        if (!releaseDeferred) {
+          endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
+        }
+      }
+    },
+    [scheduleCommitBoundRelease]
+  );
 
   const selectProjectSession = useCallback(
     (projectId: string, sessionId: string | null) => {
@@ -533,6 +578,7 @@ export function useMarisaStore(): MarisaStore {
 
   const refreshAll = useCallback(async () => {
     const refreshSeq = ++refreshAllSeqRef.current;
+    const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
     const approvalSnap = beginPendingSnapshot(approvalTrackerRef.current);
     const questionSnap = beginPendingSnapshot(questionTrackerRef.current);
     let pendingReleasesDeferred = false;
@@ -551,11 +597,12 @@ export function useMarisaStore(): MarisaStore {
       if (refreshSeq !== refreshAllSeqRef.current) {
         return;
       }
+      const liveProjects = reconcileProjectSnapshot(statusTrackerRef.current, projs);
       setSettings(cfg);
       setBuiltinModels(mdls);
       setModelSettings(modelCfg);
       setServers(srvs);
-      setProjects(projs);
+      setProjects(() => reconcileProjectSnapshot(statusTrackerRef.current, projs));
       if (approvals !== null) {
         setPendingApprovals((prev) =>
           reconcilePendingSnapshot(
@@ -577,7 +624,8 @@ export function useMarisaStore(): MarisaStore {
         );
       }
       pendingReleasesDeferred = true;
-      pendingSnapshotReleasesRef.current.push(() => {
+      scheduleCommitBoundRelease(() => {
+        endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
         endPendingSnapshot(approvalTrackerRef.current, approvalSnap.token);
         endPendingSnapshot(questionTrackerRef.current, questionSnap.token);
       });
@@ -585,16 +633,16 @@ export function useMarisaStore(): MarisaStore {
 
       const nextProjId =
         activeProjectRef.current &&
-        projs.some((p) => p.id === activeProjectRef.current)
+        liveProjects.some((p) => p.id === activeProjectRef.current)
           ? activeProjectRef.current
-          : projs[0]?.id ?? null;
+          : liveProjects[0]?.id ?? null;
 
       setActiveProjectId(nextProjId);
       if (nextProjId) {
         activeProjectRef.current = nextProjId;
         await Promise.all([
           refreshProjectData(nextProjId),
-          refreshAllProjectsTree(projs),
+          refreshAllProjectsTree(liveProjects),
         ]);
       } else {
         setFolders([]);
@@ -610,6 +658,7 @@ export function useMarisaStore(): MarisaStore {
       }
     } finally {
       if (!pendingReleasesDeferred) {
+        endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
         endPendingSnapshot(approvalTrackerRef.current, approvalSnap.token);
         endPendingSnapshot(questionTrackerRef.current, questionSnap.token);
       }
@@ -617,7 +666,12 @@ export function useMarisaStore(): MarisaStore {
         setLoading(false);
       }
     }
-  }, [applyUpdateState, refreshAllProjectsTree, refreshProjectData]);
+  }, [
+    applyUpdateState,
+    refreshAllProjectsTree,
+    refreshProjectData,
+    scheduleCommitBoundRelease,
+  ]);
 
   useEffect(() => {
     void refreshAll();
@@ -658,30 +712,40 @@ export function useMarisaStore(): MarisaStore {
   }, [activeProjectId, refreshProjectData]);
 
   const loadSessionMessages = useCallback(async (sessionId: string) => {
-    const startEpoch = streamEpochRef.current[sessionId] ?? 0;
-    const msgs = await invokeCmd("get_session_messages", { sessionId });
-    // Avoid overwriting newer live streaming events received while snapshot was in flight
-    if ((streamEpochRef.current[sessionId] ?? 0) !== startEpoch) {
-      return;
+    const guard = streamEpochGuardRef.current;
+    const startEpoch = guard.begin(sessionId);
+    try {
+      const msgs = await invokeCmd("get_session_messages", { sessionId });
+      // Avoid overwriting newer live streaming events received while snapshot was in flight
+      if (!guard.isCurrent(sessionId, startEpoch)) {
+        return;
+      }
+      setMessagesBySession((prev) => ({ ...prev, [sessionId]: msgs }));
+    } finally {
+      guard.end(sessionId);
     }
-    setMessagesBySession((prev) => ({ ...prev, [sessionId]: msgs }));
   }, []);
 
   const loadSessionTodos = useCallback(async (sessionId: string) => {
-    const startEpoch = todoEpochRef.current[sessionId] ?? 0;
-    const state = await invokeCmd("get_session_todos", { sessionId });
-    if ((todoEpochRef.current[sessionId] ?? 0) !== startEpoch) {
-      return;
+    const guard = todoEpochGuardRef.current;
+    const startEpoch = guard.begin(sessionId);
+    try {
+      const state = await invokeCmd("get_session_todos", { sessionId });
+      if (!guard.isCurrent(sessionId, startEpoch)) {
+        return;
+      }
+      setTodosBySession((prev) => ({ ...prev, [sessionId]: state }));
+    } finally {
+      guard.end(sessionId);
     }
-    setTodosBySession((prev) => ({ ...prev, [sessionId]: state }));
   }, []);
 
   const evictSessionStats = useCallback((sessionIds: Iterable<string>) => {
     const removed = new Set(sessionIds);
     if (removed.size === 0) return;
+    // Invalidate only currently in-flight loads so bulk evictions retain no idle entries
+    statsEpochGuardRef.current.invalidateMany(removed);
     for (const sid of removed) {
-      // Bump sequence so any in-flight load for this session is discarded on arrival
-      sessionStatsSeqRef.current[sid] = (sessionStatsSeqRef.current[sid] ?? 0) + 1;
       sessionStatsLoadedRef.current.delete(sid);
       delete speedTrackersRef.current[sid];
     }
@@ -734,10 +798,8 @@ export function useMarisaStore(): MarisaStore {
         return;
       }
 
-      for (const id of deletedIds) {
-        streamEpochRef.current[id] = (streamEpochRef.current[id] ?? 0) + 1;
-        todoEpochRef.current[id] = (todoEpochRef.current[id] ?? 0) + 1;
-      }
+      streamEpochGuardRef.current.invalidateMany(deletedIds);
+      todoEpochGuardRef.current.invalidateMany(deletedIds);
       recordSessionsDeleted(statusTrackerRef.current, deletedIds, options);
       if (deletedIds.size > 0) {
         recordPendingSessionsEvicted(questionTrackerRef.current, deletedIds);
@@ -804,15 +866,15 @@ export function useMarisaStore(): MarisaStore {
   );
 
   const loadSessionTokenStats = useCallback(async (sessionId: string) => {
-    const seq = (sessionStatsSeqRef.current[sessionId] ?? 0) + 1;
-    sessionStatsSeqRef.current[sessionId] = seq;
+    const guard = statsEpochGuardRef.current;
+    const seq = guard.begin(sessionId, true);
     setSessionStatsStateBySession((prev) => ({
       ...prev,
       [sessionId]: { loading: true, error: null },
     }));
     try {
       const stats = await invokeCmd("get_session_token_stats", { sessionId });
-      if (sessionStatsSeqRef.current[sessionId] !== seq) {
+      if (!guard.isCurrent(sessionId, seq)) {
         return null;
       }
       sessionStatsLoadedRef.current.add(sessionId);
@@ -823,7 +885,7 @@ export function useMarisaStore(): MarisaStore {
       }));
       return stats;
     } catch (e) {
-      if (sessionStatsSeqRef.current[sessionId] !== seq) {
+      if (!guard.isCurrent(sessionId, seq)) {
         return null;
       }
       const msg = e instanceof Error ? e.message : String(e);
@@ -832,6 +894,8 @@ export function useMarisaStore(): MarisaStore {
         [sessionId]: { loading: false, error: msg },
       }));
       return null;
+    } finally {
+      guard.end(sessionId);
     }
   }, []);
 
@@ -912,7 +976,7 @@ export function useMarisaStore(): MarisaStore {
       if (isSessionDeleted(statusTracker, sessionId)) {
         return;
       }
-      streamEpochRef.current[sessionId] = (streamEpochRef.current[sessionId] ?? 0) + 1;
+      streamEpochGuardRef.current.invalidate(sessionId);
 
       switch (payload.kind) {
         case "status_changed": {
@@ -1188,8 +1252,7 @@ export function useMarisaStore(): MarisaStore {
             break;
           }
           if (payload.subSession.id !== sessionId) {
-            streamEpochRef.current[payload.subSession.id] =
-              (streamEpochRef.current[payload.subSession.id] ?? 0) + 1;
+            streamEpochGuardRef.current.invalidate(payload.subSession.id);
           }
           recordSessionStatusEvent(statusTracker, payload.subSession.id, true);
           setSessions((prev) => {
@@ -1240,8 +1303,7 @@ export function useMarisaStore(): MarisaStore {
             break;
           }
           if (payload.subSession.id !== sessionId) {
-            streamEpochRef.current[payload.subSession.id] =
-              (streamEpochRef.current[payload.subSession.id] ?? 0) + 1;
+            streamEpochGuardRef.current.invalidate(payload.subSession.id);
           }
           recordSessionStatusEvent(statusTracker, payload.subSession.id, true);
           setSessions((prev) => {
@@ -1301,8 +1363,7 @@ export function useMarisaStore(): MarisaStore {
             break;
           }
           if (payload.subSessionId !== sessionId) {
-            streamEpochRef.current[payload.subSessionId] =
-              (streamEpochRef.current[payload.subSessionId] ?? 0) + 1;
+            streamEpochGuardRef.current.invalidate(payload.subSessionId);
           }
           recordSessionStatusEvent(statusTracker, payload.subSessionId);
           const nextStatus: AgentSessionRecord["status"] = payload.paused
@@ -1361,7 +1422,7 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "todo_updated": {
-          todoEpochRef.current[sessionId] = (todoEpochRef.current[sessionId] ?? 0) + 1;
+          todoEpochGuardRef.current.invalidate(sessionId);
           setTodosBySession((prev) => ({
             ...prev,
             [sessionId]: { tasks: payload.tasks, nextId: payload.nextId },
@@ -2088,34 +2149,36 @@ export function useMarisaStore(): MarisaStore {
         approvalMode?: ApprovalMode;
       }
     ) =>
-      wrapErr(async () => {
-        const startSeq = captureStatusSeq(statusTrackerRef.current);
-        const updated = await invokeCmd("update_session_config", {
-          sessionId,
-          ...patch,
-        });
-        if (isSessionRecordDeleted(statusTrackerRef.current, updated)) {
-          return;
-        }
-        const applyStatus = shouldApplySessionCommandResult(
-          statusTrackerRef.current,
-          sessionId,
-          startSeq
-        );
-        const applyConfig = shouldApplySessionConfigResult(
-          statusTrackerRef.current,
-          sessionId,
-          startSeq
-        );
-        if (applyConfig) {
-          recordSessionConfigEvent(statusTrackerRef.current, sessionId);
-        }
-        syncSessionProjection(updated, {
-          applyStatus,
-          applyConfig,
-          insertIfMissing: false,
-        });
-      }),
+      wrapErr(() =>
+        configQueueRef.current.enqueue(sessionId, async () => {
+          const startSeq = captureStatusSeq(statusTrackerRef.current);
+          const updated = await invokeCmd("update_session_config", {
+            sessionId,
+            ...patch,
+          });
+          if (isSessionRecordDeleted(statusTrackerRef.current, updated)) {
+            return;
+          }
+          const applyStatus = shouldApplySessionCommandResult(
+            statusTrackerRef.current,
+            sessionId,
+            startSeq
+          );
+          const applyConfig = shouldApplySessionConfigResult(
+            statusTrackerRef.current,
+            sessionId,
+            startSeq
+          );
+          if (applyConfig) {
+            recordSessionConfigEvent(statusTrackerRef.current, sessionId);
+          }
+          syncSessionProjection(updated, {
+            applyStatus,
+            applyConfig,
+            insertIfMissing: false,
+          });
+        })
+      ),
     [syncSessionProjection, wrapErr]
   );
 

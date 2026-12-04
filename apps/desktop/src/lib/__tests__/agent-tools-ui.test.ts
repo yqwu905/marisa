@@ -19,13 +19,18 @@ import {
   collectCascadeSessionIds,
   collectFolderSeedSessionIds,
   collectProjectSeedSessionIds,
+  createCommitBoundReleaseQueue,
+  createInFlightEpochGuard,
+  createKeyedSerialQueue,
   createPendingReconcileTracker,
   createSessionStatusTracker,
   endPendingSnapshot,
   endSessionSnapshot,
   pruneSessionList,
   pruneSubagentsByParent,
+  reconcileFolderSnapshot,
   reconcilePendingSnapshot,
+  reconcileProjectSnapshot,
   reconcileSessionSnapshot,
   reconcileSubagentsByParentSnapshot,
   recordPendingArrived,
@@ -599,5 +604,185 @@ describe("AskUserQuestionCard ARIA tab semantics", () => {
     expect(html).toContain('aria-selected="false"');
     expect(html).toContain('tabindex="0"');
     expect(html).toContain('tabindex="-1"');
+
+    // Tablist is labelled by an existing heading ID
+    const tablistLabelMatch = html.match(/role="tablist"[^>]*aria-labelledby="([^"]+)"/);
+    expect(tablistLabelMatch).not.toBeNull();
+    expect(html).toContain(`id="${tablistLabelMatch![1]}"`);
+
+    // Every tab's aria-controls points to a mounted tabpanel; inactive panels are hidden
+    const controlledIds = [...html.matchAll(/aria-controls="([^"]+)"/g)].map((m) => m[1]);
+    expect(controlledIds).toHaveLength(3);
+    for (const panelId of controlledIds) {
+      expect(html).toContain(`id="${panelId}"`);
+    }
+    const hiddenPanelMatches = [...html.matchAll(/role="tabpanel"[^>]*hidden=""/g)];
+    expect(hiddenPanelMatches).toHaveLength(2);
+  });
+});
+
+describe("Commit-bound lease release, container filtering, serialized config, and bounded epoch guards", () => {
+  it("does not release a newer snapshot lease when an earlier React commit runs", () => {
+    const queue = createCommitBoundReleaseQueue();
+    const released: string[] = [];
+
+    queue.schedule(1, () => released.push("snap-1"));
+    queue.schedule(2, () => released.push("snap-2"));
+
+    // Earlier commit (gen=1) must not release gen=2's lease
+    queue.drainCommitted(1);
+    expect(released).toEqual(["snap-1"]);
+    expect(queue.pendingCount()).toBe(1);
+
+    // Matching commit (gen=2) releases gen=2
+    queue.drainCommitted(2);
+    expect(released).toEqual(["snap-1", "snap-2"]);
+    expect(queue.pendingCount()).toBe(0);
+  });
+
+  it("filters deleted folders and projects out of late container snapshots", () => {
+    const tracker = createSessionStatusTracker();
+    const snap = beginSessionSnapshot(tracker);
+
+    recordSessionsDeleted(tracker, [], { folderId: "fld-removed" });
+    recordSessionsDeleted(tracker, [], { projectId: "proj-removed" });
+
+    const folders = reconcileFolderSnapshot(tracker, [
+      {
+        id: "fld-removed",
+        projectId: "proj-keep",
+        alias: "gone",
+        locationType: "local",
+        sshServerId: null,
+        path: "/tmp/gone",
+        description: "",
+        createdAt: "2026-12-04T00:00:00Z",
+        updatedAt: "2026-12-04T00:00:00Z",
+      },
+      {
+        id: "fld-in-removed-proj",
+        projectId: "proj-removed",
+        alias: "gone-proj",
+        locationType: "local",
+        sshServerId: null,
+        path: "/tmp/gp",
+        description: "",
+        createdAt: "2026-12-04T00:00:00Z",
+        updatedAt: "2026-12-04T00:00:00Z",
+      },
+      {
+        id: "fld-keep",
+        projectId: "proj-keep",
+        alias: "keep",
+        locationType: "local",
+        sshServerId: null,
+        path: "/tmp/keep",
+        description: "",
+        createdAt: "2026-12-04T00:00:00Z",
+        updatedAt: "2026-12-04T00:00:00Z",
+      },
+    ]);
+    expect(folders.map((f) => f.id)).toEqual(["fld-keep"]);
+
+    const projects = reconcileProjectSnapshot(tracker, [
+      {
+        id: "proj-removed",
+        name: "Gone",
+        description: "",
+        defaultModel: null,
+        defaultApprovalMode: "ask",
+        createdAt: "2026-12-04T00:00:00Z",
+        updatedAt: "2026-12-04T00:00:00Z",
+      },
+      {
+        id: "proj-keep",
+        name: "Keep",
+        description: "",
+        defaultModel: null,
+        defaultApprovalMode: "ask",
+        createdAt: "2026-12-04T00:00:00Z",
+        updatedAt: "2026-12-04T00:00:00Z",
+      },
+    ]);
+    expect(projects.map((p) => p.id)).toEqual(["proj-keep"]);
+
+    endSessionSnapshot(tracker, snap.token);
+  });
+
+  it("serializes overlapping config writes to both different fields and the same field", async () => {
+    const tracker = createSessionStatusTracker();
+    const queue = createKeyedSerialQueue();
+    let backendRecord = makeSession("s-cfg", {
+      model: "anthropic/claude-sonnet-4-5",
+      thinkingLevel: "low",
+      approvalMode: "ask",
+    });
+    let projected = { ...backendRecord };
+    const order: string[] = [];
+
+    const writeConfig = (
+      label: string,
+      delayMs: number,
+      patch: Partial<Pick<AgentSessionRecord, "model" | "thinkingLevel" | "approvalMode">>
+    ) =>
+      queue.enqueue("s-cfg", async () => {
+        const startSeq = captureStatusSeq(tracker);
+        order.push(`start:${label}`);
+        await new Promise((r) => setTimeout(r, delayMs));
+        backendRecord = { ...backendRecord, ...patch };
+        const updated = { ...backendRecord };
+        expect(shouldApplySessionConfigResult(tracker, "s-cfg", startSeq)).toBe(true);
+        recordSessionConfigEvent(tracker, "s-cfg");
+        projected = updated;
+        order.push(`end:${label}`);
+      });
+
+    // Overlapping writes: first slower write changes model, second changes approvalMode,
+    // third overrides model again
+    await Promise.all([
+      writeConfig("model-1", 25, { model: "openai/gpt-5" }),
+      writeConfig("approval", 5, { approvalMode: "auto" }),
+      writeConfig("model-2", 5, { model: "google/gemini-2.5-pro", thinkingLevel: "high" }),
+    ]);
+
+    expect(order).toEqual([
+      "start:model-1",
+      "end:model-1",
+      "start:approval",
+      "end:approval",
+      "start:model-2",
+      "end:model-2",
+    ]);
+    expect(projected.model).toBe("google/gemini-2.5-pro");
+    expect(projected.thinkingLevel).toBe("high");
+    expect(projected.approvalMode).toBe("auto");
+    expect(queue.size()).toBe(0);
+  });
+
+  it("retains in-flight epoch entries only while requests are active and leaks nothing on bulk eviction", () => {
+    const guard = createInFlightEpochGuard();
+
+    // Bulk eviction of 5000 never-loaded IDs allocates zero entries
+    guard.invalidateMany(Array.from({ length: 5000 }, (_, i) => `idle-${i}`));
+    expect(guard.size()).toBe(0);
+
+    // Active load invalidated mid-flight is discarded and reclaimed on end()
+    const start1 = guard.begin("s-1");
+    expect(guard.size()).toBe(1);
+    expect(guard.isCurrent("s-1", start1)).toBe(true);
+    guard.invalidate("s-1");
+    expect(guard.isCurrent("s-1", start1)).toBe(false);
+    guard.end("s-1");
+    expect(guard.size()).toBe(0);
+
+    // Superseding load invalidates older concurrent request, then reclaims on completion
+    const seqA = guard.begin("s-2", true);
+    const seqB = guard.begin("s-2", true);
+    expect(guard.isCurrent("s-2", seqA)).toBe(false);
+    expect(guard.isCurrent("s-2", seqB)).toBe(true);
+    guard.end("s-2");
+    expect(guard.isCurrent("s-2", seqB)).toBe(true);
+    guard.end("s-2");
+    expect(guard.size()).toBe(0);
   });
 });

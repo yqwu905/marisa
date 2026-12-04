@@ -1608,6 +1608,21 @@ impl Core {
         self.delete_cascade(Sessions, id).await
     }
 
+    fn restore_preserved_sessions(&self, ids: &[String]) {
+        for id in ids {
+            if self.db.get(Sessions, id).is_ok_and(|s| {
+                matches!(
+                    s["status"].as_str(),
+                    Some("closed" | "running" | "starting" | "waiting_input" | "waiting_approval")
+                )
+            }) {
+                if let Err(error) = self.set_status(id, "idle") {
+                    log::warn!("Could not restore preserved session status {id}: {error}");
+                }
+            }
+        }
+    }
+
     async fn delete_cascade(&self, table: db::Table, id: &str) -> Result<DeleteCascadeResult> {
         let _serial = self.deletion_lock.lock().await;
         *self.deleting_container.lock() = Some((table, id.to_owned()));
@@ -1626,6 +1641,7 @@ impl Core {
                 turn.stop.cancel();
             }
         }
+        let mut closed = Vec::new();
         for child in &ids {
             let turn_lock = self.lock(format!("turn/{child}"));
             let _settled = turn_lock.lock().await;
@@ -1651,13 +1667,22 @@ impl Core {
                 {
                     n.peer.close();
                     self.release(child);
+                    closed.push(child.clone());
+                    self.restore_preserved_sessions(&closed);
                     return Err(e);
                 }
             }
             self.release(child);
+            closed.push(child.clone());
         }
         // SQLite applies all foreign-key cascades atomically in this single DELETE.
-        let deleted = self.db.delete(table, id)?;
+        let deleted = match self.db.delete(table, id) {
+            Ok(deleted) => deleted,
+            Err(e) => {
+                self.restore_preserved_sessions(&closed);
+                return Err(e);
+            }
+        };
         for child in &ids {
             if let Err(error) = self.history.remove(child) {
                 log::warn!("Could not remove deleted session history {child}: {error}");
@@ -3953,27 +3978,98 @@ mod tests {
     #[tokio::test]
     async fn lost_cascade_close_reply_preserves_session_for_a_fresh_open() -> Result<()> {
         let tmp = tempfile::tempdir()?;
+        let closed_events = Arc::new(Mutex::new(HashSet::<String>::new()));
         let core = Core::new(
             tmp.path().into(),
             tmp.path().into(),
-            Arc::new(|_, _| Ok(())),
+            Arc::new({
+                let closed_events = closed_events.clone();
+                move |event, payload| {
+                    if event == "marisa://session-stream"
+                        && payload["payload"]["kind"] == "status_changed"
+                        && payload["payload"]["status"] == "closed"
+                    {
+                        if let Some(sid) = payload["sessionId"].as_str() {
+                            closed_events.lock().insert(sid.to_owned());
+                        }
+                    }
+                    Ok(())
+                }
+            }),
         )?;
-        let session = remote_child_fixture(&core)?;
-        let id = field(&session, "id")?;
+        let parent = remote_child_fixture(&core)?;
+        let project = field(&parent, "projectId")?;
+        let folder = core.db.list(Folders, Some(project))?.remove(0);
+        let first_child = core.db.session(
+            &json!({
+                "projectId": project,
+                "scope": "subagent",
+                "folderId": folder["id"],
+                "title": "child-1"
+            }),
+            Some(field(&parent, "id")?),
+        )?;
+        let second_child = core.db.session(
+            &json!({
+                "projectId": project,
+                "scope": "subagent",
+                "folderId": folder["id"],
+                "title": "child-2"
+            }),
+            Some(field(&parent, "id")?),
+        )?;
+        let parent_id = field(&parent, "id")?.to_owned();
+        let first_id = field(&first_child, "id")?.to_owned();
+        let second_id = field(&second_child, "id")?.to_owned();
+
         let disposed = CancellationToken::new();
+        let close_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer_slot: Arc<Mutex<Option<Peer>>> = Arc::new(Mutex::new(None));
         let runtime = attach_with_timeout(
             &core,
-            "local",
+            "remote",
             Arc::new({
                 let disposed = disposed.clone();
+                let close_count = close_count.clone();
+                let peer_slot = peer_slot.clone();
+                let closed_events = closed_events.clone();
+                let parent_id = parent_id.clone();
                 move |method, params| {
                     let disposed = disposed.clone();
+                    let close_count = close_count.clone();
+                    let peer_slot = peer_slot.clone();
+                    let closed_events = closed_events.clone();
+                    let parent_id = parent_id.clone();
                     async move {
                         match method.as_str() {
                             "session.open" => Ok(json!({"sessionId":params["session"]["id"]})),
                             "session.close" => {
-                                disposed.cancel();
-                                std::future::pending().await
+                                let sid = field(&params, "sessionId")?.to_owned();
+                                // Deliver runtime's `status_changed: closed` notification before replying or stalling.
+                                let peer = peer_slot.lock().clone().context("missing runtime peer")?;
+                                peer.notify(
+                                    "event.session",
+                                    json!({
+                                        "sessionId": sid,
+                                        "rootSessionId": parent_id,
+                                        "timestamp": "now",
+                                        "payload": {"kind":"status_changed","status":"closed"}
+                                    }),
+                                )
+                                .await?;
+                                // Ensure the coordinator actually persisted `closed` before the close finishes/stalls.
+                                for _ in 0..50 {
+                                    if closed_events.lock().contains(&sid) {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                if close_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    Ok(json!({"closed":true}))
+                                } else {
+                                    disposed.cancel();
+                                    std::future::pending().await
+                                }
                             }
                             _ => bail!("unexpected {method}"),
                         }
@@ -3983,22 +4079,75 @@ mod tests {
             }),
             Duration::from_millis(300),
         );
-        let original = core.open(id).await?;
+        *peer_slot.lock() = Some(runtime.clone());
+
+        let original_first = core.open(&first_id).await?;
+        let original_second = core.open(&second_id).await?;
         let error = core
-            .delete_session(id)
+            .delete_session(&parent_id)
             .await
             .err()
             .context("expected lost close reply")?;
         assert!(disposed.is_cancelled() && error.to_string().contains("timed out"));
-        assert!(!original.peer.alive());
+        assert!(!original_second.peer.alive());
         tokio::time::timeout(Duration::from_secs(2), runtime.closed().cancelled()).await?;
-        assert!(!core.bindings.lock().contains_key(id));
-        core.db.get(Sessions, id)?;
-        let (_runtime, mut calls) = attach(&core, "local");
-        assert_ne!(core.open(id).await?.generation, original.generation);
-        let (method, params) = calls.try_recv()?;
-        assert_eq!(method, "session.open");
-        assert_eq!(params["session"]["id"], id);
+        assert!(!core.bindings.lock().contains_key(&first_id));
+        assert!(!core.bindings.lock().contains_key(&second_id));
+
+        // Confirm both children actually received `status_changed: closed` during teardown,
+        // and were then restored to `idle` once the cascade failed before SQLite deletion.
+        assert_eq!(
+            *closed_events.lock(),
+            HashSet::from([first_id.clone(), second_id.clone()])
+        );
+        for sid in [&first_id, &second_id] {
+            assert_eq!(core.db.get(Sessions, sid)?["status"], "idle");
+        }
+
+        // Verify both preserved subagents resume cleanly through the production resume path.
+        let (fresh_peer, mut calls) = attach(&core, "remote");
+        for (sid, reply_text) in [(&first_id, "resumed-1"), (&second_id, "resumed-2")] {
+            let params = json!({"subSessionId":sid,"prompt":"continue","wait":true});
+            let resume = core.subagent(&parent, "resume", &params);
+            let driver = async {
+                let (m1, p1) = calls.recv().await.context("missing fresh open")?;
+                assert_eq!(m1, "session.open");
+                assert_eq!(p1["session"]["id"], sid.as_str());
+                let (m2, p2) = calls.recv().await.context("missing fresh prompt")?;
+                assert_eq!(m2, "session.prompt");
+                assert_eq!(p2["sessionId"], sid.as_str());
+                for payload in [
+                    json!({"kind":"status_changed","status":"running","turnId":1}),
+                    json!({"kind":"message_start","messageId":"m1","role":"assistant"}),
+                    json!({"kind":"message_end","messageId":"m1","text":reply_text}),
+                    json!({"kind":"agent_end"}),
+                    json!({"kind":"status_changed","status":"idle","turnId":1}),
+                ] {
+                    fresh_peer
+                        .notify(
+                            "event.session",
+                            json!({
+                                "sessionId": sid,
+                                "rootSessionId": parent_id,
+                                "timestamp": "now",
+                                "payload": payload
+                            }),
+                        )
+                        .await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (res, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::try_join!(resume, driver)
+            })
+            .await??;
+            assert_eq!(res["isError"], false);
+            assert_eq!(res["summary"], reply_text);
+        }
+        assert_ne!(
+            core.live_node(&first_id).context("missing fresh first")?.generation,
+            original_first.generation
+        );
         Ok(())
     }
 

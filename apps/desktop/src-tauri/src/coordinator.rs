@@ -7,6 +7,7 @@ use crate::{
     session_store::SessionStore,
     sidecar,
     ssh::Remote,
+    ssh_config,
     terminal::Terminals,
     Events,
 };
@@ -53,6 +54,7 @@ pub struct Core {
     pub terminals: Terminals,
     pub settings: Mutex<AppSettings>,
     credentials_gate: Mutex<()>,
+    ssh_imports: AsyncMutex<()>,
     root: PathBuf,
     resources: PathBuf,
     events: Events,
@@ -73,6 +75,119 @@ pub fn defaults() -> AppSettings {
         sidecar_idle_timeout_sec: 300,
     }
 }
+enum ImportCheck<'a> {
+    Create {
+        base_name: &'a str,
+        strategy: SshImportConflictStrategy,
+    },
+    Overwrite {
+        expected_name: &'a str,
+    },
+}
+
+enum PersistResult {
+    Saved(Value, bool),
+    Skipped,
+}
+
+const SSH_IMPORT_POLICY_KEYS: [&str; 5] = [
+    "defaultApprovalMode",
+    "proxyEnabled",
+    "proxyBashEnabled",
+    "upstreamProxyMode",
+    "upstreamProxyUrl",
+];
+
+fn ssh_import_patch(mut row: Value, strip_policy: bool) -> Result<Value> {
+    if strip_policy {
+        if let Some(fields) = row.as_object_mut() {
+            for key in SSH_IMPORT_POLICY_KEYS {
+                fields.remove(key);
+            }
+        }
+    }
+    let fields = row.as_object().context("expected SSH import row object")?;
+    let port = row["port"].as_u64().context("invalid SSH port")?;
+    ensure!((1..=65535).contains(&port), "invalid SSH port");
+    for key in ["name", "host", "username"] {
+        ensure!(!field(&row, key)?.trim().is_empty(), "empty {key}");
+    }
+    let mut input: SshServerInput = serde_json::from_value(row.clone())?;
+    input.name = input.name.trim().to_owned();
+    input.host = input.host.trim().to_owned();
+    input.username = input.username.trim().to_owned();
+    input.notes = input.notes.filter(|notes| !notes.trim().is_empty());
+
+    let mut patch = json!(input);
+    for key in ["privateKeyPath", "upstreamProxyUrl", "secret"] {
+        if fields.get(key) == Some(&Value::Null) {
+            patch[key] = Value::Null;
+        }
+    }
+    for key in [
+        "defaultApprovalMode",
+        "proxyEnabled",
+        "proxyBashEnabled",
+        "upstreamProxyMode",
+    ] {
+        ensure!(
+            fields.get(key) != Some(&Value::Null),
+            "{key} cannot be null"
+        );
+    }
+    Ok(patch)
+}
+
+fn prepare_ssh_import(
+    patch: &mut Value,
+    previous: Option<&Value>,
+    settings: &AppSettings,
+) -> Result<()> {
+    if let Some(old) = previous {
+        let old: SshServer = serde_json::from_value(old.clone())?;
+        let same_auth_context = json!(old.auth_method) == patch["authMethod"]
+            && old.host.trim().eq_ignore_ascii_case(field(patch, "host")?)
+            && old.port == patch["port"]
+            && old.username.trim() == field(patch, "username")?
+            && (old.auth_method != AuthMethod::Key
+                || patch
+                    .get("privateKeyPath")
+                    .is_none_or(|path| path.as_str() == old.private_key_path.as_deref()));
+        if patch.get("secret").is_none() && !same_auth_context {
+            patch["secret"] = Value::Null;
+        }
+    }
+    if patch["upstreamProxyMode"] == json!(ProxyMode::Direct)
+        || patch["upstreamProxyMode"] == json!(ProxyMode::System)
+    {
+        patch["upstreamProxyUrl"] = Value::Null;
+    }
+
+    let effective = |key| {
+        patch
+            .get(key)
+            .or_else(|| previous.and_then(|old| old.get(key)))
+    };
+    let proxy_enabled = effective("proxyEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let default_mode = json!(settings.default_upstream_proxy_mode);
+    let proxy_mode = effective("upstreamProxyMode").unwrap_or(&default_mode);
+    if proxy_enabled && *proxy_mode == json!(ProxyMode::Custom) {
+        let url = match effective("upstreamProxyUrl") {
+            Some(value) => value.as_str(),
+            None => settings.default_upstream_proxy_url.as_deref(),
+        }
+        .context("custom proxy URL required")?;
+        let url = reqwest::Url::parse(url).context("invalid custom proxy URL")?;
+        ensure!(
+            url.scheme() == "http" && url.host_str().is_some(),
+            "expected HTTP upstream proxy URL"
+        );
+    }
+    Ok(())
+}
+
 impl Core {
     pub fn new(root: PathBuf, resources: PathBuf, events: Events) -> Result<Arc<Self>> {
         credentials::private_dir(&root)?;
@@ -89,6 +204,7 @@ impl Core {
             terminals: Default::default(),
             settings: Mutex::new(settings),
             credentials_gate: Default::default(),
+            ssh_imports: Default::default(),
             root,
             resources,
             events,
@@ -279,14 +395,131 @@ impl Core {
         }
         Ok(())
     }
+    fn ssh_servers(&self) -> Result<Vec<SshServer>> {
+        self.db
+            .list(Servers, None)?
+            .into_iter()
+            .map(|server| Ok(serde_json::from_value(server)?))
+            .collect()
+    }
+    pub fn discover_ssh_config_hosts(&self) -> Result<SshConfigDiscoveryResult> {
+        ssh_config::discover_default(&self.ssh_servers()?)
+    }
+    pub async fn import_ssh_config_hosts(
+        &self,
+        inputs: Vec<Value>,
+        strategy: SshImportConflictStrategy,
+        overwrite_policy: bool,
+    ) -> Result<ImportSshServersResult> {
+        let _batch = self.ssh_imports.lock().await;
+        let mut result = ImportSshServersResult::default();
+        for row in inputs {
+            let name = row
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if let Err(error) = self
+                .import_ssh_config_host(row, strategy, overwrite_policy, &mut result)
+                .await
+            {
+                result.errors.push(SshServerImportError {
+                    name,
+                    reason: format!("{error:#}"),
+                });
+            }
+        }
+        Ok(result)
+    }
+    async fn import_ssh_config_host(
+        &self,
+        row: Value,
+        strategy: SshImportConflictStrategy,
+        overwrite_policy: bool,
+        result: &mut ImportSshServersResult,
+    ) -> Result<()> {
+        let raw_name = row
+            .as_object()
+            .and_then(|fields| fields.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let servers = self.ssh_servers()?;
+        let mut existing_id = None;
+        if let Some(name) = raw_name.as_deref() {
+            let mut matches = servers.iter().filter(|server| server.name.trim() == name);
+            if let Some(server) = matches.next() {
+                match strategy {
+                    SshImportConflictStrategy::Skip => {
+                        let _ = ssh_import_patch(row, false)?;
+                        result.skipped.push(name.to_owned());
+                        return Ok(());
+                    }
+                    SshImportConflictStrategy::Overwrite => {
+                        ensure!(
+                            matches.next().is_none(),
+                            "ambiguous duplicate SSH server name; cannot overwrite"
+                        );
+                        existing_id = Some(server.id.as_str());
+                    }
+                    SshImportConflictStrategy::Rename => {}
+                }
+            }
+        }
+
+        let strip_policy = existing_id.is_some() && !overwrite_policy;
+        let patch = ssh_import_patch(row, strip_policy)?;
+        let name = field(&patch, "name")?.to_owned();
+        let check = match existing_id {
+            Some(_) => ImportCheck::Overwrite {
+                expected_name: &name,
+            },
+            None => ImportCheck::Create {
+                base_name: &name,
+                strategy,
+            },
+        };
+
+        let Some(saved) = self
+            .save_server_checked(existing_id, patch, Some(check))
+            .await?
+        else {
+            result.skipped.push(name);
+            return Ok(());
+        };
+        let server = serde_json::from_value(saved)?;
+        if existing_id.is_some() {
+            result.updated.push(server);
+        } else {
+            result.created.push(server);
+        }
+        Ok(())
+    }
     pub async fn save_server(&self, id: Option<&str>, input: Value) -> Result<Value> {
+        self.save_server_checked(id, input, None)
+            .await?
+            .context("unexpected skipped server save")
+    }
+    async fn save_server_checked(
+        &self,
+        id: Option<&str>,
+        input: Value,
+        import_check: Option<ImportCheck<'_>>,
+    ) -> Result<Option<Value>> {
         let fresh = db::id();
         let existing = id.is_some();
         let id = id.unwrap_or(&fresh);
         let lock = self.lock(format!("node/{id}"));
         let _lifecycle = lock.lock().await;
         let previous = existing.then(|| self.db.get(Servers, id)).transpose()?;
-        let (saved, secret_changed) = self.persist_server(id, existing, input)?;
+        let settings = self.settings.lock().clone();
+        let (saved, secret_changed) =
+            match self.persist_server(id, previous.as_ref(), input, &settings, import_check)? {
+                PersistResult::Saved(saved, secret_changed) => (saved, secret_changed),
+                PersistResult::Skipped => return Ok(None),
+            };
         if let Some(old) = previous {
             let old_mode: ApprovalMode =
                 serde_json::from_value(old["defaultApprovalMode"].clone())?;
@@ -309,13 +542,68 @@ impl Core {
                 .any(|key| old[key] != saved[key]);
             if invalidate && self.nodes.lock().contains_key(id) {
                 self.stop_node(id).await?;
-                return self.server_state(id, json!({"status":"disconnected","lastError":null}));
+                return Ok(Some(self.server_state(
+                    id,
+                    json!({"status":"disconnected","lastError":null}),
+                )?));
             }
         }
-        Ok(saved)
+        Ok(Some(saved))
     }
-    fn persist_server(&self, id: &str, existing: bool, mut input: Value) -> Result<(Value, bool)> {
+    fn persist_server(
+        &self,
+        id: &str,
+        previous: Option<&Value>,
+        mut input: Value,
+        settings: &AppSettings,
+        import_check: Option<ImportCheck<'_>>,
+    ) -> Result<PersistResult> {
         let _g = self.credentials_gate.lock();
+        if let Some(check) = import_check {
+            let servers = self.db.list(Servers, None)?;
+            match check {
+                ImportCheck::Overwrite { expected_name } => {
+                    let mut matches = servers.iter().filter(|server| {
+                        server["name"].as_str().map(str::trim) == Some(expected_name)
+                    });
+                    let target = matches.next();
+                    ensure!(
+                        matches.next().is_none(),
+                        "ambiguous duplicate SSH server name; cannot overwrite"
+                    );
+                    ensure!(
+                        target.is_some_and(|server| server["id"] == id),
+                        "SSH server was removed or was renamed before it could be overwritten"
+                    );
+                }
+                ImportCheck::Create {
+                    base_name,
+                    strategy,
+                } => {
+                    let name_taken = |candidate: &str| {
+                        servers
+                            .iter()
+                            .any(|server| server["name"].as_str().map(str::trim) == Some(candidate))
+                    };
+                    if name_taken(base_name) {
+                        match strategy {
+                            SshImportConflictStrategy::Skip => return Ok(PersistResult::Skipped),
+                            SshImportConflictStrategy::Overwrite => {
+                                bail!("SSH server with this name was created concurrently; retry import")
+                            }
+                            SshImportConflictStrategy::Rename => {
+                                let renamed = (2..)
+                                    .map(|suffix| format!("{base_name} ({suffix})"))
+                                    .find(|candidate| !name_taken(candidate))
+                                    .expect("finite server store");
+                                input["name"] = json!(renamed);
+                            }
+                        }
+                    }
+                }
+            }
+            prepare_ssh_import(&mut input, previous, settings)?;
+        }
         let secret = input
             .as_object_mut()
             .context("expected server input")?
@@ -332,11 +620,11 @@ impl Core {
         }
         let result = self
             .db
-            .server(id, existing, &input, new.is_some(), &self.settings.lock());
+            .server(id, previous.is_some(), &input, new.is_some(), settings);
         if result.is_err() && changed {
             self.vault.set(id, old.as_deref())?;
         }
-        Ok((result?, changed))
+        Ok(PersistResult::Saved(result?, changed))
     }
     pub async fn delete_server(&self, id: &str) -> Result<bool> {
         let lock = self.lock(format!("node/{id}"));
@@ -1149,6 +1437,547 @@ mod tests {
         let (r, w) = tokio::io::split(runtime);
         Peer::spawn(r, w, handler)
     }
+    fn import_input(name: &str, host: &str) -> Value {
+        json!({
+            "name": name, "host": host, "port": 22, "username": " user ", "authMethod": "key",
+        })
+    }
+
+    #[tokio::test]
+    async fn ssh_import_skips_conflicts_and_keeps_processing_after_validation_errors() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().join("marisa"),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        core.save_server(None, import_input(" legacy ", "old.test"))
+            .await?;
+        let mut negative_port = import_input("negative", "bad.test");
+        negative_port["port"] = json!(-1);
+        let mut fractional_port = import_input("fractional", "bad.test");
+        fractional_port["port"] = json!(22.5);
+        let mut non_string_host = import_input("non-string", "bad.test");
+        non_string_host["host"] = json!(false);
+        let mut invalid_auth = import_input("invalid-auth", "bad.test");
+        invalid_auth["authMethod"] = json!("invalid");
+        let result = core
+            .import_ssh_config_hosts(
+                vec![
+                    import_input(" legacy", "cannot-replace.test"),
+                    import_input(" batch ", " batch.test "),
+                    import_input("batch", "cannot-replace.test"),
+                    negative_port,
+                    fractional_port,
+                    non_string_host,
+                    invalid_auth,
+                    json!(["not an object"]),
+                    import_input("recover", "good.test"),
+                    import_input("invalid-host", " "),
+                ],
+                SshImportConflictStrategy::Skip,
+                false,
+            )
+            .await?;
+
+        assert_eq!(result.skipped, ["legacy", "batch"]);
+        assert!(result.updated.is_empty());
+        assert_eq!(result.created.len(), 2);
+        assert_eq!(result.created[0].name, "batch");
+        assert_eq!(result.created[0].host, "batch.test");
+        assert_eq!(result.created[0].username, "user");
+        assert_eq!(result.created[1].host, "good.test");
+        assert_eq!(result.errors.len(), 6);
+        for (error, name) in result.errors.iter().zip([
+            "negative",
+            "fractional",
+            "non-string",
+            "invalid-auth",
+            "",
+            "invalid-host",
+        ]) {
+            assert_eq!(error.name, name);
+        }
+        for error in &result.errors[..2] {
+            assert!(error.reason.contains("invalid SSH port"));
+        }
+        assert!(result.errors[5].reason.contains("empty host"));
+        assert_eq!(core.ssh_servers()?[0].host, "old.test");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_import_retains_secret_and_policy_when_authentication_is_unchanged() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().join("marisa"),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let saved = core
+            .save_server(
+                None,
+                json!({
+                    "name": "server", "host": " OLD.TEST ", "port": 22, "username": " user ",
+                    "authMethod": "key", "secret": "stored passphrase", "notes": "keep these notes",
+                    "privateKeyPath": "~/.ssh/old_key", "defaultApprovalMode": "ask",
+                    "proxyEnabled": true, "proxyBashEnabled": true, "upstreamProxyMode": "custom",
+                    "upstreamProxyUrl": "http://proxy.test:8080",
+                }),
+            )
+            .await?;
+        let id = field(&saved, "id")?;
+        let mut replacement = import_input(" server ", " old.test ");
+        replacement["notes"] = json!("   ");
+        let result = core
+            .import_ssh_config_hosts(
+                vec![replacement],
+                SshImportConflictStrategy::Overwrite,
+                false,
+            )
+            .await?;
+
+        assert!(result.created.is_empty() && result.skipped.is_empty() && result.errors.is_empty());
+        let [server] = result.updated.as_slice() else {
+            panic!("expected one update")
+        };
+        assert_eq!(server.id, id);
+        assert_eq!(server.host, "old.test");
+        assert_eq!(server.notes, "keep these notes");
+        assert_eq!(server.private_key_path.as_deref(), Some("~/.ssh/old_key"));
+        assert!(server.has_stored_secret);
+        assert_eq!(core.vault.read(id)?.as_deref(), Some("stored passphrase"));
+        assert_eq!(server.default_approval_mode, ApprovalMode::Ask);
+        assert!(server.proxy_enabled && server.proxy_bash_enabled);
+        assert_eq!(server.upstream_proxy_mode, ProxyMode::Custom);
+        assert_eq!(
+            server.upstream_proxy_url.as_deref(),
+            Some("http://proxy.test:8080")
+        );
+        let mut replacement = import_input("server", "new.test");
+        replacement["secret"] = json!("new passphrase");
+        let result = core
+            .import_ssh_config_hosts(
+                vec![replacement],
+                SshImportConflictStrategy::Overwrite,
+                false,
+            )
+            .await?;
+        assert!(result.errors.is_empty());
+        assert!(result.updated[0].has_stored_secret);
+        assert_eq!(core.vault.read(id)?.as_deref(), Some("new passphrase"));
+        core.vault.set(id, None)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_import_overwrite_policy_requires_opt_in_for_existing_servers() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().join("marisa"),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let mut original = import_input("server", "old.test");
+        original["defaultApprovalMode"] = json!("ask");
+        original["proxyEnabled"] = json!(false);
+        original["proxyBashEnabled"] = json!(false);
+        original["upstreamProxyMode"] = json!("custom");
+        original["upstreamProxyUrl"] = json!("http://keep.test:8080");
+        let original = core.save_server(None, original).await?;
+        let id = field(&original, "id")?;
+
+        let mut replacement = import_input("server", "new.test");
+        replacement["defaultApprovalMode"] = json!("auto");
+        replacement["proxyEnabled"] = json!(true);
+        replacement["proxyBashEnabled"] = json!(true);
+        replacement["upstreamProxyMode"] = json!("direct");
+        replacement["upstreamProxyUrl"] = Value::Null;
+        let mut new_server = replacement.clone();
+        new_server["name"] = json!("new-server");
+        let result = core
+            .import_ssh_config_hosts(
+                vec![replacement.clone(), new_server],
+                SshImportConflictStrategy::Overwrite,
+                false,
+            )
+            .await?;
+        assert!(result.errors.is_empty());
+        let [server] = result.updated.as_slice() else {
+            panic!("expected one update");
+        };
+        assert_eq!(server.id, id);
+        assert_eq!(server.host, "new.test");
+        assert_eq!(server.default_approval_mode, ApprovalMode::Ask);
+        assert!(!server.proxy_enabled && !server.proxy_bash_enabled);
+        assert_eq!(server.upstream_proxy_mode, ProxyMode::Custom);
+        assert_eq!(
+            server.upstream_proxy_url.as_deref(),
+            Some("http://keep.test:8080")
+        );
+        assert_eq!(result.created[0].default_approval_mode, ApprovalMode::Auto);
+        assert!(result.created[0].proxy_enabled);
+
+        let result = core
+            .import_ssh_config_hosts(
+                vec![replacement],
+                SshImportConflictStrategy::Overwrite,
+                true,
+            )
+            .await?;
+        assert!(result.errors.is_empty());
+        let [server] = result.updated.as_slice() else {
+            panic!("expected one update");
+        };
+        assert_eq!(server.id, id);
+        assert_eq!(server.default_approval_mode, ApprovalMode::Auto);
+        assert!(server.proxy_enabled && server.proxy_bash_enabled);
+        assert_eq!(server.upstream_proxy_mode, ProxyMode::Direct);
+        assert!(server.upstream_proxy_url.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_import_clears_old_secret_on_authentication_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().join("marisa"),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        for (index, (key, changed)) in [
+            ("host", json!("new.test")),
+            ("username", json!("new-user")),
+            ("port", json!(2200)),
+            ("authMethod", json!("password")),
+            ("privateKeyPath", json!("~/.ssh/new_key")),
+            ("privateKeyPath", Value::Null),
+            ("secret", Value::Null),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("server-{index}");
+            let mut original = import_input(&name, "old.test");
+            original["secret"] = json!("stored passphrase");
+            original["privateKeyPath"] = json!("~/.ssh/old_key");
+            let saved = core.save_server(None, original).await?;
+            let id = field(&saved, "id")?;
+            let (remote, _) = attach(&core, id);
+            core.server_state(id, json!({"status":"connected"}))?;
+
+            let mut replacement = import_input(&name, "old.test");
+            replacement[key] = changed.clone();
+            let result = core
+                .import_ssh_config_hosts(
+                    vec![replacement],
+                    SshImportConflictStrategy::Overwrite,
+                    false,
+                )
+                .await?;
+
+            assert!(result.errors.is_empty(), "{key}: {:?}", result.errors);
+            let [server] = result.updated.as_slice() else {
+                panic!("expected one update")
+            };
+            assert_eq!(server.id, id);
+            assert_eq!(server.status, ServerStatus::Disconnected);
+            assert!(!server.has_stored_secret, "{key}: {changed}");
+            assert_eq!(core.vault.read(id)?, None);
+            let row = core.db.get(Servers, id)?;
+            assert_eq!(row["hasStoredSecret"], false);
+            if key != "secret" {
+                assert_eq!(row[key], changed);
+            }
+            assert!(!core.nodes.lock().contains_key(id));
+            tokio::time::timeout(Duration::from_secs(2), remote.closed().cancelled()).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_import_validates_effective_custom_proxy_and_clears_urls() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().join("marisa"),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let mut ids = Vec::new();
+        for name in ["null-url", "system-mode", "invalid-update"] {
+            let mut input = import_input(name, "old.test");
+            input["upstreamProxyMode"] = json!("custom");
+            input["upstreamProxyUrl"] = json!("http://proxy.test:8080");
+            let saved = core.save_server(None, input).await?;
+            ids.push(field(&saved, "id")?.to_owned());
+        }
+        let mut clear_url = import_input("null-url", "old.test");
+        clear_url["proxyEnabled"] = json!(false);
+        clear_url["upstreamProxyUrl"] = Value::Null;
+        let mut system = import_input("system-mode", "old.test");
+        system["upstreamProxyMode"] = json!("system");
+        let mut invalid_update = import_input("invalid-update", "old.test");
+        invalid_update["upstreamProxyUrl"] = Value::Null;
+        let mut invalid_create = import_input("invalid-create", "new.test");
+        invalid_create["upstreamProxyMode"] = json!("custom");
+        invalid_create["upstreamProxyUrl"] = json!("https://proxy.test");
+        let result = core
+            .import_ssh_config_hosts(
+                vec![
+                    clear_url,
+                    system,
+                    invalid_update,
+                    invalid_create,
+                    import_input("valid", "new.test"),
+                ],
+                SshImportConflictStrategy::Overwrite,
+                true,
+            )
+            .await?;
+
+        assert_eq!(result.created.len(), 1);
+        assert_eq!(result.updated.len(), 2);
+        assert_eq!(result.errors.len(), 2);
+        assert!(result.errors[0]
+            .reason
+            .contains("custom proxy URL required"));
+        assert!(result.errors[1]
+            .reason
+            .contains("expected HTTP upstream proxy URL"));
+        for id in &ids[..2] {
+            assert!(core.db.get(Servers, id)?["upstreamProxyUrl"].is_null());
+        }
+        assert_eq!(
+            core.db.get(Servers, &ids[2])?["upstreamProxyUrl"],
+            "http://proxy.test:8080"
+        );
+        core.update_settings(&json!({"defaultUpstreamProxyMode":"custom"}))?;
+        let result = core
+            .import_ssh_config_hosts(
+                vec![import_input("missing-default-url", "new.test")],
+                SshImportConflictStrategy::Overwrite,
+                false,
+            )
+            .await?;
+        assert!(result.created.is_empty());
+        assert!(result.errors[0]
+            .reason
+            .contains("custom proxy URL required"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_import_rejects_ambiguous_and_concurrently_renamed_targets() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().join("marisa"),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        for name in ["duplicate", " duplicate "] {
+            core.save_server(None, import_input(name, "unchanged.test"))
+                .await?;
+        }
+        let original = core
+            .save_server(None, import_input("renamed", "old.test"))
+            .await?;
+        let id = field(&original, "id")?;
+        let lock = core.lock(format!("node/{id}"));
+        let guard = lock.lock().await;
+        let import = core.import_ssh_config_hosts(
+            vec![
+                import_input("duplicate", "wrong.test"),
+                import_input("renamed", "wrong.test"),
+            ],
+            SshImportConflictStrategy::Overwrite,
+            false,
+        );
+        tokio::pin!(import);
+        assert!(futures_util::poll!(&mut import).is_pending());
+        core.db
+            .server(id, true, &json!({"name": "new-name"}), false, &defaults())?;
+        drop(guard);
+        let result = import.await?;
+
+        assert!(result.updated.is_empty() && result.created.is_empty());
+        assert_eq!(result.errors.len(), 2);
+        assert!(result.errors[0].reason.contains("ambiguous duplicate"));
+        assert!(result.errors[1].reason.contains("was renamed"));
+        assert_eq!(core.db.get(Servers, id)?["host"], "old.test");
+        assert_eq!(core.db.get(Servers, id)?["name"], "new-name");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_import_overwrite_rejects_duplicate_created_while_waiting_for_target() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().join("marisa"),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let target = core
+            .save_server(None, import_input("server", "original.test"))
+            .await?;
+        let id = field(&target, "id")?;
+        let lock = core.lock(format!("node/{id}"));
+        let guard = lock.lock().await;
+        let mut replacement = import_input("server", "wrong.test");
+        replacement["secret"] = json!("uncommitted secret");
+        let import = core.import_ssh_config_hosts(
+            vec![replacement],
+            SshImportConflictStrategy::Overwrite,
+            false,
+        );
+        tokio::pin!(import);
+        assert!(futures_util::poll!(&mut import).is_pending());
+        let duplicate = core
+            .save_server(None, import_input(" server ", "duplicate.test"))
+            .await?;
+        drop(guard);
+        let result = import.await?;
+
+        assert!(result.updated.is_empty() && result.created.is_empty());
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(
+            result.errors[0].reason,
+            "ambiguous duplicate SSH server name; cannot overwrite"
+        );
+        assert_eq!(core.db.get(Servers, id)?, target);
+        assert_eq!(core.vault.read(id)?, None);
+        assert_eq!(core.db.get(Servers, field(&duplicate, "id")?)?, duplicate);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_import_create_and_rename_enforce_uniqueness_under_lock_and_ignore_malformed_policy_on_opt_out(
+    ) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().join("marisa"),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        // 1. Overwrite with overwrite_policy = false ignores malformed policy fields.
+        let existing = core
+            .save_server(
+                None,
+                json!({
+                    "name": "policy-opt-out",
+                    "host": "old.test",
+                    "port": 22,
+                    "username": "user",
+                    "authMethod": "key",
+                    "defaultApprovalMode": "ask",
+                    "proxyEnabled": false,
+                }),
+            )
+            .await?;
+        let mut overwrite_row = import_input("policy-opt-out", "new.test");
+        overwrite_row["defaultApprovalMode"] = json!("bogus-mode");
+        overwrite_row["upstreamProxyMode"] = Value::Null;
+        let res = core
+            .import_ssh_config_hosts(
+                vec![overwrite_row],
+                SshImportConflictStrategy::Overwrite,
+                false,
+            )
+            .await?;
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
+        assert_eq!(res.updated.len(), 1);
+        assert_eq!(res.updated[0].id, field(&existing, "id")?);
+        assert_eq!(res.updated[0].host, "new.test");
+        assert_eq!(res.updated[0].default_approval_mode, ApprovalMode::Ask);
+        assert!(!res.updated[0].proxy_enabled);
+
+        // 2. Create/Rename recheck uniqueness inside credentials_gate:
+        // Simulate a concurrent save claiming "raced" and "raced (2)" before persist_server runs.
+        core.save_server(None, import_input("raced", "manual.test"))
+            .await?;
+        core.save_server(None, import_input("raced (2)", "manual2.test"))
+            .await?;
+        let settings = core.settings.lock().clone();
+        // Skip race -> Skipped instead of duplicate row
+        let skipped = core.persist_server(
+            &db::id(),
+            None,
+            ssh_import_patch(import_input("raced", "import.test"), false)?,
+            &settings,
+            Some(ImportCheck::Create {
+                base_name: "raced",
+                strategy: SshImportConflictStrategy::Skip,
+            }),
+        )?;
+        assert!(matches!(skipped, PersistResult::Skipped));
+        // Overwrite-create race -> error instead of duplicate row
+        let overwrite_race = core.persist_server(
+            &db::id(),
+            None,
+            ssh_import_patch(import_input("raced", "import.test"), false)?,
+            &settings,
+            Some(ImportCheck::Create {
+                base_name: "raced",
+                strategy: SshImportConflictStrategy::Overwrite,
+            }),
+        );
+        assert!(overwrite_race.is_err());
+        // Rename race -> atomically chooses "raced (3)" under credentials_gate
+        let PersistResult::Saved(renamed, _) = core.persist_server(
+            &db::id(),
+            None,
+            ssh_import_patch(import_input("raced", "import.test"), false)?,
+            &settings,
+            Some(ImportCheck::Create {
+                base_name: "raced",
+                strategy: SshImportConflictStrategy::Rename,
+            }),
+        )?
+        else {
+            panic!("expected renamed create")
+        };
+        assert_eq!(renamed["name"], "raced (3)");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_import_renames_conflicts_with_the_first_available_suffix() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().join("marisa"),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        core.save_server(None, import_input("base (2)", "reserved.test"))
+            .await?;
+        core.save_server(None, import_input("base (4)", "reserved.test"))
+            .await?;
+        let result = core
+            .import_ssh_config_hosts(
+                vec![
+                    import_input("base", "first.test"),
+                    import_input(" base ", "second.test"),
+                    import_input("base", "third.test"),
+                ],
+                SshImportConflictStrategy::Rename,
+                false,
+            )
+            .await?;
+        assert!(result.updated.is_empty() && result.skipped.is_empty() && result.errors.is_empty());
+        assert_eq!(
+            result
+                .created
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect::<Vec<_>>(),
+            ["base", "base (3)", "base (5)",]
+        );
+        assert_eq!(result.created[1].host, "second.test");
+        assert_eq!(core.ssh_servers()?.len(), 5);
+        Ok(())
+    }
+
     async fn exercise() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let (tx, mut ui) = mpsc::unbounded_channel();

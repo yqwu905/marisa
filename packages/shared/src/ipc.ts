@@ -9,6 +9,7 @@ import type {
   CreateTaskInput,
   FileContentPreview,
   FileEntry,
+  ImportSshServersResult,
   MemoryFileEntry,
   ModelCatalogItem,
   Project,
@@ -18,6 +19,8 @@ import type {
   ProjectTask,
   SessionStreamEvent,
   ServerStatus,
+  SshConfigDiscoveryResult,
+  SshImportConflictStrategy,
   SshServer,
   SshServerInput,
   TaskStatus,
@@ -79,6 +82,15 @@ export interface TauriCommandMap {
   connect_server: { args: { id: string }; result: SshServer };
   disconnect_server: { args: { id: string }; result: SshServer };
   deploy_server_agent: { args: { id: string; force?: boolean }; result: SshServer };
+  discover_ssh_config_hosts: { args: Record<string, never>; result: SshConfigDiscoveryResult };
+  import_ssh_config_hosts: {
+    args: {
+      inputs: SshServerInput[];
+      conflictStrategy?: SshImportConflictStrategy;
+      overwritePolicy?: boolean;
+    };
+    result: ImportSshServersResult;
+  };
 
   // Projects & Folders
   list_projects: { args: Record<string, never>; result: Project[] };

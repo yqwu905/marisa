@@ -111,6 +111,54 @@ pub struct SshServerInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_approval_mode: Option<ApprovalMode>,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SshImportConflictStrategy {
+    #[default]
+    Skip,
+    Overwrite,
+    Rename,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigHostCandidate {
+    pub alias: String,
+    pub host: String,
+    pub port: u64,
+    pub username: String,
+    pub username_inferred: bool,
+    pub auth_method: AuthMethod,
+    pub private_key_path: Option<String>,
+    pub identity_files: Vec<String>,
+    pub source_file: String,
+    pub proxy_jump: Option<String>,
+    pub proxy_command: Option<String>,
+    pub warnings: Vec<String>,
+    pub existing_server_id_by_name: Option<String>,
+    pub existing_server_name_by_endpoint: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigDiscoveryResult {
+    pub config_path: String,
+    pub exists: bool,
+    pub hosts: Vec<SshConfigHostCandidate>,
+    pub warnings: Vec<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshServerImportError {
+    pub name: String,
+    pub reason: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSshServersResult {
+    pub created: Vec<SshServer>,
+    pub updated: Vec<SshServer>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<SshServerImportError>,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FolderLocationType {

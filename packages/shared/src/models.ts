@@ -67,6 +67,44 @@ export interface SshServerInput {
   defaultApprovalMode?: ApprovalMode;
 }
 
+export type SshImportConflictStrategy = "skip" | "overwrite" | "rename";
+
+export interface SshConfigHostCandidate {
+  alias: string;
+  host: string;
+  port: number;
+  username: string;
+  usernameInferred: boolean;
+  authMethod: AuthMethod;
+  privateKeyPath: string | null;
+  identityFiles: string[];
+  sourceFile: string;
+  proxyJump: string | null;
+  proxyCommand: string | null;
+  warnings: string[];
+  existingServerIdByName: string | null;
+  existingServerNameByEndpoint: string | null;
+}
+
+export interface SshConfigDiscoveryResult {
+  configPath: string;
+  exists: boolean;
+  hosts: SshConfigHostCandidate[];
+  warnings: string[];
+}
+
+export interface SshServerImportError {
+  name: string;
+  reason: string;
+}
+
+export interface ImportSshServersResult {
+  created: SshServer[];
+  updated: SshServer[];
+  skipped: string[];
+  errors: SshServerImportError[];
+}
+
 export type FolderLocationType = "local" | "ssh";
 
 export interface Project {

@@ -74,6 +74,29 @@ pub async fn deploy_server_agent(c: App<'_>, id: String, force: Option<bool>) ->
     take(c.db.get(Servers, &id)?)
 }
 #[tauri::command]
+pub async fn discover_ssh_config_hosts(c: App<'_>) -> Reply<SshConfigDiscoveryResult> {
+    let core = c.inner().clone();
+    Ok(
+        tokio::task::spawn_blocking(move || core.discover_ssh_config_hosts())
+            .await
+            .context("SSH config discovery task failed")??,
+    )
+}
+#[tauri::command]
+pub async fn import_ssh_config_hosts(
+    c: App<'_>,
+    inputs: Vec<Value>,
+    conflict_strategy: Option<SshImportConflictStrategy>,
+    overwrite_policy: Option<bool>,
+) -> Reply<ImportSshServersResult> {
+    Ok(c.import_ssh_config_hosts(
+        inputs,
+        conflict_strategy.unwrap_or_default(),
+        overwrite_policy.unwrap_or(false),
+    )
+    .await?)
+}
+#[tauri::command]
 pub async fn list_projects(c: App<'_>) -> Reply<Vec<Project>> {
     take(json!(c.db.list(Projects, None)?))
 }

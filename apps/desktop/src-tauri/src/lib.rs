@@ -11,6 +11,7 @@ mod rpc_peer;
 mod session_store;
 mod sidecar;
 mod ssh;
+mod ssh_config;
 mod terminal;
 use coordinator::Core;
 use std::sync::Arc;
@@ -47,6 +48,8 @@ pub fn run() {
             commands::connect_server,
             commands::disconnect_server,
             commands::deploy_server_agent,
+            commands::discover_ssh_config_hosts,
+            commands::import_ssh_config_hosts,
             commands::list_projects,
             commands::create_project,
             commands::update_project,

@@ -7,12 +7,16 @@ import type {
   ChatMessageView,
   FileContentPreview,
   FileEntry,
+  ImportSshServersResult,
   MemoryFileEntry,
   ModelCatalogItem,
   Project,
   ProjectFolder,
   ProjectTask,
+  SshConfigDiscoveryResult,
+  SshImportConflictStrategy,
   SshServer,
+  SshServerInput,
   TauriCommandMap,
   TauriEventPayloadMap,
   TerminalSessionInfo,
@@ -280,6 +284,363 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       if (!srv) throw new Error("Server not found");
       srv.status = "disconnected";
       return { ...srv } as TauriCommandMap[K]["result"];
+    }
+    case "discover_ssh_config_hosts": {
+      const mockCandidates = [
+        {
+          alias: "gpu-a100-lab",
+          host: "10.24.0.88",
+          port: 22,
+          username: "researcher",
+          usernameInferred: false,
+          authMethod: "key" as const,
+          privateKeyPath: "~/.ssh/id_ed25519",
+          identityFiles: ["~/.ssh/id_ed25519"],
+          sourceFile: "~/.ssh/config",
+          proxyJump: null,
+          proxyCommand: null,
+          warnings: [],
+        },
+        {
+          alias: "staging-api",
+          host: "10.24.1.42",
+          port: 2222,
+          username: "deploy",
+          usernameInferred: false,
+          authMethod: "key" as const,
+          privateKeyPath: "~/.ssh/id_staging",
+          identityFiles: ["~/.ssh/id_staging"],
+          sourceFile: "~/.ssh/config",
+          proxyJump: null,
+          proxyCommand: null,
+          warnings: [],
+        },
+        {
+          alias: "internal-db-jump",
+          host: "10.24.9.10",
+          port: 22,
+          username: "ubuntu",
+          usernameInferred: true,
+          authMethod: "key" as const,
+          privateKeyPath: null,
+          identityFiles: [],
+          sourceFile: "~/.ssh/config.d/internal.conf",
+          proxyJump: "bastion.corp",
+          proxyCommand: null,
+          warnings: [
+            "配置了 ProxyJump (bastion.corp)，当前内置 SSH 客户端暂不支持跳板机直连",
+          ],
+        },
+      ];
+      const hosts = mockCandidates.map((c) => {
+        const byName = mockState.servers.find((s) => s.name.trim() === c.alias);
+        const byEndpoint = mockState.servers.find(
+          (s) =>
+            s.host.trim().toLowerCase() === c.host.toLowerCase() &&
+            s.port === c.port &&
+            s.username.trim() === c.username
+        );
+        return {
+          ...c,
+          existingServerIdByName: byName?.id ?? null,
+          existingServerNameByEndpoint: byEndpoint?.name ?? null,
+        };
+      });
+      const result: SshConfigDiscoveryResult = {
+        configPath: "~/.ssh/config",
+        exists: true,
+        hosts,
+        warnings: [],
+      };
+      return result as TauriCommandMap[K]["result"];
+    }
+    case "import_ssh_config_hosts": {
+      const inputs = Array.isArray(a.inputs) ? (a.inputs as unknown[]) : [];
+      const strategy: SshImportConflictStrategy =
+        (a.conflictStrategy as SshImportConflictStrategy | undefined) ?? "skip";
+      const overwritePolicy = Boolean(a.overwritePolicy);
+      const result: ImportSshServersResult = {
+        created: [],
+        updated: [],
+        skipped: [],
+        errors: [],
+      };
+      const approvalRank: Record<SshServer["defaultApprovalMode"], number> = {
+        auto: 0,
+        smart: 1,
+        ask: 2,
+      };
+      const validAuthMethods = new Set<SshServer["authMethod"]>(["key", "password"]);
+      const validProxyModes = new Set<SshServer["upstreamProxyMode"]>([
+        "direct",
+        "system",
+        "custom",
+      ]);
+      const validApprovalModes = new Set<SshServer["defaultApprovalMode"]>([
+        "auto",
+        "smart",
+        "ask",
+      ]);
+      const isValidHttpProxy = (url: string | null | undefined): boolean => {
+        if (!url || !url.trim()) return false;
+        try {
+          const parsed = new URL(url.trim());
+          return parsed.protocol === "http:" && Boolean(parsed.hostname);
+        } catch {
+          return false;
+        }
+      };
+      let counter = 0;
+      for (const entry of inputs) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          result.errors.push({ name: "", reason: "配置行必须为对象" });
+          continue;
+        }
+        const raw = entry as Record<string, unknown>;
+        const name = typeof raw.name === "string" ? raw.name.trim() : "";
+        const host = typeof raw.host === "string" ? raw.host.trim() : "";
+        const username = typeof raw.username === "string" ? raw.username.trim() : "";
+        const port = raw.port;
+        const authMethod = raw.authMethod;
+        if (
+          !name ||
+          !host ||
+          !username ||
+          typeof port !== "number" ||
+          !Number.isInteger(port) ||
+          port < 1 ||
+          port > 65535 ||
+          typeof authMethod !== "string" ||
+          !validAuthMethods.has(authMethod as SshServer["authMethod"])
+        ) {
+          result.errors.push({ name, reason: "配置字段无效" });
+          continue;
+        }
+        if (
+          raw.privateKeyPath !== undefined &&
+          raw.privateKeyPath !== null &&
+          typeof raw.privateKeyPath !== "string"
+        ) {
+          result.errors.push({ name, reason: "私钥路径格式无效" });
+          continue;
+        }
+
+        const typedAuth = authMethod as SshServer["authMethod"];
+        const matchingIndices = mockState.servers
+          .map((s, idx) => (s.name.trim() === name ? idx : -1))
+          .filter((idx) => idx >= 0);
+        const stripIgnoredPolicy =
+          strategy === "overwrite" && matchingIndices.length > 0 && !overwritePolicy;
+
+        if (!stripIgnoredPolicy) {
+          if (
+            raw.upstreamProxyMode !== undefined &&
+            (typeof raw.upstreamProxyMode !== "string" ||
+              !validProxyModes.has(
+                raw.upstreamProxyMode as SshServer["upstreamProxyMode"]
+              ))
+          ) {
+            result.errors.push({ name, reason: "上游代理策略无效" });
+            continue;
+          }
+          if (
+            raw.defaultApprovalMode !== undefined &&
+            (typeof raw.defaultApprovalMode !== "string" ||
+              !validApprovalModes.has(
+                raw.defaultApprovalMode as SshServer["defaultApprovalMode"]
+              ))
+          ) {
+            result.errors.push({ name, reason: "默认审批模式无效" });
+            continue;
+          }
+          if (
+            raw.upstreamProxyUrl !== undefined &&
+            raw.upstreamProxyUrl !== null &&
+            typeof raw.upstreamProxyUrl !== "string"
+          ) {
+            result.errors.push({ name, reason: "上游代理 URL 格式无效" });
+            continue;
+          }
+        }
+
+        if (matchingIndices.length > 0) {
+          if (strategy === "skip") {
+            result.skipped.push(name);
+            continue;
+          }
+          if (strategy === "overwrite") {
+            if (matchingIndices.length > 1) {
+              result.errors.push({
+                name,
+                reason: `存在多台名为 ${name} 的服务器，无法自动覆盖`,
+              });
+              continue;
+            }
+            const existingIdx = matchingIndices[0];
+            const prev = mockState.servers[existingIdx];
+            const nextKeyPath =
+              "privateKeyPath" in raw
+                ? ((raw.privateKeyPath as string | null) ?? null)
+                : prev.privateKeyPath;
+
+            const nextProxyEnabled =
+              overwritePolicy && typeof raw.proxyEnabled === "boolean"
+                ? raw.proxyEnabled
+                : prev.proxyEnabled;
+            const nextProxyBash =
+              overwritePolicy && typeof raw.proxyBashEnabled === "boolean"
+                ? raw.proxyBashEnabled
+                : prev.proxyBashEnabled;
+            const modeExplicitlyProvided =
+              overwritePolicy && raw.upstreamProxyMode !== undefined;
+            const nextProxyMode = modeExplicitlyProvided
+              ? (raw.upstreamProxyMode as SshServer["upstreamProxyMode"])
+              : prev.upstreamProxyMode;
+            const urlExplicitlyProvided =
+              overwritePolicy && "upstreamProxyUrl" in raw;
+            const nextProxyUrl = !overwritePolicy
+              ? prev.upstreamProxyUrl
+              : modeExplicitlyProvided && nextProxyMode !== "custom"
+              ? null
+              : urlExplicitlyProvided
+              ? typeof raw.upstreamProxyUrl === "string"
+                ? raw.upstreamProxyUrl.trim() || null
+                : null
+              : prev.upstreamProxyUrl;
+
+            if (
+              nextProxyEnabled &&
+              nextProxyMode === "custom" &&
+              !isValidHttpProxy(nextProxyUrl)
+            ) {
+              result.errors.push({ name, reason: "自定义上游代理 URL 无效（需为 http://）" });
+              continue;
+            }
+
+            const authContextUnchanged =
+              prev.authMethod === typedAuth &&
+              prev.host.trim().toLowerCase() === host.toLowerCase() &&
+              prev.port === port &&
+              prev.username.trim() === username &&
+              (typedAuth !== "key" || prev.privateKeyPath === nextKeyPath);
+            const hasNewSecret =
+              typeof raw.secret === "string" && raw.secret.trim().length > 0;
+            const nextHasStoredSecret = hasNewSecret
+              ? true
+              : raw.secret === null
+              ? false
+              : authContextUnchanged
+              ? prev.hasStoredSecret
+              : false;
+            const nextApproval =
+              overwritePolicy && raw.defaultApprovalMode !== undefined
+                ? (raw.defaultApprovalMode as SshServer["defaultApprovalMode"])
+                : prev.defaultApprovalMode;
+
+            const invalidated =
+              nextHasStoredSecret !== prev.hasStoredSecret ||
+              hasNewSecret ||
+              approvalRank[nextApproval] > approvalRank[prev.defaultApprovalMode] ||
+              prev.host !== host ||
+              prev.port !== port ||
+              prev.username !== username ||
+              prev.authMethod !== typedAuth ||
+              prev.privateKeyPath !== nextKeyPath ||
+              prev.proxyEnabled !== nextProxyEnabled ||
+              prev.proxyBashEnabled !== nextProxyBash ||
+              prev.upstreamProxyMode !== nextProxyMode ||
+              prev.upstreamProxyUrl !== nextProxyUrl;
+            const disconnectLiveNode = invalidated && prev.status === "connected";
+            const next: SshServer = {
+              ...prev,
+              name,
+              host,
+              port,
+              username,
+              authMethod: typedAuth,
+              privateKeyPath: nextKeyPath,
+              hasStoredSecret: nextHasStoredSecret,
+              notes:
+                typeof raw.notes === "string" && raw.notes.trim()
+                  ? raw.notes
+                  : prev.notes,
+              proxyEnabled: nextProxyEnabled,
+              proxyBashEnabled: nextProxyBash,
+              upstreamProxyMode: nextProxyMode,
+              upstreamProxyUrl: nextProxyUrl,
+              defaultApprovalMode: nextApproval,
+              status: disconnectLiveNode ? "disconnected" : prev.status,
+              lastError: disconnectLiveNode ? null : prev.lastError,
+              updatedAt: nowIso(),
+            };
+            mockState.servers[existingIdx] = next;
+            result.updated.push({ ...next });
+            continue;
+          }
+        }
+        const usedNames = new Set(mockState.servers.map((s) => s.name.trim()));
+        let finalName = name;
+        if (usedNames.has(finalName)) {
+          let suffix = 2;
+          while (usedNames.has(`${name} (${suffix})`)) suffix++;
+          finalName = `${name} (${suffix})`;
+        }
+        const proxyEnabled =
+          typeof raw.proxyEnabled === "boolean" ? raw.proxyEnabled : true;
+        const explicitProxyMode = raw.upstreamProxyMode !== undefined;
+        const upstreamProxyMode =
+          (raw.upstreamProxyMode as SshServer["upstreamProxyMode"] | undefined) ??
+          mockState.settings.defaultUpstreamProxyMode;
+        const upstreamProxyUrl =
+          explicitProxyMode && upstreamProxyMode !== "custom"
+            ? null
+            : "upstreamProxyUrl" in raw
+            ? typeof raw.upstreamProxyUrl === "string"
+              ? raw.upstreamProxyUrl.trim() || null
+              : null
+            : mockState.settings.defaultUpstreamProxyUrl;
+        if (
+          proxyEnabled &&
+          upstreamProxyMode === "custom" &&
+          !isValidHttpProxy(upstreamProxyUrl)
+        ) {
+          result.errors.push({
+            name,
+            reason: "自定义上游代理 URL 无效（需为 http://）",
+          });
+          continue;
+        }
+        const srv: SshServer = {
+          id: `srv-${Date.now()}-${++counter}`,
+          name: finalName,
+          host,
+          port,
+          username,
+          authMethod: typedAuth,
+          privateKeyPath: (raw.privateKeyPath as string | null | undefined) ?? null,
+          hasStoredSecret:
+            typeof raw.secret === "string" && raw.secret.trim().length > 0,
+          os: null,
+          arch: null,
+          notes: typeof raw.notes === "string" ? raw.notes : "",
+          proxyEnabled,
+          proxyBashEnabled:
+            typeof raw.proxyBashEnabled === "boolean" ? raw.proxyBashEnabled : false,
+          upstreamProxyMode,
+          upstreamProxyUrl,
+          defaultApprovalMode:
+            (raw.defaultApprovalMode as SshServer["defaultApprovalMode"] | undefined) ??
+            mockState.settings.defaultApprovalMode,
+          status: "disconnected",
+          deployedAgentVersion: null,
+          lastError: null,
+          createdAt: nowIso(),
+          updatedAt: nowIso(),
+        };
+        mockState.servers.push(srv);
+        result.created.push({ ...srv });
+      }
+      return result as TauriCommandMap[K]["result"];
     }
     case "list_projects":
       return [...mockState.projects] as TauriCommandMap[K]["result"];

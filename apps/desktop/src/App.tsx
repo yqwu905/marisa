@@ -363,6 +363,7 @@ export const App: React.FC = () => {
       {serverModalOpen && (
         <ServerManagerModal
           servers={store.servers}
+          settings={store.settings}
           onClose={() => setServerModalOpen(false)}
           onCreate={store.createServer}
           onUpdate={store.updateServer}
@@ -370,6 +371,8 @@ export const App: React.FC = () => {
           onConnect={store.connectServer}
           onDisconnect={store.disconnectServer}
           onDeploy={store.deployServerAgent}
+          onDiscoverSshConfig={store.discoverSshConfigHosts}
+          onImportSshConfig={store.importSshConfigHosts}
         />
       )}
 

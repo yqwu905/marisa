@@ -9,6 +9,7 @@ import {
   type ChatMessageView,
   type CreateSessionInput,
   type CreateTaskInput,
+  type ImportSshServersResult,
   type MemoryFileEntry,
   type ModelCatalogItem,
   type Project,
@@ -17,6 +18,8 @@ import {
   type ProjectInput,
   type ProjectTask,
   type SessionStreamEvent,
+  type SshConfigDiscoveryResult,
+  type SshImportConflictStrategy,
   type SshServer,
   type SshServerInput,
   type UpdateTaskInput,
@@ -63,6 +66,12 @@ export interface MarisaStore {
   connectServer: (id: string) => Promise<SshServer>;
   disconnectServer: (id: string) => Promise<SshServer>;
   deployServerAgent: (id: string, force?: boolean) => Promise<SshServer>;
+  discoverSshConfigHosts: () => Promise<SshConfigDiscoveryResult>;
+  importSshConfigHosts: (
+    inputs: SshServerInput[],
+    conflictStrategy?: SshImportConflictStrategy,
+    overwritePolicy?: boolean
+  ) => Promise<ImportSshServersResult>;
 
   createProject: (input: ProjectInput) => Promise<Project>;
   updateProject: (id: string, input: Partial<ProjectInput>) => Promise<Project>;
@@ -669,6 +678,54 @@ export function useMarisaStore(): MarisaStore {
     [wrapErr]
   );
 
+  const discoverSshConfigHosts = useCallback(
+    () =>
+      wrapErr(async () => {
+        return invokeCmd("discover_ssh_config_hosts", {});
+      }),
+    [wrapErr]
+  );
+
+  const importSshConfigHosts = useCallback(
+    (
+      inputs: SshServerInput[],
+      conflictStrategy?: SshImportConflictStrategy,
+      overwritePolicy?: boolean
+    ) =>
+      wrapErr(async () => {
+        const res = await invokeCmd("import_ssh_config_hosts", {
+          inputs,
+          conflictStrategy,
+          overwritePolicy,
+        });
+        if (res.created.length > 0 || res.updated.length > 0) {
+          setServers((prev) => {
+            const byId = new Map<string, SshServer>();
+            const order: string[] = [];
+            for (const srv of prev) {
+              byId.set(srv.id, srv);
+              order.push(srv.id);
+            }
+            for (const srv of res.created) {
+              if (!byId.has(srv.id)) {
+                order.push(srv.id);
+              }
+              byId.set(srv.id, srv);
+            }
+            for (const srv of res.updated) {
+              if (!byId.has(srv.id)) {
+                order.push(srv.id);
+              }
+              byId.set(srv.id, srv);
+            }
+            return order.map((id) => byId.get(id)!);
+          });
+        }
+        return res;
+      }),
+    [wrapErr]
+  );
+
   const createProject = useCallback(
     (input: ProjectInput) =>
       wrapErr(async () => {
@@ -929,6 +986,8 @@ export function useMarisaStore(): MarisaStore {
     connectServer,
     disconnectServer,
     deployServerAgent,
+    discoverSshConfigHosts,
+    importSshConfigHosts,
     createProject,
     updateProject,
     deleteProject,

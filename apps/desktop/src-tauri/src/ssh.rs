@@ -3,6 +3,7 @@ use crate::{
     models::*,
     proxy::Proxy,
     rpc_peer::{Handler, Peer},
+    ssh_config::expand_home,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use parking_lot::RwLock;
@@ -222,10 +223,7 @@ impl Remote {
             AuthMethod::Key => {
                 let home = dirs::home_dir().context("home directory unavailable")?;
                 let path = match &server.private_key_path {
-                    Some(p) => p
-                        .strip_prefix("~/")
-                        .map(|x| home.join(x))
-                        .unwrap_or_else(|| p.into()),
+                    Some(p) => expand_home(p, &home),
                     None => ["id_ed25519", "id_rsa"]
                         .into_iter()
                         .map(|s| home.join(".ssh").join(s))

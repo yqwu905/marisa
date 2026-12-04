@@ -78,7 +78,7 @@ it("measures TTFT from turn start and falls back to provider duration for closel
     send({ type: "turn_start" });
     now = 1500;
     send({ type: "message_start", message });
-    for (now of [1550, 1570]) {
+    for (now of [1550, 1599.6]) {
       send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "x" } });
     }
     send({ type: "message_end", message });

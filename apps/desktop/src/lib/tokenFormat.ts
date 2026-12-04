@@ -288,18 +288,18 @@ function resolveZonedDayStartMs(
     }
     candidate = targetMidnightWall - p.offsetMs;
   }
-  // Midnight spring-forward fallback: binary search for earliest minute on (year, month, day)
+  // Midnight spring-forward fallback: binary search integer minutes for earliest instant on (year, month, day)
   const targetOrd = year * 10_000 + month * 100 + day;
-  let lo = targetMidnightWall - hintOffsetMs - 3 * 3600_000;
-  let hi = targetMidnightWall - hintOffsetMs + 3 * 3600_000;
-  while (hi - lo > 60_000) {
-    const mid = Math.floor((lo + hi) / 2 / 60_000) * 60_000;
-    const p = getZonedWallParts(mid, formatter);
+  let loMin = Math.floor((targetMidnightWall - hintOffsetMs - 3 * 3600_000) / 60_000);
+  let hiMin = Math.ceil((targetMidnightWall - hintOffsetMs + 3 * 3600_000) / 60_000);
+  while (loMin < hiMin) {
+    const midMin = Math.floor((loMin + hiMin) / 2);
+    const p = getZonedWallParts(midMin * 60_000, formatter);
     const ord = p.year * 10_000 + p.month * 100 + p.day;
-    if (ord < targetOrd) lo = mid + 60_000;
-    else hi = mid;
+    if (ord < targetOrd) loMin = midMin + 1;
+    else hiMin = midMin;
   }
-  return hi;
+  return loMin * 60_000;
 }
 
 export interface ComputedTimeBucketKey {
@@ -370,12 +370,12 @@ export function computeZonedTimeBucket(
       ps.hour !== p.hour ||
       ps.offsetMs !== p.offsetMs
     ) {
-      // Sub-hour DST transition (e.g. Australia/Lord_Howe 01:45+10:30): find exact transition start
-      let lo = naiveStart;
-      let hi = secMs;
-      while (hi - lo > 60_000) {
-        const mid = Math.floor((lo + hi) / 2 / 60_000) * 60_000;
-        const pm = getZonedWallParts(mid, formatter);
+      // Sub-hour DST transition (e.g. Australia/Lord_Howe 01:45+10:30): find exact minute-aligned transition start
+      let loMin = Math.floor(naiveStart / 60_000);
+      let hiMin = Math.floor(secMs / 60_000);
+      while (loMin < hiMin) {
+        const midMin = Math.floor((loMin + hiMin) / 2);
+        const pm = getZonedWallParts(midMin * 60_000, formatter);
         if (
           pm.year === p.year &&
           pm.month === p.month &&
@@ -383,12 +383,12 @@ export function computeZonedTimeBucket(
           pm.hour === p.hour &&
           pm.offsetMs === p.offsetMs
         ) {
-          hi = mid;
+          hiMin = midMin;
         } else {
-          lo = mid + 60_000;
+          loMin = midMin + 1;
         }
       }
-      bucketStartMs = hi;
+      bucketStartMs = loMin * 60_000;
     }
     return {
       bucketStartMs,

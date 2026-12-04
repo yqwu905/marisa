@@ -30,9 +30,9 @@ function messageUsage(m: AssistantMessage, startedAt: number | null, firstTokenA
     ? m.durationMs : startedAt === null ? null : Math.round(now - startedAt);
   const ttftMs = startedAt !== null && firstTokenAt !== null
     ? Math.max(0, Math.round(firstTokenAt - startedAt)) : null;
-  const outputSpanMs = firstTokenAt !== null && lastTokenAt !== null && deltaCount >= 2
-    ? Math.round(lastTokenAt - firstTokenAt) : 0;
-  const generationDurationMs = outputSpanMs >= 50 ? outputSpanMs : null;
+  const rawOutputSpanMs = firstTokenAt !== null && lastTokenAt !== null && deltaCount >= 2
+    ? lastTokenAt - firstTokenAt : 0;
+  const generationDurationMs = rawOutputSpanMs >= 50 ? Math.round(rawOutputSpanMs) : null;
   const cost = m.usage.cost?.total;
   return {
     inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens: count(m.usage.reasoning),

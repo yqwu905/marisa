@@ -161,14 +161,24 @@ describe("tokenFormat helpers", () => {
       "hour",
       "Australia/Lord_Howe"
     );
-    const lhAfter = computeZonedTimeBucket(
-      Date.parse("2026-04-04T15:15:00.000Z"), // 2026-04-05 01:45+10:30
-      "hour",
-      "Australia/Lord_Howe"
-    );
     expect(lhBefore.bucketStartIso).toBe("2026-04-04T14:00:00.000Z");
     expect(lhBefore.offsetLabel).toBe("+11:00");
-    expect(lhAfter.bucketStartIso).toBe("2026-04-04T15:00:00.000Z");
-    expect(lhAfter.offsetLabel).toBe("+10:30");
+
+    // Every instant in the repeated 30-min window [15:00:00Z, 15:29:59Z] must map to 15:00:00.000Z
+    for (const iso of [
+      "2026-04-04T15:00:00.000Z",
+      "2026-04-04T15:00:23.000Z",
+      "2026-04-04T15:15:00.000Z",
+      "2026-04-04T15:16:42.000Z",
+      "2026-04-04T15:29:59.000Z",
+    ]) {
+      const lhAfter = computeZonedTimeBucket(
+        Date.parse(iso),
+        "hour",
+        "Australia/Lord_Howe"
+      );
+      expect(lhAfter.bucketStartIso).toBe("2026-04-04T15:00:00.000Z");
+      expect(lhAfter.offsetLabel).toBe("+10:30");
+    }
   });
 });

@@ -567,11 +567,17 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const old = new Map(mockState.modelSettings.customProviders.map(provider => [provider.id, provider]));
       mockState.modelSettings = {
         builtinProviders: input.builtinProviders,
-        customProviders: input.customProviders.map(({ apiKey, ...provider }) => ({
-          ...provider, hasApiKey: apiKey === undefined
-            ? !!old.get(provider.id)?.hasApiKey && old.get(provider.id)?.baseUrl === provider.baseUrl
-            : !!apiKey.trim(),
-        })),
+        customProviders: input.customProviders.map(({ apiKey, requestHeaders, ...provider }) => {
+          const baseUrl = new URL(provider.baseUrl.trim()).href.replace(/\/+$/, "");
+          const previous = old.get(provider.id);
+          const sameBase = previous?.baseUrl === baseUrl;
+          return {
+            ...provider, baseUrl,
+            hasApiKey: apiKey === undefined ? sameBase && !!previous?.hasApiKey : !!apiKey.trim(),
+            requestHeaderNames: requestHeaders?.map(({ name }) => name.trim().toLowerCase()).sort()
+              ?? (sameBase ? previous.requestHeaderNames : []),
+          };
+        }),
       };
       return mockState.modelSettings as TauriCommandMap[K]["result"];
     }

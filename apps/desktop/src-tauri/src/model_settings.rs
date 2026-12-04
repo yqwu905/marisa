@@ -5,7 +5,7 @@ use crate::{
     proxy::upstream_client,
 };
 use anyhow::{bail, ensure, Context, Result};
-use hyper::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use hyper::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -76,11 +76,18 @@ struct BuiltinModelSelection {
 }
 
 #[derive(Deserialize)]
+struct RequestHeaderInput {
+    name: String,
+    value: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoverModelsInput {
     id: String,
     base_url: String,
     api_key: Option<String>,
+    request_headers: Option<Vec<RequestHeaderInput>>,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +96,7 @@ struct ProviderInput {
     #[serde(flatten)]
     provider: CustomProvider,
     api_key: Option<String>,
+    request_headers: Option<Vec<RequestHeaderInput>>,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +112,17 @@ struct StoredProvider {
     #[serde(flatten)]
     provider: CustomProvider,
     key_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    header_refs: BTreeMap<String, String>,
+}
+
+impl StoredProvider {
+    fn credential_refs(&self) -> impl Iterator<Item = &str> {
+        self.key_ref
+            .iter()
+            .chain(self.header_refs.values())
+            .map(String::as_str)
+    }
 }
 
 #[derive(Serialize)]
@@ -112,6 +131,7 @@ struct PublicProvider<'a> {
     #[serde(flatten)]
     provider: &'a CustomProvider,
     has_api_key: bool,
+    request_header_names: Vec<&'a str>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -198,22 +218,28 @@ impl ModelSettings {
         let mut new_keys = Vec::new();
         let persist = (|| -> Result<()> {
             for item in input.custom_providers {
+                let old = previous
+                    .get(item.provider.id.as_str())
+                    .copied()
+                    .filter(|old| old.provider.base_url == item.provider.base_url);
+                let header_sources = header_sources(old, item.request_headers.as_deref())?;
                 let key_ref = match item.api_key.as_deref().map(str::trim) {
                     Some("") => None,
-                    Some(key) => {
-                        let key_ref = format!("model-{}", uuid::Uuid::new_v4());
-                        self.vault.set(&key_ref, Some(key))?;
-                        new_keys.push(key_ref.clone());
-                        Some(key_ref)
-                    }
-                    None => previous
-                        .get(item.provider.id.as_str())
-                        .filter(|old| old.provider.base_url == item.provider.base_url)
-                        .and_then(|old| old.key_ref.clone()),
+                    Some(key) => Some(self.store_key(key, &mut new_keys)?),
+                    None => old.and_then(|old| old.key_ref.clone()),
                 };
+                let mut header_refs = BTreeMap::new();
+                for (name, source) in header_sources {
+                    let key_ref = match source {
+                        HeaderSource::Saved(key_ref) => key_ref.to_owned(),
+                        HeaderSource::Input(value) => self.store_key(value, &mut new_keys)?,
+                    };
+                    header_refs.insert(name, key_ref);
+                }
                 next.custom_providers.push(StoredProvider {
                     provider: item.provider,
                     key_ref,
+                    header_refs,
                 });
             }
             credentials::atomic(&self.path, &serde_json::to_vec_pretty(&next)?)
@@ -227,18 +253,25 @@ impl ModelSettings {
         let retained: HashSet<_> = next
             .custom_providers
             .iter()
-            .filter_map(|item| item.key_ref.as_deref())
+            .flat_map(StoredProvider::credential_refs)
             .collect();
         for key in state
             .custom_providers
             .iter()
-            .filter_map(|item| item.key_ref.as_deref())
+            .flat_map(StoredProvider::credential_refs)
         {
             if !retained.contains(key) {
                 self.remove_key(key);
             }
         }
         Ok(public_settings(&next))
+    }
+
+    fn store_key(&self, value: &str, new_keys: &mut Vec<String>) -> Result<String> {
+        let key_ref = format!("model-{}", uuid::Uuid::new_v4());
+        self.vault.set(&key_ref, Some(value))?;
+        new_keys.push(key_ref.clone());
+        Ok(key_ref)
     }
 
     fn remove_key(&self, key: &str) {
@@ -260,15 +293,7 @@ impl ModelSettings {
         if endpoint(&item.provider.base_url, "chat/completions")? != *url {
             return Ok(None);
         }
-        let mut headers = HeaderMap::new();
-        if let Some(key_ref) = &item.key_ref {
-            let key = self
-                .vault
-                .read(key_ref)?
-                .context("找不到已保存的 API Key")?;
-            headers.insert(AUTHORIZATION, bearer(&key)?.context("API Key 为空")?);
-        }
-        Ok(Some(headers))
+        Ok(Some(self.upstream_headers(Some(item), None, None)?))
     }
 
     pub async fn discover(
@@ -277,19 +302,18 @@ impl ModelSettings {
         settings: AppSettings,
     ) -> Result<Vec<CustomModel>> {
         let base = base_url(&input.base_url)?;
-        let key = match input.api_key {
-            Some(key) => Some(key),
-            None => {
-                let _lock = self.lock(false)?;
-                let state = self.load()?;
-                state
-                    .custom_providers
-                    .iter()
-                    .find(|item| item.provider.id == input.id && item.provider.base_url == base)
-                    .and_then(|item| item.key_ref.as_deref())
-                    .map(|key_ref| self.vault.read(key_ref)?.context("找不到已保存的 API Key"))
-                    .transpose()?
-            }
+        let headers = {
+            let _lock = self.lock(false)?;
+            let state = self.load()?;
+            let saved = state
+                .custom_providers
+                .iter()
+                .find(|item| item.provider.id == input.id && item.provider.base_url == base);
+            self.upstream_headers(
+                saved,
+                input.api_key.as_deref(),
+                input.request_headers.as_deref(),
+            )?
         };
         let client = upstream_client(
             &settings.default_upstream_proxy_mode,
@@ -297,12 +321,12 @@ impl ModelSettings {
         )?
         .timeout(Duration::from_secs(30))
         .build()?;
-        let url = endpoint(&base, "models")?;
-        let mut request = client.get(url);
-        if let Some(auth) = bearer(key.as_deref().unwrap_or("").trim())? {
-            request = request.header(AUTHORIZATION, auth);
-        }
-        let mut response = request.send().await.context("无法连接模型列表 API")?;
+        let mut response = client
+            .get(endpoint(&base, "models")?)
+            .headers(headers)
+            .send()
+            .await
+            .context("无法连接模型列表 API")?;
         ensure!(
             response.status().is_success(),
             "模型列表 API 返回 HTTP {}",
@@ -318,6 +342,45 @@ impl ModelSettings {
         }
         parse_discovery(&serde_json::from_slice(&body).context("模型列表响应不是有效 JSON")?)
     }
+
+    fn upstream_headers(
+        &self,
+        saved: Option<&StoredProvider>,
+        api_key: Option<&str>,
+        input: Option<&[RequestHeaderInput]>,
+    ) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        for (name, source) in header_sources(saved, input)? {
+            let value = match source {
+                HeaderSource::Saved(key_ref) => self
+                    .vault
+                    .read(key_ref)?
+                    .with_context(|| format!("找不到已保存的请求 Header {name}"))?,
+                HeaderSource::Input(value) => value.to_owned(),
+            };
+            let value = sensitive_header_value(&name, &value)?;
+            headers.insert(HeaderName::from_bytes(name.as_bytes())?, value);
+        }
+        if !headers.contains_key(AUTHORIZATION) {
+            let auth = match api_key {
+                Some(key) => bearer(key.trim())?,
+                None => saved
+                    .and_then(|item| item.key_ref.as_deref())
+                    .map(|key_ref| {
+                        let key = self
+                            .vault
+                            .read(key_ref)?
+                            .context("找不到已保存的 API Key")?;
+                        bearer(&key)?.context("API Key 为空")
+                    })
+                    .transpose()?,
+            };
+            if let Some(auth) = auth {
+                headers.insert(AUTHORIZATION, auth);
+            }
+        }
+        Ok(headers)
+    }
 }
 
 fn public_settings(state: &StoredSettings) -> Value {
@@ -326,6 +389,7 @@ fn public_settings(state: &StoredSettings) -> Value {
         "customProviders": state.custom_providers.iter().map(|item| PublicProvider {
             provider: &item.provider,
             has_api_key: item.key_ref.is_some(),
+            request_header_names: item.header_refs.keys().map(String::as_str).collect(),
         }).collect::<Vec<_>>(),
     })
 }
@@ -362,6 +426,73 @@ fn bearer(key: &str) -> Result<Option<HeaderValue>> {
     let mut value = HeaderValue::from_str(&format!("Bearer {key}")).context("API Key 格式无效")?;
     value.set_sensitive(true);
     Ok(Some(value))
+}
+
+enum HeaderSource<'a> {
+    Saved(&'a str),
+    Input(&'a str),
+}
+
+// A supplied list replaces the saved list. A row without a value keeps the
+// matching credential for the same Provider and base URL.
+fn header_sources<'a>(
+    saved: Option<&'a StoredProvider>,
+    input: Option<&'a [RequestHeaderInput]>,
+) -> Result<BTreeMap<String, HeaderSource<'a>>> {
+    let saved = saved.map(|item| &item.header_refs);
+    let Some(input) = input else {
+        return Ok(saved
+            .into_iter()
+            .flatten()
+            .map(|(name, key_ref)| (name.clone(), HeaderSource::Saved(key_ref)))
+            .collect());
+    };
+    let mut sources = BTreeMap::new();
+    for header in input {
+        let name = HeaderName::from_bytes(header.name.trim().as_bytes())
+            .context("请求 Header 名称无效")?;
+        let name = name.as_str();
+        ensure!(
+            !matches!(
+                name,
+                "host"
+                    | "content-length"
+                    | "connection"
+                    | "proxy-connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "expect"
+                    | "te"
+                    | "trailer"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "x-marisa-gateway-token"
+            ),
+            "请求 Header {name} 由应用管理"
+        );
+        ensure!(!sources.contains_key(name), "重复的请求 Header {name}");
+        let source = match header.value.as_deref() {
+            Some(value) => {
+                sensitive_header_value(name, value)?;
+                HeaderSource::Input(value)
+            }
+            None => HeaderSource::Saved(
+                saved
+                    .and_then(|headers| headers.get(name))
+                    .with_context(|| format!("请输入请求 Header {name} 的值"))?,
+            ),
+        };
+        sources.insert(name.to_owned(), source);
+    }
+    Ok(sources)
+}
+
+fn sensitive_header_value(name: &str, value: &str) -> Result<HeaderValue> {
+    let mut value =
+        HeaderValue::from_str(value).with_context(|| format!("请求 Header {name} 的值无效"))?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 fn validate_provider(provider: &mut CustomProvider) -> Result<()> {
@@ -480,6 +611,10 @@ mod tests {
             }]
         });
         ui.save(serde_json::from_value(input.clone())?)?;
+        assert_eq!(
+            gateway.public()?["customProviders"][0]["requestHeaderNames"],
+            json!([])
+        );
         let target = endpoint(base, "chat/completions")?;
         assert_eq!(
             gateway.auth_for(&id, &target)?.unwrap()[AUTHORIZATION],
@@ -508,6 +643,92 @@ mod tests {
             )?
             .unwrap()
             .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn request_header_values_stay_private_and_bound_to_the_base_url() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let settings = ModelSettings::new(root.path())?;
+        let id = format!("{CUSTOM_PREFIX}{}", uuid::Uuid::new_v4());
+        let base = "https://models.example.test/v1";
+        let target = endpoint(base, "chat/completions")?;
+        let mut input = json!({
+            "builtinProviders": {},
+            "customProviders": [{
+                "id": id, "name": "Test", "baseUrl": base, "enabled": true,
+                "maxTokensField": "max_tokens", "models": [],
+                "requestHeaders": [
+                    {"name": "X-Codehub-Token", "value": "fixture-header-secret"},
+                    {"name": "X-Team", "value": "fixture-team"}
+                ]
+            }]
+        });
+        let public = settings.save(serde_json::from_value(input.clone())?)?;
+        assert_eq!(
+            public["customProviders"][0]["requestHeaderNames"],
+            json!(["x-codehub-token", "x-team"])
+        );
+        assert!(!public.to_string().contains("fixture-header-secret"));
+        assert!(!fs::read_to_string(&settings.path)?.contains("fixture-header-secret"));
+        assert!(!serde_json::to_string(&settings.providers()?)?.contains("x-codehub-token"));
+        let headers = settings.auth_for(&id, &target)?.unwrap();
+        assert_eq!(headers["x-codehub-token"], "fixture-header-secret");
+        assert!(headers["x-codehub-token"].is_sensitive());
+        assert!(!headers.contains_key(AUTHORIZATION));
+        assert!(settings
+            .auth_for(&id, &endpoint(base, "models")?)?
+            .is_none());
+        let original_refs = settings.load()?.custom_providers.remove(0).header_refs;
+
+        for invalid in [
+            json!([{"name": "x-team", "value": "a"}, {"name": "X-TEAM", "value": "b"}]),
+            json!([{"name": "x-team", "value": "a\r\nx-injected: b"}]),
+            json!([{"name": "Transfer-Encoding", "value": "chunked"}]),
+        ] {
+            let mut invalid_input = input.clone();
+            invalid_input["customProviders"][0]["requestHeaders"] = invalid;
+            assert!(settings
+                .save(serde_json::from_value(invalid_input)?)
+                .is_err());
+            assert_eq!(settings.public()?, public);
+        }
+
+        input["customProviders"][0]["apiKey"] = json!("fixture-bearer");
+        input["customProviders"][0]["requestHeaders"] = json!([
+            {"name": "X-CODEHUB-TOKEN"},
+            {"name": "Authorization", "value": "Basic fixture"}
+        ]);
+        settings.save(serde_json::from_value(input.clone())?)?;
+        let headers = settings.auth_for(&id, &target)?.unwrap();
+        assert_eq!(headers["x-codehub-token"], "fixture-header-secret");
+        assert_eq!(headers[AUTHORIZATION], "Basic fixture");
+        assert!(!headers.contains_key("x-team"));
+        assert!(settings.vault.read(&original_refs["x-team"])?.is_none());
+
+        let new_base = "https://other.example.test/v1";
+        input["customProviders"][0]["baseUrl"] = json!(new_base);
+        input["customProviders"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("apiKey");
+        assert!(settings
+            .save(serde_json::from_value(input.clone())?)
+            .is_err());
+        assert!(settings
+            .auth_for(&id, &endpoint(new_base, "chat/completions")?)?
+            .is_none());
+        input["customProviders"][0]["requestHeaders"] = json!([]);
+        settings.save(serde_json::from_value(input)?)?;
+        assert!(settings.auth_for(&id, &target)?.is_none());
+        assert!(settings
+            .auth_for(&id, &endpoint(new_base, "chat/completions")?)?
+            .unwrap()
+            .is_empty());
+        assert!(settings
+            .vault
+            .read(&original_refs["x-codehub-token"])?
+            .is_none());
         Ok(())
     }
 }

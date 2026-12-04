@@ -8,6 +8,7 @@ import {
   type ModelCatalogItem,
   type ModelSettings,
   type ModelThinkingLevel,
+  type RequestHeaderInput,
   type SaveModelSettingsInput,
 } from "@marisa/shared";
 import {
@@ -24,7 +25,20 @@ const action = "orca-btn-ghost h-8 px-2.5 text-[12px]";
 const checkClass = "h-3.5 w-3.5 shrink-0 cursor-pointer accent-[var(--primary)]";
 const pageSize = 40;
 
-type ProviderDraft = CustomProviderSettings & { apiKey?: string };
+type HeaderDraft = RequestHeaderInput & { id: string };
+type ProviderDraft = CustomProviderSettings & { apiKey?: string; requestHeaders: HeaderDraft[] };
+
+function requestHeaderInputs(headers: HeaderDraft[]): RequestHeaderInput[] {
+  return headers.map(({ name, value }) => ({ name, value }));
+}
+
+function normalizedBaseUrl(raw: string) {
+  try {
+    return new URL(raw.trim()).href.replace(/\/+$/, "");
+  } catch {
+    return undefined;
+  }
+}
 
 interface ModelSettingsPanelProps {
   settings: ModelSettings;
@@ -50,14 +64,24 @@ function newModel(): CustomModel {
   };
 }
 
+function toProviderDrafts(providers: CustomProviderSettings[]): ProviderDraft[] {
+  return providers.map((provider) => ({
+    ...provider,
+    requestHeaders: provider.requestHeaderNames.map((name) => ({
+      id: `saved:${name}`,
+      name,
+    })),
+  }));
+}
+
 export function ModelSettingsPanel({
   settings,
   catalog,
   onSave,
 }: ModelSettingsPanelProps) {
   const [builtinProviders, setBuiltins] = useState(settings.builtinProviders);
-  const [customProviders, setCustom] = useState<ProviderDraft[]>(
-    settings.customProviders
+  const [customProviders, setCustom] = useState<ProviderDraft[]>(() =>
+    toProviderDrafts(settings.customProviders)
   );
   const [expanded, setExpanded] = useState<string>();
   const [providerQuery, setProviderQuery] = useState("");
@@ -99,6 +123,8 @@ export function ModelSettingsPanel({
         hasApiKey: false,
         maxTokensField: "max_tokens",
         models: [],
+        requestHeaderNames: [],
+        requestHeaders: [],
       },
     ]);
     setProviderQuery("");
@@ -113,10 +139,15 @@ export function ModelSettingsPanel({
     try {
       const saved = await onSave({
         builtinProviders,
-        customProviders: customProviders.map(({ hasApiKey, ...provider }) => provider),
+        customProviders: customProviders.map(
+          ({ hasApiKey, requestHeaderNames, requestHeaders, ...provider }) => ({
+            ...provider,
+            requestHeaders: requestHeaderInputs(requestHeaders),
+          })
+        ),
       });
       setBuiltins(saved.builtinProviders);
-      setCustom(saved.customProviders);
+      setCustom(toProviderDrafts(saved.customProviders));
       setSavedNotice(true);
     } catch (err) {
       setError(errorMessage(err));
@@ -412,10 +443,9 @@ function CustomProviderEditor({
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(pageSize);
   const [editing, setEditing] = useState<number>();
-  const hasSavedKey =
-    provider.hasApiKey &&
-    provider.apiKey !== "" &&
-    originalBase === provider.baseUrl.trim().replace(/\/+$/, "");
+  const sameBase =
+    originalBase !== undefined && originalBase === normalizedBaseUrl(provider.baseUrl);
+  const hasSavedKey = provider.hasApiKey && provider.apiKey !== "" && sameBase;
   const search = query.trim().toLowerCase();
   const models = provider.models
     .map((model, index) => ({ model, index }))
@@ -424,6 +454,11 @@ function CustomProviderEditor({
         index === editing ||
         `${model.name} ${model.id}`.toLowerCase().includes(search)
     );
+
+  function updateHeader(id: string, patch: Partial<RequestHeaderInput>) {
+    onChange({ requestHeaders: provider.requestHeaders.map(header => header.id === id ? { ...header, ...patch } : header) });
+    setMessage(undefined);
+  }
 
   async function discover() {
     setDetecting(true);
@@ -434,6 +469,7 @@ function CustomProviderEditor({
           id: provider.id,
           baseUrl: provider.baseUrl,
           apiKey: provider.apiKey,
+          requestHeaders: requestHeaderInputs(provider.requestHeaders),
         },
       });
       const merged = mergeDiscoveredModels(provider.models, results);
@@ -505,7 +541,97 @@ function CustomProviderEditor({
             </select>
           </label>
         </div>
-
+        {provider.hasApiKey && !hasSavedKey && provider.apiKey === undefined && (
+          <p className="text-[12px] text-[var(--warning-text)]">
+            Base URL 已变更，请重填 API Key
+          </p>
+        )}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11.5px] text-[var(--fg-3)]">请求 Header</span>
+            <button
+              type="button"
+              className={action}
+              onClick={() => {
+                onChange({
+                  requestHeaders: [
+                    ...provider.requestHeaders,
+                    { id: crypto.randomUUID(), name: "" },
+                  ],
+                });
+                setMessage(undefined);
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              添加 Header
+            </button>
+          </div>
+          {provider.requestHeaders.map((header, index) => {
+            const saved = provider.requestHeaderNames.includes(
+              header.name.trim().toLowerCase()
+            );
+            const canReuse = saved && sameBase;
+            return (
+              <div
+                key={header.id}
+                className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2"
+              >
+                <input
+                  aria-label={`Header ${index + 1} 名称`}
+                  className={field + " font-mono-code"}
+                  value={header.name}
+                  placeholder="X-Header-Name"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  onChange={(event) =>
+                    updateHeader(header.id, { name: event.target.value })
+                  }
+                />
+                <input
+                  aria-label={`Header ${index + 1} 值`}
+                  type="password"
+                  autoComplete="new-password"
+                  className={field}
+                  value={header.value ?? ""}
+                  placeholder={header.value === undefined && canReuse ? "已保存" : "Header 值"}
+                  onChange={(event) =>
+                    updateHeader(header.id, {
+                      value: canReuse
+                        ? event.target.value || undefined
+                        : event.target.value,
+                    })
+                  }
+                />
+                <button
+                  type="button"
+                  className={action}
+                  title="移除 Header"
+                  aria-label={`移除 Header ${index + 1}`}
+                  onClick={() => {
+                    onChange({
+                      requestHeaders: provider.requestHeaders.filter(
+                        (item) => item.id !== header.id
+                      ),
+                    });
+                    setMessage(undefined);
+                  }}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            );
+          })}
+          {!sameBase &&
+            provider.requestHeaders.some(
+              (header) =>
+                header.value === undefined &&
+                provider.requestHeaderNames.includes(header.name.trim().toLowerCase())
+            ) && (
+              <p className="text-[12px] text-[var(--warning-text)]">
+                Base URL 已变更，请重填或移除已保存 Header
+              </p>
+            )}
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"

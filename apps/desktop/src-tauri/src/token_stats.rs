@@ -363,7 +363,7 @@ impl Db {
         let from = range_bound(query.from.as_deref(), "from")?;
         let to = range_bound(query.to.as_deref(), "to")?;
         ensure!(
-            !from.zip(to).is_some_and(|(l, r)| l > r),
+            from.zip(to).is_none_or(|(l, r)| l <= r),
             "from must be at or before to"
         );
         // Round the lower bound up for millisecond-resolution facts.

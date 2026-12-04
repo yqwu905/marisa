@@ -4,6 +4,16 @@ use tempfile::tempdir;
 
 const TIME: &str = "2026-01-31T16:10:00.000Z";
 const COORD: &str = "__project_coordinator__";
+const OLD_FOLDER_PATH: &str = if cfg!(windows) {
+    "C:/dev/Old_API"
+} else {
+    "/dev/Old_API"
+};
+const NEW_FOLDER_PATH: &str = if cfg!(windows) {
+    "C:/dev/New_API"
+} else {
+    "/dev/New_API"
+};
 
 fn id(v: &Value) -> &str {
     v["id"].as_str().unwrap()
@@ -12,7 +22,10 @@ fn database_project(db: &Db, name: &str) -> Result<Value> {
     db.project(None, &json!({"name":name}), &ApprovalMode::Auto)
 }
 fn folder(db: &Db, project: &Value) -> Result<Value> {
-    db.folder(None,&json!({"projectId":id(project),"alias":"api","path":"/dev/Old_API","locationType":"local"}))
+    db.folder(
+        None,
+        &json!({"projectId":id(project),"alias":"api","path":OLD_FOLDER_PATH,"locationType":"local"}),
+    )
 }
 fn session(
     core: &Core,
@@ -429,14 +442,14 @@ fn global_filters_snapshots_and_local_bucket_boundaries() -> Result<()> {
     )?;
     core.db.folder(
         Some(id(&f)),
-        &json!({"path":"/dev/New_API","alias":"new alias"}),
+        &json!({"path":NEW_FOLDER_PATH,"alias":"new alias"}),
     )?;
     for path in ["old_api", "NEW_api"] {
         let r = global(&core, json!({"folderPath":path}))?;
         assert_eq!(r.summary.counts.total_tokens, 20);
         assert_eq!(r.by_project[0].label, "Renamed");
         assert_eq!(r.by_folder[0].label, "new alias");
-        assert_eq!(r.by_folder[0].folder_path.as_deref(), Some("/dev/New_API"));
+        assert_eq!(r.by_folder[0].folder_path.as_deref(), Some(NEW_FOLDER_PATH));
     }
     core.db.delete(Folders, id(&f))?;
     core.db.delete(Projects, id(&p))?;
@@ -444,7 +457,7 @@ fn global_filters_snapshots_and_local_bucket_boundaries() -> Result<()> {
     assert_eq!(r.summary.counts.total_tokens, 20);
     assert_eq!(r.by_project[0].label, "First");
     assert_eq!(r.by_folder[0].label, "api");
-    assert_eq!(r.by_folder[0].folder_path.as_deref(), Some("/dev/Old_API"));
+    assert_eq!(r.by_folder[0].folder_path.as_deref(), Some(OLD_FOLDER_PATH));
     assert!(r
         .filter_options
         .projects

@@ -1309,7 +1309,7 @@ mod tests {
         let project = field(&proj, "id")?;
         let f = core.db.folder(
             None,
-            &json!({"projectId":project,"alias":"work","locationType":"local","path":"/work"}),
+            &json!({"projectId":project,"alias":"work","locationType":"local","path":tmp.path().join("work")}),
         )?;
         let p = core
             .db

@@ -8,7 +8,7 @@ import { createInterface } from "node:readline";
 import type { AddressInfo } from "node:net";
 import { it, expect, vi } from "vitest";
 import { openParams } from "./fixtures.js";
-import type { RuntimeRpcMethods, SessionStreamEvent } from "@marisa/shared";
+import type { RuntimeRpcMethods, RuntimeToHostNotifications, SessionStreamEvent } from "@marisa/shared";
 
 function start(mode: string, home: string, extra: Record<string, string> = {}, autoApprove = true) {
   const bin = process.env.MARISA_TEST_BINARY;
@@ -19,6 +19,7 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
   let stderr = "";
   child.stderr.on("data", chunk => { stderr += chunk.toString(); });
   const lines: string[] = [];
+  const batches: RuntimeToHostNotifications["event.jsonlAppend"][] = [];
   const events: SessionStreamEvent[] = [];
   const waiting = new Map<string, { resolve(value: any): void; reject(error: Error): void }>();
   let completed!: () => void;
@@ -28,8 +29,10 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
   const frames = createInterface({ input: child.stdout, crlfDelay: Infinity });
   frames.on("line", line => {
     const f = JSON.parse(line);
-    if (f.method === "event.jsonlAppend") lines.push(...f.params.lines);
-    else if (f.method === "event.session") {
+    if (f.method === "event.jsonlAppend") {
+      batches.push(f.params);
+      lines.push(...f.params.lines);
+    } else if (f.method === "event.session") {
       events.push(f.params);
       if (f.params.payload.kind === "agent_end") completed();
     } else if (f.method === "host.approval.request") {
@@ -46,7 +49,7 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
   });
   let counter = 0;
   return {
-    events, lines, get approval() { return approval; }, get stderr() { return stderr; }, settled, exited, child,
+    events, lines, batches, get approval() { return approval; }, get stderr() { return stderr; }, settled, exited, child,
     call<K extends keyof RuntimeRpcMethods>(method: K, params: RuntimeRpcMethods[K]["params"]): Promise<RuntimeRpcMethods[K]["result"]> {
       const id = "host-" + ++counter;
       return new Promise((resolve, reject) => {
@@ -139,10 +142,22 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     await rt.call("session.close", { sessionId: "s" });
     const history = [...rt.lines];
     const assistantEntries = history.map(line => JSON.parse(line)).filter(e => e.type === "message" && e.message.role === "assistant");
-    const completedTimestamps = rt.events.flatMap(({ payload }) =>
-      payload.kind === "message_end" && payload.usage ? [payload.assistantTimestampMs] : []);
+    const completions = rt.events.flatMap(({ payload }) =>
+      payload.kind === "message_end" && payload.usage ? [payload] : []);
     expect(assistantEntries).toHaveLength(requests.length);
-    expect(completedTimestamps).toEqual(assistantEntries.map(e => e.message.timestamp));
+    expect(completions).toHaveLength(assistantEntries.length);
+    expect(rt.batches.every(batch => batch.batchId)).toBe(true);
+    expect(new Set(rt.batches.map(batch => batch.batchId)).size).toBe(rt.batches.length);
+    const timings = rt.batches.flatMap(batch => {
+      const ids = batch.lines.map(line => JSON.parse(line).id);
+      for (const timing of batch.entryTimings ?? []) expect(ids).toContain(timing.entryId);
+      return batch.entryTimings ?? [];
+    });
+    expect(timings).toEqual(completions.map((completion, index) => {
+      expect(completion.entryId).toBeUndefined();
+      expect(completion.assistantTimestampMs).toBe(assistantEntries[index].message.timestamp);
+      return { entryId: assistantEntries[index].id, messageId: completion.messageId, usage: completion.usage };
+    }));
     expect(history.join("\n")).not.toContain("ephemeral");
     p.initialJsonlLines = [JSON.stringify({ ...JSON.parse(history[0]), id: "other" }), ...history.slice(1)];
     await expect(rt.call("session.open", p)).rejects.toThrow("JSONL header");

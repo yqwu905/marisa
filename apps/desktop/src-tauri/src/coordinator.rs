@@ -1502,12 +1502,17 @@ impl Core {
         if method == "event.jsonlAppend" {
             let lines: Vec<String> = serde_json::from_value(p["lines"].clone())?;
             let entries = self.history.append(id, &lines)?;
-            let result = self.db.insert_usage(
-                &s,
-                &entries,
-                &mut self.pending_timings.lock(),
-                chrono::Utc::now(),
-            );
+            let result = serde::Deserialize::deserialize(&p)
+                .map_err(anyhow::Error::from)
+                .and_then(|metadata| {
+                    self.db.insert_usage(
+                        &s,
+                        &entries,
+                        &metadata,
+                        &mut self.pending_timings.lock(),
+                        chrono::Utc::now(),
+                    )
+                });
             self.usage_index_result(id, &s, result);
             return Ok(Value::Null);
         }

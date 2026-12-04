@@ -29,9 +29,10 @@ function messageUsage(m: AssistantMessage, startedAt: number | null, firstTokenA
   const durationMs = m.durationMs !== undefined && Number.isSafeInteger(m.durationMs) && m.durationMs > 0
     ? m.durationMs : startedAt === null ? null : Math.round(now - startedAt);
   const ttftMs = startedAt !== null && firstTokenAt !== null
-    ? Math.min(durationMs ?? Infinity, Math.max(0, Math.round(firstTokenAt - startedAt))) : null;
-  const generationDurationMs = firstTokenAt !== null && lastTokenAt !== null && deltaCount >= 2
-    ? Math.max(0, Math.round(lastTokenAt - firstTokenAt)) : null;
+    ? Math.max(0, Math.round(firstTokenAt - startedAt)) : null;
+  const outputSpanMs = firstTokenAt !== null && lastTokenAt !== null && deltaCount >= 2
+    ? Math.round(lastTokenAt - firstTokenAt) : 0;
+  const generationDurationMs = outputSpanMs >= 50 ? outputSpanMs : null;
   const cost = m.usage.cost?.total;
   return {
     inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens: count(m.usage.reasoning),
@@ -39,12 +40,13 @@ function messageUsage(m: AssistantMessage, startedAt: number | null, firstTokenA
     costUsd: Number.isFinite(cost) && cost >= 0 ? cost : 0,
     provider: m.provider ?? null, model: m.provider && model && !model.startsWith(`${m.provider}/`) ? `${m.provider}/${model}` : model,
     durationMs, ttftMs, generationDurationMs,
-    outputTokensPerSec: rate(outputTokens, generationDurationMs !== null && generationDurationMs >= 50 ? generationDurationMs : durationMs),
+    outputTokensPerSec: rate(outputTokens, generationDurationMs ?? durationMs),
   };
 }
 
 export function eventTranslator(emit: (event: SessionEventPayload) => void,
-  entryIdFor?: (message: AssistantMessage) => string | undefined) {
+  entryIdFor?: (message: AssistantMessage) => string | undefined,
+  onUnpersistedUsage?: (message: AssistantMessage, messageId: string, usage: MessageTokenUsage) => void) {
   const ids = { user: "", assistant: "" };
   let startedAt: number | null = null;
   let lastTokenAt: number | null = null;
@@ -96,11 +98,14 @@ export function eventTranslator(emit: (event: SessionEventPayload) => void,
         const m = event.message;
         if (m.role === "assistant" || m.role === "user") {
           const entryId = m.role === "assistant" ? entryIdFor?.(m) : undefined;
+          const usage = m.role === "assistant" && m.usage
+            ? messageUsage(m, startedAt, firstTokenAt, lastTokenAt, outputDeltaCount) : undefined;
+          if (m.role === "assistant" && usage && !entryId) onUnpersistedUsage?.(m, ids.assistant, usage);
           emit({ kind: "message_end", messageId: ids[m.role], text: textOf(m.content), thinking: textOf(m.content, "thinking") || null,
             ...(entryId ? { entryId } : {}),
             ...(m.role === "assistant" && (m.usage || entryId) && Number.isSafeInteger(m.timestamp) && m.timestamp > 0
               ? { assistantTimestampMs: m.timestamp } : {}),
-            ...(m.role === "assistant" && m.usage ? { usage: messageUsage(m, startedAt, firstTokenAt, lastTokenAt, outputDeltaCount) } : {}),
+            ...(usage ? { usage } : {}),
           });
           if (m.role === "assistant") {
             startedAt = lastTokenAt = firstTokenAt = null;

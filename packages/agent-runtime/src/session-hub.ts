@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { isAbsolute, join } from "node:path";
@@ -7,7 +8,7 @@ import {
   SessionManager, SettingsManager, type AgentSession, type FileEntry,
 } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { RuntimeRpcMethods, SessionEventPayload } from "@marisa/shared";
+import type { MessageTokenUsage, RuntimeRpcMethods, SessionEventPayload } from "@marisa/shared";
 import { ApprovalPolicy, modelClassifier } from "./approval.js";
 import { HostClient } from "./host-client.js";
 import { orientation } from "./prompt.js";
@@ -185,16 +186,24 @@ export class SessionHub {
     const skillDir = join(cwd, ".pi", "skills");
     const manager = SessionManager.inMemory(cwd, { id: session.id }, entries.length ? entries : undefined);
     const assistantEntryIds = new WeakMap<object, string>();
+    const pendingTimings = new WeakMap<object, { messageId: string; usage: MessageTokenUsage }>();
     let cursor = manager.getEntryCount();
     let needsHeader = entries.length === 0;
     const flush = () => {
       if (!needsHeader && manager.getEntryCount() === cursor) return;
       const added = manager.getEntries().slice(cursor);
+      const entryTimings = [];
       for (const entry of added) {
-        if (entry.type === "message" && entry.message.role === "assistant") assistantEntryIds.set(entry.message, entry.id);
+        if (entry.type !== "message" || entry.message.role !== "assistant" || !entry.id) continue;
+        assistantEntryIds.set(entry.message, entry.id);
+        const timing = pendingTimings.get(entry.message);
+        if (timing) {
+          entryTimings.push({ entryId: entry.id, ...timing });
+          pendingTimings.delete(entry.message);
+        }
       }
       const lines = (needsHeader ? [manager.getHeader(), ...added] : added).map(e => JSON.stringify(e));
-      this.host.emit("event.jsonlAppend", { sessionId: session.id, lines });
+      this.host.emit("event.jsonlAppend", { sessionId: session.id, lines, batchId: randomUUID(), entryTimings });
       cursor += added.length;
       needsHeader = false;
     };
@@ -228,7 +237,8 @@ export class SessionHub {
       await pi.bindExtensions({ mode: "rpc", onError: error => console.error(error.error) });
       const active = new Set(pi.getActiveToolNames());
       if (names.some(name => !active.has(name)) || active.size !== names.length) throw new Error("Pi tool registration mismatch");
-      const translate = eventTranslator(emit, message => assistantEntryIds.get(message));
+      const translate = eventTranslator(emit, message => assistantEntryIds.get(message),
+        (message, messageId, usage) => pendingTimings.set(message, { messageId, usage }));
       pi.subscribe(event => { flush(); translate(event); });
       flush();
       emit({ kind: "status_changed", status: "idle" });

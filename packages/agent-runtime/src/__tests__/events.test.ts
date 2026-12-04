@@ -61,7 +61,30 @@ it("measures the first output delta, throttles provider counts, and keeps reason
     send({ type: "message_end", message: { ...message, responseModel: "other/full", durationMs: 25,
       usage: { output: 20, input: -1, totalTokens: 99, cost: { total: -1 } } } });
     expect(events.at(-1)).toMatchObject({ usage: { model: "openai/other/full", inputTokens: 0, totalTokens: 99,
-      costUsd: 0, durationMs: 25, ttftMs: 25, generationDurationMs: null, outputTokensPerSec: 800 } });
+      costUsd: 0, durationMs: 25, ttftMs: 50, generationDurationMs: null, outputTokensPerSec: 800 } });
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("measures TTFT from turn start and falls back to provider duration for closely spaced chunks", () => {
+  let now = 1000;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  try {
+    const events: SessionEventPayload[] = [];
+    const translate = eventTranslator(e => events.push(e));
+    const send = (event: unknown) => translate(event as AgentSessionEvent);
+    const message = { role: "assistant", content: [], durationMs: 200, usage: { output: 10 } };
+    send({ type: "turn_start" });
+    now = 1500;
+    send({ type: "message_start", message });
+    for (now of [1550, 1570]) {
+      send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "x" } });
+    }
+    send({ type: "message_end", message });
+    expect(events.at(-1)).toMatchObject({ kind: "message_end", usage: {
+      ttftMs: 550, durationMs: 200, generationDurationMs: null, outputTokensPerSec: 50,
+    } });
   } finally {
     clock.mockRestore();
   }

@@ -268,27 +268,39 @@ fn bucket(
 ) -> Result<(Timestamp, String)> {
     let local = Timestamp::from_millisecond(at_ms)?.to_zoned_datetime(tz.clone());
     let (start, format) = match granularity {
-        TokenStatsTimeGranularity::Hour => (
-            // The builder retains the event's offset when a local hour repeats.
-            local
-                .with()
-                .minute(0)
-                .second(0)
-                .subsec_nanosecond(0)
-                .build()?,
-            if show_offset {
-                "%Y-%m-%d %H:00 %:z"
+        TokenStatsTimeGranularity::Hour => {
+            let offset = local.offset();
+            let hour = local.date().at(local.hour(), 0, 0, 0);
+            let candidate = offset.to_timestamp(hour)?;
+            let start = if tz.to_offset(candidate) == offset {
+                candidate
             } else {
-                "%Y-%m-%d %H:00"
-            },
-        ),
+                // A partial hour starts at the transition. preceding() is exclusive,
+                // so include the event itself when it lands exactly on the boundary.
+                let after = local
+                    .timestamp()
+                    .checked_add(std::time::Duration::from_nanos(1))?;
+                tz.preceding(after)
+                    .next()
+                    .context("No time zone transition at the start of the partial hour")?
+                    .timestamp()
+            };
+            (
+                start.to_zoned_datetime(tz.clone()),
+                if show_offset {
+                    "%Y-%m-%d %H:00 %:z"
+                } else {
+                    "%Y-%m-%d %H:00"
+                },
+            )
+        }
         TokenStatsTimeGranularity::Day => (local.start_of_day()?, "%Y-%m-%d"),
         TokenStatsTimeGranularity::Month => (
             local
                 .date()
                 .first_of_month()
-                .at(0, 0, 0, 0)
-                .to_zoned_datetime(tz.clone())?,
+                .to_zoned_datetime(tz.clone())?
+                .start_of_day()?,
             "%Y-%m",
         ),
     };

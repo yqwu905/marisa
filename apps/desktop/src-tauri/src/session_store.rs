@@ -55,7 +55,7 @@ impl SessionStore {
             }) {
                 Ok(previous) => {
                     for entry in &mut entries {
-                        entry.index += previous;
+                        entry.line_index += previous;
                     }
                 }
                 Err(e) => {

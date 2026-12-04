@@ -6,7 +6,8 @@ use crate::{
 };
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 
@@ -68,7 +69,6 @@ fn safe_count(n: &serde_json::Number) -> i64 {
 }
 
 pub(crate) fn deserialize_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
-    use serde::Deserialize;
     Ok(safe_count(&serde_json::Number::deserialize(d)?))
 }
 impl MessageTokenUsage {
@@ -126,9 +126,9 @@ impl MessageTokenUsage {
         Some(usage)
     }
     fn refresh_speed(&mut self) {
+        self.generation_duration_ms = self.generation_duration_ms.filter(|v| *v >= 50);
         let ms = self
             .generation_duration_ms
-            .filter(|v| *v >= 50)
             .or(self.duration_ms)
             .filter(|v| *v > 0);
         self.output_tokens_per_sec = ms
@@ -139,7 +139,8 @@ impl MessageTokenUsage {
 
 pub struct UsageEntry {
     pub id: Option<String>,
-    pub index: usize,
+    pub line_index: usize,
+    batch_index: usize,
     digest: Option<String>,
     assistant_timestamp_ms: Option<i64>,
     source: &'static str,
@@ -174,12 +175,29 @@ impl UsageEntry {
             assistant_timestamp_ms: m["timestamp"]
                 .as_i64()
                 .filter(|t| *t > 0 && source == "assistant_message"),
-            index,
+            line_index: index,
+            batch_index: index,
             source,
             at: timestamp(&e["timestamp"]).or_else(|| timestamp(&m["timestamp"])),
             usage,
         })
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppendMetadata {
+    batch_id: Option<String>,
+    #[serde(default)]
+    entry_timings: Vec<EntryTiming>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EntryTiming {
+    entry_id: String,
+    message_id: String,
+    usage: MessageTokenUsage,
 }
 
 #[derive(Clone)]
@@ -210,6 +228,7 @@ impl Db {
                     self.insert_usage(
                         &s,
                         &entries,
+                        &AppendMetadata::default(),
                         &mut PendingTimings::new(),
                         timestamp(&s["createdAt"]).unwrap_or_else(Utc::now),
                     )
@@ -228,6 +247,7 @@ impl Db {
         &self,
         s: &Value,
         entries: &[UsageEntry],
+        metadata: &AppendMetadata,
         pending: &mut PendingTimings,
         fallback: DateTime<Utc>,
     ) -> Result<bool> {
@@ -240,25 +260,36 @@ impl Db {
         let mut changed = false;
         let mut queue = pending.get(&ctx.session_id).cloned().unwrap_or_default();
         let mut has_new_reply = false;
+        let entry_timings: HashMap<_, _> = metadata
+            .entry_timings
+            .iter()
+            .map(|timing| (timing.entry_id.as_str(), timing))
+            .collect();
+        let legacy_batch = metadata.batch_id.is_none() && entry_timings.is_empty();
         let mut occurrences = HashMap::<&str, usize>::new();
         for entry in entries {
             let id = if let Some(digest) = entry.digest.as_deref() {
-                let ordinal = occurrences.entry(digest).or_default();
-                let canonical = format!("anon:{}:{digest}:{ordinal}", ctx.session_id);
-                *ordinal += 1;
+                let canonical = if let Some(batch_id) = &metadata.batch_id {
+                    format!("{}:batch:{batch_id}:{}", ctx.session_id, entry.batch_index)
+                } else {
+                    let ordinal = occurrences.entry(digest).or_default();
+                    let id = format!("anon:{}:{digest}:{ordinal}", ctx.session_id);
+                    *ordinal += 1;
+                    id
+                };
                 // A physical line maps history views and startup re-reads to the original
                 // batch-local occurrence, even when an entire batch has been replayed.
                 tx.prepare_cached("INSERT OR IGNORE INTO token_usage_lines VALUES (?1,?2,?3)")?
-                    .execute(params![ctx.session_id, entry.index, canonical])?;
+                    .execute(params![ctx.session_id, entry.line_index, canonical])?;
                 let stored: String = tx.prepare_cached("SELECT event_id FROM token_usage_lines WHERE session_id=?1 AND line_index=?2")?
-                    .query_row(params![ctx.session_id,entry.index], |r| r.get(0))?;
+                    .query_row(params![ctx.session_id,entry.line_index], |r| r.get(0))?;
                 // Preserve any timing already attached by an older, line-keyed index.
                 tx.prepare_cached(
                     "UPDATE token_usage_events SET id=?1 WHERE id=?2 AND entry_id IS NULL",
                 )?
                 .execute(params![
                     stored,
-                    format!("{}:line-{}", ctx.session_id, entry.index)
+                    format!("{}:line-{}", ctx.session_id, entry.line_index)
                 ])?;
                 stored
             } else {
@@ -290,10 +321,16 @@ impl Db {
                 if let Some(ts) = entry.assistant_timestamp_ms {
                     tx.prepare_cached("UPDATE token_usage_events SET assistant_timestamp_ms=?2 WHERE id=?1 AND assistant_timestamp_ms IS NULL")?.execute(params![id,ts])?;
                 }
+            }
+            changed |= inserted > 0;
+            if entry.source != "assistant_message" {
                 continue;
             }
-            changed = true;
-            if entry.source == "assistant_message" {
+            if let Some(timing) = entry.id.as_deref().and_then(|id| entry_timings.get(id)) {
+                // Pi associates the live message object with its durable ID at append time.
+                changed |= apply_timing(&tx, &id, &timing.message_id, &timing.usage)?;
+                queue.retain(|t| t.message_id != timing.message_id);
+            } else if inserted > 0 {
                 has_new_reply = true;
                 // The runtime delivered these completions before their JSONL records.
                 // Consume matching replies in order even when persistence was delayed.
@@ -301,6 +338,9 @@ impl Db {
                     .iter()
                     .position(|t| t.entry_id.is_some() && t.entry_id == entry.id);
                 let pos = exact_id.or_else(|| {
+                    if !legacy_batch {
+                        return None;
+                    }
                     queue.iter().position(|t| {
                         if t.entry_id.is_some() {
                             return false;
@@ -317,7 +357,8 @@ impl Db {
                     })
                 });
                 if let Some(pos) = pos {
-                    apply_timing(&tx, &id, &queue.remove(pos).unwrap())?;
+                    let timing = queue.remove(pos).unwrap();
+                    apply_timing(&tx, &id, &timing.message_id, &timing.usage)?;
                 }
             }
         }
@@ -347,19 +388,18 @@ impl Db {
         if seen {
             return Ok(false);
         }
-        let id: Option<String> = if timing.entry_id.is_none()
-            && timing.assistant_timestamp_ms.is_none()
-        {
-            None
-        } else {
-            tx.query_row("SELECT id FROM token_usage_events WHERE session_id=?1 AND source='assistant_message'
-                AND timing_message_id IS NULL AND (entry_id=?2 OR (?2 IS NULL AND assistant_timestamp_ms=?3))
-                ORDER BY rowid LIMIT 1", params![session,timing.entry_id,timing.assistant_timestamp_ms], |r| r.get(0)).optional()?
-        };
-        if let Some(id) = id {
-            apply_timing(&tx, &id, &timing)?;
-            tx.commit()?;
-            return Ok(true);
+        if let Some(entry_id) = &timing.entry_id {
+            let id = format!("{session}:{entry_id}");
+            if apply_timing(&tx, &id, &timing.message_id, &timing.usage)? {
+                tx.commit()?;
+                if let Some(queue) = pending.get_mut(session) {
+                    queue.retain(|t| t.message_id != timing.message_id);
+                    if queue.is_empty() {
+                        pending.remove(session);
+                    }
+                }
+                return Ok(true);
+            }
         }
         let queue = pending.entry(session.into()).or_default();
         if !queue.iter().any(|t| t.message_id == timing.message_id) {
@@ -392,9 +432,15 @@ impl Db {
     }
 }
 
-fn apply_timing(c: &Connection, id: &str, timing: &Timing) -> Result<()> {
-    c.execute("UPDATE token_usage_events SET duration_ms=coalesce(duration_ms,?2),ttft_ms=coalesce(ttft_ms,?3),
-        generation_duration_ms=coalesce(generation_duration_ms,?4), timing_message_id=?5 WHERE id=?1",
-        params![id,timing.usage.duration_ms,timing.usage.ttft_ms,timing.usage.generation_duration_ms,timing.message_id])?;
-    Ok(())
+fn apply_timing(
+    c: &Connection,
+    id: &str,
+    message_id: &str,
+    usage: &MessageTokenUsage,
+) -> Result<bool> {
+    let changed = c.execute("UPDATE token_usage_events SET duration_ms=coalesce(duration_ms,?2),ttft_ms=coalesce(ttft_ms,?3),
+        generation_duration_ms=coalesce(generation_duration_ms,?4), timing_message_id=?5
+        WHERE id=?1 AND source='assistant_message' AND timing_message_id IS NULL",
+        params![id,usage.duration_ms,usage.ttft_ms,usage.generation_duration_ms.filter(|v| *v >= 50),message_id])?;
+    Ok(changed > 0)
 }

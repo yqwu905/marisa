@@ -237,7 +237,7 @@ fn correlates_both_arrival_orders_with_history_and_weighted_session_speed() -> R
             b.duration_ms,
             b.output_tokens_per_sec
         ),
-        (Some(300), Some(20), Some(2000), Some(20.))
+        (Some(300), None, Some(2000), Some(20.))
     );
     let mut child = assistant("first", TIME, 15);
     child["message"]["responseModel"] = json!("other");
@@ -496,6 +496,39 @@ fn pending_equal_output_counts_follow_fifo_and_idless_history_keeps_line_keys() 
 }
 
 #[test]
+fn idless_usage_deduplicates_replays_by_batch_and_original_line_position() -> Result<()> {
+    let dir = tempdir()?;
+    let core = Core::new(
+        dir.path().into(),
+        dir.path().into(),
+        Arc::new(|_, _| Ok(())),
+    )?;
+    let project = database_project(&core.db, "Batch replay")?;
+    let s = session(&core, &project, None, None)?;
+    let entry = json!({"type":"usage","usage":{"output":10}}).to_string();
+    let lines = [json!({"type":"session"}).to_string(), entry.clone(), entry];
+    for (batch, expected) in [("first", 2), ("first", 2), ("second", 4)] {
+        core.incoming(
+            "peer",
+            "event.jsonlAppend",
+            json!({"sessionId":id(&s),"batchId":batch,"lines":lines}),
+        )?;
+        assert_eq!(global(&core, json!({}))?.summary.event_count, expected);
+    }
+    core.db.backfill_usage(&core.history)?;
+    let conn = core.db.0.lock();
+    let mut stmt = conn.prepare("SELECT id FROM token_usage_events ORDER BY rowid")?;
+    let keys = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    assert_eq!(
+        keys,
+        ["first:1", "first:2", "second:1", "second:2"].map(|key| format!("{}:batch:{key}", id(&s)))
+    );
+    Ok(())
+}
+
+#[test]
 fn backfill_skips_unreadable_sessions_failed_inserts_and_malformed_lines() -> Result<()> {
     let dir = tempdir()?;
     let store = SessionStore::new(dir.path())?;
@@ -644,6 +677,64 @@ fn timing_waits_for_exact_reply_despite_identical_recent_usage() -> Result<()> {
 }
 
 #[test]
+fn append_timing_targets_only_the_exact_entry_among_identical_replies() -> Result<()> {
+    let dir = tempdir()?;
+    let core = Core::new(
+        dir.path().into(),
+        dir.path().into(),
+        Arc::new(|_, _| Ok(())),
+    )?;
+    let p = database_project(&core.db, "Same millisecond")?;
+    let s = session(&core, &p, None, None)?;
+    let mut old = assistant("old", TIME, 10);
+    old["message"]["timestamp"] = json!(DateTime::parse_from_rfc3339(TIME)?.timestamp_millis());
+    core.history.append(id(&s), &[old.to_string()])?;
+    core.db.backfill_usage(&core.history)?;
+    let mut other = old.clone();
+    other["id"] = json!("other");
+    let mut new = old.clone();
+    new["id"] = json!("new");
+    let mut event = end_params(&s, &new, 200, 550, Some(75));
+    event["payload"].as_object_mut().unwrap().remove("entryId");
+    let batch = json!({"sessionId":id(&s),"batchId":"same-ms","lines":[other.to_string(),new.to_string()],
+        "entryTimings":[{"entryId":id(&new),"messageId":event["payload"]["messageId"],"usage":event["payload"]["usage"]}]});
+    core.incoming("peer", "event.session", event.clone())?;
+    assert_eq!(core.db.session_token_stats(id(&s))?.avg_ttft_ms, None);
+    core.incoming("peer", "event.jsonlAppend", batch.clone())?;
+    core.incoming("peer", "event.session", event)?;
+    core.incoming("peer", "event.jsonlAppend", batch)?;
+    assert!(!core.pending_timings.lock().contains_key(id(&s)));
+    let conn = core.db.0.lock();
+    let mut stmt = conn.prepare("SELECT entry_id,timing_message_id,duration_ms,ttft_ms,generation_duration_ms FROM token_usage_events ORDER BY rowid")?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        rows,
+        [
+            ("old".into(), None, None, None, None),
+            ("other".into(), None, None, None, None),
+            (
+                "new".into(),
+                Some("live-new".into()),
+                Some(200),
+                Some(550),
+                Some(75)
+            ),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn iana_buckets_follow_summer_midnight_and_distinguish_repeated_hours() -> Result<()> {
     let dir = tempdir()?;
     let core = Core::new(
@@ -693,6 +784,56 @@ fn iana_buckets_follow_summer_midnight_and_distinguish_repeated_hours() -> Resul
         .unwrap_err()
         .to_string()
         .contains("Mars/Olympus"));
+    Ok(())
+}
+
+#[test]
+fn partial_hour_folds_and_fractional_offsets_use_real_local_boundaries() -> Result<()> {
+    let dir = tempdir()?;
+    let core = Core::new(
+        dir.path().into(),
+        dir.path().into(),
+        Arc::new(|_, _| Ok(())),
+    )?;
+    let p = database_project(&core.db, "Partial hours")?;
+    let s = session(&core, &p, None, None)?;
+    for (id, at) in [
+        ("first", "2026-04-04T14:15:00Z"),      // 01:15 +11:00
+        ("transition", "2026-04-04T15:00:00Z"), // 01:30 +10:30
+        ("second", "2026-04-04T15:15:00Z"),     // 01:45 +10:30
+    ] {
+        append(&core, &s, &[assistant(id, at, 10)])?;
+    }
+    let timeline = |zone: &str, granularity: &str| -> Result<_> {
+        Ok(global(&core, json!({"timeZone":zone,"granularity":granularity}))?.timeline)
+    };
+    let lord_howe = "Australia/Lord_Howe";
+    let hours = timeline(lord_howe, "hour")?;
+    assert_eq!(
+        hours
+            .iter()
+            .map(|b| (&*b.bucket_start, &*b.label, b.event_count))
+            .collect::<Vec<_>>(),
+        [
+            ("2026-04-04T14:00:00.000Z", "2026-04-05 01:00 +11:00", 1),
+            ("2026-04-04T15:00:00.000Z", "2026-04-05 01:00 +10:30", 2),
+        ]
+    );
+    for (zone, granularity, start) in [
+        (lord_howe, "day", "2026-04-04T13:00:00.000Z"),
+        (lord_howe, "month", "2026-03-31T13:00:00.000Z"),
+        ("Asia/Kolkata", "day", "2026-04-03T18:30:00.000Z"),
+        ("Asia/Kolkata", "month", "2026-03-31T18:30:00.000Z"),
+    ] {
+        let buckets = timeline(zone, granularity)?;
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].bucket_start, start);
+    }
+    let kolkata = timeline("Asia/Kolkata", "hour")?;
+    assert_eq!(
+        kolkata.iter().map(|b| &*b.bucket_start).collect::<Vec<_>>(),
+        ["2026-04-04T13:30:00.000Z", "2026-04-04T14:30:00.000Z",]
+    );
     Ok(())
 }
 

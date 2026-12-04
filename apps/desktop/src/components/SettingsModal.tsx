@@ -216,7 +216,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="flex items-center gap-2 text-[13.5px] font-medium text-zinc-100">
                   <span>软件更新（GitHub Releases）</span>
                   <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono-code text-[11.5px] text-zinc-300">
-                    v{updateState?.currentVersion ?? "0.1.1"}
+                    v{updateState?.currentVersion ?? "0.1.2"}
                   </span>
                 </div>
                 <div className="mt-1 text-[12px] text-zinc-400">

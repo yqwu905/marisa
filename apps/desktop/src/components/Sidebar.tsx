@@ -173,7 +173,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               title="软件更新与版本信息"
               className="rounded-md px-2 py-1 font-mono-code text-[11.5px] text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
             >
-              v{updateState?.currentVersion ?? "0.1.1"}
+              v{updateState?.currentVersion ?? "0.1.2"}
             </button>
           )}
           <button

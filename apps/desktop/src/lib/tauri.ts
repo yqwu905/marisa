@@ -133,6 +133,39 @@ function addCounts(target: TokenUsageCounts, ev: TokenUsageCounts): void {
   target.costUsd += ev.costUsd;
 }
 
+function removeMockSessionsCascade(seedIds: Iterable<string>): string[] {
+  const removed = new Set<string>();
+  for (const id of seedIds) {
+    if (id && mockState.sessions.some((s) => s.id === id)) {
+      removed.add(id);
+    }
+  }
+  let expanded = true;
+  while (expanded) {
+    expanded = false;
+    for (const s of mockState.sessions) {
+      if (s.parentSessionId && removed.has(s.parentSessionId) && !removed.has(s.id)) {
+        removed.add(s.id);
+        expanded = true;
+      }
+    }
+  }
+  if (removed.size > 0) {
+    mockState.sessions = mockState.sessions.filter((s) => !removed.has(s.id));
+    for (const id of removed) {
+      delete mockState.messages[id];
+      delete mockState.todos[id];
+    }
+    mockState.questions = mockState.questions.filter(
+      (q) => !removed.has(q.sessionId) && !removed.has(q.rootSessionId)
+    );
+    mockState.approvals = mockState.approvals.filter(
+      (a) => !removed.has(a.sessionId) && !removed.has(a.rootSessionId)
+    );
+  }
+  return [...removed];
+}
+
 function effectiveDurationMs(
   generationDurationMs: number | null,
   durationMs: number | null
@@ -1054,8 +1087,17 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     }
     case "delete_project": {
       const id = String(a.id);
+      const existed = mockState.projects.some((p) => p.id === id);
+      const deletedSessionIds = removeMockSessionsCascade(
+        mockState.sessions.filter((s) => s.projectId === id).map((s) => s.id)
+      );
+      mockState.folders = mockState.folders.filter((f) => f.projectId !== id);
+      mockState.tasks = mockState.tasks.filter((t) => t.projectId !== id);
       mockState.projects = mockState.projects.filter((p) => p.id !== id);
-      return true as TauriCommandMap[K]["result"];
+      return {
+        deleted: existed,
+        deletedSessionIds,
+      } as TauriCommandMap[K]["result"];
     }
     case "complete_ssh_directory":
       return completeMockDirectory(args as TauriCommandMap["complete_ssh_directory"]["args"]) as TauriCommandMap[K]["result"];
@@ -1105,8 +1147,15 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     }
     case "remove_folder": {
       const id = String(a.id);
+      const existed = mockState.folders.some((f) => f.id === id);
+      const deletedSessionIds = removeMockSessionsCascade(
+        mockState.sessions.filter((s) => s.folderId === id).map((s) => s.id)
+      );
       mockState.folders = mockState.folders.filter((f) => f.id !== id);
-      return true as TauriCommandMap[K]["result"];
+      return {
+        deleted: existed,
+        deletedSessionIds,
+      } as TauriCommandMap[K]["result"];
     }
     case "list_tasks": {
       const projectId = String(a.projectId);
@@ -1251,11 +1300,11 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     }
     case "delete_session": {
       const sessionId = String(a.sessionId);
-      mockState.sessions = mockState.sessions.filter(
-        (s) => s.id !== sessionId && s.parentSessionId !== sessionId
-      );
-      delete mockState.messages[sessionId];
-      return true as TauriCommandMap[K]["result"];
+      const deletedSessionIds = removeMockSessionsCascade([sessionId]);
+      return {
+        deleted: deletedSessionIds.length > 0,
+        deletedSessionIds,
+      } as TauriCommandMap[K]["result"];
     }
     case "get_session_messages": {
       const sessionId = String(a.sessionId);

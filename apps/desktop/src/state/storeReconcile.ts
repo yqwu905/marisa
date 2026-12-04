@@ -11,6 +11,7 @@ export interface SessionGraphSources<T extends SubagentLinkLike = SubagentLinkLi
 }
 
 const MAX_TRACKER_ENTRIES = 1000;
+const HARD_MAX_TRACKER_ENTRIES = 50000;
 
 function trimMap<K, V>(map: Map<K, V>, maxEntries = MAX_TRACKER_ENTRIES): void {
   if (map.size <= maxEntries) return;
@@ -23,14 +24,39 @@ function trimMap<K, V>(map: Map<K, V>, maxEntries = MAX_TRACKER_ENTRIES): void {
   }
 }
 
-function trimSet<K>(set: Set<K>, maxEntries = MAX_TRACKER_ENTRIES): void {
-  if (set.size <= maxEntries) return;
-  const dropCount = set.size - maxEntries;
-  let dropped = 0;
-  for (const key of set) {
-    set.delete(key);
-    dropped += 1;
-    if (dropped >= dropCount) break;
+function oldestActiveStartSeq(activeSnapshots: Map<number, number>): number {
+  let min = Number.POSITIVE_INFINITY;
+  for (const startSeq of activeSnapshots.values()) {
+    if (startSeq < min) min = startSeq;
+  }
+  return min;
+}
+
+/**
+ * Prunes sequence-tagged markers while strictly preserving:
+ * - Any marker with seq >= oldest in-flight snapshot's startSeq (so no older
+ *   snapshot can ever resurrect a deleted/resolved item), and
+ * - The latest deletion/resolution batch (seq === currentSeq) up to the hard cap
+ *   so a bulk operation > 1,000 items never immediately discards its own markers.
+ */
+function pruneSeqMap(
+  map: Map<string, number>,
+  activeSnapshots: Map<number, number>,
+  currentSeq: number,
+  maxEntries = MAX_TRACKER_ENTRIES
+): void {
+  if (map.size <= maxEntries) return;
+  const protectedFromSeq = Math.min(oldestActiveStartSeq(activeSnapshots), currentSeq);
+  let over = map.size - maxEntries;
+  for (const [key, seq] of map.entries()) {
+    if (over <= 0) break;
+    if (seq < protectedFromSeq) {
+      map.delete(key);
+      over -= 1;
+    }
+  }
+  if (activeSnapshots.size === 0 && map.size > HARD_MAX_TRACKER_ENTRIES) {
+    trimMap(map, HARD_MAX_TRACKER_ENTRIES);
   }
 }
 
@@ -179,6 +205,11 @@ export function pruneSubagentsByParent<T extends SubagentLinkLike>(
   return changed ? next : prev;
 }
 
+export interface SnapshotLease {
+  token: number;
+  startSeq: number;
+}
+
 export interface PendingItemLike {
   id: string;
   sessionId: string;
@@ -187,6 +218,8 @@ export interface PendingItemLike {
 
 export interface PendingReconcileTracker {
   seq: number;
+  nextToken: number;
+  activeSnapshots: Map<number, number>;
   arrivedSeqById: Map<string, number>;
   resolvedSeqById: Map<string, number>;
   evictedSessionSeqById: Map<string, number>;
@@ -195,14 +228,35 @@ export interface PendingReconcileTracker {
 export function createPendingReconcileTracker(): PendingReconcileTracker {
   return {
     seq: 0,
+    nextToken: 0,
+    activeSnapshots: new Map(),
     arrivedSeqById: new Map(),
     resolvedSeqById: new Map(),
     evictedSessionSeqById: new Map(),
   };
 }
 
-export function beginPendingSnapshot(tracker: PendingReconcileTracker): number {
-  return ++tracker.seq;
+export function beginPendingSnapshot(
+  tracker: PendingReconcileTracker
+): SnapshotLease {
+  const token = ++tracker.nextToken;
+  const startSeq = ++tracker.seq;
+  tracker.activeSnapshots.set(token, startSeq);
+  return { token, startSeq };
+}
+
+export function endPendingSnapshot(
+  tracker: PendingReconcileTracker,
+  token: number
+): void {
+  tracker.activeSnapshots.delete(token);
+  pruneSeqMap(tracker.resolvedSeqById, tracker.activeSnapshots, tracker.seq);
+  pruneSeqMap(
+    tracker.evictedSessionSeqById,
+    tracker.activeSnapshots,
+    tracker.seq
+  );
+  pruneSeqMap(tracker.arrivedSeqById, tracker.activeSnapshots, tracker.seq);
 }
 
 /**
@@ -224,7 +278,7 @@ export function recordPendingArrived(
   }
   if (!tracker.arrivedSeqById.has(item.id)) {
     tracker.arrivedSeqById.set(item.id, ++tracker.seq);
-    trimMap(tracker.arrivedSeqById);
+    pruneSeqMap(tracker.arrivedSeqById, tracker.activeSnapshots, tracker.seq);
   }
   return true;
 }
@@ -234,7 +288,7 @@ export function recordPendingResolved(
   requestId: string
 ): void {
   tracker.resolvedSeqById.set(requestId, ++tracker.seq);
-  trimMap(tracker.resolvedSeqById);
+  pruneSeqMap(tracker.resolvedSeqById, tracker.activeSnapshots, tracker.seq);
 }
 
 export function recordPendingSessionsEvicted(
@@ -245,7 +299,7 @@ export function recordPendingSessionsEvicted(
   for (const sid of sessionIds) {
     tracker.evictedSessionSeqById.set(sid, seq);
   }
-  trimMap(tracker.evictedSessionSeqById);
+  pruneSeqMap(tracker.evictedSessionSeqById, tracker.activeSnapshots, seq);
 }
 
 /**
@@ -297,15 +351,25 @@ export function reconcilePendingSnapshot<T extends PendingItemLike>(
 
 export interface SessionStatusTracker {
   seq: number;
-  lastEventSeqBySession: Map<string, number>;
-  deletedSessions: Set<string>;
+  nextToken: number;
+  activeSnapshots: Map<number, number>;
+  lastStatusSeqBySession: Map<string, number>;
+  lastConfigSeqBySession: Map<string, number>;
+  deletedSeqBySession: Map<string, number>;
+  deletedSeqByFolder: Map<string, number>;
+  deletedSeqByProject: Map<string, number>;
 }
 
 export function createSessionStatusTracker(): SessionStatusTracker {
   return {
     seq: 0,
-    lastEventSeqBySession: new Map(),
-    deletedSessions: new Set(),
+    nextToken: 0,
+    activeSnapshots: new Map(),
+    lastStatusSeqBySession: new Map(),
+    lastConfigSeqBySession: new Map(),
+    deletedSeqBySession: new Map(),
+    deletedSeqByFolder: new Map(),
+    deletedSeqByProject: new Map(),
   };
 }
 
@@ -313,27 +377,97 @@ export function captureStatusSeq(tracker: SessionStatusTracker): number {
   return tracker.seq;
 }
 
+export function beginSessionSnapshot(
+  tracker: SessionStatusTracker
+): SnapshotLease {
+  const token = ++tracker.nextToken;
+  const startSeq = tracker.seq;
+  tracker.activeSnapshots.set(token, startSeq);
+  return { token, startSeq };
+}
+
+export function endSessionSnapshot(
+  tracker: SessionStatusTracker,
+  token: number
+): void {
+  tracker.activeSnapshots.delete(token);
+  pruneSeqMap(tracker.deletedSeqBySession, tracker.activeSnapshots, tracker.seq);
+  pruneSeqMap(tracker.deletedSeqByFolder, tracker.activeSnapshots, tracker.seq);
+  pruneSeqMap(tracker.deletedSeqByProject, tracker.activeSnapshots, tracker.seq);
+  pruneSeqMap(tracker.lastStatusSeqBySession, tracker.activeSnapshots, tracker.seq);
+  pruneSeqMap(tracker.lastConfigSeqBySession, tracker.activeSnapshots, tracker.seq);
+}
+
+export function isSessionDeleted(
+  tracker: SessionStatusTracker,
+  sessionId: string
+): boolean {
+  return tracker.deletedSeqBySession.has(sessionId);
+}
+
+export function isSessionRecordDeleted(
+  tracker: SessionStatusTracker,
+  session: Pick<AgentSessionRecord, "id" | "folderId" | "projectId" | "parentSessionId">
+): boolean {
+  if (tracker.deletedSeqBySession.has(session.id)) return true;
+  if (session.parentSessionId && tracker.deletedSeqBySession.has(session.parentSessionId)) {
+    return true;
+  }
+  if (session.folderId && tracker.deletedSeqByFolder.has(session.folderId)) return true;
+  if (tracker.deletedSeqByProject.has(session.projectId)) return true;
+  return false;
+}
+
 export function recordSessionStatusEvent(
+  tracker: SessionStatusTracker,
+  sessionId: string,
+  includeConfig = false
+): number {
+  const next = ++tracker.seq;
+  tracker.lastStatusSeqBySession.set(sessionId, next);
+  if (includeConfig) {
+    tracker.lastConfigSeqBySession.set(sessionId, next);
+  }
+  pruneSeqMap(tracker.lastStatusSeqBySession, tracker.activeSnapshots, next);
+  if (includeConfig) {
+    pruneSeqMap(tracker.lastConfigSeqBySession, tracker.activeSnapshots, next);
+  }
+  return next;
+}
+
+export function recordSessionConfigEvent(
   tracker: SessionStatusTracker,
   sessionId: string
 ): number {
   const next = ++tracker.seq;
-  tracker.lastEventSeqBySession.set(sessionId, next);
-  trimMap(tracker.lastEventSeqBySession);
+  tracker.lastConfigSeqBySession.set(sessionId, next);
+  pruneSeqMap(tracker.lastConfigSeqBySession, tracker.activeSnapshots, next);
   return next;
 }
 
 export function recordSessionsDeleted(
   tracker: SessionStatusTracker,
-  sessionIds: Iterable<string>
+  sessionIds: Iterable<string>,
+  options?: { folderId?: string; projectId?: string }
 ): number {
   const next = ++tracker.seq;
   for (const sid of sessionIds) {
-    tracker.lastEventSeqBySession.set(sid, next);
-    tracker.deletedSessions.add(sid);
+    if (!sid) continue;
+    tracker.lastStatusSeqBySession.set(sid, next);
+    tracker.lastConfigSeqBySession.set(sid, next);
+    tracker.deletedSeqBySession.set(sid, next);
   }
-  trimMap(tracker.lastEventSeqBySession);
-  trimSet(tracker.deletedSessions);
+  if (options?.folderId) {
+    tracker.deletedSeqByFolder.set(options.folderId, next);
+  }
+  if (options?.projectId) {
+    tracker.deletedSeqByProject.set(options.projectId, next);
+  }
+  pruneSeqMap(tracker.deletedSeqBySession, tracker.activeSnapshots, next);
+  pruneSeqMap(tracker.deletedSeqByFolder, tracker.activeSnapshots, next);
+  pruneSeqMap(tracker.deletedSeqByProject, tracker.activeSnapshots, next);
+  pruneSeqMap(tracker.lastStatusSeqBySession, tracker.activeSnapshots, next);
+  pruneSeqMap(tracker.lastConfigSeqBySession, tracker.activeSnapshots, next);
   return next;
 }
 
@@ -342,10 +476,64 @@ export function shouldApplySessionCommandResult(
   sessionId: string,
   startSeq: number
 ): boolean {
-  if (tracker.deletedSessions.has(sessionId)) {
+  if (tracker.deletedSeqBySession.has(sessionId)) {
     return false;
   }
-  return (tracker.lastEventSeqBySession.get(sessionId) ?? 0) <= startSeq;
+  return (tracker.lastStatusSeqBySession.get(sessionId) ?? 0) <= startSeq;
+}
+
+export function shouldApplySessionConfigResult(
+  tracker: SessionStatusTracker,
+  sessionId: string,
+  startSeq: number
+): boolean {
+  if (tracker.deletedSeqBySession.has(sessionId)) {
+    return false;
+  }
+  return (tracker.lastConfigSeqBySession.get(sessionId) ?? 0) <= startSeq;
+}
+
+function collectDeletedIdsInRecords(
+  tracker: SessionStatusTracker,
+  records: AgentSessionRecord[]
+): Set<string> {
+  const seeds = new Set<string>();
+  for (const rec of records) {
+    if (isSessionRecordDeleted(tracker, rec)) {
+      seeds.add(rec.id);
+    }
+  }
+  if (seeds.size === 0) return seeds;
+  return collectCascadeSessionIds(seeds, {
+    sessions: records,
+    sessionsByProject: {},
+    subagentsByParent: {},
+  });
+}
+
+function mergeSessionRecordWithLive(
+  tracker: SessionStatusTracker,
+  snap: AgentSessionRecord,
+  live: AgentSessionRecord | undefined,
+  startSeq: number
+): AgentSessionRecord {
+  if (!live) return snap;
+  const keepLiveStatus =
+    (tracker.lastStatusSeqBySession.get(snap.id) ?? 0) > startSeq;
+  const keepLiveConfig =
+    (tracker.lastConfigSeqBySession.get(snap.id) ?? 0) > startSeq;
+  if (!keepLiveStatus && !keepLiveConfig) return snap;
+  return {
+    ...snap,
+    ...(keepLiveStatus ? { status: live.status, title: live.title } : {}),
+    ...(keepLiveConfig
+      ? {
+          model: live.model,
+          thinkingLevel: live.thinkingLevel,
+          approvalMode: live.approvalMode,
+        }
+      : {}),
+  };
 }
 
 export function reconcileSessionSnapshot(
@@ -355,33 +543,27 @@ export function reconcileSessionSnapshot(
   projectId: string,
   startSeq: number
 ): AgentSessionRecord[] {
+  const excluded = collectDeletedIdsInRecords(tracker, [...snapshot, ...prev]);
   const prevById = new Map(prev.map((s) => [s.id, s]));
   const seen = new Set<string>();
   const result: AgentSessionRecord[] = [];
 
   for (const snap of snapshot) {
-    if (tracker.deletedSessions.has(snap.id)) continue;
+    if (excluded.has(snap.id)) continue;
     seen.add(snap.id);
-    const live = prevById.get(snap.id);
-    const liveSeq = tracker.lastEventSeqBySession.get(snap.id) ?? 0;
-    if (live && liveSeq > startSeq) {
-      result.push({
-        ...snap,
-        status: live.status,
-        model: live.model,
-        thinkingLevel: live.thinkingLevel,
-        title: live.title,
-      });
-    } else {
-      result.push(snap);
-    }
+    result.push(
+      mergeSessionRecordWithLive(tracker, snap, prevById.get(snap.id), startSeq)
+    );
   }
 
   for (const live of prev) {
     if (seen.has(live.id)) continue;
     if (live.projectId !== projectId) continue;
-    if (tracker.deletedSessions.has(live.id)) continue;
-    const liveSeq = tracker.lastEventSeqBySession.get(live.id) ?? 0;
+    if (excluded.has(live.id)) continue;
+    const liveSeq = Math.max(
+      tracker.lastStatusSeqBySession.get(live.id) ?? 0,
+      tracker.lastConfigSeqBySession.get(live.id) ?? 0
+    );
     if (liveSeq > startSeq) {
       seen.add(live.id);
       result.unshift(live);
@@ -389,4 +571,92 @@ export function reconcileSessionSnapshot(
   }
 
   return result;
+}
+
+export interface SubagentSummaryReconcileLike extends SubagentLinkLike {
+  folderAlias: string;
+  prompt: string;
+  summary?: string;
+  isError?: boolean;
+  completed: boolean;
+  steers?: Array<{ text: string; timestamp: string }>;
+}
+
+export function reconcileSubagentsByParentSnapshot<
+  T extends SubagentSummaryReconcileLike,
+>(
+  tracker: SessionStatusTracker,
+  prev: Record<string, T[]>,
+  snapshotSessions: AgentSessionRecord[],
+  folderAliasById: ReadonlyMap<string, string>,
+  projectId: string,
+  startSeq: number,
+  isActiveStatus: (status: AgentSessionRecord["status"]) => boolean,
+  createSummary: (
+    subSession: AgentSessionRecord,
+    folderAlias: string,
+    completed: boolean
+  ) => T
+): Record<string, T[]> {
+  const allPrevSessions = Object.values(prev)
+    .flat()
+    .map((item) => item.subSession);
+  const excluded = collectDeletedIdsInRecords(tracker, [
+    ...snapshotSessions,
+    ...allPrevSessions,
+  ]);
+  const merged: Record<string, T[]> = {};
+
+  for (const s of snapshotSessions) {
+    if (s.scope !== "subagent" || !s.parentSessionId) continue;
+    if (excluded.has(s.id) || excluded.has(s.parentSessionId)) continue;
+    if (tracker.deletedSeqBySession.has(s.parentSessionId)) continue;
+    const alias = (s.folderId && folderAliasById.get(s.folderId)) || "folder";
+    merged[s.parentSessionId] = merged[s.parentSessionId] ?? [];
+    merged[s.parentSessionId].push(
+      createSummary(s, alias, !isActiveStatus(s.status))
+    );
+  }
+
+  for (const [parentId, existingList] of Object.entries(prev)) {
+    if (excluded.has(parentId) || tracker.deletedSeqBySession.has(parentId)) {
+      continue;
+    }
+    const current = merged[parentId] ?? [];
+    for (const item of existingList) {
+      const sid = item.subSession.id;
+      if (excluded.has(sid) || tracker.deletedSeqBySession.has(sid)) continue;
+      const statusSeq = tracker.lastStatusSeqBySession.get(sid) ?? 0;
+      const configSeq = tracker.lastConfigSeqBySession.get(sid) ?? 0;
+      const matchIdx = current.findIndex((x) => x.subSession.id === sid);
+      if (matchIdx >= 0) {
+        const mergedSession = mergeSessionRecordWithLive(
+          tracker,
+          current[matchIdx].subSession,
+          item.subSession,
+          startSeq
+        );
+        current[matchIdx] = {
+          ...current[matchIdx],
+          subSession: mergedSession,
+          completed:
+            statusSeq > startSeq ? item.completed : !isActiveStatus(mergedSession.status),
+          prompt: item.prompt || current[matchIdx].prompt,
+          summary: item.summary ?? current[matchIdx].summary,
+          isError: item.isError ?? current[matchIdx].isError,
+          steers: item.steers ?? current[matchIdx].steers,
+        };
+      } else if (
+        Math.max(statusSeq, configSeq) > startSeq &&
+        item.subSession.projectId === projectId
+      ) {
+        current.push(item);
+      }
+    }
+    if (current.length > 0) {
+      merged[parentId] = current;
+    }
+  }
+
+  return merged;
 }

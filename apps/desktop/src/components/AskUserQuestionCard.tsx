@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -224,6 +224,16 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
     }
   };
 
+  const tabIdPrefix = useId();
+  const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const selectTab = (nextIndex: number, moveFocus = false) => {
+    setActiveTab(nextIndex);
+    if (moveFocus) {
+      tabButtonRefs.current[nextIndex]?.focus();
+    }
+  };
+
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null;
     const isEditingText =
@@ -239,16 +249,25 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
 
     if (isEditingText) return;
 
-    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    if (
+      event.key === "ArrowLeft" ||
+      event.key === "ArrowRight" ||
+      event.key === "Home" ||
+      event.key === "End"
+    ) {
       const inTabList = Boolean(target?.closest('[role="tablist"]'));
       if (inTabList) {
         event.preventDefault();
         const totalTabs = questionCount + 1;
-        setActiveTab((curr) =>
-          event.key === "ArrowLeft"
-            ? (curr - 1 + totalTabs) % totalTabs
-            : (curr + 1) % totalTabs
-        );
+        const nextIdx =
+          event.key === "Home"
+            ? 0
+            : event.key === "End"
+            ? totalTabs - 1
+            : event.key === "ArrowLeft"
+            ? (activeTab - 1 + totalTabs) % totalTabs
+            : (activeTab + 1) % totalTabs;
+        selectTab(nextIdx, true);
         return;
       }
     }
@@ -362,6 +381,7 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
       {/* Tab Strip */}
       <div
         role="tablist"
+        aria-orientation="horizontal"
         className="mt-2.5 flex flex-wrap items-center gap-1 border-b border-[var(--border)] pb-2"
       >
         {request.questions.map((q, idx) => {
@@ -370,8 +390,16 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
           return (
             <button
               key={`${q.header}-${idx}`}
+              ref={(el) => {
+                tabButtonRefs.current[idx] = el;
+              }}
+              id={`${tabIdPrefix}-tab-${idx}`}
+              role="tab"
               type="button"
-              onClick={() => setActiveTab(idx)}
+              aria-selected={active}
+              aria-controls={`${tabIdPrefix}-panel-${idx}`}
+              tabIndex={active ? 0 : -1}
+              onClick={() => selectTab(idx)}
               className={`inline-flex items-center gap-1.5 rounded-[7px] border px-2.5 py-1 text-[12px] font-medium transition ${
                 active
                   ? "border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--fg)]"
@@ -391,8 +419,16 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
         })}
 
         <button
+          ref={(el) => {
+            tabButtonRefs.current[submitTabIndex] = el;
+          }}
+          id={`${tabIdPrefix}-tab-${submitTabIndex}`}
+          role="tab"
           type="button"
-          onClick={() => setActiveTab(submitTabIndex)}
+          aria-selected={activeTab === submitTabIndex}
+          aria-controls={`${tabIdPrefix}-panel-${submitTabIndex}`}
+          tabIndex={activeTab === submitTabIndex ? 0 : -1}
+          onClick={() => selectTab(submitTabIndex)}
           className={`inline-flex items-center gap-1.5 rounded-[7px] border px-2.5 py-1 text-[12px] font-medium transition ${
             activeTab === submitTabIndex
               ? "border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--fg)]"
@@ -405,7 +441,12 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
 
       {/* Body */}
       {currentQuestion && currentDraft ? (
-        <div className="mt-3 space-y-2.5">
+        <div
+          id={`${tabIdPrefix}-panel-${activeTab}`}
+          role="tabpanel"
+          aria-labelledby={`${tabIdPrefix}-tab-${activeTab}`}
+          className="mt-3 space-y-2.5"
+        >
           <div className="flex items-baseline justify-between gap-2">
             <div className="text-[13.5px] font-semibold text-[var(--fg)]">
               {currentQuestion.question}
@@ -535,7 +576,12 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
         </div>
       ) : (
         /* Submit Review Tab */
-        <div className="mt-3 space-y-2.5">
+        <div
+          id={`${tabIdPrefix}-panel-${submitTabIndex}`}
+          role="tabpanel"
+          aria-labelledby={`${tabIdPrefix}-tab-${submitTabIndex}`}
+          className="mt-3 space-y-2.5"
+        >
           <div className="flex items-baseline justify-between gap-2">
             <span className="text-[13.5px] font-semibold text-[var(--fg)]">
               核对并提交

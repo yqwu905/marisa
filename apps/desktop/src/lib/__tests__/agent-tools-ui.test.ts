@@ -1,3 +1,5 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type {
   AgentSessionRecord,
@@ -5,28 +7,35 @@ import type {
   TodoItem,
 } from "@marisa/shared";
 import {
+  AskUserQuestionCard,
   buildAnswersPayload,
   type QuestionDraft,
 } from "../../components/AskUserQuestionCard";
 import { computeCompactTodoView } from "../../components/TodoDock";
 import {
   beginPendingSnapshot,
+  beginSessionSnapshot,
   captureStatusSeq,
   collectCascadeSessionIds,
   collectFolderSeedSessionIds,
   collectProjectSeedSessionIds,
   createPendingReconcileTracker,
   createSessionStatusTracker,
+  endPendingSnapshot,
+  endSessionSnapshot,
   pruneSessionList,
   pruneSubagentsByParent,
   reconcilePendingSnapshot,
   reconcileSessionSnapshot,
+  reconcileSubagentsByParentSnapshot,
   recordPendingArrived,
   recordPendingResolved,
   recordPendingSessionsEvicted,
+  recordSessionConfigEvent,
   recordSessionsDeleted,
   recordSessionStatusEvent,
   shouldApplySessionCommandResult,
+  shouldApplySessionConfigResult,
 } from "../../state/storeReconcile";
 import { invokeCmd } from "../tauri";
 
@@ -189,7 +198,11 @@ describe("Tauri preview fallback commands for new tools", () => {
     expect(
       await invokeCmd("steer_subagent", { sessionId: session.id, text: "adjust" })
     ).toBe(true);
-    await invokeCmd("delete_session", { sessionId: session.id });
+    const delRes = await invokeCmd("delete_session", { sessionId: session.id });
+    expect(delRes).toEqual({
+      deleted: true,
+      deletedSessionIds: [session.id],
+    });
   });
 });
 
@@ -308,7 +321,7 @@ describe("Pending request snapshot vs live stream reconciliation", () => {
     expect(recordPendingArrived(tracker, q0)).toBe(true);
 
     // Start refreshAll snapshot
-    const startSeq = beginPendingSnapshot(tracker);
+    const snap = beginPendingSnapshot(tracker);
 
     // While refreshAll is in flight:
     // - Q1 (present in backend snapshot) gets resolved live
@@ -328,8 +341,27 @@ describe("Pending request snapshot vs live stream reconciliation", () => {
     const prev = [q0, q2];
     const snapshot = [q1, q3Keep, q4Evicted];
 
-    const reconciled = reconcilePendingSnapshot(tracker, prev, snapshot, startSeq);
+    const reconciled = reconcilePendingSnapshot(tracker, prev, snapshot, snap.startSeq);
     expect(reconciled.map((q) => q.id)).toEqual(["q-snap-keep", "q-live-new"]);
+    endPendingSnapshot(tracker, snap.token);
+  });
+
+  it("retains >1000 evicted session markers until older pending snapshots finish", () => {
+    const tracker = createPendingReconcileTracker();
+    const snap = beginPendingSnapshot(tracker);
+
+    const bulkSessionIds = Array.from({ length: 1400 }, (_, i) => `bulk-s-${i}`);
+    recordPendingSessionsEvicted(tracker, bulkSessionIds);
+
+    const snapshot = [
+      makePending("q-first", "bulk-s-0", "bulk-s-0"),
+      makePending("q-last", "bulk-s-1399", "bulk-s-1399"),
+      makePending("q-surviving", "alive-s", "alive-s"),
+    ];
+    const reconciled = reconcilePendingSnapshot(tracker, [], snapshot, snap.startSeq);
+    expect(reconciled.map((q) => q.id)).toEqual(["q-surviving"]);
+
+    endPendingSnapshot(tracker, snap.token);
   });
 });
 
@@ -352,33 +384,220 @@ describe("Session command result vs live stream ordering", () => {
     expect(shouldApplySessionCommandResult(tracker, "sub-2", beforeDelete)).toBe(false);
   });
 
-  it("preserves newer live status and newly spawned sessions during project refresh", () => {
+  it("preserves newer live status, config changes, and newly spawned sessions during project refresh", () => {
     const tracker = createSessionStatusTracker();
-    const startSeq = captureStatusSeq(tracker);
+    const snap = beginSessionSnapshot(tracker);
 
     // While list_sessions is in flight:
     // - sub-1 finishes -> status becomes idle
     recordSessionStatusEvent(tracker, "sub-1");
+    // - sub-cfg changes model, thinkingLevel, and approvalMode
+    recordSessionConfigEvent(tracker, "sub-cfg");
     // - sub-new spawns
-    recordSessionStatusEvent(tracker, "sub-new");
+    recordSessionStatusEvent(tracker, "sub-new", true);
     // - sub-del is deleted
     recordSessionsDeleted(tracker, ["sub-del"]);
 
     const prev = [
       makeSession("sub-1", { status: "idle" }),
+      makeSession("sub-cfg", {
+        status: "idle",
+        model: "openai/gpt-5",
+        thinkingLevel: "high",
+        approvalMode: "auto",
+      }),
       makeSession("sub-new", { status: "starting" }),
     ];
     const snapshot = [
       makeSession("sub-1", { status: "running" }),
+      makeSession("sub-cfg", {
+        status: "idle",
+        model: "anthropic/claude-sonnet-4-5",
+        thinkingLevel: "low",
+        approvalMode: "ask",
+      }),
       makeSession("sub-del", { status: "idle" }),
       makeSession("sub-unchanged", { status: "paused" }),
     ];
 
-    const merged = reconcileSessionSnapshot(tracker, prev, snapshot, "proj-1", startSeq);
-    expect(merged.map((s) => [s.id, s.status])).toEqual([
-      ["sub-new", "starting"],
-      ["sub-1", "idle"],
-      ["sub-unchanged", "paused"],
+    const merged = reconcileSessionSnapshot(
+      tracker,
+      prev,
+      snapshot,
+      "proj-1",
+      snap.startSeq
+    );
+    expect(merged.map((s) => [s.id, s.status, s.model, s.thinkingLevel, s.approvalMode])).toEqual([
+      ["sub-new", "starting", null, null, "ask"],
+      ["sub-1", "idle", null, null, "ask"],
+      ["sub-cfg", "idle", "openai/gpt-5", "high", "auto"],
+      ["sub-unchanged", "paused", null, null, "ask"],
     ]);
+
+    // Older concurrent config change does not overwrite newer config change
+    expect(shouldApplySessionConfigResult(tracker, "sub-cfg", snap.startSeq)).toBe(false);
+    endSessionSnapshot(tracker, snap.token);
+  });
+
+  it("blocks late snapshots from restoring unseen deleted descendants or >1000 bulk deletions", () => {
+    const tracker = createSessionStatusTracker();
+    const snap = beginSessionSnapshot(tracker);
+
+    // Bulk delete >1000 sessions + remove folder fld-b (even with an unseen descendant in fld-c)
+    const bulkIds = Array.from({ length: 1300 }, (_, i) => `bulk-${i}`);
+    recordSessionsDeleted(tracker, [...bulkIds, "deleted-b", "unseen-c"], {
+      folderId: "fld-b",
+    });
+
+    const staleSnapshot = [
+      makeSession("bulk-0", { folderId: "fld-a" }),
+      makeSession("bulk-1299", { folderId: "fld-a" }),
+      makeSession("deleted-b", { folderId: "fld-b", parentSessionId: "root-1" }),
+      makeSession("unseen-c", { folderId: "fld-c", parentSessionId: "deleted-b" }),
+      makeSession("unseen-grandchild-d", {
+        folderId: "fld-a",
+        parentSessionId: "unseen-c",
+      }),
+      makeSession("unseen-in-deleted-folder", {
+        folderId: "fld-b",
+        parentSessionId: "root-1",
+      }),
+      makeSession("root-1", { scope: "folder", folderId: "fld-a" }),
+      makeSession("survivor-c", { folderId: "fld-c", parentSessionId: "root-1" }),
+    ];
+
+    const merged = reconcileSessionSnapshot(
+      tracker,
+      [],
+      staleSnapshot,
+      "proj-1",
+      snap.startSeq
+    );
+    expect(merged.map((s) => s.id)).toEqual(["root-1", "survivor-c"]);
+
+    const subMap = reconcileSubagentsByParentSnapshot(
+      tracker,
+      {},
+      staleSnapshot,
+      new Map([
+        ["fld-a", "a"],
+        ["fld-b", "b"],
+        ["fld-c", "c"],
+      ]),
+      "proj-1",
+      snap.startSeq,
+      (st) => st === "running" || st === "starting",
+      (subSession, folderAlias, completed) => ({
+        subSession,
+        folderAlias,
+        prompt: subSession.title,
+        completed,
+      })
+    );
+    expect(Object.keys(subMap)).toEqual(["root-1"]);
+    expect(subMap["root-1"].map((x) => x.subSession.id)).toEqual(["survivor-c"]);
+
+    endSessionSnapshot(tracker, snap.token);
+  });
+
+  it("preserves updated subagent config in subagentsByParent across stale project refresh", () => {
+    const tracker = createSessionStatusTracker();
+    const snap = beginSessionSnapshot(tracker);
+
+    const updatedSub = makeSession("sub-1", {
+      parentSessionId: "root-1",
+      model: "openai/gpt-5",
+      thinkingLevel: "high",
+      approvalMode: "auto",
+      status: "paused",
+    });
+    recordSessionConfigEvent(tracker, "sub-1");
+
+    const staleSnap = [
+      makeSession("sub-1", {
+        parentSessionId: "root-1",
+        model: "anthropic/claude-sonnet-4-5",
+        thinkingLevel: "low",
+        approvalMode: "ask",
+        status: "paused",
+      }),
+    ];
+
+    const merged = reconcileSubagentsByParentSnapshot(
+      tracker,
+      {
+        "root-1": [
+          {
+            subSession: updatedSub,
+            folderAlias: "a",
+            prompt: "work",
+            completed: true,
+          },
+        ],
+      },
+      staleSnap,
+      new Map([["fld-a", "a"]]),
+      "proj-1",
+      snap.startSeq,
+      (st) => st === "running" || st === "starting",
+      (subSession, folderAlias, completed) => ({
+        subSession,
+        folderAlias,
+        prompt: subSession.title,
+        completed,
+      })
+    );
+
+    expect(merged["root-1"][0].subSession.model).toBe("openai/gpt-5");
+    expect(merged["root-1"][0].subSession.thinkingLevel).toBe("high");
+    expect(merged["root-1"][0].subSession.approvalMode).toBe("auto");
+    endSessionSnapshot(tracker, snap.token);
+  });
+});
+
+describe("AskUserQuestionCard ARIA tab semantics", () => {
+  it("renders tablist, tab roles, aria-selected, roving tabIndex, and tabpanel", () => {
+    const request: AskUserQuestionRequest = {
+      id: "q-aria",
+      sessionId: "s-1",
+      rootSessionId: "s-1",
+      toolCallId: "tc-aria",
+      cwd: "/tmp/repo",
+      nodeHost: "local",
+      questions: [
+        {
+          header: "Scope",
+          question: "Pick a scope",
+          options: [
+            { label: "One", description: "First" },
+            { label: "Two", description: "Second" },
+          ],
+        },
+        {
+          header: "Mode",
+          question: "Pick a mode",
+          options: [
+            { label: "Fast", description: "Quick" },
+            { label: "Safe", description: "Thorough" },
+          ],
+        },
+      ],
+      createdAt: "2026-12-04T00:00:00Z",
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(AskUserQuestionCard, {
+        request,
+        onRespond: async () => {},
+      })
+    );
+
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('role="tab"');
+    expect(html).toContain('role="tabpanel"');
+    expect(html).toContain('aria-selected="true"');
+    expect(html).toContain('aria-selected="false"');
+    expect(html).toContain('tabindex="0"');
+    expect(html).toContain('tabindex="-1"');
   });
 });

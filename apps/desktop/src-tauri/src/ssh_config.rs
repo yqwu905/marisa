@@ -66,7 +66,7 @@ pub fn discover_default(existing_servers: &[SshServer]) -> Result<SshConfigDisco
         .filter_map(|key| env::var(key).ok())
         .find(|user| !user.trim().is_empty());
     discover_from_path(
-        &home.join(".ssh/config"),
+        &home.join(".ssh").join("config"),
         &home,
         username.as_deref(),
         existing_servers,
@@ -1253,12 +1253,14 @@ mod tests {
     impl Fixture {
         fn new() -> Result<Self> {
             let home = TempDir::new()?;
-            let config = home.path().join(".ssh/config");
+            let config = home.path().join(".ssh").join("config");
             Ok(Self { home, config })
         }
 
         fn write(&self, path: &str, contents: impl AsRef<[u8]>) -> Result<PathBuf> {
-            let path = self.home.path().join(path);
+            let path = path
+                .split('/')
+                .fold(self.home.path().to_path_buf(), |acc, part| acc.join(part));
             fs::create_dir_all(path.parent().unwrap())?;
             fs::write(&path, contents)?;
             Ok(path)
@@ -1497,7 +1499,14 @@ Host *
         let result = fixture.discover(Some("local"))?;
         let host = &result.hosts[0];
         assert_eq!(host.alias, "env");
-        assert_eq!(host.private_key_path.as_deref(), private.to_str());
+        assert_eq!(
+            host.private_key_path.as_deref(),
+            Some(format!("{}/.ssh/a key", fixture.home.path().display()).as_str())
+        );
+        assert_eq!(
+            host.private_key_path.as_deref().map(Path::new),
+            Some(private.as_path())
+        );
         assert!(host
             .warnings
             .iter()
@@ -1559,10 +1568,10 @@ Host *
                 "other",
             ]
         );
-        assert_eq!(hosts[0].source_file, first.to_string_lossy());
+        assert_eq!(Path::new(&hosts[0].source_file), first.as_path());
         assert_eq!(hosts[0].port, 2200);
         assert_eq!(hosts[1].port, 9999);
-        assert_eq!(hosts[3].source_file, child.to_string_lossy());
+        assert_eq!(Path::new(&hosts[3].source_file), child.as_path());
         assert_eq!((hosts[3].username.as_str(), hosts[3].port), ("child", 2203));
         assert_eq!(
             (hosts[4].username.as_str(), hosts[4].port),
@@ -1650,6 +1659,7 @@ Host unsupported-tokens
         let result = fixture.discover(Some("local"))?;
         let hosts = result.hosts;
         assert_eq!(hosts[0].host, "target-%.example");
+        let expected_private = format!("{}/.ssh/real key", fixture.home.path().display());
         assert_eq!(
             hosts[0].identity_files,
             [
@@ -1657,11 +1667,18 @@ Host unsupported-tokens
                     "{}/target-%.example/target/2204/remote/local/%",
                     fixture.home.path().display()
                 ),
-                format!("{}.pub", private.display()),
+                format!("{expected_private}.pub"),
                 "~/.ssh/after".into(),
             ]
         );
-        assert_eq!(hosts[0].private_key_path.as_deref(), private.to_str());
+        assert_eq!(
+            hosts[0].private_key_path.as_deref(),
+            Some(expected_private.as_str())
+        );
+        assert_eq!(
+            hosts[0].private_key_path.as_deref().map(Path::new),
+            Some(private.as_path())
+        );
         assert!(hosts[0].warnings.is_empty());
         assert!(hosts[1].private_key_path.is_none());
         assert_eq!(

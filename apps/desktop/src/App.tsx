@@ -1,4 +1,4 @@
-import React, { Suspense, useState } from "react";
+import React, { Suspense, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
@@ -11,7 +11,7 @@ import {
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
-import type { ProjectFolder, ProjectTask } from "@marisa/shared";
+import type { ProjectFolder, ProjectTask, UpdateState } from "@marisa/shared";
 import { useMarisaStore } from "./state/useMarisaStore";
 import { Sidebar } from "./components/Sidebar";
 import { ChatPane } from "./components/ChatPane";
@@ -20,6 +20,8 @@ import { MemoryPanel } from "./components/MemoryPanel";
 import { ServerManagerModal } from "./components/ServerManagerModal";
 import { ProjectModal } from "./components/ProjectModal";
 import { SettingsModal } from "./components/SettingsModal";
+import { UpdateBanner } from "./components/UpdateBanner";
+import { UpdateModal, type BlockedActiveWorkState } from "./components/UpdateModal";
 
 // Lazy-loaded auxiliary panels: 0 MB memory when closed
 const LazyFilePreviewTab = React.lazy(() => import("./components/FilePreviewTab"));
@@ -43,6 +45,130 @@ export const App: React.FC = () => {
     null
   );
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [dismissedUpdateTag, setDismissedUpdateTag] = useState<string | null>(null);
+  const [blockedActiveWork, setBlockedActiveWork] =
+    useState<BlockedActiveWorkState | null>(null);
+  const [blockedByOtherInstance, setBlockedByOtherInstance] = useState(false);
+
+  const activeSessionCount = store.sessions.filter(
+    (s) =>
+      s.status === "running" ||
+      s.status === "starting" ||
+      s.status === "waiting_approval"
+  ).length;
+  const activeSessionCountRef = useRef(activeSessionCount);
+  activeSessionCountRef.current = activeSessionCount;
+  const latestUpdateStateRef = useRef(store.updateState);
+  latestUpdateStateRef.current = store.updateState;
+  const lastBlockedArtifactRef = useRef<string | null>(null);
+  const downloadInstallIntentRef = useRef(0);
+
+  useEffect(() => {
+    const status = store.updateState?.status;
+    const artifactKey = store.updateState?.release
+      ? `${store.updateState.release.tagName}:${(store.updateState.release.asset?.sha256 ?? "").toLowerCase()}`
+      : null;
+    const artifactChanged = artifactKey !== lastBlockedArtifactRef.current;
+    lastBlockedArtifactRef.current = artifactKey;
+    if (artifactChanged || (status !== "ready" && status !== "verifying")) {
+      setBlockedActiveWork(null);
+      setBlockedByOtherInstance(false);
+    }
+  }, [
+    store.updateState?.status,
+    store.updateState?.release?.tagName,
+    store.updateState?.release?.asset?.sha256,
+  ]);
+
+  const handleInstallUpdate = async (options?: {
+    force?: boolean;
+    expectedTag?: string;
+    expectedSha256?: string;
+  }) => {
+    const reqTag = options?.expectedTag ?? store.updateState?.release?.tagName;
+    const reqSha256 =
+      options?.expectedSha256 ?? store.updateState?.release?.asset?.sha256 ?? null;
+    const result = await store.installUpdate({
+      force: options?.force ?? false,
+      expectedTag: reqTag,
+      expectedSha256: reqSha256 ?? undefined,
+    });
+    const current = latestUpdateStateRef.current;
+    const matchesCurrentArtifact =
+      Boolean(reqTag) &&
+      (current?.status === "ready" || current?.status === "verifying") &&
+      current.release?.tagName === reqTag &&
+      (current.release?.asset?.sha256 ?? "").toLowerCase() ===
+        (reqSha256 ?? "").toLowerCase();
+    if (!matchesCurrentArtifact && (result.blockedByOtherInstance || result.blockedByActiveWork)) {
+      return;
+    }
+    if (result.blockedByOtherInstance) {
+      setBlockedByOtherInstance(true);
+      setBlockedActiveWork(null);
+      setUpdateModalOpen(true);
+      return;
+    }
+    if (result.blockedByActiveWork && reqTag) {
+      setBlockedByOtherInstance(false);
+      setBlockedActiveWork({
+        count: result.activeWorkCount,
+        tagName: reqTag,
+        sha256: reqSha256,
+      });
+      setUpdateModalOpen(true);
+      return;
+    }
+    if (result.started) {
+      setBlockedByOtherInstance(false);
+      setBlockedActiveWork(null);
+    }
+  };
+
+  const handleDownloadOnlyUpdate = async () => {
+    downloadInstallIntentRef.current += 1;
+    setBlockedActiveWork(null);
+    setBlockedByOtherInstance(false);
+    await store.downloadUpdate();
+  };
+
+  const handleCancelUpdateDownload = async () => {
+    downloadInstallIntentRef.current += 1;
+    setBlockedActiveWork(null);
+    setBlockedByOtherInstance(false);
+    await store.cancelUpdateDownload();
+  };
+
+  const handleDownloadAndInstallUpdate = async () => {
+    const targetTag = store.updateState?.release?.tagName;
+    const targetSha256 = store.updateState?.release?.asset?.sha256 ?? undefined;
+    if (!targetTag || activeSessionCountRef.current > 0) {
+      await handleDownloadOnlyUpdate();
+      setUpdateModalOpen(true);
+      return;
+    }
+    const intentId = ++downloadInstallIntentRef.current;
+    setBlockedActiveWork(null);
+    setBlockedByOtherInstance(false);
+    const next = await store.downloadUpdate();
+    if (
+      downloadInstallIntentRef.current === intentId &&
+      next &&
+      next.status === "ready" &&
+      next.sha256Verified &&
+      next.release?.tagName === targetTag &&
+      (!targetSha256 ||
+        next.release?.asset?.sha256?.toLowerCase() === targetSha256.toLowerCase()) &&
+      activeSessionCountRef.current === 0
+    ) {
+      await handleInstallUpdate({
+        force: false,
+        expectedTag: targetTag,
+        expectedSha256: targetSha256,
+      });
+    }
+  };
 
   const activeProject =
     store.projects.find((p) => p.id === store.activeProjectId) ?? null;
@@ -145,6 +271,8 @@ export const App: React.FC = () => {
         onOpenEditProject={() => setProjectModalMode("edit")}
         onOpenServers={() => setServerModalOpen(true)}
         onOpenSettings={() => setSettingsModalOpen(true)}
+        updateState={store.updateState}
+        onOpenUpdates={() => setUpdateModalOpen(true)}
         servers={store.servers}
         folders={store.folders}
         sessions={store.sessions}
@@ -178,6 +306,27 @@ export const App: React.FC = () => {
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
+        )}
+
+        {/* GitHub Update Notification Banner */}
+        {store.updateState && (
+          <UpdateBanner
+            updateState={store.updateState}
+            dismissedTag={dismissedUpdateTag}
+            onDismiss={setDismissedUpdateTag}
+            onOpenModal={() => setUpdateModalOpen(true)}
+            onDownloadAndInstall={() => void handleDownloadAndInstallUpdate()}
+            onInstall={() =>
+              void handleInstallUpdate({
+                force: false,
+                expectedTag: store.updateState?.release?.tagName,
+                expectedSha256:
+                  store.updateState?.release?.asset?.sha256 ?? undefined,
+              })
+            }
+            onCancelDownload={() => void handleCancelUpdateDownload()}
+            onOpenReleasePage={() => void store.openUpdateReleasePage()}
+          />
         )}
 
         {/* Top Workbench Tab Bar */}
@@ -396,8 +545,48 @@ export const App: React.FC = () => {
         <SettingsModal
           settings={store.settings}
           models={store.models}
+          updateState={store.updateState}
           onClose={() => setSettingsModalOpen(false)}
           onSave={store.updateSettings}
+          onCheckForUpdates={async () => {
+            await store.checkForUpdates(false);
+          }}
+          onOpenUpdateModal={() => setUpdateModalOpen(true)}
+        />
+      )}
+
+      {updateModalOpen && (
+        <UpdateModal
+          updateState={
+            store.updateState ??
+            ({
+              revision: 0,
+              status: "idle",
+              currentVersion: "0.1.0",
+              repository: "yqwu905/marisa",
+              lastCheckedAt: null,
+              release: null,
+              progress: null,
+              downloadedPath: null,
+              sha256Verified: false,
+              canAutoInstall: false,
+              error: null,
+            } satisfies UpdateState)
+          }
+          activeSessionCount={activeSessionCount}
+          blockedActiveWork={blockedActiveWork}
+          blockedByOtherInstance={blockedByOtherInstance}
+          onClose={() => setUpdateModalOpen(false)}
+          onCheckForUpdates={async () => {
+            await store.checkForUpdates(false);
+          }}
+          onDownloadOnly={handleDownloadOnlyUpdate}
+          onDownloadAndInstall={handleDownloadAndInstallUpdate}
+          onCancelDownload={handleCancelUpdateDownload}
+          onInstall={handleInstallUpdate}
+          onOpenReleasePage={async () => {
+            await store.openUpdateReleasePage();
+          }}
         />
       )}
     </div>

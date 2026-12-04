@@ -1,26 +1,48 @@
 import React, { useState } from "react";
-import { Settings, X } from "lucide-react";
+import {
+  ArrowUpCircle,
+  CheckCircle2,
+  Loader2,
+  RefreshCw,
+  Settings,
+  X,
+} from "lucide-react";
 import type {
   AppSettings,
   ApprovalMode,
   ModelCatalogItem,
   ProxyMode,
+  UpdateState,
 } from "@marisa/shared";
 
 interface SettingsModalProps {
   settings: AppSettings;
   models: ModelCatalogItem[];
+  updateState: UpdateState | null;
   onClose: () => void;
   onSave: (patch: Partial<AppSettings>) => Promise<void>;
+  onCheckForUpdates: () => Promise<void>;
+  onOpenUpdateModal: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   models,
+  updateState,
   onClose,
   onSave,
+  onCheckForUpdates,
+  onOpenUpdateModal,
 }) => {
   const [form, setForm] = useState<AppSettings>({ ...settings });
+  const [checking, setChecking] = useState(false);
+
+  const hasUnsavedUpdateConfig =
+    form.defaultUpstreamProxyMode !== settings.defaultUpstreamProxyMode ||
+    (form.defaultUpstreamProxyUrl ?? "") !==
+      (settings.defaultUpstreamProxyUrl ?? "") ||
+    form.autoCheckUpdates !== settings.autoCheckUpdates ||
+    form.includePrereleaseUpdates !== settings.includePrereleaseUpdates;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -28,9 +50,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     onClose();
   };
 
+  const handleManualCheck = async () => {
+    setChecking(true);
+    try {
+      if (hasUnsavedUpdateConfig) {
+        await onSave({
+          defaultUpstreamProxyMode: form.defaultUpstreamProxyMode,
+          defaultUpstreamProxyUrl: form.defaultUpstreamProxyUrl,
+          autoCheckUpdates: form.autoCheckUpdates,
+          includePrereleaseUpdates: form.includePrereleaseUpdates,
+        });
+      }
+      await onCheckForUpdates();
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const isChecking = checking || updateState?.status === "checking";
+  const hasActionableUpdate =
+    updateState &&
+    (updateState.status === "available" ||
+      updateState.status === "downloading" ||
+      updateState.status === "verifying" ||
+      updateState.status === "ready" ||
+      updateState.status === "installing");
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-zinc-800 bg-[#101014] shadow-2xl">
+      <div className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-[#101014] shadow-2xl">
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <Settings className="h-4 w-4 text-indigo-400" />
@@ -45,7 +93,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4 p-5 text-[12px]">
+        <form
+          onSubmit={(e) => void handleSubmit(e)}
+          className="flex-1 space-y-4 overflow-y-auto p-5 text-[12px]"
+        >
           <label className="block space-y-1">
             <span className="text-zinc-400">默认工具审批模式</span>
             <select
@@ -136,6 +187,133 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
             </label>
           )}
+
+          {/* GitHub Releases Auto-Update Section */}
+          <div className="space-y-3 rounded-xl border border-zinc-800/90 bg-zinc-950/60 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2 text-[12.5px] font-medium text-zinc-100">
+                  <span>软件更新（GitHub Releases）</span>
+                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono-code text-[10.5px] text-zinc-300">
+                    v{updateState?.currentVersion ?? "0.1.0"}
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[11px] text-zinc-400">
+                  {updateState?.status === "up_to_date" && (
+                    <span className="inline-flex items-center gap-1 text-emerald-400">
+                      <CheckCircle2 className="h-3 w-3" />
+                      当前已是最新版本
+                    </span>
+                  )}
+                  {updateState?.status === "available" && updateState.release && (
+                    <span className="text-indigo-300">
+                      发现新版本 {updateState.release.tagName}
+                    </span>
+                  )}
+                  {updateState?.status === "downloading" && (
+                    <span className="text-indigo-300">
+                      正在下载更新
+                      {updateState.progress?.percent !== null &&
+                      updateState.progress?.percent !== undefined
+                        ? ` (${Math.round(updateState.progress.percent)}%)`
+                        : "..."}
+                    </span>
+                  )}
+                  {updateState?.status === "verifying" && (
+                    <span className="text-indigo-300">正在校验更新包 SHA-256...</span>
+                  )}
+                  {updateState?.status === "ready" && updateState.release && (
+                    <span className="text-emerald-300">
+                      {updateState.release.tagName} 已就绪，可立即安装
+                    </span>
+                  )}
+                  {updateState?.status === "installing" && (
+                    <span className="text-emerald-300">正在启动安装程序...</span>
+                  )}
+                  {updateState?.status === "error" && (
+                    <span className="text-rose-300">
+                      {updateState.error || "更新检查失败"}
+                    </span>
+                  )}
+                  {(!updateState ||
+                    updateState.status === "idle" ||
+                    updateState.status === "checking") && (
+                    <span>
+                      仓库：{updateState?.repository ?? "yqwu905/marisa"}（复用上方代理配置）
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {hasActionableUpdate && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenUpdateModal();
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-indigo-600/90 px-2.5 py-1.5 text-[11.5px] font-medium text-white transition hover:bg-indigo-500"
+                  >
+                    <ArrowUpCircle className="h-3.5 w-3.5" />
+                    查看更新
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isChecking}
+                  onClick={() => void handleManualCheck()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11.5px] text-zinc-200 transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isChecking ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  {isChecking
+                    ? "检查中..."
+                    : hasUnsavedUpdateConfig
+                      ? "保存并检查"
+                      : "检查更新"}
+                </button>
+              </div>
+            </div>
+
+            {hasUnsavedUpdateConfig && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-950/25 px-2.5 py-1.5 text-[11px] text-amber-200">
+                代理或更新通道配置已修改，点击「保存并检查」会先保存代理与更新设置再检测最新版本。
+              </div>
+            )}
+
+            <div className="space-y-2 border-t border-zinc-800/80 pt-2.5">
+              <label className="flex cursor-pointer items-center justify-between gap-2 text-zinc-300">
+                <span>启动时自动检测 GitHub 新版本</span>
+                <input
+                  type="checkbox"
+                  checked={form.autoCheckUpdates}
+                  onChange={(e) =>
+                    setForm({ ...form, autoCheckUpdates: e.target.checked })
+                  }
+                  className="h-3.5 w-3.5 accent-indigo-500"
+                />
+              </label>
+
+              <label className="flex cursor-pointer items-center justify-between gap-2 text-zinc-300">
+                <span>接收预发布版本（Pre-release）</span>
+                <input
+                  type="checkbox"
+                  checked={form.includePrereleaseUpdates}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      includePrereleaseUpdates: e.target.checked,
+                    })
+                  }
+                  className="h-3.5 w-3.5 accent-indigo-500"
+                />
+              </label>
+            </div>
+          </div>
 
           <div className="flex justify-end gap-2 pt-2">
             <button

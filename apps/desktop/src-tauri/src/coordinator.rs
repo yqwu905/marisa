@@ -16,17 +16,21 @@ use futures_util::FutureExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, RwLock, RwLockReadGuard};
 use tokio_util::sync::CancellationToken;
 
 pub struct Node {
     pub peer: Peer,
     pub remote: Option<Arc<Remote>>,
+    exited: Option<watch::Receiver<bool>>,
     generation: String,
 }
 struct Binding {
@@ -51,14 +55,19 @@ pub struct Core {
     pub memory: Memory,
     pub history: SessionStore,
     pub vault: Vault,
-    pub terminals: Terminals,
+    terminals: Terminals,
     pub settings: Mutex<AppSettings>,
+    pub updater: crate::updater::Updater,
+    work_admission: RwLock<()>,
+    shutting_down_for_update: AtomicBool,
+    instance_lock: Mutex<std::fs::File>,
     credentials_gate: Mutex<()>,
     ssh_imports: AsyncMutex<()>,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     resources: PathBuf,
     events: Events,
     nodes: Mutex<HashMap<String, Arc<Node>>>,
+    local_sidecar_exits: Mutex<Vec<watch::Receiver<bool>>>,
     bindings: Mutex<HashMap<String, Binding>>,
     locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     approvals: Mutex<HashMap<String, PendingApproval>>,
@@ -73,6 +82,8 @@ pub fn defaults() -> AppSettings {
         default_approval_mode: ApprovalMode::Smart,
         smart_approval_model: None,
         sidecar_idle_timeout_sec: 300,
+        auto_check_updates: default_auto_check_updates(),
+        include_prerelease_updates: false,
     }
 }
 enum ImportCheck<'a> {
@@ -189,8 +200,23 @@ fn prepare_ssh_import(
 }
 
 impl Core {
+    #[cfg_attr(not(test), allow(dead_code))] // Compatibility constructor for non-Tauri callers.
     pub fn new(root: PathBuf, resources: PathBuf, events: Events) -> Result<Arc<Self>> {
+        Self::new_with_version(
+            root,
+            resources,
+            env!("CARGO_PKG_VERSION").to_string(),
+            events,
+        )
+    }
+    pub fn new_with_version(
+        root: PathBuf,
+        resources: PathBuf,
+        version: String,
+        events: Events,
+    ) -> Result<Arc<Self>> {
         credentials::private_dir(&root)?;
+        let instance_lock = crate::updater::register_instance(&root, &version)?;
         let settings = match std::fs::read(root.join("settings.json")) {
             Ok(b) => serde_json::from_slice(&b)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => defaults(),
@@ -203,12 +229,17 @@ impl Core {
             history: SessionStore::new(&root)?,
             terminals: Default::default(),
             settings: Mutex::new(settings),
+            updater: crate::updater::Updater::new(&root, version, events.clone()),
+            work_admission: Default::default(),
+            shutting_down_for_update: AtomicBool::new(false),
+            instance_lock: Mutex::new(instance_lock),
             credentials_gate: Default::default(),
             ssh_imports: Default::default(),
             root,
             resources,
             events,
             nodes: Default::default(),
+            local_sidecar_exits: Default::default(),
             bindings: Default::default(),
             locks: Default::default(),
             approvals: Default::default(),
@@ -231,13 +262,21 @@ impl Core {
                 "defaultApprovalMode",
                 "smartApprovalModel",
                 "sidecarIdleTimeoutSec",
+                "autoCheckUpdates",
+                "includePrereleaseUpdates",
             ],
         )?;
-        let next = serde_json::from_value(v)?;
+        let next: AppSettings = serde_json::from_value(v)?;
         credentials::atomic(
             &self.root.join("settings.json"),
             &serde_json::to_vec_pretty(&next)?,
         )?;
+        if s.include_prerelease_updates != next.include_prerelease_updates
+            || s.default_upstream_proxy_mode != next.default_upstream_proxy_mode
+            || s.default_upstream_proxy_url != next.default_upstream_proxy_url
+        {
+            self.updater.on_settings_updated(&next);
+        }
         *s = next;
         Ok(s.clone())
     }
@@ -276,6 +315,7 @@ impl Core {
     pub async fn node(self: &Arc<Self>, host: &str, force: bool) -> Result<Arc<Node>> {
         let lock = self.lock(format!("node/{host}"));
         let _g = lock.lock().await;
+        self.ensure_accepting_work()?;
         if host == "local" {
             *self.last_local.lock() = Instant::now()
         }
@@ -289,8 +329,16 @@ impl Core {
         let generation = db::id();
         let handler = self.handler(generation.clone());
         let node = if host == "local" {
+            let (peer, exited) =
+                sidecar::spawn(&self.root, &self.resources, handler, |started_exit| {
+                    let mut list = self.local_sidecar_exits.lock();
+                    list.retain(|rx| !*rx.borrow());
+                    list.push(started_exit);
+                })
+                .await?;
             Node {
-                peer: sidecar::spawn(&self.root, &self.resources, handler).await?,
+                peer,
+                exited: Some(exited),
                 remote: None,
                 generation,
             }
@@ -321,6 +369,7 @@ impl Core {
             Node {
                 peer: r.peer.clone(),
                 remote: Some(Arc::new(r)),
+                exited: None,
                 generation,
             }
         };
@@ -375,9 +424,16 @@ impl Core {
         });
     }
     async fn stop_node(&self, host: &str) -> Result<()> {
-        let n = self.nodes.lock().remove(host);
+        let n = self.nodes.lock().get(host).cloned();
         if let Some(n) = n {
             n.peer.close();
+            if let Some(mut exited) = n.exited.clone() {
+                tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|done| *done))
+                    .await
+                    .context("Timed out waiting for the local sidecar to exit")?
+                    .context("Could not confirm local sidecar exit")?;
+            }
+            self.nodes.lock().remove(host);
             let ids: Vec<_> = self
                 .bindings
                 .lock()
@@ -653,12 +709,100 @@ impl Core {
         self.stop_node(id).await?;
         self.server_state(id, json!({"status":"disconnected","lastError":null}))
     }
+    pub fn ensure_accepting_work(&self) -> Result<()> {
+        ensure!(
+            !self.shutting_down_for_update.load(Ordering::SeqCst),
+            "Marisa is installing an update and restarting"
+        );
+        Ok(())
+    }
+
+    async fn admit_work(&self) -> Result<RwLockReadGuard<'_, ()>> {
+        self.ensure_accepting_work()?;
+        let permit = self.work_admission.read().await;
+        self.ensure_accepting_work()?;
+        Ok(permit)
+    }
+
+    pub(crate) async fn pause_work_for_update(&self) -> UpdateShutdown<'_> {
+        // Drain admissions through registration before inspecting sessions and terminals.
+        let _exclusive = self.work_admission.write().await;
+        self.shutting_down_for_update.store(true, Ordering::SeqCst);
+        UpdateShutdown {
+            core: self,
+            exclusive_instance: false,
+            committed: false,
+        }
+    }
+
+    pub fn active_work_count(&self) -> usize {
+        let mut sessions: HashSet<String> = self
+            .bindings
+            .lock()
+            .iter()
+            .filter(|(_, b)| b.busy)
+            .map(|(id, _)| id.clone())
+            .collect();
+        sessions.extend(self.turns.lock().keys().cloned());
+        sessions.extend(
+            self.approvals
+                .lock()
+                .values()
+                .map(|p| p.request.session_id.clone()),
+        );
+        let terminals = self.terminals.active_count();
+        match self.db.list(Sessions, None) {
+            Ok(rows) => {
+                for row in rows {
+                    if matches!(
+                        row["status"].as_str(),
+                        Some("starting" | "running" | "waiting_approval")
+                    ) {
+                        if let Some(id) = row["id"].as_str() {
+                            sessions.insert(id.to_owned());
+                        }
+                    }
+                }
+                sessions.len() + terminals
+            }
+            Err(error) => {
+                // Require confirmation when the persisted workload cannot be inspected.
+                log::warn!("Could not count persisted sessions before update: {error}");
+                (sessions.len() + terminals).max(1)
+            }
+        }
+    }
     pub async fn shutdown(&self) {
+        if let Err(error) = self.shutdown_services().await {
+            log::error!("Could not shut down Marisa services: {error}");
+        }
+    }
+
+    pub(crate) async fn shutdown_services(&self) -> Result<()> {
         self.terminals.shutdown().await;
+        // A local spawn or idle reap may already hold the lifecycle lock before
+        // its child is visible in the map. Join it before handing off the bundle.
+        {
+            let local = self.lock("node/local".into());
+            let _local = local.lock().await;
+            self.stop_node("local").await?;
+            let tracked = std::mem::take(&mut *self.local_sidecar_exits.lock());
+            for mut exited in tracked {
+                if !*exited.borrow() {
+                    tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|done| *done))
+                        .await
+                        .context("Timed out waiting for local sidecar process to exit")?
+                        .context("Could not confirm local sidecar exit")?;
+                }
+            }
+        }
         let hosts: Vec<_> = self.nodes.lock().keys().cloned().collect();
         for h in hosts {
-            let _ = self.stop_node(&h).await;
+            let lock = self.lock(format!("node/{h}"));
+            let _lifecycle = lock.lock().await;
+            self.stop_node(&h).await?;
         }
+        Ok(())
     }
     fn release(&self, id: &str) {
         self.bindings.lock().remove(id);
@@ -710,7 +854,52 @@ impl Core {
             .await?;
         Ok(serde_json::from_value(r["models"].clone())?)
     }
+    pub async fn create_session(
+        self: &Arc<Self>,
+        input: &CreateSessionInput,
+    ) -> Result<AgentSessionRecord> {
+        let _permit = self.admit_work().await?;
+        let session = self.db.session(&json!(input), None)?;
+        let id = field(&session, "id")?;
+        if let Err(error) = self.open_admitted(id).await {
+            self.delete_session(id).await?;
+            return Err(error);
+        }
+        Ok(serde_json::from_value(self.db.get(Sessions, id)?)?)
+    }
+
+    pub async fn open_terminal(
+        self: &Arc<Self>,
+        folder_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalSessionInfo> {
+        let _permit = self.admit_work().await?;
+        let folder = self.folder(folder_id)?;
+        let remote = self.remote(&folder).await?;
+        self.terminals
+            .open(folder, remote.as_deref(), cols, rows, self.events())
+            .await
+    }
+
+    pub async fn write_terminal(&self, id: &str, data: String) -> Result<bool> {
+        self.terminals.write(id, data).await
+    }
+
+    pub async fn resize_terminal(&self, id: &str, cols: u16, rows: u16) -> Result<bool> {
+        self.terminals.resize(id, cols, rows).await
+    }
+
+    pub async fn close_terminal(&self, id: &str) -> Result<bool> {
+        self.terminals.close(id).await
+    }
+
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Arc<Node>> {
+        let _permit = self.admit_work().await?;
+        self.open_admitted(id).await
+    }
+
+    async fn open_admitted(self: &Arc<Self>, id: &str) -> Result<Arc<Node>> {
         let lock = self.lock(format!("session/{id}"));
         let _g = lock.lock().await;
         let mut s = self.db.get(Sessions, id)?;
@@ -824,6 +1013,7 @@ impl Core {
         behavior: Option<&str>,
         stop: &CancellationToken,
     ) -> Result<bool> {
+        self.ensure_accepting_work()?;
         ensure!(
             behavior.is_none_or(|b| matches!(b, "steer" | "followUp")),
             "invalid streaming behavior"
@@ -834,6 +1024,7 @@ impl Core {
             guard = serial.lock() => guard
         };
         let n = self.open(id).await?;
+        let _permit = self.admit_work().await?;
         ensure!(!stop.is_cancelled(), "Delegation aborted");
         let already_running = {
             let mut bindings = self.bindings.lock();
@@ -1089,6 +1280,9 @@ impl Core {
         Ok(Value::Null)
     }
     async fn callback(self: &Arc<Self>, gen: &str, m: &str, mut p: Value) -> Result<Value> {
+        if m == "host.subagent.delegate" {
+            self.ensure_accepting_work()?;
+        }
         if matches!(m, "event.session" | "event.jsonlAppend") {
             return self.incoming(gen, m, p);
         }
@@ -1279,6 +1473,7 @@ impl Core {
         let pid = field(parent, "id")?;
         let prompt = field(p, "prompt")?;
         let (folder, mut child, stop, rx, _turn) = {
+            let _permit = self.admit_work().await?;
             let aborting = self.aborting.lock();
             ensure!(!aborting.contains_key(pid), "Coordinator aborting");
             let key = field(p, "folderIdOrAlias")?;
@@ -1363,6 +1558,61 @@ impl Core {
         Ok(result)
     }
 }
+// The cache lock serializes lock upgrades across installers. Each live Core keeps
+// its own open file description, so another Core in this process also counts.
+pub(crate) struct UpdateShutdown<'a> {
+    core: &'a Core,
+    exclusive_instance: bool,
+    committed: bool,
+}
+
+impl UpdateShutdown<'_> {
+    pub(crate) fn try_exclusive_instance(&mut self) -> Result<bool> {
+        use std::fs::TryLockError;
+        let mut file = self.core.instance_lock.lock();
+        // Open the replacement before dropping our shared handle so an open error
+        // cannot leave this running instance unregistered.
+        *file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(self.core.root.join("instance.lock"))?;
+        match file.try_lock() {
+            Ok(()) => {
+                self.exclusive_instance = true;
+                Ok(true)
+            }
+            Err(error) => {
+                file.lock_shared()?;
+                match error {
+                    TryLockError::WouldBlock => Ok(false),
+                    TryLockError::Error(error) => Err(error.into()),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn keep_until_exit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for UpdateShutdown<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if self.exclusive_instance {
+            let file = self.core.instance_lock.lock();
+            if let Err(error) = file.unlock().and_then(|()| file.lock_shared()) {
+                log::error!("Could not restore shared instance lock: {error}");
+            }
+        }
+        self.core
+            .shutting_down_for_update
+            .store(false, Ordering::SeqCst);
+    }
+}
+
 struct AbortGuard<'a> {
     core: &'a Core,
     id: &'a str,
@@ -1429,6 +1679,7 @@ mod tests {
         core.nodes.lock().insert(
             host.into(),
             Arc::new(Node {
+                exited: None,
                 remote: None,
                 generation,
                 peer,
@@ -1437,6 +1688,72 @@ mod tests {
         let (r, w) = tokio::io::split(runtime);
         Peer::spawn(r, w, handler)
     }
+
+    #[tokio::test]
+    async fn restart_waits_for_prompt_admission_and_blocks_runtime_delegation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let project = core
+            .db
+            .project(None, &json!({"name":"work"}), &ApprovalMode::Ask)?;
+        let parent = core
+            .db
+            .session(&json!({"projectId":project["id"],"scope":"project"}), None)?;
+        let id = field(&parent, "id")?;
+        let entering = CancellationToken::new();
+        let accept = CancellationToken::new();
+        let runtime = attach_with(
+            &core,
+            "local",
+            Arc::new({
+                let entering = entering.clone();
+                let accept = accept.clone();
+                move |method, p| {
+                    let entering = entering.clone();
+                    let accept = accept.clone();
+                    async move {
+                        match method.as_str() {
+                            "session.open" => Ok(json!({"sessionId":p["session"]["id"]})),
+                            "session.prompt" => {
+                                entering.cancel();
+                                accept.cancelled().await;
+                                Ok(json!({"accepted":true}))
+                            }
+                            _ => bail!("unexpected {method}"),
+                        }
+                    }
+                    .boxed()
+                }
+            }),
+        );
+        let prompt = core.prompt(id, "hello", None);
+        tokio::pin!(prompt);
+        tokio::select! {
+            () = entering.cancelled() => {},
+            result = &mut prompt => panic!("prompt returned before admission: {result:?}"),
+        }
+        let pause = core.pause_work_for_update();
+        tokio::pin!(pause);
+        assert!(futures_util::poll!(&mut pause).is_pending());
+        accept.cancel();
+        assert!(prompt.await?);
+        let _gate = pause.await;
+        assert_eq!(core.active_work_count(), 1);
+        let result = runtime.request("host.subagent.delegate", json!({
+            "projectId":project["id"], "parentSessionId":id, "folderIdOrAlias":"work", "prompt":"hello"
+        })).await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Marisa is installing an update and restarting"));
+        assert_eq!(core.db.list(Sessions, None)?.len(), 1);
+        Ok(())
+    }
+
     fn import_input(name: &str, host: &str) -> Value {
         json!({
             "name": name, "host": host, "port": 22, "username": " user ", "authMethod": "key",
@@ -2054,6 +2371,8 @@ mod tests {
                     }
                 }
                 assert_eq!(core.approval_list().len(), 1);
+                // The delegated turn, busy binding and approval all belong to the same child.
+                assert_eq!(core.active_work_count(), 1);
                 core.approve(ApprovalDecision {
                     request_id: "approval".into(),
                     approved: true,

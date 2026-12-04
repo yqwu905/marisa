@@ -384,4 +384,72 @@ export interface AppSettings {
   defaultApprovalMode: ApprovalMode;
   smartApprovalModel: string | null;
   sidecarIdleTimeoutSec: number;
+  autoCheckUpdates: boolean;
+  includePrereleaseUpdates: boolean;
+}
+
+export type UpdateStatus =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "ready"
+  | "installing"
+  | "error";
+
+export type UpdateInstallKind =
+  | "windows_nsis"
+  | "windows_msi"
+  | "macos_dmg"
+  | "linux_appimage"
+  | "linux_deb"
+  | "manual";
+
+export interface UpdateAssetInfo {
+  name: string;
+  downloadUrl: string;
+  sizeBytes: number;
+  sha256: string | null;
+  installKind: UpdateInstallKind;
+}
+
+export interface UpdateReleaseInfo {
+  tagName: string;
+  version: string;
+  name: string;
+  notes: string;
+  htmlUrl: string;
+  publishedAt: string | null;
+  prerelease: boolean;
+  asset: UpdateAssetInfo | null;
+}
+
+export interface UpdateDownloadProgress {
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+}
+
+export interface UpdateState {
+  revision: number;
+  status: UpdateStatus;
+  currentVersion: string;
+  repository: string;
+  lastCheckedAt: string | null;
+  release: UpdateReleaseInfo | null;
+  progress: UpdateDownloadProgress | null;
+  downloadedPath: string | null;
+  sha256Verified: boolean;
+  canAutoInstall: boolean;
+  error: string | null;
+}
+
+export interface InstallUpdateResult {
+  started: boolean;
+  willRestart: boolean;
+  blockedByActiveWork: boolean;
+  activeWorkCount: number;
+  blockedByOtherInstance: boolean;
 }

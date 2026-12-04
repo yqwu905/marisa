@@ -13,6 +13,7 @@ mod sidecar;
 mod ssh;
 mod ssh_config;
 mod terminal;
+mod updater;
 use coordinator::Core;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
@@ -24,22 +25,32 @@ pub fn run() {
             let root = dirs::home_dir()
                 .ok_or("home directory unavailable")?
                 .join(".marisa");
-            let core = Core::new(
+            let core = Core::new_with_version(
                 root,
                 app.path().resource_dir()?,
+                app.package_info().version.to_string(),
                 Arc::new(move |event, p| {
                     handle.emit(event, p)?;
                     Ok(())
                 }),
             )?;
             let reaper = core.clone();
-            tauri::async_runtime::spawn(async move { reaper.start_reaper() });
+            tauri::async_runtime::spawn(async move {
+                reaper.start_reaper();
+                reaper.start_update_checker();
+            });
             app.manage(core);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::update_settings,
+            commands::get_update_state,
+            commands::check_for_updates,
+            commands::download_update,
+            commands::cancel_update_download,
+            commands::install_update,
+            commands::open_update_release_page,
             commands::list_models,
             commands::list_servers,
             commands::create_server,

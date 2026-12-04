@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  ArrowUpCircle,
   Folder,
   FolderPlus,
   Laptop,
@@ -21,6 +22,7 @@ import type {
   Project,
   ProjectFolder,
   SshServer,
+  UpdateState,
 } from "@marisa/shared";
 
 interface SidebarProps {
@@ -31,6 +33,8 @@ interface SidebarProps {
   onOpenEditProject: () => void;
   onOpenServers: () => void;
   onOpenSettings: () => void;
+  updateState: UpdateState | null;
+  onOpenUpdates: () => void;
   servers: SshServer[];
   folders: ProjectFolder[];
   sessions: AgentSessionRecord[];
@@ -66,6 +70,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenEditProject,
   onOpenServers,
   onOpenSettings,
+  updateState,
+  onOpenUpdates,
   servers,
   folders,
   sessions,
@@ -114,8 +120,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     <aside className="flex h-full w-68 shrink-0 flex-col border-r border-zinc-800/80 bg-[#0d0d10] select-none">
       {/* Top Header */}
       <div className="flex items-center justify-between border-b border-zinc-800/80 px-3.5 py-2.5">
-        <div className="flex items-center gap-2">
-          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-gradient-to-br from-indigo-500 to-violet-600 text-[12px] font-bold text-white shadow-sm">
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-gradient-to-br from-indigo-500 to-violet-600 text-[12px] font-bold text-white shadow-sm">
             M
           </div>
           <span className="text-[14px] font-semibold tracking-tight text-zinc-100">
@@ -125,14 +131,55 @@ export const Sidebar: React.FC<SidebarProps> = ({
             Pi
           </span>
         </div>
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          title="全局设置"
-          className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
-        >
-          <Settings className="h-3.5 w-3.5" />
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          {updateState &&
+          (updateState.status === "available" ||
+            updateState.status === "downloading" ||
+            updateState.status === "verifying" ||
+            updateState.status === "ready" ||
+            updateState.status === "installing") ? (
+            <button
+              type="button"
+              onClick={onOpenUpdates}
+              title={
+                updateState.release
+                  ? `查看新版本 ${updateState.release.tagName}`
+                  : "查看软件更新"
+              }
+              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10.5px] font-medium transition ${
+                updateState.status === "ready"
+                  ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
+                  : "bg-indigo-500/20 text-indigo-300 hover:bg-indigo-500/30"
+              }`}
+            >
+              {updateState.status === "downloading" ||
+              updateState.status === "verifying" ||
+              updateState.status === "installing" ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <ArrowUpCircle className="h-3 w-3" />
+              )}
+              <span>{updateState.status === "ready" ? "就绪" : "更新"}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenUpdates}
+              title="软件更新与版本信息"
+              className="rounded-md px-1.5 py-1 font-mono-code text-[10.5px] text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
+            >
+              v{updateState?.currentVersion ?? "0.1.0"}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            title="全局设置"
+            className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+          >
+            <Settings className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
 
       {/* Project Switcher */}

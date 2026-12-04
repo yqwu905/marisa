@@ -622,7 +622,97 @@ pub struct AppSettings {
     pub default_approval_mode: ApprovalMode,
     pub smart_approval_model: Option<String>,
     pub sidecar_idle_timeout_sec: u64,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub include_prerelease_updates: bool,
 }
+pub fn default_auto_check_updates() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStatus {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Verifying,
+    Ready,
+    Installing,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateInstallKind {
+    WindowsNsis,
+    WindowsMsi,
+    MacosDmg,
+    LinuxAppimage,
+    LinuxDeb,
+    Manual,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAssetInfo {
+    pub name: String,
+    pub download_url: String,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
+    pub install_kind: UpdateInstallKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateReleaseInfo {
+    pub tag_name: String,
+    pub version: String,
+    pub name: String,
+    pub notes: String,
+    pub html_url: String,
+    pub published_at: Option<String>,
+    pub prerelease: bool,
+    pub asset: Option<UpdateAssetInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub percent: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateState {
+    pub revision: u64,
+    pub status: UpdateStatus,
+    pub current_version: String,
+    pub repository: String,
+    pub last_checked_at: Option<String>,
+    pub release: Option<UpdateReleaseInfo>,
+    pub progress: Option<UpdateDownloadProgress>,
+    pub downloaded_path: Option<String>,
+    pub sha256_verified: bool,
+    pub can_auto_install: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallUpdateResult {
+    pub started: bool,
+    pub will_restart: bool,
+    pub blocked_by_active_work: bool,
+    pub active_work_count: u64,
+    pub blocked_by_other_instance: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JsonRpcRequest {

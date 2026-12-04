@@ -29,6 +29,10 @@ enum Handle {
 #[derive(Clone, Default)]
 pub struct Terminals(Arc<Mutex<HashMap<String, Handle>>>);
 impl Terminals {
+    pub fn active_count(&self) -> usize {
+        self.0.lock().len()
+    }
+
     pub async fn open(
         &self,
         f: ProjectFolder,

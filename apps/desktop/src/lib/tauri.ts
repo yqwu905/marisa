@@ -8,6 +8,7 @@ import type {
   FileContentPreview,
   FileEntry,
   ImportSshServersResult,
+  InstallUpdateResult,
   MemoryFileEntry,
   ModelCatalogItem,
   Project,
@@ -20,6 +21,7 @@ import type {
   TauriCommandMap,
   TauriEventPayloadMap,
   TerminalSessionInfo,
+  UpdateState,
 } from "@marisa/shared";
 
 export function isTauriRuntime(): boolean {
@@ -76,6 +78,7 @@ const mockState: {
   messages: Record<string, ChatMessageView[]>;
   approvals: ApprovalRequest[];
   models: ModelCatalogItem[];
+  updateState: UpdateState;
 } = {
   settings: {
     defaultUpstreamProxyMode: "system",
@@ -83,6 +86,8 @@ const mockState: {
     defaultApprovalMode: "smart",
     smartApprovalModel: "anthropic/claude-haiku-4-5",
     sidecarIdleTimeoutSec: 300,
+    autoCheckUpdates: true,
+    includePrereleaseUpdates: false,
   },
   servers: [
     {
@@ -196,6 +201,19 @@ const mockState: {
       hasAuth: true,
     },
   ],
+  updateState: {
+    revision: 0,
+    status: "idle",
+    currentVersion: "0.1.0",
+    repository: "yqwu905/marisa",
+    lastCheckedAt: null,
+    release: null,
+    progress: null,
+    downloadedPath: null,
+    sha256Verified: false,
+    canAutoInstall: false,
+    error: null,
+  },
 };
 
 let taskCounter = 2;
@@ -942,6 +960,71 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     case "resize_terminal":
     case "close_terminal":
       return true as TauriCommandMap[K]["result"];
+    case "get_update_state":
+      return { ...mockState.updateState } as TauriCommandMap[K]["result"];
+    case "check_for_updates": {
+      mockState.updateState = {
+        ...mockState.updateState,
+        revision: mockState.updateState.revision + 1,
+        status: "up_to_date",
+        lastCheckedAt: nowIso(),
+        release: null,
+        progress: null,
+        downloadedPath: null,
+        sha256Verified: false,
+        canAutoInstall: false,
+        error: null,
+      };
+      return { ...mockState.updateState } as TauriCommandMap[K]["result"];
+    }
+    case "download_update": {
+      if (!mockState.updateState.release) {
+        throw new Error("当前没有可下载的新版本");
+      }
+      mockState.updateState = {
+        ...mockState.updateState,
+        revision: mockState.updateState.revision + 1,
+        status: "ready",
+        progress: {
+          downloadedBytes: mockState.updateState.release.asset?.sizeBytes ?? 0,
+          totalBytes: mockState.updateState.release.asset?.sizeBytes ?? 0,
+          percent: 100,
+        },
+        downloadedPath: "~/.marisa/cache/updates/Marisa-setup.exe",
+        sha256Verified: true,
+        error: null,
+      };
+      return { ...mockState.updateState } as TauriCommandMap[K]["result"];
+    }
+    case "cancel_update_download": {
+      mockState.updateState = {
+        ...mockState.updateState,
+        revision: mockState.updateState.revision + 1,
+        status: mockState.updateState.release ? "available" : "idle",
+        progress: null,
+        error: null,
+      };
+      return { ...mockState.updateState } as TauriCommandMap[K]["result"];
+    }
+    case "install_update": {
+      const result: InstallUpdateResult = {
+        started: true,
+        willRestart: false,
+        blockedByActiveWork: false,
+        activeWorkCount: 0,
+        blockedByOtherInstance: false,
+      };
+      return result as TauriCommandMap[K]["result"];
+    }
+    case "open_update_release_page": {
+      const url =
+        mockState.updateState.release?.htmlUrl ??
+        `https://github.com/${mockState.updateState.repository}/releases`;
+      if (typeof window !== "undefined") {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+      return true as TauriCommandMap[K]["result"];
+    }
     default:
       throw new Error(`Unhandled mock command: ${String(command)}`);
   }

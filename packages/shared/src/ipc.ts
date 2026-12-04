@@ -10,6 +10,7 @@ import type {
   FileContentPreview,
   FileEntry,
   ImportSshServersResult,
+  InstallUpdateResult,
   MemoryFileEntry,
   ModelCatalogItem,
   Project,
@@ -26,6 +27,7 @@ import type {
   TaskStatus,
   TerminalOutputEvent,
   TerminalSessionInfo,
+  UpdateState,
   UpdateTaskInput,
 } from "./models.js";
 
@@ -40,6 +42,7 @@ export const TAURI_EVENTS = {
   APPROVAL_REQUIRED: "marisa://approval-required",
   TERMINAL_OUTPUT: "marisa://terminal-output",
   TERMINAL_CLOSED: "marisa://terminal-closed",
+  UPDATE_STATUS: "marisa://update-status",
 } as const;
 
 export interface ServerStatusEvent {
@@ -167,6 +170,21 @@ export interface TauriCommandMap {
     result: boolean;
   };
   close_terminal: { args: { terminalId: string }; result: boolean };
+
+  // GitHub Release Auto-Updater
+  get_update_state: { args: Record<string, never>; result: UpdateState };
+  check_for_updates: { args: { silent?: boolean }; result: UpdateState };
+  download_update: { args: Record<string, never>; result: UpdateState };
+  cancel_update_download: { args: Record<string, never>; result: UpdateState };
+  install_update: {
+    args: {
+      force?: boolean;
+      expectedTag?: string;
+      expectedSha256?: string;
+    };
+    result: InstallUpdateResult;
+  };
+  open_update_release_page: { args: Record<string, never>; result: boolean };
 }
 
 export type TauriEventPayloadMap = {
@@ -177,4 +195,5 @@ export type TauriEventPayloadMap = {
   [TAURI_EVENTS.APPROVAL_REQUIRED]: ApprovalRequest;
   [TAURI_EVENTS.TERMINAL_OUTPUT]: TerminalOutputEvent;
   [TAURI_EVENTS.TERMINAL_CLOSED]: TerminalClosedEvent;
+  [TAURI_EVENTS.UPDATE_STATUS]: UpdateState;
 };

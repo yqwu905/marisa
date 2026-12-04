@@ -2594,6 +2594,8 @@ dependencies = [
  "rusqlite",
  "russh",
  "russh-sftp",
+ "same-file",
+ "semver",
  "serde",
  "serde_json",
  "subtle",

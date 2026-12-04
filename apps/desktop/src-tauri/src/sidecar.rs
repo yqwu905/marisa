@@ -6,8 +6,23 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::process::Command;
-pub async fn spawn(root: &Path, resources: &Path, handler: Handler) -> Result<Peer> {
+use tokio::{process::Command, sync::watch};
+struct CloseOnDrop(Option<Peer>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(peer) = self.0.take() {
+            peer.close();
+        }
+    }
+}
+
+pub async fn spawn(
+    root: &Path,
+    resources: &Path,
+    handler: Handler,
+    on_started: impl FnOnce(watch::Receiver<bool>),
+) -> Result<(Peer, watch::Receiver<bool>)> {
     let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../packages/agent-runtime");
     let (os, arch) = crate::binaries::native_target();
     let name = crate::binaries::binary_name(os, arch);
@@ -56,22 +71,42 @@ pub async fn spawn(root: &Path, resources: &Path, handler: Handler) -> Result<Pe
         handler,
     );
     let stop = peer.closed();
+    let (exited_tx, mut exited) = watch::channel(false);
     tokio::spawn(async move {
-        tokio::select! {
-            _=child.wait()=>stop.cancel(),
-            _=stop.cancelled()=>{
-                if tokio::time::timeout(Duration::from_secs(3),child.wait()).await.is_err(){let _=child.kill().await;}
+        let status = tokio::select! {
+            result = child.wait() => result,
+            () = stop.cancelled() => {
+                match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        let _ = child.start_kill();
+                        child.wait().await
+                    }
+                }
             }
+        };
+        stop.cancel();
+        match status {
+            Ok(_) => {
+                exited_tx.send_replace(true);
+            }
+            Err(error) => log::error!("Could not reap the local sidecar: {error}"),
         }
     });
+    on_started(exited.clone());
+    let mut guard = CloseOnDrop(Some(peer));
     let health = tokio::time::timeout(
         Duration::from_secs(25),
-        peer.request("runtime.ping", json!({})),
+        guard.0.as_ref().unwrap().request("runtime.ping", json!({})),
     )
     .await;
     if !matches!(health,Ok(Ok(ref r)) if r["mode"]=="local-sidecar") {
-        peer.close();
+        drop(guard);
+        exited
+            .wait_for(|done| *done)
+            .await
+            .context("Could not confirm failed sidecar exit")?;
         anyhow::bail!("local sidecar failed runtime.ping")
     }
-    Ok(peer)
+    Ok((guard.0.take().unwrap(), exited))
 }

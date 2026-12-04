@@ -10,6 +10,7 @@ import {
   type CreateSessionInput,
   type CreateTaskInput,
   type ImportSshServersResult,
+  type InstallUpdateResult,
   type MemoryFileEntry,
   type ModelCatalogItem,
   type Project,
@@ -22,6 +23,7 @@ import {
   type SshImportConflictStrategy,
   type SshServer,
   type SshServerInput,
+  type UpdateState,
   type UpdateTaskInput,
 } from "@marisa/shared";
 import { invokeCmd, isTauriRuntime, listenEvent } from "../lib/tauri";
@@ -54,11 +56,21 @@ export interface MarisaStore {
   messagesBySession: Record<string, ChatMessageView[]>;
   subagentsByParent: Record<string, SubagentRunSummary[]>;
   pendingApprovals: ApprovalRequest[];
+  updateState: UpdateState | null;
 
   // Actions
   refreshAll: () => Promise<void>;
   refreshProjectData: (projectId: string) => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  checkForUpdates: (silent?: boolean) => Promise<UpdateState | null>;
+  downloadUpdate: () => Promise<UpdateState | null>;
+  cancelUpdateDownload: () => Promise<UpdateState | null>;
+  installUpdate: (options?: {
+    force?: boolean;
+    expectedTag?: string;
+    expectedSha256?: string;
+  }) => Promise<InstallUpdateResult>;
+  openUpdateReleasePage: () => Promise<boolean>;
 
   createServer: (input: SshServerInput) => Promise<SshServer>;
   updateServer: (id: string, input: Partial<SshServerInput>) => Promise<SshServer>;
@@ -131,12 +143,26 @@ export function useMarisaStore(): MarisaStore {
     Record<string, SubagentRunSummary[]>
   >({});
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalRequest[]>([]);
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null);
 
   const activeProjectRef = useRef<string | null>(null);
   activeProjectRef.current = activeProjectId;
   const streamEpochRef = useRef<Record<string, number>>({});
 
   const clearError = useCallback(() => setError(null), []);
+  const latestUpdateRevisionRef = useRef<number>(-1);
+
+  const applyUpdateState = useCallback((next: UpdateState | null): boolean => {
+    if (!next) return false;
+    if (next.revision < latestUpdateRevisionRef.current) {
+      return false;
+    }
+    latestUpdateRevisionRef.current = next.revision;
+    setUpdateState((prev) =>
+      prev && next.revision < prev.revision ? prev : next
+    );
+    return true;
+  }, []);
 
   const wrapErr = useCallback(async <T,>(fn: () => Promise<T>): Promise<T> => {
     try {
@@ -201,18 +227,20 @@ export function useMarisaStore(): MarisaStore {
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [cfg, mdls, srvs, projs, approvals] = await Promise.all([
+      const [cfg, mdls, srvs, projs, approvals, upd] = await Promise.all([
         invokeCmd("get_settings", {}),
         invokeCmd("list_models", {}).catch(() => [] as ModelCatalogItem[]),
         invokeCmd("list_servers", {}),
         invokeCmd("list_projects", {}),
         invokeCmd("list_pending_approvals", {}),
+        invokeCmd("get_update_state", {}).catch(() => null),
       ]);
       setSettings(cfg);
       setModels(mdls);
       setServers(srvs);
       setProjects(projs);
       setPendingApprovals(approvals);
+      applyUpdateState(upd);
 
       const nextProjId =
         activeProjectRef.current &&
@@ -235,7 +263,7 @@ export function useMarisaStore(): MarisaStore {
     } finally {
       setLoading(false);
     }
-  }, [refreshProjectData]);
+  }, [applyUpdateState, refreshProjectData]);
 
   useEffect(() => {
     void refreshAll();
@@ -598,6 +626,11 @@ export function useMarisaStore(): MarisaStore {
           );
         })
       ),
+      register(
+        listenEvent(TAURI_EVENTS.UPDATE_STATUS, (next) => {
+          applyUpdateState(next);
+        })
+      ),
     ]);
 
     return () => {
@@ -607,7 +640,7 @@ export function useMarisaStore(): MarisaStore {
         fn?.();
       }
     };
-  }, []);
+  }, [applyUpdateState]);
 
   // Mutation wrappers
   const updateSettings = useCallback(
@@ -615,6 +648,77 @@ export function useMarisaStore(): MarisaStore {
       wrapErr(async () => {
         const updated = await invokeCmd("update_settings", { settings: patch });
         setSettings(updated);
+      }),
+    [wrapErr]
+  );
+
+  const checkForUpdates = useCallback(
+    async (silent = false) => {
+      try {
+        const next = await invokeCmd("check_for_updates", { silent });
+        applyUpdateState(next);
+        return next;
+      } catch (e) {
+        const latest = await invokeCmd("get_update_state", {}).catch(() => null);
+        applyUpdateState(latest);
+        if (!silent) {
+          const msg = e instanceof Error ? e.message : String(e);
+          setError(msg);
+        }
+        return latest;
+      }
+    },
+    [applyUpdateState]
+  );
+
+  const downloadUpdate = useCallback(async () => {
+    try {
+      const next = await invokeCmd("download_update", {});
+      return applyUpdateState(next) ? next : null;
+    } catch (e) {
+      const latest = await invokeCmd("get_update_state", {}).catch(() => null);
+      applyUpdateState(latest);
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(msg);
+      return null;
+    }
+  }, [applyUpdateState]);
+
+  const cancelUpdateDownload = useCallback(
+    () =>
+      wrapErr(async () => {
+        const next = await invokeCmd("cancel_update_download", {});
+        return applyUpdateState(next) ? next : null;
+      }),
+    [applyUpdateState, wrapErr]
+  );
+
+  const installUpdate = useCallback(
+    (options?: {
+      force?: boolean;
+      expectedTag?: string;
+      expectedSha256?: string;
+    }) =>
+      wrapErr(async () => {
+        try {
+          return await invokeCmd("install_update", {
+            force: options?.force ?? false,
+            expectedTag: options?.expectedTag,
+            expectedSha256: options?.expectedSha256,
+          });
+        } catch (e) {
+          const latest = await invokeCmd("get_update_state", {}).catch(() => null);
+          applyUpdateState(latest);
+          throw e;
+        }
+      }),
+    [applyUpdateState, wrapErr]
+  );
+
+  const openUpdateReleasePage = useCallback(
+    () =>
+      wrapErr(async () => {
+        return invokeCmd("open_update_release_page", {});
       }),
     [wrapErr]
   );
@@ -977,9 +1081,15 @@ export function useMarisaStore(): MarisaStore {
     messagesBySession,
     subagentsByParent,
     pendingApprovals,
+    updateState,
     refreshAll,
     refreshProjectData,
     updateSettings,
+    checkForUpdates,
+    downloadUpdate,
+    cancelUpdateDownload,
+    installUpdate,
+    openUpdateReleasePage,
     createServer,
     updateServer,
     deleteServer,

@@ -223,13 +223,7 @@ pub async fn list_sessions(c: App<'_>, project_id: String) -> Reply<Vec<AgentSes
 }
 #[tauri::command]
 pub async fn create_session(c: App<'_>, input: CreateSessionInput) -> Reply<AgentSessionRecord> {
-    let s = c.db.session(&json!(input), None)?;
-    let id = field(&s, "id")?;
-    if let Err(e) = c.open(id).await {
-        c.delete_session(id).await?;
-        return Err(e.into());
-    }
-    take(c.db.get(Sessions, id)?)
+    Ok(c.create_session(&input).await?)
 }
 #[tauri::command]
 pub async fn delete_session(c: App<'_>, session_id: String) -> Reply<bool> {
@@ -307,21 +301,68 @@ pub async fn open_terminal(
     cols: u16,
     rows: u16,
 ) -> Reply<TerminalSessionInfo> {
-    let f = c.folder(&folder_id)?;
-    let r = c.remote(&f).await?;
-    Ok(c.terminals
-        .open(f, r.as_deref(), cols, rows, c.events())
-        .await?)
+    Ok(c.open_terminal(&folder_id, cols, rows).await?)
 }
 #[tauri::command]
 pub async fn write_terminal(c: App<'_>, terminal_id: String, data: String) -> Reply<bool> {
-    Ok(c.terminals.write(&terminal_id, data).await?)
+    Ok(c.write_terminal(&terminal_id, data).await?)
 }
 #[tauri::command]
 pub async fn resize_terminal(c: App<'_>, terminal_id: String, cols: u16, rows: u16) -> Reply<bool> {
-    Ok(c.terminals.resize(&terminal_id, cols, rows).await?)
+    Ok(c.resize_terminal(&terminal_id, cols, rows).await?)
 }
 #[tauri::command]
 pub async fn close_terminal(c: App<'_>, terminal_id: String) -> Reply<bool> {
-    Ok(c.terminals.close(&terminal_id).await?)
+    Ok(c.close_terminal(&terminal_id).await?)
+}
+
+#[tauri::command]
+pub async fn get_update_state(c: App<'_>) -> Reply<UpdateState> {
+    Ok(c.updater.state())
+}
+
+#[tauri::command]
+pub async fn check_for_updates(c: App<'_>, silent: Option<bool>) -> Reply<UpdateState> {
+    Ok(c.check_for_updates(silent.unwrap_or(false)).await?)
+}
+
+#[tauri::command]
+pub async fn download_update(c: App<'_>) -> Reply<UpdateState> {
+    let settings = c.settings.lock().clone();
+    Ok(c.updater.download(&settings).await?)
+}
+
+#[tauri::command]
+pub async fn cancel_update_download(c: App<'_>) -> Reply<UpdateState> {
+    Ok(c.updater.cancel().await?)
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: tauri::AppHandle,
+    c: App<'_>,
+    force: Option<bool>,
+    expected_tag: Option<String>,
+    expected_sha256: Option<String>,
+) -> Reply<InstallUpdateResult> {
+    let result = c
+        .install_update(
+            force.unwrap_or(false),
+            expected_tag.as_deref(),
+            expected_sha256.as_deref(),
+        )
+        .await?;
+    if result.will_restart {
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            app.exit(0);
+        });
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn open_update_release_page(c: App<'_>) -> Reply<bool> {
+    c.updater.open_release_page()?;
+    Ok(true)
 }

@@ -24,7 +24,7 @@ jobs:
           Get-Content verify/SHA256SUMS.txt
           $lines = Get-Content verify/SHA256SUMS.txt
           foreach ($line in $lines) {
-            if ($line -match '^([0-9a-f]{64})\s+([^/\]+(?:-setup\.exe|\.msi))$') {
+            if ($line -match '^([0-9a-f]{64})\s+([A-Za-z0-9_.+-]+(?:-setup[.]exe|[.]msi))$') {
               $expected = $Matches[1]
               $file = $Matches[2].Trim()
               Write-Host "Downloading $file..."

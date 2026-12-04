@@ -108,6 +108,28 @@ impl SessionStore {
         }
         Ok(())
     }
+    pub fn todos(&self, id: &str) -> Result<SessionTodoState> {
+        let mut fallback = None;
+        for line in self.lines(id)?.iter().rev() {
+            let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if entry["type"] == "custom" && entry["customType"] == "rpiv-todo-state" {
+                if let Ok(state) = serde_json::from_value(entry["data"].clone()) {
+                    return Ok(state);
+                }
+            } else if fallback.is_none() && entry["type"] == "message" {
+                let msg = &entry["message"];
+                if msg["role"] == "toolResult" && msg["toolName"] == "todo" {
+                    fallback = serde_json::from_value(msg["details"].clone()).ok();
+                }
+            }
+        }
+        Ok(fallback.unwrap_or(SessionTodoState {
+            tasks: vec![],
+            next_id: 1,
+        }))
+    }
     pub fn messages(&self, id: &str) -> Result<Vec<ChatMessageView>> {
         parse(&self.lines(id)?)
     }
@@ -153,6 +175,7 @@ fn parse(lines: &[String]) -> Result<Vec<ChatMessageView>> {
                     };
                     t.is_error = Some(err);
                     t.output = content(body, "text");
+                    t.details = m["details"].is_object().then(|| m["details"].clone());
                     t.diff = m["details"]["diff"].as_str().map(str::to_owned);
                     t.patch = m["details"]["patch"].as_str().map(str::to_owned);
                 }
@@ -177,6 +200,7 @@ fn parse(lines: &[String]) -> Result<Vec<ChatMessageView>> {
                     output: String::new(),
                     diff: None,
                     patch: None,
+                    details: None,
                     is_error: None,
                 })
             }

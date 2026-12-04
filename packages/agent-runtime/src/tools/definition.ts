@@ -5,7 +5,7 @@ export function tool<P extends TSchema>(name: string, description: string, param
   run: (args: Static<P>, signal?: AbortSignal) => Promise<unknown>): ToolDefinition<any> {
   return defineTool({
     name, label: name, description, promptSnippet: description, parameters,
-    executionMode: name === "folder_delegate" ? "parallel" : undefined,
+    executionMode: name === "subagent" ? "parallel" : undefined,
     async execute(_id, args, signal) {
       const result = await run(args, signal);
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };

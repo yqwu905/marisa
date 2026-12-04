@@ -34,28 +34,28 @@ When Rust Core connects to an SSH server with `proxyEnabled: true`:
 
 ---
 
-## 3. Session Architecture & Delegation
+## 3. Sessions and agent tools
 
-- **Folder Session (`scope: "folder"`)**:
-  - `nodeHost === "local"` -> opened on Local Sidecar with `cwd = folder.path`.
-  - `nodeHost === "<sshServerId>"` -> opened on that server's deployed `marisa-agent` with `cwd = folder.path`.
-  - Enabled Pi built-ins: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`.
-  - Enabled Marisa tools: `server_list`, `server_get`, `project_get`, `folder_list`, `folder_get`, `task_list`, `task_get`, `task_create`, `task_update`, `memory_list`, `memory_read`, `memory_write`, `memory_edit`.
-- **Project Coordinator Session (`scope: "project"`)**:
-  - Always opened on Local Sidecar (`cwd = null`).
-  - Pi built-ins: disabled (`noTools: "builtin"`), because coordinator delegates concrete directory work to Folder Subagents.
-  - Enabled Marisa tools: all read/task/memory tools PLUS `folder_delegate` and `folder_subsession_read`.
-- **Folder Subagent Session (`scope: "subagent"`)**:
-  - Created or resumed by Rust Core when Project Coordinator calls `host.subagent.delegate`.
-  - Runs on the target folder's native host (Local Sidecar or Remote SSH `marisa-agent`), with `parentSessionId = coordinatorSessionId` and `rootSessionId = coordinatorSessionId`.
-  - Streams all events (`text_delta`, `tool_start`, `tool_end`, `approval_required`) with both `sessionId` (the subagent's ID) and `rootSessionId` (the parent Project Session ID) so the Desktop UI renders live expandable subagent cards and bubbles approval prompts!
+Project sessions run on the local sidecar. Folder and subagent sessions run in the selected folder on its local or SSH host, with Pi file and shell tools. All three scopes have access to project, folder, server, task and memory tools, plus the following session tools.
+
+| Tool | Protocol and persistence |
+| --- | --- |
+| `ask_user_question` | Sends 1–4 questions with 2–4 choices each to `host.question.request`. The host supplies ancestry and display metadata, sets `waiting_input`, and emits `question_required` and `marisa://question-required`. Desktop restores pending requests with `list_pending_questions` and submits `respond_question({ response })`. `question_resolved` carries answers, cancellation, optional global note and unanswered indexes. Abort, pause, close, settle and disconnect release pending requests. |
+| `todo` | Manages a session-local list using `create`, `update`, `list`, `get`, `delete` and `clear`. Mutations append a `rpiv-todo-state` custom JSONL entry and emit `todo_updated` with `tasks`, `nextId` and `action`. Replay and `get_session_todos({ sessionId })` prefer the latest valid custom snapshot, falling back to the latest valid todo result. |
+| `subagent` | Calls `host.subagent.{create,read,pause,resume,steer,list}`. The host binds the caller to its peer and restricts targets to descendants in the same project. Create accepts a folder ID or alias. Folder and subagent callers default to their own folder, and project callers supply a folder. The maximum depth is three below a root. |
+
+Create and resume accept optional `model` and `thinkingLevel`. Both return a session record and ID after scheduling by default. With `wait: true` they also return the final status, summary, error flag and pause flag. Read returns recent messages (default 20, maximum 1000) and the child's todos. List returns descendant records with absolute depth and the latest assistant summary when available.
+
+The host emits `subagent_spawned`, `subagent_updated` and `subagent_completed` on the direct parent's stream. Every stream event carries its originating `sessionId` and top-level `rootSessionId`. Approvals, questions and token usage also use this root. Desktop can call `pause_subagent`, `resume_subagent` and `steer_subagent` with `sessionId`. Pause retains JSONL history, resume starts a new turn, and steering queues input on an active turn. Aborting or deleting a parent covers its full subtree.
+
+Session statuses are `idle`, `starting`, `running`, `waiting_approval`, `waiting_input`, `paused`, `error` and `closed`. Both waiting states count as active work. Paused sessions are settled. Object-valued tool `details` are available on live `tool_end` events and replayed `ChatToolCallView` records.
 
 ---
 
 ## 4. Approval Modes (`auto` | `smart` | `ask`)
 
 Implemented inside Pi extension `tool_call` hook:
-- Read-only tools (`read`, `grep`, `find`, `ls`, `server_*`, `project_*`, `folder_list`, `folder_get`, `task_list`, `task_get`, `memory_list`, `memory_read`, `folder_subsession_read`) ALWAYS execute without blocking.
+- Read-only tools (`read`, `grep`, `find`, `ls`, `server_*`, `project_*`, `folder_list`, `folder_get`, `task_list`, `task_get`, `memory_list`, `memory_read`) ALWAYS execute without blocking.
 - Mutating / shell tools (`bash`, `write`, `edit`):
   - `auto`: Allow immediately.
   - `ask`: Call `host.approval.request` -> UI displays ApprovalCard -> allow or block with user reason.

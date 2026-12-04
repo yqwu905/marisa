@@ -59,11 +59,11 @@ it("times out ordinary callbacks and keeps approvals and delegations cancellable
   const rpc = new RpcTransport(input, output, { callbackTimeoutMs: 10 });
   const cancel = new AbortController();
   const approval = rpc.request("host.approval.request", {});
-  const delegate = rpc.request("host.subagent.delegate", {}, cancel.signal);
+  const waits = ["host.subagent.create", "host.subagent.resume", "host.question.request"].map(method => rpc.request(method, {}, cancel.signal));
   await expect(rpc.request("host.task.list", {})).rejects.toThrow("timed out");
   input.write('{"jsonrpc":"2.0","id":"rt-1","result":"approved"}\n');
   await expect(approval).resolves.toBe("approved");
   cancel.abort(new Error("cancelled"));
-  await expect(delegate).rejects.toThrow("cancelled");
+  await Promise.all(waits.map(wait => expect(wait).rejects.toThrow("cancelled")));
   rpc.close();
 });

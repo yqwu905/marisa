@@ -1,5 +1,6 @@
 import type {
   AgentSessionRecord,
+  AskUserQuestionRequest, AskUserQuestionResponse, SessionTodoState, SessionStatus, SubagentSummaryRecord,
   ApprovalDecision,
   ApprovalMode,
   ApprovalRequest,
@@ -143,6 +144,7 @@ export interface RuntimeRpcMethods {
     params: { sessionId: string };
     result: { closed: boolean };
   };
+  "question.resolve": { params: AskUserQuestionResponse; result: { ok: boolean } };
   "approval.resolve": {
     params: ApprovalDecision;
     result: { ok: boolean };
@@ -152,6 +154,14 @@ export interface RuntimeRpcMethods {
 /**
  * Agent Runtime -> Control Plane callback requests (Sidecar or Remote marisa-agent calls Rust Core)
  */
+type SubagentParent = { projectId: string; parentSessionId: string };
+type SubagentTarget = SubagentParent & { subSessionId: string };
+type SubagentTurnOptions = { model?: string; thinkingLevel?: string; wait?: boolean };
+type SubagentTurnResult = {
+  subSession: AgentSessionRecord; subSessionId: string; folderAlias: string;
+  status: SessionStatus; summary?: string | null; isError?: boolean; paused?: boolean;
+};
+
 export interface HostCallbackRpcMethods {
   "host.server.list": {
     params: { projectId: string };
@@ -220,36 +230,31 @@ export interface HostCallbackRpcMethods {
     };
     result: { path: string; replaced: boolean; sizeBytes: number };
   };
-  /** Called only by Project Coordinator session to spawn or continue a Folder Subagent */
-  "host.subagent.delegate": {
-    params: {
-      projectId: string;
-      parentSessionId: string;
-      folderIdOrAlias: string;
-      prompt: string;
-      subSessionId?: string | null;
-      title?: string | null;
-    };
-    result: {
-      subSessionId: string;
-      folderAlias: string;
-      summary: string;
-      isError: boolean;
-    };
+  "host.subagent.create": {
+    params: SubagentParent & SubagentTurnOptions & { folderIdOrAlias?: string; prompt: string; title?: string };
+    result: SubagentTurnResult;
   };
-  /** Called by Project Coordinator to read recent messages of an existing Folder Subagent */
+  "host.subagent.resume": {
+    params: SubagentTarget & SubagentTurnOptions & { prompt?: string };
+    result: SubagentTurnResult;
+  };
+  "host.subagent.pause": {
+    params: SubagentTarget;
+    result: { subSession: AgentSessionRecord; subSessionId: string; folderAlias: string; paused: boolean };
+  };
+  "host.subagent.steer": {
+    params: SubagentTarget & { prompt: string };
+    result: { subSession: AgentSessionRecord; subSessionId: string; accepted: boolean };
+  };
+  "host.subagent.list": { params: SubagentParent; result: { subagents: SubagentSummaryRecord[] } };
   "host.subagent.read": {
-    params: {
-      projectId: string;
-      parentSessionId: string;
-      subSessionId: string;
-      maxMessages?: number;
-    };
+    params: SubagentTarget & { maxMessages?: number };
     result: {
-      subSession: AgentSessionRecord;
+      subSession: AgentSessionRecord; folderAlias: string; todos: SessionTodoState;
       messages: Array<{ role: string; text: string; timestamp: string }>;
     };
   };
+  "host.question.request": { params: { request: AskUserQuestionRequest }; result: AskUserQuestionResponse };
   /** Ask Rust Core to surface an approval card in UI and block until user decides */
   "host.approval.request": {
     params: {

@@ -4,14 +4,13 @@ import { Type } from "typebox";
 import type { HostClient } from "../host-client.js";
 
 import { tool } from "./definition.js";
+import { subagentTool } from "./subagent.js";
 import { taskTools } from "./tasks.js";
 
 export function marisaTools(host: HostClient, session: AgentSessionRecord): ToolDefinition<any>[] {
   const project = { projectId: session.projectId };
-  const parent = { ...project, parentSessionId: session.id };
   const empty = Type.Object({}, { additionalProperties: false });
   const str = Type.String();
-  const nullableId = Type.Optional(Type.Union([str, Type.Null()]));
   const tools = [
     tool("server_list", "List project SSH servers.", empty, (_, s) => host.call("host.server.list", project, s)),
     tool("server_get", "Get public details of an SSH server.", Type.Object({ serverIdOrName: str }, { additionalProperties: false }),
@@ -29,15 +28,7 @@ export function marisaTools(host: HostClient, session: AgentSessionRecord): Tool
     tool("memory_edit", "Replace matching text in project memory.", Type.Object({ path: str, oldText: str, newText: str }, { additionalProperties: false }),
       ({ path, oldText, newText }, s) => host.call("host.memory.edit", { ...project, path, oldText, newText }, s)),
   ];
-  if (session.scope === "project") return [...tools,
-    tool("folder_delegate", "Delegate to a folder or continue its existing subSessionId.", Type.Object({
-      folderIdOrAlias: str, prompt: str, subSessionId: nullableId, title: nullableId,
-    }, { additionalProperties: false }), ({ folderIdOrAlias, prompt, subSessionId, title }, s) => host.call("host.subagent.delegate", { ...parent, folderIdOrAlias, prompt, subSessionId, title }, s)),
-    tool("folder_subsession_read", "Read recent messages from a delegated session.", Type.Object({
-      subSessionId: str, maxMessages: Type.Optional(Type.Integer({ minimum: 1 })),
-    }, { additionalProperties: false }), ({ subSessionId, maxMessages }, s) => host.call("host.subagent.read", { ...parent, subSessionId, maxMessages }, s)),
-  ];
-  return tools;
+  return [...tools, subagentTool(host, session)];
 }
 
 export function registerTools(pi: ExtensionAPI, tools: ReturnType<typeof marisaTools>) {

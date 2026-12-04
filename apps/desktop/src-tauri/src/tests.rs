@@ -857,3 +857,32 @@ fn settings_theme_and_sidebar_mode_default_and_persist() -> Result<()> {
     assert_eq!(persisted.sidebar_project_mode, SidebarProjectMode::Single);
     Ok(())
 }
+
+#[test]
+fn todo_history_prefers_custom_snapshots_and_preserves_tool_details() -> Result<()> {
+    let dir = tempdir()?;
+    let store = crate::session_store::SessionStore::new(dir.path())?;
+    let snapshot =
+        |id| json!({"tasks":[{"id":id,"subject":"test","status":"pending"}],"nextId":id+1});
+    let tool = |value| json!({"type":"message","message":{"role":"toolResult","toolCallId":"t","toolName":"todo","details":value,"content":"ok"}});
+    let custom = |value| json!({"type":"custom","customType":"rpiv-todo-state","data":value});
+    assert_eq!(store.todos("new")?.next_id, 1);
+    store.append("s", &[json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"t","name":"todo"}]}}).to_string(),
+        tool(snapshot(1)).to_string(), tool(snapshot(2)).to_string()])?;
+    assert_eq!(json!(store.todos("s")?), snapshot(2));
+    let messages = store.messages("s")?;
+    assert_eq!(
+        messages[0].tool_calls.as_ref().unwrap()[0].details,
+        Some(snapshot(2))
+    );
+    for entry in [
+        custom(snapshot(3)),
+        custom(snapshot(4)),
+        custom(json!({"tasks":[null],"nextId":12})),
+        tool(snapshot(8)),
+    ] {
+        store.append("s", &[entry.to_string()])?;
+    }
+    assert_eq!(json!(store.todos("s")?), snapshot(4));
+    Ok(())
+}

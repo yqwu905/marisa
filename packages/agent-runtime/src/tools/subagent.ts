@@ -1,0 +1,34 @@
+import { Type } from "typebox";
+import type { AgentSessionRecord } from "@marisa/shared";
+import type { HostClient } from "../host-client.js";
+import { tool } from "./definition.js";
+
+export function subagentTool(host: HostClient, session: AgentSessionRecord) {
+  const str = Type.Optional(Type.String({ minLength: 1 }));
+  return tool("subagent", "Create, read, pause, resume, steer or list descendant agents. Create and resume run in the background unless wait is true. Project agents must select a folder.", Type.Object({
+    action: Type.Unsafe<"create" | "read" | "pause" | "resume" | "steer" | "list">({
+      type: "string", enum: ["create", "read", "pause", "resume", "steer", "list"],
+    }),
+    folderIdOrAlias: str, prompt: str, model: str, thinkingLevel: str, title: str, subSessionId: str,
+    wait: Type.Optional(Type.Boolean()), maxMessages: Type.Optional(Type.Integer({ minimum: 1 })),
+  }, { additionalProperties: false }), (params, signal) => {
+    const { action, folderIdOrAlias, prompt, model, thinkingLevel, title, subSessionId, wait, maxMessages } = params;
+    const parent = { projectId: session.projectId, parentSessionId: session.id };
+    if (action === "list") return host.call("host.subagent.list", parent, signal);
+    if (action === "create") {
+      if (!prompt?.trim()) throw new Error("create requires prompt");
+      if (!folderIdOrAlias && session.scope === "project") throw new Error("create requires folderIdOrAlias in project scope");
+      return host.call("host.subagent.create", { ...parent, folderIdOrAlias, prompt, model, thinkingLevel, title, wait }, signal);
+    }
+    if (!subSessionId) throw new Error(action + " requires subSessionId");
+    const target = { ...parent, subSessionId };
+    switch (action) {
+      case "resume": return host.call("host.subagent.resume", { ...target, prompt, model, thinkingLevel, wait }, signal);
+      case "pause": return host.call("host.subagent.pause", target, signal);
+      case "read": return host.call("host.subagent.read", { ...target, maxMessages }, signal);
+      case "steer":
+        if (!prompt?.trim()) throw new Error("steer requires prompt");
+        return host.call("host.subagent.steer", { ...target, prompt }, signal);
+    }
+  });
+}

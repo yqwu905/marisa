@@ -209,11 +209,11 @@ pub struct Timing {
 }
 pub type PendingTimings = HashMap<String, VecDeque<Timing>>;
 
-pub fn updated_event(s: &Value) -> Result<TokenUsageUpdatedEvent> {
+pub fn updated_event(db: &Db, s: &Value) -> Result<TokenUsageUpdatedEvent> {
     let id = field(s, "id")?;
     Ok(TokenUsageUpdatedEvent {
         session_id: id.into(),
-        root_session_id: s["parentSessionId"].as_str().unwrap_or(id).into(),
+        root_session_id: db.root_session_id(id)?,
         project_id: field(s, "projectId")?.into(),
         folder_id: s["folderId"].as_str().map(str::to_owned),
     })
@@ -254,7 +254,7 @@ impl Db {
         if entries.is_empty() {
             return Ok(false);
         }
-        let ctx = updated_event(s)?;
+        let ctx = updated_event(self, s)?;
         let mut conn = self.0.lock();
         let tx = conn.transaction()?;
         let mut changed = false;

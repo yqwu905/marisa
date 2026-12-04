@@ -312,6 +312,42 @@ pub async fn update_session_config(
     take(c.config(&session_id, p).await?)
 }
 #[tauri::command]
+pub async fn list_pending_questions(c: App<'_>) -> Reply<Vec<AskUserQuestionRequest>> {
+    Ok(c.question_list())
+}
+#[tauri::command]
+pub async fn respond_question(c: App<'_>, response: AskUserQuestionResponse) -> Reply<bool> {
+    Ok(c.respond_question(response)?)
+}
+#[tauri::command]
+pub async fn get_session_todos(c: App<'_>, session_id: String) -> Reply<SessionTodoState> {
+    Ok(c.history.todos(&session_id)?)
+}
+#[tauri::command]
+pub async fn pause_subagent(c: App<'_>, session_id: String) -> Reply<AgentSessionRecord> {
+    take(c.pause_subagent(&session_id).await?)
+}
+#[tauri::command]
+pub async fn resume_subagent(
+    c: App<'_>,
+    session_id: String,
+    prompt: Option<String>,
+    model: Option<String>,
+    thinking_level: Option<String>,
+) -> Reply<AgentSessionRecord> {
+    take(
+        c.resume_subagent(
+            &session_id,
+            &json!({"prompt":prompt,"model":model,"thinkingLevel":thinking_level}),
+        )
+        .await?,
+    )
+}
+#[tauri::command]
+pub async fn steer_subagent(c: App<'_>, session_id: String, text: String) -> Reply<bool> {
+    Ok(c.steer_subagent(&session_id, &text).await?)
+}
+#[tauri::command]
 pub async fn list_pending_approvals(c: App<'_>) -> Reply<Vec<ApprovalRequest>> {
     Ok(c.approval_list())
 }

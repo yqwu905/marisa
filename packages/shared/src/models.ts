@@ -228,6 +228,8 @@ export type SessionStatus =
   | "idle"
   | "starting"
   | "running"
+  | "waiting_input"
+  | "paused"
   | "waiting_approval"
   | "error"
   | "closed";
@@ -267,6 +269,70 @@ export interface MemoryFileEntry {
   updatedAt: string;
 }
 
+export interface AskUserQuestionOption {
+  label: string;
+  description: string;
+  preview?: string;
+}
+
+export interface AskUserQuestionItem {
+  question: string;
+  header: string;
+  options: AskUserQuestionOption[];
+  multiSelect?: boolean;
+}
+
+export interface AskUserQuestionRequest {
+  id: string;
+  sessionId: string;
+  rootSessionId: string;
+  toolCallId: string;
+  cwd: string;
+  nodeHost: string;
+  sessionTitle?: string | null;
+  folderAlias?: string | null;
+  questions: AskUserQuestionItem[];
+  createdAt: string;
+}
+
+export interface AskUserQuestionAnswer {
+  questionIndex: number;
+  question: string;
+  kind: "option" | "custom" | "multi";
+  answer: string | null;
+  selected?: string[];
+  notes?: string;
+  preview?: string;
+}
+
+export interface AskUserQuestionResponse {
+  requestId: string;
+  answers: AskUserQuestionAnswer[];
+  cancelled: boolean;
+  globalNote?: string;
+  unanswered?: number[];
+}
+
+export type TodoStatus = "pending" | "in_progress" | "completed" | "deleted";
+export type TodoAction = "create" | "update" | "list" | "get" | "delete" | "clear";
+export interface TodoItem {
+  id: number;
+  subject: string;
+  description?: string;
+  activeForm?: string;
+  status: TodoStatus;
+  blockedBy?: number[];
+  owner?: string;
+  metadata?: Record<string, unknown>;
+}
+export interface SessionTodoState { tasks: TodoItem[]; nextId: number }
+export interface SubagentSummaryRecord {
+  subSession: AgentSessionRecord;
+  folderAlias: string;
+  depth: number;
+  latestSummary?: string | null;
+}
+
 export interface ApprovalRequest {
   id: string;
   sessionId: string;
@@ -295,6 +361,7 @@ export interface ChatToolCallView {
   output: string;
   diff?: string | null;
   patch?: string | null;
+  details?: Record<string, unknown> | null;
   isError?: boolean;
 }
 
@@ -457,6 +524,7 @@ export type SessionEventPayload =
       isError: boolean;
       diff?: string | null;
       patch?: string | null;
+      details?: Record<string, unknown> | null;
     }
   | {
       kind: "subagent_spawned";
@@ -470,7 +538,12 @@ export type SessionEventPayload =
       folderAlias: string;
       summary: string;
       isError: boolean;
+      paused?: boolean;
     }
+  | { kind: "subagent_updated"; subSession: AgentSessionRecord; folderAlias: string; summary?: string | null; isError?: boolean; steerText?: string | null }
+  | { kind: "question_required"; request: AskUserQuestionRequest }
+  | { kind: "question_resolved"; requestId: string; cancelled: boolean; answers: AskUserQuestionAnswer[]; globalNote?: string | null; unanswered?: number[] }
+  | { kind: "todo_updated"; tasks: TodoItem[]; nextId: number; action?: TodoAction | null }
   | { kind: "approval_required"; request: ApprovalRequest }
   | { kind: "approval_resolved"; requestId: string; approved: boolean; reason?: string | null }
   | { kind: "turn_end" }

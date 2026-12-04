@@ -8,7 +8,7 @@ it("routes every tool through its typed host callback and supplies session-owned
   const session = openParams("project").session;
   const call = vi.fn(async () => ({ reply: true }));
   const tools = marisaTools({ call } as unknown as HostClient, session);
-  const project = { projectId: "p" }, owner = { ...project, sessionId: "s" }, parent = { ...project, parentSessionId: "s" };
+  const project = { projectId: "p" }, owner = { ...project, sessionId: "s" };
   const fields = { parentTaskId: "t1", blockedBy: ["t2"], folderIds: ["f"] };
   const note = { author: "agent", sessionId: "s", content: "progress" };
   const cases: [string, object, string, object][] = [
@@ -22,21 +22,19 @@ it("routes every tool through its typed host callback and supplies session-owned
     ["memory_list", {}, "memory.list", project], ["memory_read", { path: "MEMORY.md" }, "memory.read", project],
     ["memory_write", { path: "x", content: "y" }, "memory.write", project],
     ["memory_edit", { path: "x", oldText: "a", newText: "b" }, "memory.edit", project],
-    ["folder_delegate", { folderIdOrAlias: "f", prompt: "build", subSessionId: "s2" }, "subagent.delegate", parent],
-    ["folder_subsession_read", { subSessionId: "s2", maxMessages: 2 }, "subagent.read", parent],
   ];
   const registerTool = vi.fn();
   registerTools({ registerTool } as never, tools);
-  expect(registerTool.mock.calls.map(([tool]) => tool.name).sort()).toEqual(cases.map(c => c[0]).sort());
+  expect(registerTool.mock.calls.map(([tool]) => tool.name).sort()).toEqual([...cases.map(c => c[0]), "subagent"].sort());
   for (const [name, args, method, expected] of cases) {
     const tool = tools.find(t => t.name === name)!;
     expect(tool.parameters.additionalProperties).toBe(false);
     expect((await tool.execute("tc", { ...args, unknown: "discard", sessionId: "wrong", projectId: "wrong" }, undefined, undefined, {} as never)).details).toEqual({ reply: true });
     expect(call).toHaveBeenLastCalledWith("host." + method, name === "task_update" ? expected : { ...args, ...expected }, undefined);
   }
-  expect(tools.find(t => t.name === "folder_delegate")?.executionMode).toBe("parallel");
+  expect(tools.find(t => t.name === "subagent")?.executionMode).toBe("parallel");
   for (const scope of ["folder", "subagent"] as const) {
-    expect(marisaTools({} as HostClient, openParams(scope).session).map(t => t.name)).toEqual(cases.slice(0, 13).map(c => c[0]));
+    expect(marisaTools({} as HostClient, openParams(scope).session).map(t => t.name)).toEqual([...cases.map(c => c[0]), "subagent"]);
   }
 });
 

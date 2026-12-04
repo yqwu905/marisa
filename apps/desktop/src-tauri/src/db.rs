@@ -29,6 +29,7 @@ pub fn patch(mut record: Value, changes: &Value, allowed: &[&str]) -> Result<Val
     }
     Ok(record)
 }
+pub const MAX_SUBAGENT_DEPTH: usize = 3;
 pub struct Db(pub(crate) Mutex<Connection>);
 #[derive(Clone, Copy)]
 pub enum Table {
@@ -79,7 +80,7 @@ impl Db {
  CREATE TRIGGER IF NOT EXISTS unlink_task AFTER DELETE ON tasks BEGIN UPDATE sessions SET doc=json_set(doc,'$.linkedTaskId',NULL) WHERE doc->>'linkedTaskId'=old.id; END;
  PRAGMA user_version=1;
  UPDATE servers SET doc=json_set(doc,'$.status','disconnected') WHERE doc->>'status'!='disconnected';
- UPDATE sessions SET doc=json_set(doc,'$.status','idle') WHERE doc->>'status' IN ('starting','running','waiting_approval');
+ UPDATE sessions SET doc=json_set(doc,'$.status','idle') WHERE doc->>'status' IN ('starting','running','waiting_approval','waiting_input');
  COMMIT;
  "#)?;
         if let Err(e) = crate::token_usage::init(&c) {
@@ -475,6 +476,44 @@ impl Db {
     pub fn effective_mode(&self, host: &str, requested: &Value) -> Result<ApprovalMode> {
         Self::approval_mode(&self.0.lock(), host, requested)
     }
+    // The chain starts with the session itself and ends with its root.
+    fn lineage_in(c: &Connection, id: &str) -> Result<Vec<String>> {
+        let mut next = Some(id.to_owned());
+        let mut chain = Vec::new();
+        while let Some(id) = next {
+            ensure!(!chain.contains(&id), "session ancestry cycle");
+            let row = Self::read(c, Sessions, &id)?;
+            next = row["parentSessionId"].as_str().map(str::to_owned);
+            chain.push(id);
+        }
+        Ok(chain)
+    }
+
+    pub fn lineage(&self, id: &str) -> Result<Vec<String>> {
+        Self::lineage_in(&self.0.lock(), id)
+    }
+
+    pub fn root_session_id(&self, id: &str) -> Result<String> {
+        Ok(self.lineage(id)?.pop().expect("lineage includes session"))
+    }
+
+    // Close descendants before SQLite cascades their rows. The path guard
+    // also terminates traversal if an older database contains a parent cycle.
+    pub fn subtree(&self, id: &str) -> Result<Vec<String>> {
+        let c = self.0.lock();
+        let mut stmt = c.prepare(
+            "WITH RECURSIVE children(id,depth,path) AS (
+            SELECT id,0,'/'||id||'/' FROM sessions WHERE id=?1 UNION ALL
+            SELECT s.id,c.depth+1,c.path||s.id||'/' FROM sessions s JOIN children c ON s.parent=c.id
+            WHERE instr(c.path,'/'||s.id||'/')=0)
+            SELECT id FROM children ORDER BY depth DESC,id",
+        )?;
+        let ids = stmt
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
+
     pub fn session(&self, input: &Value, parent: Option<&str>) -> Result<Value> {
         let mut connection = self.0.lock();
         let c = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -497,9 +536,10 @@ impl Db {
         }
         let requested = if let Some(id) = parent {
             let parent = Self::read(&c, Sessions, id)?;
+            ensure!(parent["projectId"] == project, "foreign parent session");
             ensure!(
-                parent["projectId"] == project && parent["scope"] == "project",
-                "invalid coordinator"
+                Self::lineage_in(&c, id)?.len() <= MAX_SUBAGENT_DEPTH,
+                "maximum subagent depth is {MAX_SUBAGENT_DEPTH}"
             );
             parent["approvalMode"].clone()
         } else {

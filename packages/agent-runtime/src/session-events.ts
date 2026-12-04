@@ -127,7 +127,8 @@ export function eventTranslator(emit: (event: SessionEventPayload) => void,
         toolOutputs.delete(event.toolCallId);
         const { content, details } = event.result ?? {};
         return emit({ kind: "tool_end", toolCallId: event.toolCallId, toolName: event.toolName,
-          output: textOf(content), isError: event.isError, diff: details?.diff, patch: details?.patch });
+          output: textOf(content), isError: event.isError, diff: details?.diff, patch: details?.patch,
+          ...(isRecord(details) && [null, Object.prototype].includes(Object.getPrototypeOf(details)) ? { details } : {}) });
       }
       case "turn_end": return emit({ kind: "turn_end" });
       case "agent_end": if (!event.willRetry) emit({ kind: "agent_end" }); return;

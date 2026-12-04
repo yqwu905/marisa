@@ -361,6 +361,9 @@ pub enum SessionStatus {
     Running,
     #[serde(rename = "waiting_approval")]
     WaitingApproval,
+    #[serde(rename = "waiting_input")]
+    WaitingInput,
+    Paused,
     #[serde(rename = "error")]
     Error,
     #[serde(rename = "closed")]
@@ -426,6 +429,121 @@ pub enum ApprovalRequestSource {
     AskMode,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskUserQuestionAnswerKind {
+    Option,
+    Custom,
+    Multi,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Deleted,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoAction {
+    Create,
+    Update,
+    List,
+    Get,
+    Delete,
+    Clear,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskUserQuestionOption {
+    pub label: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskUserQuestionItem {
+    pub question: String,
+    pub header: String,
+    pub options: Vec<AskUserQuestionOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_select: Option<bool>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskUserQuestionRequest {
+    pub id: String,
+    pub session_id: String,
+    pub root_session_id: String,
+    pub tool_call_id: String,
+    pub cwd: String,
+    pub node_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_alias: Option<String>,
+    pub questions: Vec<AskUserQuestionItem>,
+    pub created_at: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskUserQuestionAnswer {
+    pub question_index: usize,
+    pub question: String,
+    pub kind: AskUserQuestionAnswerKind,
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskUserQuestionResponse {
+    pub request_id: String,
+    pub answers: Vec<AskUserQuestionAnswer>,
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<Vec<usize>>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoItem {
+    pub id: u64,
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_form: Option<String>,
+    pub status: TodoStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Map<String, Value>>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTodoState {
+    pub tasks: Vec<TodoItem>,
+    pub next_id: u64,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentSummaryRecord {
+    pub sub_session: AgentSessionRecord,
+    pub folder_alias: String,
+    pub depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_summary: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequest {
     pub id: String,
@@ -470,6 +588,8 @@ pub struct ChatToolCallView {
     pub diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
 }
@@ -739,6 +859,8 @@ pub enum SessionEventPayload {
         diff: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         patch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
     },
     #[serde(rename = "subagent_spawned")]
     SubagentSpawned {
@@ -752,6 +874,38 @@ pub enum SessionEventPayload {
         folder_alias: String,
         summary: String,
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paused: Option<bool>,
+    },
+    #[serde(rename = "subagent_updated")]
+    SubagentUpdated {
+        sub_session: AgentSessionRecord,
+        folder_alias: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_error: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steer_text: Option<String>,
+    },
+    #[serde(rename = "question_required")]
+    QuestionRequired { request: AskUserQuestionRequest },
+    #[serde(rename = "question_resolved")]
+    QuestionResolved {
+        request_id: String,
+        cancelled: bool,
+        answers: Vec<AskUserQuestionAnswer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        global_note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unanswered: Option<Vec<usize>>,
+    },
+    #[serde(rename = "todo_updated")]
+    TodoUpdated {
+        tasks: Vec<TodoItem>,
+        next_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<TodoAction>,
     },
     #[serde(rename = "approval_required")]
     ApprovalRequired { request: ApprovalRequest },

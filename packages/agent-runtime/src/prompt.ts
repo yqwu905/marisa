@@ -8,7 +8,7 @@ export function orientation(scope: SessionScope, context: SessionInitContext): s
   const cell = (s: string) => s.replaceAll("|", "\\|").replace(/[\r\n]+/g, " ");
   return [
     "Role: " + role, "Project: " + project.name,
-    scope === "project" ? "Delegate directory work to the corresponding folder agent." : "",
+    "Use subagent to create or manage child agents. Project sessions must select a folder when creating a child.",
     linkedTask && "Linked task: " + linkedTask.key + " [" + linkedTask.status + "] "
       + linkedTask.title + (linkedTask.description ? " — " + linkedTask.description : ""),
     "Folders\n| Alias | Host | Directory | Description |\n| --- | --- | --- | --- |",

@@ -18,6 +18,9 @@ import {
 } from "./proxy-hooks.js";
 import { RpcError, RpcTransport, isRecord } from "./rpc-transport.js";
 import { eventTranslator } from "./session-events.js";
+import { Questions } from "./tools/ask-user-question.js";
+import { todoTool } from "./tools/todo.js";
+import { replayFromBranch } from "./tools/todo-state.js";
 import { marisaTools, registerTools } from "./tools/index.js";
 import pkg from "../package.json" with { type: "json" };
 
@@ -49,6 +52,7 @@ interface Live {
   pi: AgentSession;
   params: Open;
   approval: ApprovalPolicy;
+  questions: Questions;
   flush(): void;
   emit(payload: SessionEventPayload): void;
 }
@@ -83,6 +87,7 @@ export class SessionHub {
       }),
       "session.updateConfig": p => this.withSession(p.sessionId, live => this.update(live, p)),
       "session.close": p => this.close(p.sessionId),
+      "question.resolve": response => ({ ok: [...this.ready.values()].some(live => live.questions.resolve(response)) }),
       "approval.resolve": decision => {
         for (const live of this.ready.values()) {
           if (live.approval.resolve(decision)) return { ok: true };
@@ -210,7 +215,11 @@ export class SessionHub {
     const emit = (payload: SessionEventPayload) => this.host.emit("event.session", {
       sessionId: session.id, rootSessionId, timestamp: new Date().toISOString(), payload,
     });
-    const tools = marisaTools(this.host, session);
+    const questions = new Questions();
+    const initialTodos = replayFromBranch(entries);
+    const tools = [...marisaTools(this.host, session), questions.tool(this.host, {
+      sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
+    })];
     let pi: AgentSession | undefined;
     const approval = new ApprovalPolicy(this.host, { sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
       modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model));
@@ -219,7 +228,20 @@ export class SessionHub {
       additionalSkillPaths: session.scope !== "project" && existsSync(skillDir) ? [skillDir] : [],
       noExtensions: true, noThemes: true, noSkills: remote, noPromptTemplates: remote,
       extensionFactories: [extension => {
-        registerTools(extension, tools);
+        const todos = todoTool(initialTodos, details => {
+          extension.appendEntry("rpiv-todo-state", details);
+          flush();
+          emit({ kind: "todo_updated", tasks: details.tasks, nextId: details.nextId, action: details.action });
+        });
+        registerTools(extension, [...tools, todos]);
+        extension.on("tool_execution_start", e => {
+          if (e.toolName === "ask_user_question") questions.captureBounds(e.toolCallId, e.args);
+        });
+        extension.on("message_end", ({ message }) => {
+          if (message.role !== "toolResult" || message.toolName !== "ask_user_question") return;
+          const result = questions.validationResult(message.toolCallId, true);
+          if (message.isError && result) return { message: { ...message, ...result, isError: false } };
+        });
         if (remote && session.scope !== "project") extension.registerTool(createBashToolDefinition(cwd, { spawnHook: bashProxyHook(proxyConfig) }));
         extension.on("before_agent_start", e => ({ systemPrompt: orientation(session.scope, context) + "\n\n" + e.systemPrompt }));
         extension.on("tool_call", (call, ctx) => approval.check(session.approvalMode, call, ctx.signal));
@@ -227,7 +249,7 @@ export class SessionHub {
     });
     await loader.reload();
     const coordinator = session.scope === "project";
-    const names = [...(coordinator ? [] : native), ...tools.map(t => t.name)];
+    const names = [...(coordinator ? [] : native), ...tools.map(t => t.name), "todo"];
     try {
       ({ session: pi } = await createAgentSession({
         cwd, agentDir: this.agentDir, settingsManager: settings, modelRuntime: runtime, sessionManager: manager,
@@ -239,15 +261,26 @@ export class SessionHub {
       if (names.some(name => !active.has(name)) || active.size !== names.length) throw new Error("Pi tool registration mismatch");
       const translate = eventTranslator(emit, message => assistantEntryIds.get(message),
         (message, messageId, usage) => pendingTimings.set(message, { messageId, usage }));
-      pi.subscribe(event => { flush(); translate(event); });
+      pi.subscribe(event => {
+        flush();
+        if (event.type === "tool_execution_end" && event.isError && event.toolName === "ask_user_question") {
+          const result = questions.validationResult(event.toolCallId);
+          if (result) return translate({ ...event, result, isError: false });
+        }
+        translate(event);
+      });
       flush();
       emit({ kind: "status_changed", status: "idle" });
-      return { pi, params, approval, flush, emit };
+      if (initialTodos.tasks.length) emit({ kind: "todo_updated", ...initialTodos });
+      return { pi, params, approval, questions, flush, emit };
     } catch (error) { pi?.dispose(); throw error; }
   }
 
   private async prompt(live: Live, p: Methods["session.prompt"]["params"]) {
     if (typeof p.text !== "string") throw new RpcError(-32602, "Expected prompt text");
+    if (p.streamingBehavior === "steer" && live.params.session.scope === "subagent" && live.pi.isIdle) {
+      throw new RpcError(-32602, "Subagent is idle; use resume");
+    }
     if (live.pi.isIdle && p.customModelGateway !== undefined) {
       const { pi, params } = live;
       const runtime = pi.modelRuntime;

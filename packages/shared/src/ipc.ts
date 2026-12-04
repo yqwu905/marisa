@@ -3,7 +3,7 @@ import type {
   AppSettings,
   ApprovalDecision,
   ApprovalMode,
-  ApprovalRequest,
+  ApprovalRequest, AskUserQuestionRequest, AskUserQuestionResponse, SessionTodoState,
   ChatMessageView,
   CreateSessionInput,
   CreateTaskInput,
@@ -47,6 +47,7 @@ export const TAURI_EVENTS = {
   SERVER_STATUS: "marisa://server-status",
   TASK_UPDATED: "marisa://task-updated",
   MEMORY_UPDATED: "marisa://memory-updated",
+  QUESTION_REQUIRED: "marisa://question-required",
   APPROVAL_REQUIRED: "marisa://approval-required",
   TERMINAL_OUTPUT: "marisa://terminal-output",
   TERMINAL_CLOSED: "marisa://terminal-closed",
@@ -172,6 +173,12 @@ export interface TauriCommandMap {
     };
     result: AgentSessionRecord;
   };
+  list_pending_questions: { args: Record<string, never>; result: AskUserQuestionRequest[] };
+  respond_question: { args: { response: AskUserQuestionResponse }; result: boolean };
+  get_session_todos: { args: { sessionId: string }; result: SessionTodoState };
+  pause_subagent: { args: { sessionId: string }; result: AgentSessionRecord };
+  resume_subagent: { args: { sessionId: string; prompt?: string | null; model?: string | null; thinkingLevel?: string | null }; result: AgentSessionRecord };
+  steer_subagent: { args: { sessionId: string; text: string }; result: boolean };
   list_pending_approvals: { args: Record<string, never>; result: ApprovalRequest[] };
   respond_approval: { args: { decision: ApprovalDecision }; result: boolean };
 
@@ -225,6 +232,7 @@ export type TauriEventPayloadMap = {
   [TAURI_EVENTS.SERVER_STATUS]: ServerStatusEvent;
   [TAURI_EVENTS.TASK_UPDATED]: TaskUpdatedEvent;
   [TAURI_EVENTS.MEMORY_UPDATED]: MemoryUpdatedEvent;
+  [TAURI_EVENTS.QUESTION_REQUIRED]: AskUserQuestionRequest;
   [TAURI_EVENTS.APPROVAL_REQUIRED]: ApprovalRequest;
   [TAURI_EVENTS.TERMINAL_OUTPUT]: TerminalOutputEvent;
   [TAURI_EVENTS.TERMINAL_CLOSED]: TerminalClosedEvent;

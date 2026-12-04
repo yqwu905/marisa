@@ -26,7 +26,7 @@ function policy(classify: Classifier = allow, approved = true) {
 it("always passes reads and auto mode; ask waits for the UI decision", async () => {
   const { instance, call } = policy(allow, false);
   for (const name of ["read", "grep", "find", "ls", "server_list", "project_get", "folder_list", "folder_get", "task_list", "task_get",
-    "memory_list", "memory_read", "folder_subsession_read"]) expect(await instance.check("ask", { ...tool, toolName: name })).toBeUndefined();
+    "memory_list", "memory_read", "subagent", "todo", "ask_user_question"]) expect(await instance.check("ask", { ...tool, toolName: name })).toBeUndefined();
   expect(await instance.check("auto", tool)).toBeUndefined();
   expect(call).not.toHaveBeenCalled();
   expect(await instance.check("ask", tool)).toEqual({ block: true, reason: "UI decision" });

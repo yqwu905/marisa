@@ -35,6 +35,11 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
     } else if (f.method === "event.session") {
       events.push(f.params);
       if (f.params.payload.kind === "agent_end") completed();
+    } else if (f.method === "host.question.request") {
+      const q = f.params.request;
+      send({ id: f.id, result: { requestId: q.id, cancelled: false, answers: [
+        { questionIndex: 0, question: q.questions[0].question, kind: "option", answer: "Yes" },
+      ] } });
     } else if (f.method === "host.approval.request") {
       approval = f.params.request;
       if (autoApprove) send({ id: f.id, result: { approved: true, requestId: approval.id } });
@@ -85,6 +90,10 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     { name: "bash", input: { command: 'printf "proxy=%s" "$HTTPS_PROXY"' } },
     { name: "grep", input: { pattern: "after", path: "sample.txt" } },
     { name: "find", input: { pattern: "*.txt" } },
+    { name: "todo", input: { action: "create", tasks: JSON.stringify([{ subject: "Verify history" }]) } },
+    { name: "ask_user_question", input: { questions: "[]" } },
+    { name: "ask_user_question", input: { questions: [{ question: "Proceed?", header: "Plan",
+      options: [{ label: "Yes", description: "Continue" }, { label: "No", description: "Stop" }] }] } },
   ];
   const gateway = createServer(async (req, res) => {
     let body = "";
@@ -163,6 +172,25 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     await expect(rt.call("session.open", p)).rejects.toThrow("JSONL header");
     p.initialJsonlLines = history;
     await rt.call("session.open", p);
+    expect(history.map(l => JSON.parse(l))).toContainEqual(expect.objectContaining({
+      type: "custom", customType: "rpiv-todo-state", data: expect.objectContaining({ nextId: 2 }),
+    }));
+    const restored = rt.events.filter(e => e.payload.kind === "todo_updated");
+    expect(restored.map(e => e.payload)).toEqual([
+      { kind: "todo_updated", nextId: 2, tasks: [{ id: 1, subject: "Verify history", status: "pending" }], action: "create" },
+      { kind: "todo_updated", nextId: 2, tasks: [{ id: 1, subject: "Verify history", status: "pending" }] },
+    ]);
+    expect(rt.events.map(e => e.payload)).toContainEqual(expect.objectContaining({
+      kind: "tool_end", toolName: "ask_user_question", details: expect.objectContaining({ cancelled: false }),
+    }));
+    const invalidQuestion = { error: "no_questions", cancelled: true, answers: [] };
+    expect(rt.events.map(e => e.payload)).toContainEqual(expect.objectContaining({
+      kind: "tool_end", toolName: "ask_user_question", isError: false, details: invalidQuestion,
+    }));
+    expect(history.map(l => JSON.parse(l).message)).toContainEqual(expect.objectContaining({
+      role: "toolResult", toolName: "ask_user_question", isError: false, details: invalidQuestion,
+    }));
+    await expect(rt.call("session.prompt", { sessionId: "s", text: "late steer", streamingBehavior: "steer" })).rejects.toThrow("use resume");
     expect(rt.lines).toEqual(history);
     expect((await rt.call("runtime.ping", {})).activeSessions).toBe(1);
     await rt.call("session.abort", { sessionId: "s" });
@@ -205,7 +233,7 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
     await rt.settled;
     expect(key).toBe("test-local-only");
     const names = body.tools.map((t: { name: string }) => t.name);
-    expect(names).toContain("folder_delegate");
+    expect(names).toEqual(expect.arrayContaining(["subagent", "todo", "ask_user_question"]));
     expect(names).not.toContain("bash");
     expect(names).not.toContain("read");
     expect(JSON.stringify(body.messages)).toContain("Follow fixture instructions.");
@@ -278,7 +306,8 @@ it("keeps simultaneous Pi sessions on their respective gateway connections", asy
     if (seen.length === 2) release();
     await bothRequests;
     res.writeHead(200, { "content-type": "text/event-stream" });
-    res.end(anthropicStream());
+    const firstCall = seen.filter(entry => entry.startsWith(id + "/")).length === 1;
+    res.end(anthropicStream(firstCall ? { name: "todo", input: { action: "create", subject: id } } : undefined));
   }));
   try {
     const sessions = await Promise.all(servers.map(async (server, index) => {
@@ -296,7 +325,12 @@ it("keeps simultaneous Pi sessions on their respective gateway connections", asy
     expect((await rt.call("runtime.ping", {})).activeSessions).toBe(2);
     await Promise.all(sessions.map(({ sessionId }) => rt.call("session.prompt", { sessionId, text: "hello" })));
     await vi.waitFor(() => expect(rt.events.filter(e => e.payload.kind === "agent_end")).toHaveLength(2), { timeout: 3000 });
-    expect(seen.sort()).toEqual(["first/first", "second/second"]);
+    expect(seen.sort()).toEqual(["first/first", "first/first", "second/second", "second/second"]);
+    for (const { sessionId } of sessions) {
+      expect(rt.events.filter(e => e.sessionId === sessionId).map(e => e.payload)).toContainEqual({
+        kind: "todo_updated", action: "create", nextId: 2, tasks: [{ id: 1, status: "pending", subject: sessionId }],
+      });
+    }
   } finally {
     release();
     await rt.end();
@@ -446,7 +480,8 @@ it("runs a custom OpenAI-compatible model through the SSH agent gateway", async 
       id: provider, name: "Test provider", baseUrl: "http://private-server.test/ai/v1",
       enabled: true, maxTokensField: "max_tokens", models: [{
         id: "test/reasoner", name: "Reasoner", enabled: true,
-        modalities: ["text", "image"], maxTokens: 512, contextWindow: 8192,
+        // Reserve room for the tool schemas and Pi’s 4096-token context safety margin.
+        modalities: ["text", "image"], maxTokens: 512, contextWindow: 16384,
         thinkingLevels: ["off", "low"], defaultThinkingLevel: "low",
       }],
     }] };

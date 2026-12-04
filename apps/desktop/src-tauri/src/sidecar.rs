@@ -57,6 +57,12 @@ pub async fn spawn(
                 .context("local marisa-agent binary or development runtime missing")?,
         )
     };
+    #[cfg(windows)]
+    {
+        // The sidecar uses stdio pipes for RPC and needs no Windows console.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = cmd
         .args(["--mode", "local-sidecar"])
         .stdin(Stdio::piped())

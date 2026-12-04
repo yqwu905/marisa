@@ -7,7 +7,7 @@ import type {
   CreateTaskInput,
   MemoryFileEntry,
   MessageTokenUsage,
-  ModelCatalogItem,
+  ModelCatalogItem, CodexLoginRequest, CodexLoginStatus,
   CustomProvider,
   Project,
   ProjectFolder,
@@ -95,8 +95,9 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; codexLogin?: boolean };
   };
+  "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
     params: Record<string, never>;
     result: { models: ModelCatalogItem[] };

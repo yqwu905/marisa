@@ -593,6 +593,17 @@ export interface TerminalOutputEvent {
   data: string;
 }
 
+export type CodexLoginRequest =
+  | { action: "start" | "status" | "open" | "cancel"; id: string }
+  | { action: "submit"; id: string; input: string };
+
+export type CodexLoginStatus =
+  | { status: "pending"; url?: string; acceptsCode: boolean }
+  | { status: "complete" | "cancelled" }
+  | { status: "failed"; message: string };
+
+export type SubscriptionCli = "claude" | "gemini";
+
 export interface ModelCatalogItem {
   provider: string;
   id: string;

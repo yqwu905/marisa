@@ -63,7 +63,13 @@ try {
   };
   const entry = join(stage, "entry.ts");
   const imports = Object.entries(files).map(([name, file]) => `import ${name} from ${JSON.stringify(file)} with { type: "file" };`);
-  writeFileSync(entry, [...imports, `import { run } from "../../src/main.ts";`, `run({ ${Object.keys(files).join(", ")} });`].join("\n"));
+  writeFileSync(entry, [
+    ...imports,
+    'import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";',
+    'import { run } from "../../src/main.ts";',
+    "registerBunOAuthFlows();",
+    `run({ ${Object.keys(files).join(", ")} });`,
+  ].join("\n"));
   const outputBase = explicitTarget
     ? target.replace("bun-", "marisa-agent-")
     : "marisa-agent";

@@ -1,4 +1,5 @@
 mod binaries;
+mod browser;
 mod commands;
 mod coordinator;
 mod credentials;
@@ -55,6 +56,8 @@ pub fn run() {
             commands::install_update,
             commands::open_update_release_page,
             commands::list_models,
+            commands::codex_login,
+            commands::open_subscription_terminal,
             commands::get_model_settings,
             commands::save_model_settings,
             commands::discover_provider_models,

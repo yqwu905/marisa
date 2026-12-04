@@ -15,7 +15,7 @@ import type {
   ImportSshServersResult,
   InstallUpdateResult,
   MemoryFileEntry,
-  ModelCatalogItem,
+  ModelCatalogItem, CodexLoginRequest, CodexLoginStatus, SubscriptionCli,
   ModelSettings,
   SaveModelSettingsInput,
   DiscoverModelsInput,
@@ -97,6 +97,11 @@ export interface TauriCommandMap {
   save_model_settings: { args: { input: SaveModelSettingsInput }; result: ModelSettings };
   discover_provider_models: { args: { input: DiscoverModelsInput }; result: CustomModel[] };
   list_models: { args: Record<string, never>; result: ModelCatalogItem[] };
+  codex_login: { args: { request: CodexLoginRequest }; result: CodexLoginStatus };
+  open_subscription_terminal: {
+    args: { provider: SubscriptionCli; cols: number; rows: number };
+    result: TerminalSessionInfo;
+  };
 
   // SSH Servers
   list_servers: { args: Record<string, never>; result: SshServer[] };

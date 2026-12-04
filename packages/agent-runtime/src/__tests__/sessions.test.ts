@@ -73,6 +73,36 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
   };
 }
 
+it("starts and cancels ChatGPT OAuth in the local sidecar", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-login-"));
+  const agentDir = join(home, ".pi", "agent");
+  const rt = start("local-sidecar", home, { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: agentDir });
+  const id = crypto.randomUUID();
+  try {
+    expect(await rt.call("runtime.codexLogin", { action: "start", id })).toMatchObject({ status: "pending" });
+    await vi.waitFor(async () => {
+      const state = await rt.call("runtime.codexLogin", { action: "status", id });
+      expect(state.status).toBe("pending");
+      if (state.status !== "pending") return;
+      expect(state.acceptsCode).toBe(true);
+      const url = new URL(state.url!);
+      expect(url.origin).toBe("https://auth.openai.com");
+      expect(url.searchParams.get("state")).toBeTruthy();
+      expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+    });
+    await expect(rt.call("runtime.codexLogin", { action: "start", id: crypto.randomUUID() }))
+      .rejects.toThrow("sign-in is in progress");
+    expect(await rt.call("runtime.codexLogin", { action: "cancel", id })).toEqual({ status: "cancelled" });
+    await vi.waitFor(async () => {
+      expect(await rt.call("runtime.codexLogin", { action: "status", id })).toEqual({ status: "cancelled" });
+    });
+    expect(JSON.parse(await readFile(join(agentDir, "auth.json"), "utf8"))["openai-codex"]).toBeUndefined();
+  } finally {
+    await rt.end();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 const model = "claude-haiku-4-5";
 type ToolUse = { name: string; input: Record<string, unknown> };
 const edit: ToolUse = { name: "edit", input: { path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] } };

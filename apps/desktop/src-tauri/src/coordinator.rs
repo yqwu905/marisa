@@ -1106,6 +1106,41 @@ impl Core {
     pub fn folder(&self, id: &str) -> Result<ProjectFolder> {
         Ok(serde_json::from_value(self.db.get(Folders, id)?)?)
     }
+    pub async fn codex_login(self: &Arc<Self>, mut request: Value) -> Result<Value> {
+        let _permit = self.admit_work().await?;
+        let open = match request["action"].as_str() {
+            Some("open") => true,
+            Some("start" | "status" | "submit" | "cancel") => false,
+            _ => bail!("Invalid ChatGPT sign-in action"),
+        };
+        if open {
+            request["action"] = json!("status");
+        }
+        let result = self
+            .node("local", false)
+            .await?
+            .peer
+            .request("runtime.codexLogin", request)
+            .await?;
+        if open && result["status"] == "pending" {
+            let url = reqwest::Url::parse(
+                result["url"]
+                    .as_str()
+                    .context("ChatGPT sign-in is not ready")?,
+            )?;
+            ensure!(
+                url.scheme() == "https"
+                    && url.host_str() == Some("auth.openai.com")
+                    && url.port().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none(),
+                "Unexpected ChatGPT authorization URL"
+            );
+            crate::browser::open(url.as_str())?;
+        }
+        Ok(result)
+    }
+
     pub async fn models(self: &Arc<Self>) -> Result<Vec<ModelCatalogItem>> {
         let r = self
             .node("local", false)
@@ -1232,6 +1267,17 @@ impl Core {
         self.terminals
             .open(folder, remote.as_deref(), cols, rows, self.events())
             .await
+    }
+
+    pub async fn open_subscription_terminal(
+        self: &Arc<Self>,
+        provider: crate::terminal::SubscriptionCli,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalSessionInfo> {
+        let _permit = self.admit_work().await?;
+        self.terminals
+            .open_subscription(provider, cols, rows, self.events())
     }
 
     pub async fn write_terminal(&self, id: &str, data: String) -> Result<bool> {

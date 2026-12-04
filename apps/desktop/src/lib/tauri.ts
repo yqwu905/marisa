@@ -631,6 +631,9 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     }
     case "list_models":
       return [...mockState.models] as TauriCommandMap[K]["result"];
+    case "codex_login":
+    case "open_subscription_terminal":
+      throw new Error("请在 Marisa 桌面端登录");
     case "list_servers":
       return [...mockState.servers] as TauriCommandMap[K]["result"];
     case "create_server": {

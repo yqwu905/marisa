@@ -148,6 +148,7 @@ export interface MarisaStore {
   // Actions
   refreshAll: () => Promise<void>;
   refreshProjectData: (projectId: string) => Promise<void>;
+  refreshModels: () => Promise<void>;
   saveModelSettings: (input: SaveModelSettingsInput) => Promise<ModelSettings>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   checkForUpdates: (silent?: boolean) => Promise<UpdateState | null>;
@@ -1615,6 +1616,10 @@ export function useMarisaStore(): MarisaStore {
     [wrapErr]
   );
 
+  const refreshModels = useCallback(async () => {
+    setBuiltinModels(await invokeCmd("list_models", {}));
+  }, []);
+
   const saveModelSettings = useCallback(async (input: SaveModelSettingsInput) => {
     const next = await invokeCmd("save_model_settings", { input });
     setModelSettings(next);
@@ -2329,6 +2334,7 @@ export function useMarisaStore(): MarisaStore {
     refreshAll,
     refreshProjectData,
     updateSettings,
+    refreshModels,
     saveModelSettings,
     checkForUpdates,
     downloadUpdate,

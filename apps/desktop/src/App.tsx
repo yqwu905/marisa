@@ -759,6 +759,7 @@ export const App: React.FC = () => {
                     builtinModels={store.builtinModels}
                     modelSettings={store.modelSettings}
                     onSaveModels={store.saveModelSettings}
+                    onRefreshModels={store.refreshModels}
                     updateState={store.updateState}
                     onSaveSettings={store.updateSettings}
                     onCheckForUpdates={async () => {

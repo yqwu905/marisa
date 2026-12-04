@@ -11,7 +11,9 @@ use russh::{client, ChannelMsg};
 use serde_json::json;
 use std::{
     collections::HashMap,
+    env,
     io::{Read, Write},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -26,6 +28,44 @@ enum Handle {
         tokio_util::sync::CancellationToken,
     ),
 }
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubscriptionCli {
+    Claude,
+    Gemini,
+}
+
+impl SubscriptionCli {
+    fn executable(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Gemini => "agy",
+        }
+    }
+
+    fn resolve(self, home: &Path) -> Result<PathBuf> {
+        let name = self.executable();
+        let executable = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_owned()
+        };
+        let mut dirs = vec![home.join(".local/bin")];
+        #[cfg(target_os = "macos")]
+        dirs.extend([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ]);
+        if let Some(path) = env::var_os("PATH") {
+            dirs.extend(env::split_paths(&path).filter(|p| p.is_absolute()));
+        }
+        dirs.into_iter()
+            .map(|dir| dir.join(&executable))
+            .find(|path| path.is_file())
+            .with_context(|| format!("请先安装官方客户端 {name}"))
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Terminals(Arc<Mutex<HashMap<String, Handle>>>);
 impl Terminals {
@@ -100,39 +140,74 @@ impl Terminals {
                 registry.finished(&events, &id, code);
             });
         } else {
-            let pair = portable_pty::native_pty_system().openpty(size)?;
-            let mut read = pair.master.try_clone_reader()?;
-            let writer = pair.master.take_writer()?;
-            let mut cmd = CommandBuilder::new_default_prog();
-            cmd.cwd(&f.path);
-            cmd.env("TERM", "xterm-256color");
-            let mut child = pair.slave.spawn_command(cmd)?;
-            drop(pair.slave);
-            let killer = child.clone_killer();
-            self.0.lock().insert(
-                id.clone(),
-                Handle::Local {
-                    master: pair.master,
-                    writer,
-                    killer,
-                },
-            );
-            tokio::task::spawn_blocking(move || {
-                let mut buf = [0; 8192];
-                let mut decoder = Decoder::default();
-                while let Ok(n) = read.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    decoder.emit(&events, &id, &buf[..n]);
-                }
-                decoder.finish(&events, &id);
-                let code = child.wait().ok().map(|s| s.exit_code());
-                registry.finished(&events, &id, code);
-            });
+            self.open_local(&info, size, CommandBuilder::new_default_prog(), events)?;
         }
         Ok(info)
     }
+
+    pub fn open_subscription(
+        &self,
+        provider: SubscriptionCli,
+        cols: u16,
+        rows: u16,
+        events: Events,
+    ) -> Result<TerminalSessionInfo> {
+        let home = dirs::home_dir().context("home directory unavailable")?;
+        let cmd = CommandBuilder::new(provider.resolve(&home)?);
+        let info = TerminalSessionInfo {
+            id: id(),
+            folder_id: String::new(),
+            location_type: FolderLocationType::Local,
+            node_host: "local".into(),
+            cwd: home.to_string_lossy().into_owned(),
+            cols: cols.into(),
+            rows: rows.into(),
+        };
+        self.open_local(&info, size(cols, rows)?, cmd, events)?;
+        Ok(info)
+    }
+
+    fn open_local(
+        &self,
+        info: &TerminalSessionInfo,
+        size: PtySize,
+        mut cmd: CommandBuilder,
+        events: Events,
+    ) -> Result<()> {
+        let pair = portable_pty::native_pty_system().openpty(size)?;
+        let mut read = pair.master.try_clone_reader()?;
+        let writer = pair.master.take_writer()?;
+        cmd.cwd(&info.cwd);
+        cmd.env("TERM", "xterm-256color");
+        let mut child = pair.slave.spawn_command(cmd)?;
+        drop(pair.slave);
+        let killer = child.clone_killer();
+        let id = info.id.clone();
+        self.0.lock().insert(
+            id.clone(),
+            Handle::Local {
+                master: pair.master,
+                writer,
+                killer,
+            },
+        );
+        let registry = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut buf = [0; 8192];
+            let mut decoder = Decoder::default();
+            while let Ok(n) = read.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                decoder.emit(&events, &id, &buf[..n]);
+            }
+            decoder.finish(&events, &id);
+            let code = child.wait().ok().map(|s| s.exit_code());
+            registry.finished(&events, &id, code);
+        });
+        Ok(())
+    }
+
     fn finished(&self, events: &Events, id: &str, code: Option<u32>) {
         self.0.lock().remove(id);
         let _ = events(

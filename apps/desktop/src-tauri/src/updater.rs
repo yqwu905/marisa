@@ -577,20 +577,7 @@ impl Updater {
             .map(|r| r.html_url)
             .unwrap_or_else(|| format!("https://github.com/{}/releases", self.source.repo));
         self.source.page_url(&url)?;
-        #[cfg(windows)]
-        let mut open = {
-            let mut c = Command::new("rundll32");
-            c.arg("url.dll,FileProtocolHandler");
-            c
-        };
-        #[cfg(target_os = "macos")]
-        let mut open = Command::new("open");
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let mut open = Command::new("xdg-open");
-        open.arg(url)
-            .spawn()
-            .context("Could not open GitHub in the browser")?;
-        Ok(())
+        crate::browser::open(&url).context("Could not open GitHub in the browser")
     }
 
     fn windows_command(&self, path: &Path, kind: UpdateInstallKind) -> Result<Command> {

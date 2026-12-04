@@ -2,12 +2,12 @@ import React, { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import { TAURI_EVENTS, type ProjectFolder } from "@marisa/shared";
+import { TAURI_EVENTS, type ProjectFolder, type SubscriptionCli } from "@marisa/shared";
 import { invokeCmd, listenEvent } from "../lib/tauri";
 
-interface TerminalTabProps {
-  folder: ProjectFolder;
-}
+type TerminalTabProps =
+  | { folder: ProjectFolder; subscription?: never }
+  | { subscription: SubscriptionCli; folder?: never };
 
 function getTerminalTheme() {
   const isDark =
@@ -28,7 +28,7 @@ function getTerminalTheme() {
       };
 }
 
-const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
+const TerminalTab: React.FC<TerminalTabProps> = ({ folder, subscription }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [statusText, setStatusText] = useState("连接中…");
 
@@ -129,18 +129,17 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
 
         if (disposed) return;
 
-        const info = await invokeCmd("open_terminal", {
-          folderId: folder.id,
-          cols: term.cols || 80,
-          rows: term.rows || 24,
-        });
+        const size = { cols: term.cols || 80, rows: term.rows || 24 };
+        const info = subscription
+          ? await invokeCmd("open_subscription_terminal", { provider: subscription, ...size })
+          : await invokeCmd("open_terminal", { folderId: folder.id, ...size });
         if (disposed) {
           void invokeCmd("close_terminal", { terminalId: info.id }).catch(() => {});
           return;
         }
         terminalId = info.id;
         setStatusText(
-          `${folder.locationType === "ssh" ? "SSH" : "local"} · ${info.cwd}`
+          `${info.locationType === "ssh" ? "SSH" : "local"} · ${info.cwd}`
         );
 
         const earlyOut = pendingOutputById.get(info.id);
@@ -177,13 +176,13 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
       }
       term.dispose();
     };
-  }, [folder.id, folder.locationType, folder.sshServerId, folder.path]);
+  }, [folder?.id, folder?.locationType, folder?.sshServerId, folder?.path, subscription]);
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-[var(--bg)]">
       <div className="flex h-9 shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--bg)] px-3.5 text-[12px] text-[var(--fg-2)]">
         <span className="font-mono-code truncate">
-          {folder.alias} · {statusText}
+          {folder ? `${folder.alias} · ` : null}{statusText}
         </span>
       </div>
       <div ref={containerRef} className="min-h-0 flex-1 p-2" />

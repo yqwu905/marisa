@@ -91,7 +91,7 @@ async fn spawn_candidates(
         }
     }
     anyhow::bail!(
-        "Install an updated local marisa-agent with agentTools and turnIds support. Attempts: {}",
+        "Install an updated local marisa-agent with agentTools, turnIds and codexLogin support. Attempts: {}",
         failures.join(", ")
     )
 }
@@ -151,8 +151,8 @@ async fn start(
     )
     .await;
     let error = match health {
-        Ok(Ok(r)) if r["mode"] == "local-sidecar" && r["agentTools"] == true && r["turnIds"] == true => None,
-        Ok(Ok(r)) if r["mode"] == "local-sidecar" => Some("Update the local marisa-agent binary to a version with agentTools and turnIds support and reconnect"),
+        Ok(Ok(r)) if r["mode"] == "local-sidecar" && r["agentTools"] == true && r["turnIds"] == true && r["codexLogin"] == true => None,
+        Ok(Ok(r)) if r["mode"] == "local-sidecar" => Some("Update the local marisa-agent binary to a version with agentTools, turnIds and codexLogin support and reconnect"),
         _ => Some("local sidecar failed runtime.ping"),
     };
     if let Some(error) = error {
@@ -173,8 +173,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
-    async fn failed_cache_is_reaped_before_packaged_fallback_and_override_is_exclusive(
-    ) -> Result<()> {
+    async fn old_cache_is_reaped_before_packaged_fallback_and_override_is_exclusive() -> Result<()>
+    {
         let root = tempfile::tempdir()?;
         let (os, arch) = crate::binaries::native_target();
         let name = crate::binaries::binary_name(os, arch);
@@ -182,7 +182,7 @@ mod tests {
         let packaged = root.path().join("agents").join(&name);
         for (path, compatible) in [(&cached, false), (&packaged, true)] {
             std::fs::create_dir_all(path.parent().unwrap())?;
-            let reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"turnIds":compatible}});
+            let reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"turnIds":true,"codexLogin":compatible}});
             std::fs::write(
                 path,
                 format!("#!/bin/sh\nread -r ping\necho '{reply}'\ncat >/dev/null\n"),

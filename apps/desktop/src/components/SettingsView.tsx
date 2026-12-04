@@ -39,6 +39,7 @@ interface SettingsViewProps {
   modelCatalog: Map<string, ModelOption>;
   builtinModels: ModelCatalogItem[];
   modelSettings: ModelSettings;
+  onRefreshModels: () => Promise<void>;
   onSaveModels: (input: SaveModelSettingsInput) => Promise<ModelSettings>;
   updateState: UpdateState | null;
   onSaveSettings: (patch: Partial<AppSettings>) => Promise<void>;
@@ -68,6 +69,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   builtinModels,
   modelSettings,
   onSaveModels,
+  onRefreshModels,
   updateState,
   onSaveSettings,
   onCheckForUpdates,
@@ -518,6 +520,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             settings={modelSettings}
             catalog={builtinModels}
             onSave={onSaveModels}
+            onRefreshModels={onRefreshModels}
           />
         )}
 

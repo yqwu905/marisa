@@ -10,6 +10,7 @@ import {
   type ModelThinkingLevel,
   type RequestHeaderInput,
   type SaveModelSettingsInput,
+  type SubscriptionCli,
 } from "@marisa/shared";
 import {
   defaultBuiltinSelection,
@@ -19,6 +20,7 @@ import {
 } from "../lib/modelOptions";
 import { invokeCmd } from "../lib/tauri";
 import { ProviderIcon } from "./ProviderIcon";
+import { CodexSignIn, SubscriptionTerminal } from "./SubscriptionSignIn";
 
 const field = "orca-input h-8 w-full min-w-0 px-2.5 text-[12.5px]";
 const selectField = "orca-input h-8 w-full min-w-0 pl-2.5 pr-7 text-[12.5px]";
@@ -45,7 +47,7 @@ interface ModelSettingsPanelProps {
   settings: ModelSettings;
   catalog: ModelCatalogItem[];
   onSave: (input: SaveModelSettingsInput) => Promise<ModelSettings>;
-  onClose?: () => void;
+  onRefreshModels: () => Promise<void>;
 }
 
 function errorMessage(error: unknown) {
@@ -79,6 +81,7 @@ export function ModelSettingsPanel({
   settings,
   catalog,
   onSave,
+  onRefreshModels,
 }: ModelSettingsPanelProps) {
   const [builtinProviders, setBuiltins] = useState(settings.builtinProviders);
   const [customProviders, setCustom] = useState<ProviderDraft[]>(() =>
@@ -89,6 +92,7 @@ export function ModelSettingsPanel({
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [error, setError] = useState("");
+  const [subscription, setSubscription] = useState<"codex" | SubscriptionCli>();
 
   const builtinGroups = useMemo(
     () =>
@@ -183,6 +187,20 @@ export function ModelSettingsPanel({
           </button>
         </div>
 
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={action} onClick={() => setSubscription("codex")}>
+            ChatGPT 订阅登录
+          </button>
+          <button type="button" className={action} onClick={() => setSubscription("claude")}>
+            Claude 订阅登录
+          </button>
+          <button type="button" className={action} onClick={() => setSubscription("gemini")}>
+            Gemini 订阅登录
+          </button>
+        </div>
+        {subscription === "codex" && (
+          <CodexSignIn onComplete={onRefreshModels} onClose={() => setSubscription(undefined)} />
+        )}
         <div className="space-y-2">
           {visibleCustom.map((provider) => (
             <ProviderRow
@@ -278,6 +296,9 @@ export function ModelSettingsPanel({
           {saving ? "保存中…" : "保存"}
         </button>
       </div>
+      {subscription && subscription !== "codex" && (
+        <SubscriptionTerminal provider={subscription} onClose={() => setSubscription(undefined)} />
+      )}
     </form>
   );
 }

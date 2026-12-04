@@ -44,6 +44,19 @@ pub async fn list_models(c: App<'_>) -> Reply<Vec<ModelCatalogItem>> {
     Ok(c.models().await?)
 }
 #[tauri::command]
+pub async fn codex_login(c: App<'_>, request: Value) -> Reply<Value> {
+    Ok(c.codex_login(request).await?)
+}
+#[tauri::command]
+pub async fn open_subscription_terminal(
+    c: App<'_>,
+    provider: crate::terminal::SubscriptionCli,
+    cols: u16,
+    rows: u16,
+) -> Reply<TerminalSessionInfo> {
+    Ok(c.open_subscription_terminal(provider, cols, rows).await?)
+}
+#[tauri::command]
 pub fn get_model_settings(c: App<'_>) -> Reply<Value> {
     Ok(c.model_settings.public()?)
 }

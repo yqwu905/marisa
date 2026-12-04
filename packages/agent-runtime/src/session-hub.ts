@@ -11,6 +11,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { MessageTokenUsage, RuntimeRpcMethods, SessionEventPayload } from "@marisa/shared";
 import { ApprovalPolicy, modelClassifier } from "./approval.js";
 import { HostClient } from "./host-client.js";
+import { CodexLogin } from "./codex-login.js";
 import { orientation } from "./prompt.js";
 import {
   bashProxyHook, CUSTOM_PROVIDER_PREFIX, customThinkingLevel, installLocalModelGateway,
@@ -65,6 +66,7 @@ export class SessionHub {
   private closing = new Map<string, Promise<{ closed: boolean }>>();
   private disposalErrors = new Map<string, unknown>();
   private localModels?: Promise<ModelRuntime>;
+  private codexLogin = new CodexLogin(() => this.runtime());
   private stopped = false;
   private invocations = 0;
   private lastTurnId = 0;
@@ -72,14 +74,18 @@ export class SessionHub {
   get activeSessions() { return this.sessions.size + this.opening.size; }
 
   get idle() {
-    return this.invocations === 0 && !this.operations.size && !this.opening.size &&
+    return this.invocations === 0 && !this.codexLogin.active && !this.operations.size && !this.opening.size &&
       [...this.sessions.values()].every(live => live.pi.isIdle);
   }
 
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, turnIds: true }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, turnIds: true, codexLogin: mode === "local-sidecar" }),
+      "runtime.codexLogin": p => {
+        if (mode !== "local-sidecar") throw new RpcError(-32601, "Sign-in is available on the desktop only");
+        return this.codexLogin.handle(p);
+      },
       "runtime.listModels": async () => ({ models: await this.models() }),
       "session.open": p => this.open(p),
       "session.prompt": p => this.withSession(p.sessionId, live => this.prompt(live, p)),
@@ -422,6 +428,7 @@ export class SessionHub {
 
   async shutdown() {
     this.stopped = true;
+    await this.codexLogin.shutdown();
     await Promise.allSettled([...this.sessions.keys(), ...this.opening.keys()].map(id => this.close(id)));
     await (await this.localModels)?.settleCredentialWrites();
   }

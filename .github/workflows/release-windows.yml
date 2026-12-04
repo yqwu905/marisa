@@ -15,8 +15,47 @@ permissions:
   contents: write
 
 jobs:
+  build-linux-agents:
+    name: Compile Linux SSH Agent Binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install dependencies and build shared/runtime
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @marisa/shared build
+          pnpm --filter @marisa/agent-runtime build
+
+      - name: Compile Linux x64 and arm64 marisa-agent binaries
+        run: |
+          node packages/agent-runtime/scripts/build-binary.mjs --target=bun-linux-x64
+          node packages/agent-runtime/scripts/build-binary.mjs --target=bun-linux-arm64
+          ls -lh packages/agent-runtime/bin/
+
+      - name: Upload Linux SSH agent artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-agent-binaries
+          path: |
+            packages/agent-runtime/bin/marisa-agent-linux-x64
+            packages/agent-runtime/bin/marisa-agent-linux-arm64
+          retention-days: 1
+
   build-and-release-windows:
     name: Build & Release Windows (x64)
+    needs: build-linux-agents
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -64,11 +103,18 @@ jobs:
           pnpm --filter @marisa/agent-runtime typecheck
           pnpm --filter @marisa/agent-runtime build
 
-      - name: Compile standalone agent binaries (Windows local + Linux SSH)
-        run: |
-          node packages/agent-runtime/scripts/build-binary.mjs --target=bun-windows-x64
-          node packages/agent-runtime/scripts/build-binary.mjs --target=bun-linux-x64
-          node packages/agent-runtime/scripts/build-binary.mjs --target=bun-linux-arm64
+      - name: Download prebuilt Linux SSH agent binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-agent-binaries
+          path: packages/agent-runtime/bin
+
+      - name: Compile Windows x64 local sidecar binary
+        run: node packages/agent-runtime/scripts/build-binary.mjs --target=bun-windows-x64
+
+      - name: Verify bundled agent binaries
+        shell: pwsh
+        run: Get-ChildItem -Path packages/agent-runtime/bin
 
       - name: Run Rust verification on Windows
         working-directory: apps/desktop/src-tauri

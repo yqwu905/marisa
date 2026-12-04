@@ -451,6 +451,24 @@ enum SetupFault {
     WithholdClose,
 }
 
+// A forced SSH transport shutdown can surface as an aborted or reset socket
+// on the fixture server, even after the client has verified channel cleanup.
+fn check_fixture_disconnect(result: Result<()>) -> Result<()> {
+    let error = result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<russh::Error>());
+    if let Some(russh::Error::IO(error)) = error {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+        ) {
+            return Ok(());
+        }
+    }
+    result
+}
+
 async fn run(method: &str, fault: SetupFault) -> Result<()> {
     let fail_ping = fault == SetupFault::Ping;
     let stall_upload = fault == SetupFault::Upload;
@@ -507,7 +525,7 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         };
         if fault == SetupFault::WithholdClose {
             // The remaining artifact is accepted only on a second TCP connection.
-            accept().await?;
+            check_fixture_disconnect(accept().await)?;
             server_state.lock().disconnected += 1;
         } else if reconnect {
             let error = accept().await.unwrap_err().to_string();
@@ -599,7 +617,7 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
             assert_eq!(observed.launches, 1);
         }
         remote.close().await;
-        server.await??;
+        check_fixture_disconnect(server.await?)?;
         return Ok(());
     }
     let node = core.node(id, false).await?;
@@ -918,7 +936,7 @@ async fn directory_browser_timeout_closes_its_channel_without_closing_the_agent_
         );
         assert!(node.peer.alive());
         core.shutdown().await;
-        server.await??;
+        check_fixture_disconnect(server.await?)?;
         Ok(())
     })
     .await?

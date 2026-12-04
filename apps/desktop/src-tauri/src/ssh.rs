@@ -689,6 +689,7 @@ struct Candidates {
 }
 
 impl Remote {
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         server: &SshServer,
         secret: Option<String>,
@@ -741,6 +742,7 @@ impl Remote {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn setup(
         server: &SshServer,
         client: &Arc<client::Handle<ClientHandler>>,

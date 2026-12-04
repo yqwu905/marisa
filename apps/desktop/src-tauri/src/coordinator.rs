@@ -4046,7 +4046,8 @@ mod tests {
                             "session.close" => {
                                 let sid = field(&params, "sessionId")?.to_owned();
                                 // Deliver runtime's `status_changed: closed` notification before replying or stalling.
-                                let peer = peer_slot.lock().clone().context("missing runtime peer")?;
+                                let peer =
+                                    peer_slot.lock().clone().context("missing runtime peer")?;
                                 peer.notify(
                                     "event.session",
                                     json!({
@@ -4145,7 +4146,9 @@ mod tests {
             assert_eq!(res["summary"], reply_text);
         }
         assert_ne!(
-            core.live_node(&first_id).context("missing fresh first")?.generation,
+            core.live_node(&first_id)
+                .context("missing fresh first")?
+                .generation,
             original_first.generation
         );
         Ok(())

@@ -847,11 +847,7 @@ fn settings_theme_and_sidebar_mode_default_and_persist() -> Result<()> {
     assert_eq!(updated.sidebar_project_mode, SidebarProjectMode::Single);
 
     drop(core);
-    let reopened = coordinator::Core::new(
-        app_dir,
-        Path::new(".").into(),
-        Arc::new(|_, _| Ok(())),
-    )?;
+    let reopened = coordinator::Core::new(app_dir, Path::new(".").into(), Arc::new(|_, _| Ok(())))?;
     let persisted = reopened.settings.lock().clone();
     assert_eq!(persisted.theme_mode, ThemeMode::Light);
     assert_eq!(persisted.sidebar_project_mode, SidebarProjectMode::Single);

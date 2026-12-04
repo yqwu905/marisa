@@ -919,7 +919,7 @@ export const App: React.FC = () => {
             onClick={() => setUpdateModalOpen(true)}
             className="transition hover:text-[var(--fg)]"
           >
-            v{store.updateState?.currentVersion ?? "0.1.2"}
+            v{store.updateState?.currentVersion ?? "0.2.0"}
           </button>
         </div>
       </footer>
@@ -994,7 +994,7 @@ export const App: React.FC = () => {
             ({
               revision: 0,
               status: "idle",
-              currentVersion: "0.1.2",
+              currentVersion: "0.2.0",
               repository: "yqwu905/marisa",
               lastCheckedAt: null,
               release: null,

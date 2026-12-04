@@ -581,31 +581,49 @@ async fn open_setup_channel(
     .map_err(Into::into)
 }
 
-async fn close_setup_channel(
-    client: &client::Handle<ClientHandler>,
-    close: impl Future<Output = Result<(), russh::Error>>,
-) -> Result<()> {
-    tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
-        close.await?;
-        // Russh queues CHANNEL_CLOSE and forgets the local channel. A subsequent
-        // global request round trip confirms the remote processed preceding packets.
-        match client
-            .send_global_request("keepalive@openssh.com", &[], true)
-            .await
-        {
-            Ok(_) | Err(russh::Error::RequestDenied) => Ok(()),
-            Err(error) => Err(error),
+async fn wait_for_channel_close(reader: &mut russh::ChannelReadHalf) -> Result<()> {
+    while let Some(msg) = reader.wait().await {
+        if matches!(msg, ChannelMsg::Close) {
+            return Ok(());
         }
+    }
+    bail!("SSH channel reader ended without CHANNEL_CLOSE")
+}
+
+async fn close_setup_channel(
+    writer: &russh::ChannelWriteHalf<client::Msg>,
+    confirmation: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::pin!(confirmation);
+    // Allow the process to finish and send its own CLOSE. Russh can discard a
+    // peer's response once a locally initiated CLOSE removes its protocol state.
+    if let Ok(result) = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
+        writer.eof().await?;
+        confirmation.as_mut().await
+    })
+    .await
+    {
+        return result.context(UnconfirmedChannel);
+    }
+    tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
+        writer.close().await?;
+        confirmation.await
     })
     .await
     .context(UnconfirmedChannel)?
     .context(UnconfirmedChannel)
 }
 
+async fn close_command_channel(ch: Channel<client::Msg>) -> Result<()> {
+    let (mut reader, writer) = ch.split();
+    close_setup_channel(&writer, wait_for_channel_close(&mut reader)).await
+}
+
 // Keep the SSH control half after handing an IO stream to the RPC or SFTP client.
 struct SetupChannel {
     writer: russh::ChannelWriteHalf<client::Msg>,
     exited: CancellationToken,
+    closed: CancellationToken,
     _reader: AbortOnDropHandle<()>,
 }
 
@@ -614,34 +632,53 @@ impl SetupChannel {
         ch: Channel<client::Msg>,
     ) -> (Self, impl AsyncRead + AsyncWrite + Unpin + Send + 'static) {
         let (mut rx, writer) = ch.split();
-        let (reader, mut bridge) = io::duplex(65536);
+        let (reader, bridge) = io::duplex(65536);
         let exited = CancellationToken::new();
         let ended = exited.clone();
+        let closed = CancellationToken::new();
+        let confirmed = closed.clone();
         let pump = tokio::spawn(async move {
-            while let Some(msg) = rx.wait().await {
-                match msg {
-                    ChannelMsg::Data { data } => {
-                        if bridge.write_all(&data).await.is_err() {
-                            break;
+            let mut output = bridge;
+            let saw_close = loop {
+                match rx.wait().await {
+                    Some(ChannelMsg::Data { data }) => {
+                        if output.write_all(&data).await.is_err() {
+                            break false;
                         }
                     }
-                    ChannelMsg::Close
-                    | ChannelMsg::Eof
-                    | ChannelMsg::ExitStatus { .. }
-                    | ChannelMsg::ExitSignal { .. } => break,
+                    Some(ChannelMsg::Close) => break true,
+                    Some(
+                        ChannelMsg::Eof
+                        | ChannelMsg::ExitStatus { .. }
+                        | ChannelMsg::ExitSignal { .. },
+                    )
+                    | None => break false,
                     _ => {}
                 }
-            }
+            };
+            drop(output);
             ended.cancel();
+            if saw_close || wait_for_channel_close(&mut rx).await.is_ok() {
+                confirmed.cancel();
+            }
         });
         let output: Box<dyn AsyncWrite + Send + Unpin> = Box::new(writer.make_writer());
         let stream = io::join(reader, output);
         let channel = Self {
             writer,
             exited,
+            closed,
             _reader: AbortOnDropHandle::new(pump),
         };
         (channel, stream)
+    }
+
+    async fn close(&self) -> Result<()> {
+        close_setup_channel(&self.writer, async {
+            self.closed.cancelled().await;
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -660,7 +697,7 @@ impl Remote {
         handler: Handler,
         force: bool,
         stop: &CancellationToken,
-        on_deploy: impl FnOnce(),
+        on_deploy: impl FnOnce(&Arc<client::Handle<ClientHandler>>),
     ) -> Result<Self> {
         let mut candidates = Candidates::default();
         let mut on_deploy = Some(on_deploy);
@@ -675,7 +712,7 @@ impl Remote {
             );
             let closing = CancellationToken::new();
             if let Some(deploy) = on_deploy.take() {
-                deploy();
+                deploy(&client);
             }
             let result = Self::setup(
                 server,
@@ -732,7 +769,7 @@ impl Remote {
         );
         let ch = open_setup_channel(client, stop, COMMAND_TIMEOUT).await?;
         if let Err(error) = during_setup(stop, ch.request_subsystem(true, "sftp")).await {
-            close_setup_channel(client, ch.close()).await?;
+            close_command_channel(ch).await?;
             return Err(error);
         }
         let (sftp_channel, stream) = SetupChannel::stream(ch);
@@ -837,7 +874,7 @@ impl Remote {
                 root.join("cache/agents").display(), attempts.failures.join(", "))
         }.await;
         if !matches!(result, Ok(Some(_))) {
-            if let Err(error) = close_setup_channel(client, sftp_channel.writer.close()).await {
+            if let Err(error) = sftp_channel.close().await {
                 log::warn!("Retiring SSH connection with unconfirmed SFTP close: {error:#}");
             }
         }
@@ -981,7 +1018,7 @@ async fn start_agent(
     )
     .await
     {
-        close_setup_channel(client, ch.close()).await?;
+        close_command_channel(ch).await?;
         return Err(error);
     }
     let (process, stream) = SetupChannel::stream(ch);
@@ -1011,7 +1048,7 @@ async fn start_agent(
             peer.close();
             let _ =
                 tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, process.writer.signal(Sig::TERM)).await;
-            close_setup_channel(client, process.writer.close()).await?;
+            process.close().await?;
             Err(error)
         }
     }
@@ -1051,7 +1088,7 @@ async fn run(
     let (status, out) = match result {
         Ok(done) => done,
         Err(error) => {
-            close_setup_channel(client, ch.close()).await?;
+            close_command_channel(ch).await?;
             return Err(error);
         }
     };

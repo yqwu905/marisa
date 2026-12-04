@@ -63,6 +63,7 @@ export class SessionHub {
   private sessions = new Map<string, Live>();
   private operations = new Map<string, Promise<void>>();
   private closing = new Map<string, Promise<{ closed: boolean }>>();
+  private disposalErrors = new Map<string, unknown>();
   private localModels?: Promise<ModelRuntime>;
   private stopped = false;
   private invocations = 0;
@@ -160,6 +161,7 @@ export class SessionHub {
       throw new RpcError(-32602, "Invalid session JSONL header");
     }
     if (this.closing.has(id)) throw new RpcError(-32001, "Session is closing");
+    if (this.disposalErrors.has(id)) throw this.disposalErrors.get(id);
     let live = this.sessions.get(id);
     if (!live) {
       let started = this.opening.get(id);
@@ -185,7 +187,7 @@ export class SessionHub {
     try {
       const live = await this.create(p, entries);
       if (this.closing.has(id)) {
-        live.pi.dispose();
+        this.dispose(id, live.pi);
         return undefined;
       }
       this.sessions.set(id, live);
@@ -311,7 +313,10 @@ export class SessionHub {
         if (initialTodos.tasks.length) emit({ kind: "todo_updated", ...initialTodos });
       }
       return live;
-    } catch (error) { pi?.dispose(); throw error; }
+    } catch (error) {
+      if (pi) this.dispose(session.id, pi);
+      throw error;
+    }
   }
 
   private queue({ pi, acceptingQueue }: Live, text: string, behavior: "steer" | "followUp") {
@@ -381,16 +386,33 @@ export class SessionHub {
     return { ok: true };
   }
 
+  private dispose(id: string, pi: AgentSession) {
+    try { pi.dispose(); }
+    catch (error) {
+      // Later cleanup RPCs must also fail until the coordinator retires this peer.
+      this.disposalErrors.set(id, error);
+      throw error;
+    }
+  }
+
   private close(id: string) {
     const existing = this.closing.get(id);
     if (existing) return existing;
+    if (this.disposalErrors.has(id)) return Promise.reject(this.disposalErrors.get(id));
     const opening = this.opening.get(id);
     if (!opening && !this.sessions.has(id)) return Promise.resolve({ closed: false });
     const dispose = opening
-      ? opening.then(() => ({ closed: true }))
+      ? opening.catch(() => {
+          // A failed creation has nothing left to close unless Pi disposal itself failed.
+          if (this.disposalErrors.has(id)) throw this.disposalErrors.get(id);
+        }).then(() => ({ closed: true }))
       : this.withSession(id, async ({ pi, flush, emit }) => {
-          try { await pi.abort(); flush(); emit({ kind: "status_changed", status: "closed" }); }
-          finally { pi.dispose(); }
+          try {
+            try { await pi.abort(); }
+            catch (error) { console.error("Failed to abort session " + id + " during close", error); }
+            flush();
+            emit({ kind: "status_changed", status: "closed" });
+          } finally { this.dispose(id, pi); }
           return { closed: true };
         });
     const closing = dispose.finally(() => { this.sessions.delete(id); this.closing.delete(id); });

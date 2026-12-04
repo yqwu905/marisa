@@ -259,7 +259,11 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
   }
 }, 20000);
 
-it("closes an in-flight open only after disposing its late Pi session", async () => {
+it.each([
+  ["success", "open cancelled"],
+  ["creation failure", "fixture creation failed"],
+  ["disposal failure", "fixture disposal failed"],
+] as const)("closes an in-flight open with %s", async (outcome, error) => {
   const home = await mkdtemp(join(tmpdir(), "marisa-cancel-open-"));
   const input = new PassThrough();
   const output = new PassThrough();
@@ -268,34 +272,59 @@ it("closes an in-flight open only after disposing its late Pi session", async ()
   const hub = new SessionHub("remote-agent", transport, home);
   let resume!: () => void;
   const gate = new Promise<void>(resolve => { resume = resolve; });
+  host.on("event.session", () => {});
+  host.on("event.jsonlAppend", () => {});
+  const healthy = openParams("subagent");
+  healthy.cwd = home;
+  healthy.session.id = "healthy";
+  await host.request("session.open", healthy);
   const original = DefaultResourceLoader.prototype.reload;
   const reload = vi.spyOn(DefaultResourceLoader.prototype, "reload").mockImplementationOnce(async function(this: DefaultResourceLoader) {
     await gate;
+    if (outcome === "creation failure") throw new Error("fixture creation failed");
     return original.call(this);
   });
+  const dispose = AgentSession.prototype.dispose;
   const disposed = vi.spyOn(AgentSession.prototype, "dispose");
-  host.on("event.session", () => {});
-  host.on("event.jsonlAppend", () => {});
   try {
+    if (outcome === "disposal failure") disposed.mockImplementationOnce(function(this: AgentSession) {
+      dispose.call(this);
+      throw new Error(error);
+    });
     const p = openParams("subagent");
     p.cwd = home;
-    const opened = expect(host.request("session.open", p)).rejects.toThrow("open cancelled");
+    const opened = expect(host.request("session.open", p)).rejects.toThrow(error);
     await vi.waitFor(() => expect(reload).toHaveBeenCalled());
     let closed = false;
-    const close = host.request("session.close", { sessionId: "s" }).then(result => {
-      closed = true;
-      expect(disposed).toHaveBeenCalledTimes(1);
-      return result;
-    });
+    const close = host.request("session.close", { sessionId: "s" });
+    const checked = (outcome === "disposal failure"
+      ? expect(close).rejects.toThrow(error)
+      : expect(close).resolves.toEqual({ closed: true })).then(() => { closed = true; });
     await expect(host.request("session.open", p)).rejects.toThrow("closing");
     expect(closed).toBe(false);
     resume();
     await opened;
-    expect(await close).toEqual({ closed: true });
-    expect(hub.activeSessions).toBe(0);
-    await expect(host.request("session.prompt", { sessionId: "s", text: "orphan" })).rejects.toThrow("missing");
-    await host.request("session.open", p);
+    await checked;
+    expect(disposed).toHaveBeenCalledTimes(outcome === "creation failure" ? 0 : 1);
     expect(hub.activeSessions).toBe(1);
+    expect(await host.request("session.updateConfig", { sessionId: "healthy", approvalMode: "auto" })).toEqual({ ok: true });
+    if (outcome === "disposal failure") {
+      await expect(host.request("session.close", { sessionId: "s" })).rejects.toThrow(error);
+    } else {
+      await expect(host.request("session.prompt", { sessionId: "s", text: "orphan" })).rejects.toThrow("missing");
+      await host.request("session.open", p);
+      expect(hub.activeSessions).toBe(2);
+    }
+    if (outcome === "creation failure") {
+      const failure = new Error("fixture abort failed");
+      const abort = vi.spyOn(AgentSession.prototype, "abort").mockRejectedValueOnce(failure);
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        expect(await host.request("session.close", { sessionId: "healthy" })).toEqual({ closed: true });
+        expect(log).toHaveBeenCalledWith(expect.stringContaining("healthy"), failure);
+        expect(hub.activeSessions).toBe(1);
+      } finally { abort.mockRestore(); log.mockRestore(); }
+    }
   } finally {
     resume();
     await hub.shutdown();

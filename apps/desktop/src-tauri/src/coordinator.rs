@@ -417,7 +417,7 @@ impl Core {
                 handler,
                 force,
                 stop,
-                || {
+                |_| {
                     let _ = self.server_state(host, json!({"status":"deploying"}));
                 },
             )
@@ -1649,9 +1649,8 @@ impl Core {
                         Ok(())
                     })
                 {
-                    if let Some(b) = self.bindings.lock().get_mut(child) {
-                        b.closing = false;
-                    }
+                    n.peer.close();
+                    self.release(child);
                     return Err(e);
                 }
             }
@@ -3752,6 +3751,7 @@ mod tests {
             (false, "error", "provider failed"),
             (true, "idle", "recovered answer"),
             (true, "idle", ""),
+            (true, "error", "retry quota exceeded"),
         ] {
             let tmp = tempfile::tempdir()?;
             let core = Core::new(
@@ -3777,7 +3777,9 @@ mod tests {
                 ];
                 if retry {
                     events.push(json!({"kind":"status_changed","status":"running","turnId":2}));
-                    if !summary.is_empty() {
+                    if terminal == "error" {
+                        events.push(json!({"kind":"error","message":summary}));
+                    } else if !summary.is_empty() {
                         events.push(
                             json!({"kind":"message_start","messageId":"new","role":"assistant"}),
                         );
@@ -3794,7 +3796,7 @@ mod tests {
                 tokio::try_join!(delegation, provider)
             })
             .await??;
-            assert_eq!(result["isError"], !retry);
+            assert_eq!(result["isError"], !retry || terminal == "error");
             assert_eq!(result["summary"], summary);
         }
         Ok(())
@@ -3802,7 +3804,7 @@ mod tests {
 
     #[tokio::test]
     async fn timed_out_open_orders_reopen_after_close_and_retires_unconfirmed_peer() -> Result<()> {
-        for confirm in [true, false] {
+        for (creation_failed, confirm) in [(false, true), (true, true), (false, false)] {
             let tmp = tempfile::tempdir()?;
             let core = Core::new(
                 tmp.path().into(),
@@ -3822,6 +3824,19 @@ mod tests {
                 }),
                 Duration::from_millis(300),
             );
+            let healthy = core.db.session(
+                &json!({"projectId": session["projectId"], "scope":"project"}),
+                None,
+            )?;
+            let healthy_id = field(&healthy, "id")?;
+            let healthy_node = async {
+                let (method, params, reply) = calls.recv().await.unwrap();
+                assert_eq!(method, "session.open");
+                assert_eq!(params["session"]["id"], healthy_id);
+                reply.send(Ok(json!({"sessionId":healthy_id}))).unwrap();
+            };
+            let (healthy_node, ()) = tokio::join!(core.open(healthy_id), healthy_node);
+            let healthy_node = healthy_node?;
             let open = core.open(id);
             let observe = async {
                 let (method, _, reply) = calls.recv().await.unwrap();
@@ -3833,7 +3848,12 @@ mod tests {
             let (method, params, close) = calls.recv().await.unwrap();
             assert_eq!(method, "session.close");
             assert_eq!(params["sessionId"], id);
-            stale_reply.send(Ok(json!({"sessionId":id}))).unwrap();
+            let late_open = if creation_failed {
+                Err(anyhow::anyhow!("fixture creation failed"))
+            } else {
+                Ok(json!({"sessionId":id}))
+            };
+            stale_reply.send(late_open).unwrap();
             let reopen = core.open(id);
             tokio::pin!(reopen);
             assert!(futures_util::poll!(&mut reopen).is_pending());
@@ -3846,7 +3866,10 @@ mod tests {
                     reply.send(Ok(json!({"sessionId":id}))).unwrap();
                 };
                 let (node, ()) = tokio::join!(reopen, respond);
-                assert!(node?.peer.alive());
+                assert!(Arc::ptr_eq(&healthy_node, &node?));
+                assert!(runtime.alive());
+                assert!(Arc::ptr_eq(&healthy_node, &core.open(healthy_id).await?));
+                assert!(calls.try_recv().is_err());
             } else {
                 close.send(Err(anyhow::anyhow!("close failed"))).unwrap();
                 tokio::time::timeout(Duration::from_secs(2), runtime.closed().cancelled()).await?;
@@ -3928,6 +3951,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lost_cascade_close_reply_preserves_session_for_a_fresh_open() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let session = remote_child_fixture(&core)?;
+        let id = field(&session, "id")?;
+        let disposed = CancellationToken::new();
+        let runtime = attach_with_timeout(
+            &core,
+            "local",
+            Arc::new({
+                let disposed = disposed.clone();
+                move |method, params| {
+                    let disposed = disposed.clone();
+                    async move {
+                        match method.as_str() {
+                            "session.open" => Ok(json!({"sessionId":params["session"]["id"]})),
+                            "session.close" => {
+                                disposed.cancel();
+                                std::future::pending().await
+                            }
+                            _ => bail!("unexpected {method}"),
+                        }
+                    }
+                    .boxed()
+                }
+            }),
+            Duration::from_millis(300),
+        );
+        let original = core.open(id).await?;
+        let error = core
+            .delete_session(id)
+            .await
+            .err()
+            .context("expected lost close reply")?;
+        assert!(disposed.is_cancelled() && error.to_string().contains("timed out"));
+        assert!(!original.peer.alive());
+        tokio::time::timeout(Duration::from_secs(2), runtime.closed().cancelled()).await?;
+        assert!(!core.bindings.lock().contains_key(id));
+        core.db.get(Sessions, id)?;
+        let (_runtime, mut calls) = attach(&core, "local");
+        assert_ne!(core.open(id).await?.generation, original.generation);
+        let (method, params) = calls.try_recv()?;
+        assert_eq!(method, "session.open");
+        assert_eq!(params["session"]["id"], id);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn failed_cascade_teardown_keeps_all_rows_and_retry_reports_committed_ids() -> Result<()>
     {
         let tmp = tempfile::tempdir()?;
@@ -3946,7 +4021,7 @@ mod tests {
             field(&second, "id")?.to_owned(),
         ];
         let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let _runtime = attach_with(
+        let runtime = attach_with(
             &core,
             "local",
             Arc::new({
@@ -3981,6 +4056,16 @@ mod tests {
         core.db.get(Projects, project)?;
         for id in &expected {
             core.db.get(Sessions, id)?;
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), runtime.closed().cancelled()).await?;
+        assert!(core.bindings.lock().is_empty());
+        let (_replacement, mut calls) = attach(&core, "local");
+        for id in &expected {
+            core.open(id).await?;
+            let (method, params) = calls.try_recv()?;
+            assert_eq!(method, "session.open");
+            assert_eq!(params["session"]["id"], id.as_str());
         }
 
         // A directory cannot be unlinked as a history file. A regular file cannot be

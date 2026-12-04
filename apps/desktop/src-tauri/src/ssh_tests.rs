@@ -35,6 +35,8 @@ struct Observed {
     disconnect_chmod_once: bool,
     stalled_chmod: Option<ChannelId>,
     closed_chmod: bool,
+    withhold_chmod_close: bool,
+    chmod_eof: CancellationToken,
     stall_upload: bool,
     upload_started: CancellationToken,
     temporary_upload: Option<String>,
@@ -277,6 +279,14 @@ impl server::Handler for Host {
         Ok(())
     }
     async fn channel_close(&mut self, id: ChannelId, _: &mut Session) -> Result<()> {
+        let withhold = {
+            let observed = self.observed.lock();
+            observed.stalled_chmod == Some(id) && observed.withhold_chmod_close
+        };
+        if withhold {
+            // Russh flushes its automatic CLOSE reply after the handler returns.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
         {
             let mut observed = self.observed.lock();
             if observed.stalled_chmod == Some(id) {
@@ -321,6 +331,10 @@ impl server::Handler for Host {
                 }
                 if std::mem::take(&mut observed.stall_chmod_once) {
                     observed.stalled_chmod = Some(id);
+                    if observed.withhold_chmod_close {
+                        // Exceed the command output limit to enter cleanup immediately.
+                        s.data(id, vec![0; 65536])?;
+                    }
                     return Ok(());
                 }
                 observed.installed = true;
@@ -402,6 +416,18 @@ impl server::Handler for Host {
         Ok(())
     }
     async fn channel_eof(&mut self, id: ChannelId, s: &mut Session) -> Result<()> {
+        {
+            let mut observed = self.observed.lock();
+            if observed.stalled_chmod == Some(id) {
+                observed.chmod_eof.cancel();
+                if !observed.withhold_chmod_close {
+                    s.close(id)?;
+                    observed.closed_chmod = true;
+                    observed.stalled_chmod = None;
+                }
+                return Ok(());
+            }
+        }
         if self.observed.lock().agent == Some(id) {
             self.observed.lock().terminated = true;
             s.exit_status_request(id, 0)?;
@@ -422,12 +448,13 @@ enum SetupFault {
     Upload,
     Chmod,
     Disconnect,
+    WithholdClose,
 }
 
 async fn run(method: &str, fault: SetupFault) -> Result<()> {
     let fail_ping = fault == SetupFault::Ping;
     let stall_upload = fault == SetupFault::Upload;
-    let stall_chmod = fault == SetupFault::Chmod;
+    let stall_chmod = matches!(fault, SetupFault::Chmod | SetupFault::WithholdClose);
     let reconnect = fault == SetupFault::Disconnect;
     let root = tempfile::tempdir()?;
     let cache = root.path().join("cache/agents");
@@ -447,6 +474,7 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         installed: reuse_legacy,
         fail_ping_once: fail_ping,
         stall_chmod_once: stall_chmod,
+        withhold_chmod_close: fault == SetupFault::WithholdClose,
         disconnect_chmod_once: reconnect,
         stall_upload,
         legacy_agent: reuse_legacy,
@@ -477,7 +505,11 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
             };
             server::run_stream(cfg.clone(), stream, host).await?.await
         };
-        if reconnect {
+        if fault == SetupFault::WithholdClose {
+            // The remaining artifact is accepted only on a second TCP connection.
+            accept().await?;
+            server_state.lock().disconnected += 1;
+        } else if reconnect {
             let error = accept().await.unwrap_err().to_string();
             assert!(error.contains("fixture disconnect"), "{error}");
         }
@@ -525,6 +557,49 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         let observed = state.lock();
         assert!(observed.cleaned_upload && observed.temporary_upload.is_none());
         assert_eq!(observed.launches, 0);
+        return Ok(());
+    }
+    if fault == SetupFault::WithholdClose {
+        let row = serde_json::from_value(core.db.get(db::Table::Servers, id)?)?;
+        let eof = state.lock().chmod_eof.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stop = CancellationToken::new();
+        let connect = ssh::Remote::connect(
+            &row,
+            None,
+            root.path(),
+            root.path(),
+            Arc::new(|_, _| async { anyhow::bail!("unexpected callback") }.boxed()),
+            false,
+            &stop,
+            |client| {
+                tx.send(client.clone()).ok().unwrap();
+            },
+        );
+        let probe = async {
+            let client = rx.await?;
+            eof.cancelled().await;
+            // This server answers unsupported global requests with REQUEST_FAILURE,
+            // the keepalive round trip previously accepted as proof of cleanup.
+            assert!(matches!(
+                client
+                    .send_global_request("keepalive@openssh.com", &[], true)
+                    .await,
+                Err(russh::Error::RequestDenied)
+            ));
+            assert!(!state.lock().closed_chmod);
+            Ok::<_, anyhow::Error>(())
+        };
+        let (remote, ()) = tokio::try_join!(connect, probe)?;
+        {
+            let observed = state.lock();
+            assert_eq!(observed.disconnected, 1);
+            assert_eq!(observed.sftp_sessions, 2);
+            assert_eq!(observed.upload, b"packaged fixture");
+            assert_eq!(observed.launches, 1);
+        }
+        remote.close().await;
+        server.await??;
         return Ok(());
     }
     let node = core.node(id, false).await?;
@@ -641,6 +716,15 @@ async fn candidate_with_lost_channel_reconnects_and_installs_remaining_artifact(
 #[tokio::test]
 async fn timed_out_deployment_command_closes_channel_before_next_candidate() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(45), run("key", SetupFault::Chmod)).await?
+}
+
+#[tokio::test]
+async fn global_keepalive_during_stalled_channel_requires_a_fresh_connection() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        run("key", SetupFault::WithholdClose),
+    )
+    .await?
 }
 
 #[tokio::test]

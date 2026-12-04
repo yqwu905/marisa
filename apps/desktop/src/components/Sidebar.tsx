@@ -8,6 +8,7 @@ import {
   Folder,
   FolderPlus,
   Globe,
+  HelpCircle,
   LayoutList,
   Loader2,
   MessageSquarePlus,
@@ -25,6 +26,7 @@ import {
 import type {
   AgentSessionRecord,
   ApprovalRequest,
+  AskUserQuestionRequest,
   Project,
   ProjectFolder,
   SidebarProjectMode,
@@ -58,6 +60,7 @@ interface SidebarProps {
   sessions: AgentSessionRecord[];
   sessionsByProject: Record<string, AgentSessionRecord[]>;
   activeSessionId: string | null;
+  pendingQuestions: AskUserQuestionRequest[];
   pendingApprovals: ApprovalRequest[];
   onSelectSession: (projectId: string, sessionId: string) => void;
   onCreateProjectSession: (projectId: string) => void;
@@ -113,6 +116,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   sessions,
   sessionsByProject,
   activeSessionId,
+  pendingQuestions,
   pendingApprovals,
   onSelectSession,
   onCreateProjectSession,
@@ -136,6 +140,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
     return map;
   }, [pendingApprovals]);
+
+  const questionCountByRoot = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const q of pendingQuestions) {
+      map.set(q.rootSessionId, (map.get(q.rootSessionId) ?? 0) + 1);
+    }
+    return map;
+  }, [pendingQuestions]);
 
   const connectedServersCount = servers.filter(
     (s) => s.status === "connected"
@@ -167,7 +179,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const renderSessionRow = (projectId: string, s: AgentSessionRecord) => {
     const active = s.id === activeSessionId;
-    const pendingCount = approvalCountByRoot.get(s.id) ?? 0;
+    const pendingApprovalCount = approvalCountByRoot.get(s.id) ?? 0;
+    const pendingQuestionCount = questionCountByRoot.get(s.id) ?? 0;
     const running = s.status === "running" || s.status === "starting";
     const modelTag = shortModelLabel(s.model);
 
@@ -191,8 +204,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                 s.status === "error"
                   ? "bg-[var(--danger)]"
-                  : s.status === "waiting_approval"
+                  : s.status === "waiting_approval" || s.status === "waiting_input"
                   ? "bg-[var(--working)]"
+                  : s.status === "paused"
+                  ? "bg-[var(--fg-4)]"
                   : "bg-[var(--success)]"
               }`}
             />
@@ -201,13 +216,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {pendingCount > 0 && (
+          {pendingQuestionCount > 0 && (
+            <span
+              title="待确认"
+              className="inline-flex items-center gap-0.5 rounded bg-[var(--warning-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--warning-text)]"
+            >
+              <HelpCircle className="h-3 w-3" />
+              {pendingQuestionCount}
+            </span>
+          )}
+          {pendingApprovalCount > 0 && (
             <span
               title="待审批"
               className="inline-flex items-center gap-0.5 rounded bg-[var(--warning-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--warning-text)]"
             >
               <ShieldAlert className="h-3 w-3" />
-              {pendingCount}
+              {pendingApprovalCount}
             </span>
           )}
           {modelTag && (

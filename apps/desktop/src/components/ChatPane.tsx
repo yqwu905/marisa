@@ -24,9 +24,12 @@ import type {
   ApprovalDecision,
   ApprovalMode,
   ApprovalRequest,
+  AskUserQuestionRequest,
+  AskUserQuestionResponse,
   ChatMessageView,
   ProjectFolder,
   ProjectTask,
+  SessionTodoState,
   SessionTokenStats,
   SshServer,
 } from "@marisa/shared";
@@ -43,7 +46,12 @@ import {
 } from "../lib/tokenFormat";
 import { DiffViewer, LightweightMarkdown } from "../lib/markdown";
 import { ApprovalCard } from "./ApprovalCard";
-import { SubagentCard } from "./SubagentCard";
+import {
+  AskUserQuestionCard,
+  AskUserQuestionResultCard,
+} from "./AskUserQuestionCard";
+import { SubagentCard, SubagentToolCallPill } from "./SubagentCard";
+import { TodoDock, TodoToolCallPill } from "./TodoDock";
 import { ModelPicker } from "./ModelPicker";
 import type { ModelOption } from "../lib/modelOptions";
 
@@ -52,11 +60,15 @@ interface ChatPaneProps {
   recentSessions: AgentSessionRecord[];
   messages: ChatMessageView[];
   messagesBySession: Record<string, ChatMessageView[]>;
+  todosBySession: Record<string, SessionTodoState>;
+  todoCompletedHiddenBySession: Record<string, number[]>;
   sessionStats: SessionTokenStats | null;
   sessionStatsLoading: boolean;
   sessionStatsError: string | null;
   liveSpeed: LiveStreamingSpeed | null;
   subagentRuns: SubagentRunSummary[];
+  subagentsByParent: Record<string, SubagentRunSummary[]>;
+  pendingQuestions: AskUserQuestionRequest[];
   pendingApprovals: ApprovalRequest[];
   folders: ProjectFolder[];
   servers: SshServer[];
@@ -78,8 +90,20 @@ interface ChatPaneProps {
       approvalMode?: ApprovalMode;
     }
   ) => Promise<void>;
+  onRespondQuestion: (response: AskUserQuestionResponse) => Promise<void>;
   onRespondApproval: (decision: ApprovalDecision) => Promise<void>;
   onLoadSessionMessages: (sessionId: string) => Promise<void>;
+  onLoadSessionTodos: (sessionId: string) => Promise<void>;
+  onPauseSubagent: (sessionId: string) => Promise<AgentSessionRecord>;
+  onResumeSubagent: (
+    sessionId: string,
+    opts?: {
+      prompt?: string | null;
+      model?: string | null;
+      thinkingLevel?: string | null;
+    }
+  ) => Promise<AgentSessionRecord>;
+  onSteerSubagent: (sessionId: string, text: string) => Promise<boolean>;
   onRetrySessionStats: (sessionId: string) => void;
   onCreateQuickProjectSession: () => void;
   onSelectSession: (projectId: string, sessionId: string) => void;
@@ -128,11 +152,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   recentSessions,
   messages,
   messagesBySession,
+  todosBySession,
+  todoCompletedHiddenBySession,
   sessionStats,
   sessionStatsLoading,
   sessionStatsError,
   liveSpeed,
   subagentRuns,
+  subagentsByParent,
+  pendingQuestions,
   pendingApprovals,
   folders,
   servers,
@@ -143,8 +171,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onSendPrompt,
   onAbort,
   onUpdateConfig,
+  onRespondQuestion,
   onRespondApproval,
   onLoadSessionMessages,
+  onLoadSessionTodos,
+  onPauseSubagent,
+  onResumeSubagent,
+  onSteerSubagent,
   onRetrySessionStats,
   onCreateQuickProjectSession,
   onSelectSession,
@@ -174,7 +207,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, subagentRuns.length, pendingApprovals.length]);
+  }, [
+    messages.length,
+    subagentRuns.length,
+    pendingApprovals.length,
+    pendingQuestions.length,
+  ]);
 
   if (!session) {
     return (
@@ -231,10 +269,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   <span className="flex min-w-0 items-center gap-2">
                     <span
                       className={`h-2 w-2 shrink-0 rounded-full ${
-                        s.status === "running" || s.status === "starting"
+                        s.status === "running" ||
+                        s.status === "starting" ||
+                        s.status === "waiting_approval" ||
+                        s.status === "waiting_input"
                           ? "bg-[var(--working)]"
                           : s.status === "error"
                           ? "bg-[var(--danger)]"
+                          : s.status === "paused"
+                          ? "bg-[var(--fg-4)]"
                           : "bg-[var(--success)]"
                       }`}
                     />
@@ -264,7 +307,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const isRunning =
     session.status === "running" ||
     session.status === "starting" ||
-    session.status === "waiting_approval";
+    session.status === "waiting_approval" ||
+    session.status === "waiting_input";
   const folder = session.folderId ? folderMap.get(session.folderId) : undefined;
   const sshServer =
     session.nodeHost !== "local" ? serverMap.get(session.nodeHost) : undefined;
@@ -272,9 +316,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     ? tasks.find((t) => t.id === session.linkedTaskId)
     : undefined;
 
+  const sessionQuestions = pendingQuestions.filter(
+    (q) => q.sessionId === session.id || q.rootSessionId === session.id
+  );
   const sessionApprovals = pendingApprovals.filter(
     (a) => a.sessionId === session.id || a.rootSessionId === session.id
   );
+  const sessionTodos = todosBySession[session.id];
+  const hiddenCompletedTodoIds = todoCompletedHiddenBySession[session.id] ?? [];
 
   const handleSubmit = async (streamingBehavior?: "steer" | "followUp") => {
     const text = input.trim();
@@ -487,52 +536,75 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
                 {msg.toolCalls && msg.toolCalls.length > 0 && (
                   <div className="space-y-2">
-                    {msg.toolCalls.map((tc) => (
-                      <div
-                        key={tc.toolCallId}
-                        className="rounded-[9px] border border-[var(--border-card)] bg-[var(--surface)] p-2.5"
-                      >
-                        <div className="flex items-center justify-between gap-2 text-[12px]">
-                          <span className="font-mono-code inline-flex items-center gap-1.5 font-medium text-[var(--fg)]">
-                            <Wrench className="h-3.5 w-3.5 text-[var(--fg-3)]" />
-                            {tc.toolName}
-                          </span>
-                          <span
-                            className={`text-[11.5px] font-medium ${
-                              tc.status === "running"
-                                ? "text-[var(--working)]"
+                    {msg.toolCalls.map((tc) => {
+                      if (tc.toolName === "ask_user_question") {
+                        return (
+                          <AskUserQuestionResultCard
+                            key={tc.toolCallId}
+                            toolCall={tc}
+                          />
+                        );
+                      }
+                      if (tc.toolName === "todo") {
+                        return (
+                          <TodoToolCallPill key={tc.toolCallId} toolCall={tc} />
+                        );
+                      }
+                      if (tc.toolName === "subagent") {
+                        return (
+                          <SubagentToolCallPill
+                            key={tc.toolCallId}
+                            toolCall={tc}
+                          />
+                        );
+                      }
+                      return (
+                        <div
+                          key={tc.toolCallId}
+                          className="rounded-[9px] border border-[var(--border-card)] bg-[var(--surface)] p-2.5"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[12px]">
+                            <span className="font-mono-code inline-flex items-center gap-1.5 font-medium text-[var(--fg)]">
+                              <Wrench className="h-3.5 w-3.5 text-[var(--fg-3)]" />
+                              {tc.toolName}
+                            </span>
+                            <span
+                              className={`text-[11.5px] font-medium ${
+                                tc.status === "running"
+                                  ? "text-[var(--working)]"
+                                  : tc.isError
+                                  ? "text-[var(--danger)]"
+                                  : "text-[var(--success-text)]"
+                              }`}
+                            >
+                              {tc.status === "running"
+                                ? "运行中"
                                 : tc.isError
-                                ? "text-[var(--danger)]"
-                                : "text-[var(--success-text)]"
-                            }`}
-                          >
-                            {tc.status === "running"
-                              ? "运行中"
-                              : tc.isError
-                              ? "失败"
-                              : "完成"}
-                          </span>
-                        </div>
-
-                        {tc.args && Object.keys(tc.args).length > 0 && (
-                          <pre className="font-mono-code mt-2 max-h-24 overflow-auto rounded-[6px] bg-[var(--code-bg)] px-2.5 py-1.5 text-[11.5px] text-[var(--fg-3)]">
-                            {JSON.stringify(tc.args)}
-                          </pre>
-                        )}
-
-                        {tc.diff && (
-                          <div className="mt-2">
-                            <DiffViewer diff={tc.diff} />
+                                ? "失败"
+                                : "完成"}
+                            </span>
                           </div>
-                        )}
 
-                        {!tc.diff && tc.output && (
-                          <pre className="font-mono-code mt-2 max-h-48 overflow-auto rounded-[6px] bg-[var(--code-bg)] p-2.5 text-[11.5px] text-[var(--fg-2)]">
-                            {tc.output}
-                          </pre>
-                        )}
-                      </div>
-                    ))}
+                          {tc.args && Object.keys(tc.args).length > 0 && (
+                            <pre className="font-mono-code mt-2 max-h-24 overflow-auto rounded-[6px] bg-[var(--code-bg)] px-2.5 py-1.5 text-[11.5px] text-[var(--fg-3)]">
+                              {JSON.stringify(tc.args)}
+                            </pre>
+                          )}
+
+                          {tc.diff && (
+                            <div className="mt-2">
+                              <DiffViewer diff={tc.diff} />
+                            </div>
+                          )}
+
+                          {!tc.diff && tc.output && (
+                            <pre className="font-mono-code mt-2 max-h-48 overflow-auto rounded-[6px] bg-[var(--code-bg)] p-2.5 text-[11.5px] text-[var(--fg-2)]">
+                              {tc.output}
+                            </pre>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
 
@@ -565,19 +637,38 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             );
           })}
 
-          {session.scope === "project" && subagentRuns.length > 0 && (
+          {subagentRuns.length > 0 && (
             <div className="space-y-2 pt-1">
               {subagentRuns.map((run) => (
                 <SubagentCard
                   key={run.subSession.id}
                   run={run}
-                  messages={messagesBySession[run.subSession.id] ?? []}
+                  messagesBySession={messagesBySession}
+                  todosBySession={todosBySession}
+                  subagentsByParent={subagentsByParent}
+                  serverMap={serverMap}
+                  onLoadMessages={onLoadSessionMessages}
+                  onLoadTodos={onLoadSessionTodos}
+                  onPause={onPauseSubagent}
+                  onResume={onResumeSubagent}
+                  onSteer={onSteerSubagent}
+                />
+              ))}
+            </div>
+          )}
+
+          {sessionQuestions.length > 0 && (
+            <div className="space-y-2.5">
+              {sessionQuestions.map((req) => (
+                <AskUserQuestionCard
+                  key={req.id}
+                  request={req}
                   serverName={
-                    run.subSession.nodeHost !== "local"
-                      ? serverMap.get(run.subSession.nodeHost)?.name
+                    req.nodeHost !== "local"
+                      ? serverMap.get(req.nodeHost)?.name
                       : undefined
                   }
-                  onLoadMessages={onLoadSessionMessages}
+                  onRespond={onRespondQuestion}
                 />
               ))}
             </div>
@@ -604,8 +695,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         </div>
       </div>
 
-      {/* Orca Floating Composer (Approval, Model & Effort LEFT of Send) */}
+      {/* Orca Live Todo Dock + Floating Composer (Approval, Model & Effort LEFT of Send) */}
       <div className="shrink-0 px-4 pb-3 pt-1">
+        <TodoDock
+          todoState={sessionTodos}
+          hiddenCompletedIds={hiddenCompletedTodoIds}
+        />
         <div className="mx-auto w-full max-w-[780px] rounded-[14px] border border-[var(--border-strong)] bg-[var(--surface)] p-2.5 shadow-[var(--shadow-card)] transition focus-within:border-[var(--fg-3)]">
           <textarea
             rows={2}
@@ -628,6 +723,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 <span className="inline-flex items-center gap-1.5 text-[var(--warning-text)]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   等待审批
+                </span>
+              ) : session.status === "waiting_input" ? (
+                <span className="inline-flex items-center gap-1.5 text-[var(--warning-text)]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  等待确认
+                </span>
+              ) : session.status === "paused" ? (
+                <span className="inline-flex items-center gap-1.5 text-[var(--fg-3)]">
+                  已暂停
                 </span>
               ) : isRunning ? (
                 <span className="inline-flex items-center gap-1.5 text-[var(--fg-2)]">

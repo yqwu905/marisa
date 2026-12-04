@@ -76,7 +76,8 @@ export const App: React.FC = () => {
     (s) =>
       s.status === "running" ||
       s.status === "starting" ||
-      s.status === "waiting_approval"
+      s.status === "waiting_approval" ||
+      s.status === "waiting_input"
   ).length;
   const activeSessionCountRef = useRef(activeSessionCount);
   activeSessionCountRef.current = activeSessionCount;
@@ -434,6 +435,7 @@ export const App: React.FC = () => {
           sessions={activeProjectSessions}
           sessionsByProject={store.sessionsByProject}
           activeSessionId={store.activeSessionId}
+          pendingQuestions={store.pendingQuestions}
           pendingApprovals={store.pendingApprovals}
           onSelectSession={(projectId, sessionId) => {
             store.selectProjectSession(projectId, sessionId);
@@ -654,6 +656,8 @@ export const App: React.FC = () => {
                       : []
                   }
                   messagesBySession={store.messagesBySession}
+                  todosBySession={store.todosBySession}
+                  todoCompletedHiddenBySession={store.todoCompletedHiddenBySession}
                   sessionStats={activeSessionStats}
                   sessionStatsLoading={
                     activeSession
@@ -677,6 +681,8 @@ export const App: React.FC = () => {
                       ? store.subagentsByParent[activeSession.id] ?? []
                       : []
                   }
+                  subagentsByParent={store.subagentsByParent}
+                  pendingQuestions={store.pendingQuestions}
                   pendingApprovals={store.pendingApprovals}
                   folders={activeProjectFolders}
                   servers={store.servers}
@@ -687,8 +693,13 @@ export const App: React.FC = () => {
                   onSendPrompt={store.sendPrompt}
                   onAbort={store.abortSession}
                   onUpdateConfig={store.updateSessionConfig}
+                  onRespondQuestion={store.respondQuestion}
                   onRespondApproval={store.respondApproval}
                   onLoadSessionMessages={store.loadSessionMessages}
+                  onLoadSessionTodos={store.loadSessionTodos}
+                  onPauseSubagent={store.pauseSubagent}
+                  onResumeSubagent={store.resumeSubagent}
+                  onSteerSubagent={store.steerSubagent}
                   onRetrySessionStats={(sid) =>
                     void store.loadSessionTokenStats(sid)
                   }

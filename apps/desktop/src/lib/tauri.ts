@@ -5,6 +5,8 @@ import {
   type AgentSessionRecord,
   type AppSettings,
   type ApprovalRequest,
+  type AskUserQuestionRequest,
+  type AskUserQuestionResponse,
   type ChatMessageView,
   type DiscoverModelsInput,
   type FileContentPreview,
@@ -22,6 +24,7 @@ import {
   type ProjectFolderInput,
   type ProjectTask,
   type SaveModelSettingsInput,
+  type SessionTodoState,
   type SessionTokenStats,
   type SshConfigDiscoveryResult,
   type SshImportConflictStrategy,
@@ -165,6 +168,8 @@ const mockState: {
   memory: Record<string, Record<string, string>>;
   sessions: AgentSessionRecord[];
   messages: Record<string, ChatMessageView[]>;
+  todos: Record<string, SessionTodoState>;
+  questions: AskUserQuestionRequest[];
   approvals: ApprovalRequest[];
   models: ModelCatalogItem[];
   modelSettings: ModelSettings;
@@ -278,6 +283,8 @@ const mockState: {
   },
   sessions: [],
   messages: {},
+  todos: {},
+  questions: [],
   approvals: [],
   models: [
     {
@@ -1347,6 +1354,47 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         s.approvalMode = a.approvalMode as AgentSessionRecord["approvalMode"];
       }
       return { ...s } as TauriCommandMap[K]["result"];
+    }
+    case "list_pending_questions":
+      return [...mockState.questions] as TauriCommandMap[K]["result"];
+    case "respond_question": {
+      const response = a.response as AskUserQuestionResponse;
+      mockState.questions = mockState.questions.filter((q) => q.id !== response.requestId);
+      return true as TauriCommandMap[K]["result"];
+    }
+    case "get_session_todos": {
+      const sessionId = String(a.sessionId);
+      const state = mockState.todos[sessionId] ?? { tasks: [], nextId: 1 };
+      return { tasks: [...state.tasks], nextId: state.nextId } as TauriCommandMap[K]["result"];
+    }
+    case "pause_subagent": {
+      const sessionId = String(a.sessionId);
+      const s = mockState.sessions.find((x) => x.id === sessionId);
+      if (!s) throw new Error("Session not found");
+      s.status = "paused";
+      s.updatedAt = nowIso();
+      return { ...s } as TauriCommandMap[K]["result"];
+    }
+    case "resume_subagent": {
+      const sessionId = String(a.sessionId);
+      const s = mockState.sessions.find((x) => x.id === sessionId);
+      if (!s) throw new Error("Session not found");
+      if (a.model !== undefined) s.model = a.model as string | null;
+      if (a.thinkingLevel !== undefined) s.thinkingLevel = a.thinkingLevel as string | null;
+      s.status = "running";
+      s.updatedAt = nowIso();
+      return { ...s } as TauriCommandMap[K]["result"];
+    }
+    case "steer_subagent": {
+      const sessionId = String(a.sessionId);
+      const text = String(a.text ?? "");
+      if (text.trim()) {
+        mockState.messages[sessionId] = [
+          ...(mockState.messages[sessionId] ?? []),
+          { id: `steer-${Date.now()}`, role: "user", content: text, timestamp: nowIso() },
+        ];
+      }
+      return true as TauriCommandMap[K]["result"];
     }
     case "list_pending_approvals":
       return [...mockState.approvals] as TauriCommandMap[K]["result"];

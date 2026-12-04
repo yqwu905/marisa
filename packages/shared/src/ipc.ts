@@ -9,6 +9,8 @@ import type {
   CreateTaskInput,
   FileContentPreview,
   FileEntry,
+  GlobalTokenStatsQuery,
+  GlobalTokenStatsResponse,
   ImportSshServersResult,
   InstallUpdateResult,
   MemoryFileEntry,
@@ -23,6 +25,7 @@ import type {
   ProjectInput,
   ProjectTask,
   SessionStreamEvent,
+  SessionTokenStats,
   ServerStatus,
   SshConfigDiscoveryResult,
   SshImportConflictStrategy,
@@ -48,7 +51,15 @@ export const TAURI_EVENTS = {
   TERMINAL_OUTPUT: "marisa://terminal-output",
   TERMINAL_CLOSED: "marisa://terminal-closed",
   UPDATE_STATUS: "marisa://update-status",
+  TOKEN_USAGE_UPDATED: "marisa://token-usage-updated",
 } as const;
+
+export interface TokenUsageUpdatedEvent {
+  sessionId: string;
+  rootSessionId: string;
+  projectId: string;
+  folderId: string | null;
+}
 
 export interface ServerStatusEvent {
   serverId: string;
@@ -197,6 +208,16 @@ export interface TauriCommandMap {
     result: InstallUpdateResult;
   };
   open_update_release_page: { args: Record<string, never>; result: boolean };
+
+  // Token Usage Statistics
+  get_session_token_stats: {
+    args: { sessionId: string };
+    result: SessionTokenStats;
+  };
+  get_global_token_stats: {
+    args: { query?: GlobalTokenStatsQuery };
+    result: GlobalTokenStatsResponse;
+  };
 }
 
 export type TauriEventPayloadMap = {
@@ -208,4 +229,5 @@ export type TauriEventPayloadMap = {
   [TAURI_EVENTS.TERMINAL_OUTPUT]: TerminalOutputEvent;
   [TAURI_EVENTS.TERMINAL_CLOSED]: TerminalClosedEvent;
   [TAURI_EVENTS.UPDATE_STATUS]: UpdateState;
+  [TAURI_EVENTS.TOKEN_USAGE_UPDATED]: TokenUsageUpdatedEvent;
 };

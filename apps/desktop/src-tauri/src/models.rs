@@ -473,6 +473,179 @@ pub struct ChatToolCallView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
 }
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsageCounts {
+    #[serde(deserialize_with = "crate::token_usage::deserialize_count")]
+    pub input_tokens: i64,
+    #[serde(deserialize_with = "crate::token_usage::deserialize_count")]
+    pub output_tokens: i64,
+    #[serde(deserialize_with = "crate::token_usage::deserialize_count")]
+    pub cache_read_tokens: i64,
+    #[serde(deserialize_with = "crate::token_usage::deserialize_count")]
+    pub cache_write_tokens: i64,
+    #[serde(deserialize_with = "crate::token_usage::deserialize_count")]
+    pub reasoning_tokens: i64,
+    #[serde(deserialize_with = "crate::token_usage::deserialize_count")]
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageTokenUsage {
+    #[serde(flatten)]
+    pub counts: TokenUsageCounts,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub ttft_ms: Option<i64>,
+    pub generation_duration_ms: Option<i64>,
+    pub output_tokens_per_sec: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenStatsBreakdownItem {
+    #[serde(flatten)]
+    pub counts: TokenUsageCounts,
+    pub key: String,
+    pub label: String,
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_host: Option<String>,
+    pub event_count: i64,
+    pub session_count: i64,
+    pub avg_output_tokens_per_sec: Option<f64>,
+    pub share_percent: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenStatsTimeBucket {
+    #[serde(flatten)]
+    pub counts: TokenUsageCounts,
+    pub bucket_start: String,
+    pub label: String,
+    pub event_count: i64,
+    pub avg_output_tokens_per_sec: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTokenStats {
+    pub session_id: String,
+    pub direct: TokenUsageCounts,
+    pub subagents: TokenUsageCounts,
+    pub total: TokenUsageCounts,
+    pub direct_response_count: i64,
+    pub subagent_response_count: i64,
+    pub total_response_count: i64,
+    pub avg_output_tokens_per_sec: Option<f64>,
+    pub last_output_tokens_per_sec: Option<f64>,
+    pub peak_output_tokens_per_sec: Option<f64>,
+    pub avg_ttft_ms: Option<f64>,
+    pub total_duration_ms: i64,
+    pub by_model: Vec<TokenStatsBreakdownItem>,
+    pub last_updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalTokenStatsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granularity: Option<TokenStatsTimeGranularity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utc_offset_minutes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenStatsFilterOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalTokenStatsFilterOptions {
+    pub projects: Vec<TokenStatsFilterOption>,
+    pub models: Vec<TokenStatsFilterOption>,
+    pub folders: Vec<TokenStatsFilterOption>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalTokenStatsSummary {
+    #[serde(flatten)]
+    pub counts: TokenUsageCounts,
+    pub event_count: i64,
+    pub session_count: i64,
+    pub project_count: i64,
+    pub model_count: i64,
+    pub folder_count: i64,
+    pub avg_output_tokens_per_sec: Option<f64>,
+    pub avg_ttft_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalTokenStatsResponse {
+    pub summary: GlobalTokenStatsSummary,
+    pub granularity: TokenStatsTimeGranularity,
+    pub by_project: Vec<TokenStatsBreakdownItem>,
+    pub by_model: Vec<TokenStatsBreakdownItem>,
+    pub by_folder: Vec<TokenStatsBreakdownItem>,
+    pub timeline: Vec<TokenStatsTimeBucket>,
+    pub filter_options: GlobalTokenStatsFilterOptions,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsageUpdatedEvent {
+    pub session_id: String,
+    pub root_session_id: String,
+    pub project_id: String,
+    pub folder_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TokenStatsTimeGranularity {
+    Hour,
+    #[default]
+    Day,
+    Month,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ChatMessageViewRole {
@@ -493,6 +666,8 @@ pub struct ChatMessageView {
     pub thinking: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ChatToolCallView>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<MessageTokenUsage>,
     pub timestamp: String,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -522,12 +697,26 @@ pub enum SessionEventPayload {
     TextDelta { message_id: String, delta: String },
     #[serde(rename = "thinking_delta")]
     ThinkingDelta { message_id: String, delta: String },
+    #[serde(rename = "usage_progress")]
+    UsageProgress {
+        message_id: String,
+        output_tokens: i64,
+        elapsed_ms: i64,
+        output_tokens_per_sec: Option<f64>,
+        estimated: bool,
+    },
     #[serde(rename = "message_end")]
     MessageEnd {
         message_id: String,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thinking: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<MessageTokenUsage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assistant_timestamp_ms: Option<i64>,
     },
     #[serde(rename = "tool_start")]
     ToolStart {

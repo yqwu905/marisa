@@ -1,6 +1,7 @@
 import React, { Suspense, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  BarChart3,
   BookOpen,
   CheckSquare,
   Eye,
@@ -20,6 +21,7 @@ import { MemoryPanel } from "./components/MemoryPanel";
 import { ServerManagerModal } from "./components/ServerManagerModal";
 import { ProjectModal } from "./components/ProjectModal";
 import { SettingsModal } from "./components/SettingsModal";
+import { TokenStatsPanel } from "./components/TokenStatsPanel";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateModal, type BlockedActiveWorkState } from "./components/UpdateModal";
 
@@ -38,7 +40,12 @@ export const App: React.FC = () => {
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
 
   const [auxTabs, setAuxTabs] = useState<AuxTab[]>([]);
-  const [activeTabId, setActiveTabId] = useState<"chat" | string>("chat");
+  const [activeTabId, setActiveTabId] = useState<"chat" | "token-stats" | string>("chat");
+  const [tokenStatsTabOpen, setTokenStatsTabOpen] = useState(false);
+  const [tokenStatsFilterSeed, setTokenStatsFilterSeed] = useState<{
+    projectId: string | null;
+    nonce: number;
+  } | null>(null);
 
   const [serverModalOpen, setServerModalOpen] = useState(false);
   const [projectModalMode, setProjectModalMode] = useState<"create" | "edit" | null>(
@@ -198,6 +205,22 @@ export const App: React.FC = () => {
     setActiveTabId(id);
   };
 
+  const openTokenStats = (projectId?: string | null) => {
+    setTokenStatsFilterSeed((prev) => ({
+      projectId: projectId ?? null,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+    setTokenStatsTabOpen(true);
+    setActiveTabId("token-stats");
+  };
+
+  const closeTokenStatsTab = () => {
+    setTokenStatsTabOpen(false);
+    if (activeTabId === "token-stats") {
+      setActiveTabId("chat");
+    }
+  };
+
   const closeAuxTab = (tabId: string) => {
     setAuxTabs((prev) => prev.filter((t) => t.id !== tabId));
     if (activeTabId === tabId) {
@@ -286,9 +309,10 @@ export const App: React.FC = () => {
   };
 
   const activeAuxTab =
-    activeTabId === "chat"
+    activeTabId === "chat" || activeTabId === "token-stats"
       ? null
       : auxTabs.find((t) => t.id === activeTabId) ?? null;
+  const showTokenStats = tokenStatsTabOpen && activeTabId === "token-stats";
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
@@ -304,6 +328,8 @@ export const App: React.FC = () => {
         onOpenNewProject={() => setProjectModalMode("create")}
         onOpenEditProject={() => setProjectModalMode("edit")}
         onOpenServers={() => setServerModalOpen(true)}
+        onOpenTokenStats={() => openTokenStats(null)}
+        tokenStatsActive={showTokenStats}
         onOpenSettings={() => setSettingsModalOpen(true)}
         updateState={store.updateState}
         onOpenUpdates={() => setUpdateModalOpen(true)}
@@ -379,6 +405,30 @@ export const App: React.FC = () => {
               Agent 对话
             </button>
 
+            {tokenStatsTabOpen && (
+              <div
+                onClick={() => setActiveTabId("token-stats")}
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-t-lg border-x border-t px-2.5 py-1.5 text-[12px] transition ${
+                  activeTabId === "token-stats"
+                    ? "border-zinc-800 bg-zinc-950 font-medium text-zinc-100"
+                    : "border-transparent text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <BarChart3 className="h-3.5 w-3.5 text-indigo-400" />
+                <span>Token 统计</span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTokenStatsTab();
+                  }}
+                  className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+
             {auxTabs.map((tab) => {
               const active = activeTabId === tab.id;
               return (
@@ -430,13 +480,33 @@ export const App: React.FC = () => {
 
         {/* Active Center View (keep open auxTabs mounted hidden so switching tabs never kills active PTYs; closing a tab unmounts & frees PTY/memory) */}
         <div className="flex min-h-0 flex-1">
-          <div className={activeAuxTab ? "hidden" : "flex min-h-0 flex-1"}>
+          <div className={activeAuxTab || showTokenStats ? "hidden" : "flex min-h-0 flex-1"}>
             <ChatPane
               session={activeSession}
               messages={
                 activeSession ? store.messagesBySession[activeSession.id] ?? [] : []
               }
               messagesBySession={store.messagesBySession}
+              sessionStats={
+                activeSession
+                  ? store.sessionStatsBySession[activeSession.id] ?? null
+                  : null
+              }
+              sessionStatsLoading={
+                activeSession
+                  ? store.sessionStatsStateBySession[activeSession.id]?.loading ?? false
+                  : false
+              }
+              sessionStatsError={
+                activeSession
+                  ? store.sessionStatsStateBySession[activeSession.id]?.error ?? null
+                  : null
+              }
+              liveSpeed={
+                activeSession
+                  ? store.liveSpeedBySession[activeSession.id] ?? null
+                  : null
+              }
               subagentRuns={
                 activeSession ? store.subagentsByParent[activeSession.id] ?? [] : []
               }
@@ -452,14 +522,27 @@ export const App: React.FC = () => {
               onUpdateConfig={store.updateSessionConfig}
               onRespondApproval={store.respondApproval}
               onLoadSessionMessages={store.loadSessionMessages}
+              onRetrySessionStats={(sid) => void store.loadSessionTokenStats(sid)}
               onCreateQuickProjectSession={() => void handleCreateProjectSession()}
               onFocusTask={(taskId) => {
                 setFocusedTaskId(taskId);
                 setRightTab("tasks");
                 setRightDrawerOpen(true);
               }}
+              onOpenGlobalTokenStats={(pid) => openTokenStats(pid)}
             />
           </div>
+
+          {tokenStatsTabOpen && (
+            <div className={showTokenStats ? "flex min-h-0 flex-1" : "hidden"}>
+              <TokenStatsPanel
+                visible={showTokenStats}
+                initialProjectFilter={tokenStatsFilterSeed}
+                tokenUsageRevision={store.tokenUsageRevision}
+                onFetchGlobalStats={store.getGlobalTokenStats}
+              />
+            </div>
+          )}
 
           {auxTabs.map((tab) => {
             const visible = activeTabId === tab.id;

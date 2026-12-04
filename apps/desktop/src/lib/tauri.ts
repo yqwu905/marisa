@@ -1,32 +1,41 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type {
-  AgentSessionRecord,
-  AppSettings,
-  ApprovalRequest,
-  ChatMessageView,
-  FileContentPreview,
-  FileEntry,
-  ImportSshServersResult,
-  InstallUpdateResult,
-  MemoryFileEntry,
-  ModelCatalogItem,
-  ModelSettings,
-  SaveModelSettingsInput,
-  DiscoverModelsInput,
-  Project,
-  ProjectFolder,
-  ProjectFolderInput,
-  ProjectTask,
-  SshConfigDiscoveryResult,
-  SshImportConflictStrategy,
-  SshPathCompletionResult,
-  SshServer,
-  SshServerInput,
-  TauriCommandMap,
-  TauriEventPayloadMap,
-  TerminalSessionInfo,
-  UpdateState,
+import {
+  PROJECT_COORDINATOR_FOLDER_KEY,
+  type AgentSessionRecord,
+  type AppSettings,
+  type ApprovalRequest,
+  type ChatMessageView,
+  type DiscoverModelsInput,
+  type FileContentPreview,
+  type FileEntry,
+  type GlobalTokenStatsQuery,
+  type GlobalTokenStatsResponse,
+  type ImportSshServersResult,
+  type InstallUpdateResult,
+  type MemoryFileEntry,
+  type MessageTokenUsage,
+  type ModelCatalogItem,
+  type ModelSettings,
+  type Project,
+  type ProjectFolder,
+  type ProjectFolderInput,
+  type ProjectTask,
+  type SaveModelSettingsInput,
+  type SessionTokenStats,
+  type SshConfigDiscoveryResult,
+  type SshImportConflictStrategy,
+  type SshPathCompletionResult,
+  type SshServer,
+  type SshServerInput,
+  type TauriCommandMap,
+  type TauriEventPayloadMap,
+  type TerminalSessionInfo,
+  type TokenStatsBreakdownItem,
+  type TokenStatsTimeBucket,
+  type TokenStatsTimeGranularity,
+  type TokenUsageCounts,
+  type UpdateState,
 } from "@marisa/shared";
 import { EMPTY_MODEL_SETTINGS } from "./modelOptions";
 
@@ -73,6 +82,79 @@ export async function listenEvent<K extends keyof TauriEventPayloadMap>(
 
 const nowIso = () => new Date().toISOString();
 
+interface MockTokenUsageEvent {
+  id: string;
+  sessionId: string;
+  rootSessionId: string;
+  sessionScope: "project" | "folder" | "subagent";
+  projectId: string;
+  projectName: string;
+  folderId: string | null;
+  folderAlias: string | null;
+  folderPath: string | null;
+  nodeHost: string;
+  provider: string | null;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  durationMs: number | null;
+  ttftMs: number | null;
+  generationDurationMs: number | null;
+  createdAt: string;
+  createdAtMs: number;
+}
+
+const emptyCounts = (): TokenUsageCounts => ({
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  reasoningTokens: 0,
+  totalTokens: 0,
+  costUsd: 0,
+});
+
+function addCounts(target: TokenUsageCounts, ev: TokenUsageCounts): void {
+  target.inputTokens += ev.inputTokens;
+  target.outputTokens += ev.outputTokens;
+  target.cacheReadTokens += ev.cacheReadTokens;
+  target.cacheWriteTokens += ev.cacheWriteTokens;
+  target.reasoningTokens += ev.reasoningTokens;
+  target.totalTokens += ev.totalTokens;
+  target.costUsd += ev.costUsd;
+}
+
+function effectiveDurationMs(
+  generationDurationMs: number | null,
+  durationMs: number | null
+): number | null {
+  if (generationDurationMs != null && generationDurationMs >= 50) {
+    return generationDurationMs;
+  }
+  if (durationMs != null && durationMs > 0) {
+    return durationMs;
+  }
+  return null;
+}
+
+function calcSpeed(
+  outputTokens: number,
+  generationDurationMs: number | null,
+  durationMs: number | null
+): number | null {
+  const dur = effectiveDurationMs(generationDurationMs, durationMs);
+  if (outputTokens <= 0 || dur == null) return null;
+  return Math.round((outputTokens / (dur / 1000)) * 10) / 10;
+}
+
+const mockNowMs = Date.now();
+const hoursAgo = (h: number) => new Date(mockNowMs - h * 3600_000).toISOString();
+
 const mockState: {
   settings: AppSettings;
   servers: SshServer[];
@@ -86,6 +168,7 @@ const mockState: {
   models: ModelCatalogItem[];
   modelSettings: ModelSettings;
   updateState: UpdateState;
+  tokenEvents: MockTokenUsageEvent[];
 } = {
   modelSettings: EMPTY_MODEL_SETTINGS,
   settings: {
@@ -222,6 +305,86 @@ const mockState: {
     canAutoInstall: false,
     error: null,
   },
+  tokenEvents: [
+    {
+      id: "mock-ev-1",
+      sessionId: "sess-demo-1",
+      rootSessionId: "sess-demo-1",
+      sessionScope: "folder",
+      projectId: "proj-demo",
+      projectName: "Marisa Preview Workspace",
+      folderId: "fld-local",
+      folderAlias: "web-client",
+      folderPath: "/Users/demo/workspace/web-client",
+      nodeHost: "local",
+      provider: "anthropic",
+      model: "anthropic/claude-sonnet-4-5",
+      inputTokens: 12400,
+      outputTokens: 1860,
+      cacheReadTokens: 28500,
+      cacheWriteTokens: 4200,
+      reasoningTokens: 420,
+      totalTokens: 46960,
+      costUsd: 0.0842,
+      durationMs: 26800,
+      ttftMs: 920,
+      generationDurationMs: 25880,
+      createdAt: hoursAgo(2),
+      createdAtMs: mockNowMs - 2 * 3600_000,
+    },
+    {
+      id: "mock-ev-2",
+      sessionId: "sess-demo-2",
+      rootSessionId: "sess-demo-2",
+      sessionScope: "folder",
+      projectId: "proj-demo",
+      projectName: "Marisa Preview Workspace",
+      folderId: "fld-remote",
+      folderAlias: "gpu-trainer",
+      folderPath: "/data/projects/trainer",
+      nodeHost: "srv-gpu-1",
+      provider: "openai",
+      model: "openai/gpt-5",
+      inputTokens: 18200,
+      outputTokens: 3120,
+      cacheReadTokens: 14000,
+      cacheWriteTokens: 0,
+      reasoningTokens: 1180,
+      totalTokens: 35320,
+      costUsd: 0.0715,
+      durationMs: 38200,
+      ttftMs: 1350,
+      generationDurationMs: 36850,
+      createdAt: hoursAgo(26),
+      createdAtMs: mockNowMs - 26 * 3600_000,
+    },
+    {
+      id: "mock-ev-3",
+      sessionId: "sess-demo-coord",
+      rootSessionId: "sess-demo-coord",
+      sessionScope: "project",
+      projectId: "proj-demo",
+      projectName: "Marisa Preview Workspace",
+      folderId: null,
+      folderAlias: null,
+      folderPath: null,
+      nodeHost: "local",
+      provider: "anthropic",
+      model: "anthropic/claude-sonnet-4-5",
+      inputTokens: 6400,
+      outputTokens: 980,
+      cacheReadTokens: 9600,
+      cacheWriteTokens: 1800,
+      reasoningTokens: 240,
+      totalTokens: 18780,
+      costUsd: 0.0391,
+      durationMs: 15200,
+      ttftMs: 780,
+      generationDurationMs: 14420,
+      createdAt: hoursAgo(52),
+      createdAtMs: mockNowMs - 52 * 3600_000,
+    },
+  ],
 };
 
 let taskCounter = 2;
@@ -1085,6 +1248,13 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     case "send_session_prompt": {
       const sessionId = String(a.sessionId);
       const text = String(a.text);
+      const session = mockState.sessions.find((s) => s.id === sessionId);
+      const project = session
+        ? mockState.projects.find((p) => p.id === session.projectId)
+        : null;
+      const folder = session?.folderId
+        ? mockState.folders.find((f) => f.id === session.folderId)
+        : null;
       const list = mockState.messages[sessionId] ?? [];
       list.push({
         id: `msg-${Date.now()}-u`,
@@ -1092,14 +1262,68 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         content: text,
         timestamp: nowIso(),
       });
+      const inputTokens = Math.max(120, text.length * 4 + list.length * 180);
+      const outputTokens = 148;
+      const cacheReadTokens = list.length > 1 ? 640 : 0;
+      const durationMs = 2450;
+      const ttftMs = 420;
+      const generationDurationMs = 2030;
+      const model = session?.model ?? "anthropic/claude-sonnet-4-5";
+      const provider = model.includes("/") ? model.split("/")[0] : null;
+      const usage: MessageTokenUsage = {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens: 0,
+        reasoningTokens: 32,
+        totalTokens: inputTokens + outputTokens + cacheReadTokens,
+        costUsd: Number(((inputTokens * 3 + outputTokens * 15) / 1_000_000).toFixed(5)),
+        provider,
+        model,
+        durationMs,
+        ttftMs,
+        generationDurationMs,
+        outputTokensPerSec: calcSpeed(outputTokens, generationDurationMs, durationMs),
+      };
+      const ts = nowIso();
+      const msgId = `msg-${Date.now()}-a`;
       list.push({
-        id: `msg-${Date.now()}-a`,
+        id: msgId,
         role: "assistant",
         content:
           "当前运行在浏览器预览模式。请在 Tauri 桌面端 (`pnpm dev:tauri`) 中运行以连接真实本地 Pi Sidecar 与 SSH 远端 Agent。",
-        timestamp: nowIso(),
+        usage,
+        timestamp: ts,
       });
       mockState.messages[sessionId] = list;
+      if (session) {
+        mockState.tokenEvents.push({
+          id: `${sessionId}:${msgId}`,
+          sessionId,
+          rootSessionId: session.parentSessionId ?? sessionId,
+          sessionScope: session.scope,
+          projectId: session.projectId,
+          projectName: project?.name ?? session.projectId,
+          folderId: session.folderId,
+          folderAlias: folder?.alias ?? null,
+          folderPath: folder?.path ?? null,
+          nodeHost: session.nodeHost,
+          provider,
+          model,
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          cacheReadTokens: usage.cacheReadTokens,
+          cacheWriteTokens: usage.cacheWriteTokens,
+          reasoningTokens: usage.reasoningTokens,
+          totalTokens: usage.totalTokens,
+          costUsd: usage.costUsd,
+          durationMs,
+          ttftMs,
+          generationDurationMs,
+          createdAt: ts,
+          createdAtMs: Date.now(),
+        });
+      }
       return true as TauriCommandMap[K]["result"];
     }
     case "abort_session":
@@ -1221,6 +1445,494 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         window.open(url, "_blank", "noopener,noreferrer");
       }
       return true as TauriCommandMap[K]["result"];
+    }
+    case "get_session_token_stats": {
+      const sessionId = String(a.sessionId);
+      const directEvents = mockState.tokenEvents.filter(
+        (e) => e.sessionId === sessionId
+      );
+      const subEvents = mockState.tokenEvents.filter(
+        (e) => e.rootSessionId === sessionId && e.sessionId !== sessionId
+      );
+      const allEvents = [...directEvents, ...subEvents];
+      const direct = emptyCounts();
+      const subagents = emptyCounts();
+      const total = emptyCounts();
+      let speedOutput = 0;
+      let speedDurMs = 0;
+      let peakSpeed: number | null = null;
+      let lastSpeed: number | null = null;
+      let lastSpeedTs = -1;
+      let ttftSum = 0;
+      let ttftCount = 0;
+      let lastUpdatedAt: string | null = null;
+      let lastUpdatedMs = -1;
+
+      for (const e of directEvents) {
+        addCounts(direct, e);
+        addCounts(total, e);
+        const dur = effectiveDurationMs(e.generationDurationMs, e.durationMs);
+        if (e.outputTokens > 0 && dur != null) {
+          speedOutput += e.outputTokens;
+          speedDurMs += dur;
+          const spd = calcSpeed(e.outputTokens, e.generationDurationMs, e.durationMs);
+          if (spd != null) {
+            peakSpeed = peakSpeed == null ? spd : Math.max(peakSpeed, spd);
+            if (e.createdAtMs >= lastSpeedTs) {
+              lastSpeedTs = e.createdAtMs;
+              lastSpeed = spd;
+            }
+          }
+        }
+        if (e.ttftMs != null) {
+          ttftSum += e.ttftMs;
+          ttftCount += 1;
+        }
+      }
+      for (const e of subEvents) {
+        addCounts(subagents, e);
+        addCounts(total, e);
+      }
+      for (const e of allEvents) {
+        if (e.createdAtMs >= lastUpdatedMs) {
+          lastUpdatedMs = e.createdAtMs;
+          lastUpdatedAt = e.createdAt;
+        }
+      }
+
+      const byModelMap = new Map<
+        string,
+        TokenUsageCounts & {
+          events: number;
+          sessions: Set<string>;
+          out: number;
+          dur: number;
+          provider: string | null;
+        }
+      >();
+      for (const e of allEvents) {
+        const cur = byModelMap.get(e.model) ?? {
+          ...emptyCounts(),
+          events: 0,
+          sessions: new Set<string>(),
+          out: 0,
+          dur: 0,
+          provider: e.provider,
+        };
+        addCounts(cur, e);
+        cur.events += 1;
+        cur.sessions.add(e.sessionId);
+        const dur = effectiveDurationMs(e.generationDurationMs, e.durationMs);
+        if (e.outputTokens > 0 && dur != null) {
+          cur.out += e.outputTokens;
+          cur.dur += dur;
+        }
+        byModelMap.set(e.model, cur);
+      }
+      const byModel: TokenStatsBreakdownItem[] = Array.from(byModelMap.entries())
+        .map(([key, v]) => ({
+          key,
+          label: key,
+          subtitle: v.provider,
+          inputTokens: v.inputTokens,
+          outputTokens: v.outputTokens,
+          cacheReadTokens: v.cacheReadTokens,
+          cacheWriteTokens: v.cacheWriteTokens,
+          reasoningTokens: v.reasoningTokens,
+          totalTokens: v.totalTokens,
+          costUsd: v.costUsd,
+          eventCount: v.events,
+          sessionCount: v.sessions.size,
+          avgOutputTokensPerSec:
+            v.out > 0 && v.dur > 0
+              ? Math.round((v.out / (v.dur / 1000)) * 10) / 10
+              : null,
+          sharePercent:
+            total.totalTokens > 0
+              ? Math.round((v.totalTokens / total.totalTokens) * 1000) / 10
+              : 0,
+        }))
+        .sort((x, y) => y.totalTokens - x.totalTokens);
+
+      const stats: SessionTokenStats = {
+        sessionId,
+        direct,
+        subagents,
+        total,
+        directResponseCount: directEvents.length,
+        subagentResponseCount: subEvents.length,
+        totalResponseCount: allEvents.length,
+        avgOutputTokensPerSec:
+          speedOutput > 0 && speedDurMs > 0
+            ? Math.round((speedOutput / (speedDurMs / 1000)) * 10) / 10
+            : null,
+        lastOutputTokensPerSec: lastSpeed,
+        peakOutputTokensPerSec: peakSpeed,
+        avgTtftMs: ttftCount > 0 ? Math.round(ttftSum / ttftCount) : null,
+        totalDurationMs: speedDurMs,
+        byModel,
+        lastUpdatedAt,
+      };
+      return stats as TauriCommandMap[K]["result"];
+    }
+    case "get_global_token_stats": {
+      const q = (a.query as GlobalTokenStatsQuery | undefined) ?? {};
+      const parseIsoBound = (val: string | null | undefined, name: string): number | null => {
+        if (val == null || val === "") return null;
+        const parsed = Date.parse(val);
+        if (!Number.isFinite(parsed)) {
+          throw new Error(`Invalid ${name} time (expected ISO-8601 with timezone): ${val}`);
+        }
+        return parsed;
+      };
+      const fromMs = parseIsoBound(q.from, "from");
+      const toMs = parseIsoBound(q.to, "to");
+      if (fromMs != null && toMs != null && fromMs > toMs) {
+        throw new Error("from must be at or before to");
+      }
+      const timeZone = q.timeZone?.trim() || null;
+      if (timeZone) {
+        try {
+          new Intl.DateTimeFormat("en-US", { timeZone });
+        } catch {
+          throw new Error(`Invalid timeZone: ${timeZone}`);
+        }
+      }
+      const offsetMin = Math.max(-720, Math.min(840, q.utcOffsetMinutes ?? 0));
+      const folderPathLower = q.folderPath?.trim().toLowerCase() || null;
+
+      const projectNameMap = new Map(mockState.projects.map((p) => [p.id, p.name]));
+      const folderMap = new Map(mockState.folders.map((f) => [f.id, f]));
+
+      const filtered = mockState.tokenEvents.filter((e) => {
+        if (q.projectId && e.projectId !== q.projectId) return false;
+        if (q.model && e.model !== q.model) return false;
+        if (q.folderId) {
+          if (q.folderId === PROJECT_COORDINATOR_FOLDER_KEY) {
+            if (e.folderId !== null) return false;
+          } else if (e.folderId !== q.folderId) {
+            return false;
+          }
+        }
+        if (folderPathLower) {
+          const livePath = e.folderId ? folderMap.get(e.folderId)?.path : null;
+          const matchesSnap = e.folderPath?.toLowerCase().includes(folderPathLower);
+          const matchesLive = livePath?.toLowerCase().includes(folderPathLower);
+          if (!matchesSnap && !matchesLive) return false;
+        }
+        if (fromMs != null && Number.isFinite(fromMs) && e.createdAtMs < fromMs) {
+          return false;
+        }
+        if (toMs != null && Number.isFinite(toMs) && e.createdAtMs > toMs) {
+          return false;
+        }
+        return true;
+      });
+
+      const summaryCounts = emptyCounts();
+      const sessionIds = new Set<string>();
+      const projectIds = new Set<string>();
+      const modelIds = new Set<string>();
+      const folderKeys = new Set<string>();
+      let speedOut = 0;
+      let speedDur = 0;
+      let ttftSum = 0;
+      let ttftCount = 0;
+
+      for (const e of filtered) {
+        addCounts(summaryCounts, e);
+        sessionIds.add(e.sessionId);
+        projectIds.add(e.projectId);
+        modelIds.add(e.model);
+        folderKeys.add(e.folderId ?? PROJECT_COORDINATOR_FOLDER_KEY);
+        const dur = effectiveDurationMs(e.generationDurationMs, e.durationMs);
+        if (e.outputTokens > 0 && dur != null) {
+          speedOut += e.outputTokens;
+          speedDur += dur;
+        }
+        if (e.ttftMs != null) {
+          ttftSum += e.ttftMs;
+          ttftCount += 1;
+        }
+      }
+
+      const groupBy = (
+        extract: (e: MockTokenUsageEvent) => {
+          key: string;
+          label: string;
+          subtitle: string | null;
+          projectId?: string | null;
+          projectName?: string | null;
+          folderId?: string | null;
+          folderPath?: string | null;
+          nodeHost?: string | null;
+        }
+      ): TokenStatsBreakdownItem[] => {
+        const map = new Map<
+          string,
+          {
+            meta: ReturnType<typeof extract>;
+            counts: TokenUsageCounts;
+            events: number;
+            sessions: Set<string>;
+            out: number;
+            dur: number;
+          }
+        >();
+        for (const e of filtered) {
+          const meta = extract(e);
+          const cur = map.get(meta.key) ?? {
+            meta,
+            counts: emptyCounts(),
+            events: 0,
+            sessions: new Set<string>(),
+            out: 0,
+            dur: 0,
+          };
+          addCounts(cur.counts, e);
+          cur.events += 1;
+          cur.sessions.add(e.sessionId);
+          const dur = effectiveDurationMs(e.generationDurationMs, e.durationMs);
+          if (e.outputTokens > 0 && dur != null) {
+            cur.out += e.outputTokens;
+            cur.dur += dur;
+          }
+          map.set(meta.key, cur);
+        }
+        return Array.from(map.values())
+          .map(({ meta, counts, events, sessions, out, dur }) => ({
+            ...meta,
+            ...counts,
+            eventCount: events,
+            sessionCount: sessions.size,
+            avgOutputTokensPerSec:
+              out > 0 && dur > 0 ? Math.round((out / (dur / 1000)) * 10) / 10 : null,
+            sharePercent:
+              summaryCounts.totalTokens > 0
+                ? Math.round((counts.totalTokens / summaryCounts.totalTokens) * 1000) /
+                  10
+                : 0,
+          }))
+          .sort((x, y) => y.totalTokens - x.totalTokens);
+      };
+
+      const byProject = groupBy((e) => ({
+        key: e.projectId,
+        label: projectNameMap.get(e.projectId) ?? e.projectName,
+        subtitle: null,
+        projectId: e.projectId,
+        projectName: projectNameMap.get(e.projectId) ?? e.projectName,
+      }));
+      const byModel = groupBy((e) => ({
+        key: e.model,
+        label: e.model,
+        subtitle: e.provider,
+      }));
+      const byFolder = groupBy((e) => {
+        if (!e.folderId) {
+          return {
+            key: PROJECT_COORDINATOR_FOLDER_KEY,
+            label: "项目主协调（无目录）",
+            subtitle: "跨目录编排会话",
+            folderId: null,
+            folderPath: null,
+            nodeHost: "local",
+          };
+        }
+        const live = folderMap.get(e.folderId);
+        const pName = projectNameMap.get(e.projectId) ?? e.projectName;
+        return {
+          key: e.folderId,
+          label: live?.alias ?? e.folderAlias ?? e.folderId,
+          subtitle: live?.path ?? e.folderPath,
+          projectId: e.projectId,
+          projectName: pName,
+          folderId: e.folderId,
+          folderPath: live?.path ?? e.folderPath,
+          nodeHost: e.nodeHost,
+        };
+      });
+
+      let granularity: TokenStatsTimeGranularity = q.granularity ?? "day";
+      if (!q.granularity) {
+        const minMs =
+          fromMs ??
+          (filtered.length > 0
+            ? Math.min(...filtered.map((e) => e.createdAtMs))
+            : mockNowMs);
+        const maxMs =
+          toMs ??
+          (filtered.length > 0
+            ? Math.max(...filtered.map((e) => e.createdAtMs))
+            : mockNowMs);
+        const spanHours = (maxMs - minMs) / 3600_000;
+        granularity = spanHours <= 48 ? "hour" : spanHours <= 90 * 24 ? "day" : "month";
+      }
+
+      const bucketMap = new Map<
+        string,
+        {
+          bucketStart: string;
+          label: string;
+          counts: TokenUsageCounts;
+          events: number;
+          out: number;
+          dur: number;
+        }
+      >();
+      const tzFormatter = timeZone
+        ? new Intl.DateTimeFormat("en-CA", {
+            timeZone,
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            hourCycle: "h23",
+            timeZoneName: "shortOffset",
+          })
+        : null;
+      for (const e of filtered) {
+        let key: string;
+        let label: string;
+        let bucketStartMs: number;
+        if (tzFormatter) {
+          const parts = tzFormatter.formatToParts(new Date(e.createdAtMs));
+          const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+          const y = get("year");
+          const m = get("month");
+          const d = get("day");
+          const h = get("hour") === "24" ? "00" : get("hour");
+          const tzName = get("timeZoneName");
+          if (granularity === "hour") {
+            label = `${y}-${m}-${d} ${h}:00`;
+            key = `${label} ${tzName}`;
+            bucketStartMs = Math.floor(e.createdAtMs / 3600_000) * 3600_000;
+          } else if (granularity === "month") {
+            label = `${y}-${m}`;
+            key = label;
+            bucketStartMs = Date.UTC(Number(y), Number(m) - 1, 1);
+          } else {
+            label = `${y}-${m}-${d}`;
+            key = label;
+            bucketStartMs = Date.UTC(Number(y), Number(m) - 1, Number(d));
+          }
+        } else {
+          const shifted = new Date(e.createdAtMs + offsetMin * 60_000);
+          const y = shifted.getUTCFullYear();
+          const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+          const d = String(shifted.getUTCDate()).padStart(2, "0");
+          const h = String(shifted.getUTCHours()).padStart(2, "0");
+          label = `${y}-${m}-${d}`;
+          bucketStartMs =
+            Date.UTC(y, shifted.getUTCMonth(), shifted.getUTCDate()) - offsetMin * 60_000;
+          if (granularity === "hour") {
+            label = `${y}-${m}-${d} ${h}:00`;
+            bucketStartMs =
+              Date.UTC(
+                y,
+                shifted.getUTCMonth(),
+                shifted.getUTCDate(),
+                shifted.getUTCHours()
+              ) -
+              offsetMin * 60_000;
+          } else if (granularity === "month") {
+            label = `${y}-${m}`;
+            bucketStartMs = Date.UTC(y, shifted.getUTCMonth(), 1) - offsetMin * 60_000;
+          }
+          key = label;
+        }
+        const cur = bucketMap.get(key) ?? {
+          bucketStart: new Date(bucketStartMs).toISOString(),
+          label,
+          counts: emptyCounts(),
+          events: 0,
+          out: 0,
+          dur: 0,
+        };
+        addCounts(cur.counts, e);
+        cur.events += 1;
+        const dur = effectiveDurationMs(e.generationDurationMs, e.durationMs);
+        if (e.outputTokens > 0 && dur != null) {
+          cur.out += e.outputTokens;
+          cur.dur += dur;
+        }
+        bucketMap.set(key, cur);
+      }
+      const timeline: TokenStatsTimeBucket[] = Array.from(bucketMap.values())
+        .sort((x, y) => x.bucketStart.localeCompare(y.bucketStart))
+        .map(({ bucketStart, label, counts, events, out, dur }) => ({
+          bucketStart,
+          label,
+          ...counts,
+          eventCount: events,
+          avgOutputTokensPerSec:
+            out > 0 && dur > 0 ? Math.round((out / (dur / 1000)) * 10) / 10 : null,
+        }));
+
+      const optProjects = new Map<string, { value: string; label: string }>();
+      for (const p of mockState.projects) {
+        optProjects.set(p.id, { value: p.id, label: p.name });
+      }
+      for (const e of mockState.tokenEvents) {
+        if (!optProjects.has(e.projectId)) {
+          optProjects.set(e.projectId, { value: e.projectId, label: e.projectName });
+        }
+      }
+
+      const optModels = new Set<string>(mockState.tokenEvents.map((e) => e.model));
+      const optFolders = new Map<
+        string,
+        {
+          value: string;
+          label: string;
+          subtitle?: string | null;
+          projectId?: string | null;
+          folderPath?: string | null;
+        }
+      >();
+      optFolders.set(PROJECT_COORDINATOR_FOLDER_KEY, {
+        value: PROJECT_COORDINATOR_FOLDER_KEY,
+        label: "项目主协调（无目录）",
+        subtitle: "跨目录编排会话",
+      });
+      for (const f of mockState.folders) {
+        optFolders.set(f.id, {
+          value: f.id,
+          label: f.alias,
+          subtitle: f.path,
+          projectId: f.projectId,
+          folderPath: f.path,
+        });
+      }
+
+      const response: GlobalTokenStatsResponse = {
+        summary: {
+          ...summaryCounts,
+          eventCount: filtered.length,
+          sessionCount: sessionIds.size,
+          projectCount: projectIds.size,
+          modelCount: modelIds.size,
+          folderCount: folderKeys.size,
+          avgOutputTokensPerSec:
+            speedOut > 0 && speedDur > 0
+              ? Math.round((speedOut / (speedDur / 1000)) * 10) / 10
+              : null,
+          avgTtftMs: ttftCount > 0 ? Math.round(ttftSum / ttftCount) : null,
+        },
+        granularity,
+        byProject,
+        byModel,
+        byFolder,
+        timeline,
+        filterOptions: {
+          projects: Array.from(optProjects.values()),
+          models: Array.from(optModels)
+            .sort()
+            .map((m) => ({ value: m, label: m })),
+          folders: Array.from(optFolders.values()),
+        },
+      };
+      return response as TauriCommandMap[K]["result"];
     }
     default:
       throw new Error(`Unhandled mock command: ${String(command)}`);

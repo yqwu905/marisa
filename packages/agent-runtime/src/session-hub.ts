@@ -184,11 +184,15 @@ export class SessionHub {
     const resourceSettings = SettingsManager.inMemory({ ...settings.getGlobalSettings(), packages: [] }, trust);
     const skillDir = join(cwd, ".pi", "skills");
     const manager = SessionManager.inMemory(cwd, { id: session.id }, entries.length ? entries : undefined);
+    const assistantEntryIds = new WeakMap<object, string>();
     let cursor = manager.getEntryCount();
     let needsHeader = entries.length === 0;
     const flush = () => {
       if (!needsHeader && manager.getEntryCount() === cursor) return;
       const added = manager.getEntries().slice(cursor);
+      for (const entry of added) {
+        if (entry.type === "message" && entry.message.role === "assistant") assistantEntryIds.set(entry.message, entry.id);
+      }
       const lines = (needsHeader ? [manager.getHeader(), ...added] : added).map(e => JSON.stringify(e));
       this.host.emit("event.jsonlAppend", { sessionId: session.id, lines });
       cursor += added.length;
@@ -224,7 +228,7 @@ export class SessionHub {
       await pi.bindExtensions({ mode: "rpc", onError: error => console.error(error.error) });
       const active = new Set(pi.getActiveToolNames());
       if (names.some(name => !active.has(name)) || active.size !== names.length) throw new Error("Pi tool registration mismatch");
-      const translate = eventTranslator(emit);
+      const translate = eventTranslator(emit, message => assistantEntryIds.get(message));
       pi.subscribe(event => { flush(); translate(event); });
       flush();
       emit({ kind: "status_changed", status: "idle" });

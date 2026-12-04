@@ -10,6 +10,7 @@ use crate::{
     ssh::{self, Remote, SftpBrowser},
     ssh_config,
     terminal::Terminals,
+    token_usage::{self, PendingTimings, Timing},
     Events,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -90,6 +91,7 @@ pub struct Core {
     approvals: Mutex<HashMap<String, PendingApproval>>,
     aborting: Mutex<HashMap<String, usize>>,
     turns: Mutex<HashMap<String, Turn>>,
+    pending_timings: Mutex<PendingTimings>,
     last_local: Mutex<Instant>,
 }
 pub fn defaults() -> AppSettings {
@@ -239,11 +241,17 @@ impl Core {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => defaults(),
             Err(e) => return Err(e.into()),
         };
+        let db = Db::open(&root.join("marisa.db"))?;
+        let history = SessionStore::new(&root)?;
+        if let Err(e) = db.backfill_usage(&history) {
+            log::warn!("Could not backfill token usage: {e:#}");
+        }
         Ok(Arc::new(Self {
-            db: Db::open(&root.join("marisa.db"))?,
+            db,
             vault: Vault::new(&root)?,
             memory: Memory::new(&root)?,
-            history: SessionStore::new(&root)?,
+            history,
+            pending_timings: Default::default(),
             terminals: Default::default(),
             settings: Mutex::new(settings),
             model_settings: Arc::new(ModelSettings::new(&root)?),
@@ -982,6 +990,7 @@ impl Core {
     }
     fn release(&self, id: &str) {
         self.bindings.lock().remove(id);
+        self.pending_timings.lock().remove(id);
         self.cancel_pending(id, "Session closed or disconnected");
         if let Some(t) = self.turns.lock().remove(id) {
             let _ = t.reply.send(("Session closed".into(), true));
@@ -1471,6 +1480,19 @@ impl Core {
         );
         self.db.get(Sessions, id)
     }
+    fn usage_index_result(&self, id: &str, session: &Value, result: Result<bool>) {
+        if let Err(e) = result.and_then(|changed| {
+            if changed {
+                self.emit(
+                    "marisa://token-usage-updated",
+                    json!(token_usage::updated_event(session)?),
+                )?;
+            }
+            Ok(())
+        }) {
+            log::warn!("Could not update token statistics for {id}: {e:#}");
+        }
+    }
     fn incoming(&self, gen: &str, method: &str, p: Value) -> Result<Value> {
         let id = field(&p, "sessionId")?;
         let s = self.owned(gen, id)?;
@@ -1479,12 +1501,38 @@ impl Core {
         }
         if method == "event.jsonlAppend" {
             let lines: Vec<String> = serde_json::from_value(p["lines"].clone())?;
-            self.history.append(id, &lines)?;
+            let entries = self.history.append(id, &lines)?;
+            let result = self.db.insert_usage(
+                &s,
+                &entries,
+                &mut self.pending_timings.lock(),
+                chrono::Utc::now(),
+            );
+            self.usage_index_result(id, &s, result);
             return Ok(Value::Null);
         }
         let mut event: SessionStreamEvent = serde_json::from_value(p)?;
         let id = &event.session_id;
         event.root_session_id = s["parentSessionId"].as_str().unwrap_or(id).into();
+        if let SessionEventPayload::MessageEnd {
+            message_id,
+            usage: Some(usage),
+            entry_id,
+            assistant_timestamp_ms,
+            ..
+        } = &event.payload
+        {
+            let timing = Timing {
+                message_id: message_id.clone(),
+                entry_id: entry_id.as_ref().filter(|id| !id.is_empty()).cloned(),
+                assistant_timestamp_ms: assistant_timestamp_ms.filter(|t| *t > 0),
+                usage: usage.clone(),
+            };
+            let result = self
+                .db
+                .record_timing(id, timing, &mut self.pending_timings.lock());
+            self.usage_index_result(id, &s, result);
+        }
         let payload = serde_json::to_value(&event.payload)?;
         let kind = field(&payload, "kind")?;
         if matches!(
@@ -1509,6 +1557,9 @@ impl Core {
             if let Some(b) = self.bindings.lock().get_mut(id) {
                 b.busy = !settled;
                 b.closing |= payload["status"] == "closed";
+            }
+            if payload["status"] == "closed" {
+                self.pending_timings.lock().remove(id);
             }
             if settled {
                 self.cancel_pending(id, "Session settled");
@@ -2929,3 +2980,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(6), exercise()).await?
     }
 }
+
+#[cfg(test)]
+mod token_stats_tests;

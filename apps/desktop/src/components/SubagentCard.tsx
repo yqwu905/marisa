@@ -9,9 +9,11 @@ import {
   Server,
   Laptop,
   Wrench,
+  Zap,
 } from "lucide-react";
 import type { ChatMessageView } from "@marisa/shared";
 import type { SubagentRunSummary } from "../state/useMarisaStore";
+import { formatTokenCount, formatTokenSpeed } from "../lib/tokenFormat";
 import { DiffViewer, LightweightMarkdown } from "../lib/markdown";
 
 interface SubagentCardProps {
@@ -94,8 +96,22 @@ export const SubagentCard: React.FC<SubagentCardProps> = ({
           ) : (
             messages.map((m) => (
               <div key={m.id} className="space-y-1.5">
-                <div className="flex items-center gap-1.5 text-[12px] font-medium text-zinc-400">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] font-medium text-zinc-400">
                   <span>{m.role === "user" ? "主会话委派" : m.role === "assistant" ? "目录子 Agent" : "系统"}</span>
+                  {m.role === "assistant" && m.usage && (
+                    <span className="inline-flex items-center gap-2 font-mono-code text-[10.5px] font-normal text-zinc-500">
+                      <span>
+                        入 {formatTokenCount(m.usage.inputTokens)} · 出{" "}
+                        {formatTokenCount(m.usage.outputTokens)}
+                      </span>
+                      {m.usage.outputTokensPerSec != null && (
+                        <span className="inline-flex items-center gap-0.5 text-emerald-400/90">
+                          <Zap className="h-2.5 w-2.5" />
+                          {formatTokenSpeed(m.usage.outputTokensPerSec)}
+                        </span>
+                      )}
+                    </span>
+                  )}
                 </div>
                 {m.content && <LightweightMarkdown content={m.content} className="text-[13px]" />}
                 {m.toolCalls && m.toolCalls.length > 0 && (

@@ -1,6 +1,7 @@
 import React from "react";
 import {
   ArrowUpCircle,
+  BarChart3,
   Folder,
   FolderPlus,
   Laptop,
@@ -32,6 +33,8 @@ interface SidebarProps {
   onOpenNewProject: () => void;
   onOpenEditProject: () => void;
   onOpenServers: () => void;
+  onOpenTokenStats: () => void;
+  tokenStatsActive?: boolean;
   onOpenSettings: () => void;
   updateState: UpdateState | null;
   onOpenUpdates: () => void;
@@ -69,6 +72,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenNewProject,
   onOpenEditProject,
   onOpenServers,
+  onOpenTokenStats,
+  tokenStatsActive = false,
   onOpenSettings,
   updateState,
   onOpenUpdates,
@@ -460,8 +465,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
       </div>
 
-      {/* Footer SSH Server Manager Trigger */}
-      <div className="border-t border-zinc-800/80 p-3">
+      {/* Footer Actions: Token Stats & SSH Server Manager */}
+      <div className="space-y-2 border-t border-zinc-800/80 p-3">
+        <button
+          type="button"
+          onClick={onOpenTokenStats}
+          className={`flex w-full items-center justify-between rounded-lg border px-3.5 py-2.5 text-[13px] font-medium transition ${
+            tokenStatsActive
+              ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-100"
+              : "border-zinc-800 bg-zinc-900/75 text-zinc-100 hover:border-zinc-700 hover:bg-zinc-800/80"
+          }`}
+        >
+          <span className="inline-flex items-center gap-2.5">
+            <BarChart3 className="h-[18px] w-[18px] text-indigo-400" />
+            <span>Token 统计</span>
+          </span>
+          <span className="text-[11px] font-normal text-zinc-400">全局分析</span>
+        </button>
         <button
           type="button"
           onClick={onOpenServers}

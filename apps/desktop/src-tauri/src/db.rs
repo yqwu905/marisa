@@ -29,7 +29,7 @@ pub fn patch(mut record: Value, changes: &Value, allowed: &[&str]) -> Result<Val
     }
     Ok(record)
 }
-pub struct Db(Mutex<Connection>);
+pub struct Db(pub(crate) Mutex<Connection>);
 #[derive(Clone, Copy)]
 pub enum Table {
     Servers,
@@ -82,6 +82,16 @@ impl Db {
  UPDATE sessions SET doc=json_set(doc,'$.status','idle') WHERE doc->>'status' IN ('starting','running','waiting_approval');
  COMMIT;
  "#)?;
+        if let Err(e) = crate::token_usage::init(&c) {
+            log::warn!("Could not initialize token usage index: {e:#}");
+        }
+        c.create_scalar_function(
+            "unicode_lower",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase())),
+        )?;
         Ok(Self(Mutex::new(c)))
     }
     fn save<T: Serialize>(c: &Connection, t: Table, id: &str, doc: &T) -> Result<()> {

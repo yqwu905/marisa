@@ -298,12 +298,123 @@ export interface ChatToolCallView {
   isError?: boolean;
 }
 
+export interface TokenUsageCounts {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
+export interface MessageTokenUsage extends TokenUsageCounts {
+  provider: string | null;
+  model: string | null;
+  durationMs: number | null;
+  ttftMs: number | null;
+  generationDurationMs: number | null;
+  outputTokensPerSec: number | null;
+}
+
+export type TokenStatsTimeGranularity = "hour" | "day" | "month";
+
+export const PROJECT_COORDINATOR_FOLDER_KEY = "__project_coordinator__";
+
+export interface TokenStatsBreakdownItem extends TokenUsageCounts {
+  key: string;
+  label: string;
+  subtitle: string | null;
+  projectId?: string | null;
+  projectName?: string | null;
+  folderId?: string | null;
+  folderPath?: string | null;
+  nodeHost?: string | null;
+  eventCount: number;
+  sessionCount: number;
+  avgOutputTokensPerSec: number | null;
+  sharePercent: number;
+}
+
+export interface TokenStatsTimeBucket extends TokenUsageCounts {
+  bucketStart: string;
+  label: string;
+  eventCount: number;
+  avgOutputTokensPerSec: number | null;
+}
+
+export interface SessionTokenStats {
+  sessionId: string;
+  direct: TokenUsageCounts;
+  subagents: TokenUsageCounts;
+  total: TokenUsageCounts;
+  directResponseCount: number;
+  subagentResponseCount: number;
+  totalResponseCount: number;
+  avgOutputTokensPerSec: number | null;
+  lastOutputTokensPerSec: number | null;
+  peakOutputTokensPerSec: number | null;
+  avgTtftMs: number | null;
+  totalDurationMs: number;
+  byModel: TokenStatsBreakdownItem[];
+  lastUpdatedAt: string | null;
+}
+
+export interface GlobalTokenStatsQuery {
+  projectId?: string | null;
+  model?: string | null;
+  folderId?: string | null;
+  folderPath?: string | null;
+  from?: string | null;
+  to?: string | null;
+  granularity?: TokenStatsTimeGranularity | null;
+  /** Optional IANA timezone name (e.g. "America/Los_Angeles", "Asia/Shanghai") for DST-aware local bucketing. */
+  timeZone?: string | null;
+  /** Fallback fixed UTC offset in minutes (e.g. +480 for UTC+8) when timeZone is omitted. Defaults to 0 (UTC). */
+  utcOffsetMinutes?: number | null;
+}
+
+export interface TokenStatsFilterOption {
+  value: string;
+  label: string;
+  subtitle?: string | null;
+  projectId?: string | null;
+  folderPath?: string | null;
+}
+
+export interface GlobalTokenStatsFilterOptions {
+  projects: TokenStatsFilterOption[];
+  models: TokenStatsFilterOption[];
+  folders: TokenStatsFilterOption[];
+}
+
+export interface GlobalTokenStatsSummary extends TokenUsageCounts {
+  eventCount: number;
+  sessionCount: number;
+  projectCount: number;
+  modelCount: number;
+  folderCount: number;
+  avgOutputTokensPerSec: number | null;
+  avgTtftMs: number | null;
+}
+
+export interface GlobalTokenStatsResponse {
+  summary: GlobalTokenStatsSummary;
+  granularity: TokenStatsTimeGranularity;
+  byProject: TokenStatsBreakdownItem[];
+  byModel: TokenStatsBreakdownItem[];
+  byFolder: TokenStatsBreakdownItem[];
+  timeline: TokenStatsTimeBucket[];
+  filterOptions: GlobalTokenStatsFilterOptions;
+}
+
 export interface ChatMessageView {
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
   thinking?: string;
   toolCalls?: ChatToolCallView[];
+  usage?: MessageTokenUsage | null;
   timestamp: string;
 }
 
@@ -312,7 +423,25 @@ export type SessionEventPayload =
   | { kind: "message_start"; messageId: string; role: "user" | "assistant" }
   | { kind: "text_delta"; messageId: string; delta: string }
   | { kind: "thinking_delta"; messageId: string; delta: string }
-  | { kind: "message_end"; messageId: string; text: string; thinking?: string | null }
+  | {
+      kind: "usage_progress";
+      messageId: string;
+      outputTokens: number;
+      elapsedMs: number;
+      outputTokensPerSec: number | null;
+      estimated: boolean;
+    }
+  | {
+      kind: "message_end";
+      messageId: string;
+      text: string;
+      thinking?: string | null;
+      usage?: MessageTokenUsage | null;
+      /** Stable JSONL entry ID when known, for exact timing correlation without fuzzy matching. */
+      entryId?: string | null;
+      /** Assistant request start timestamp (Unix ms) from Pi AssistantMessage, for fallback exact correlation. */
+      assistantTimestampMs?: number | null;
+    }
   | {
       kind: "tool_start";
       toolCallId: string;

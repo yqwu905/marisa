@@ -9,6 +9,8 @@ import {
   type ChatMessageView,
   type CreateSessionInput,
   type CreateTaskInput,
+  type GlobalTokenStatsQuery,
+  type GlobalTokenStatsResponse,
   type ImportSshServersResult,
   type InstallUpdateResult,
   type MemoryFileEntry,
@@ -21,6 +23,7 @@ import {
   type ProjectInput,
   type ProjectTask,
   type SessionStreamEvent,
+  type SessionTokenStats,
   type SshConfigDiscoveryResult,
   type SshImportConflictStrategy,
   type SshPathCompletionResult,
@@ -31,6 +34,29 @@ import {
 } from "@marisa/shared";
 import { invokeCmd, isTauriRuntime, listenEvent } from "../lib/tauri";
 import { buildModelOptions, EMPTY_MODEL_SETTINGS, type ModelOption } from "../lib/modelOptions";
+import { estimateTokensFromText } from "../lib/tokenFormat";
+
+export interface LiveStreamingSpeed {
+  messageId: string;
+  outputTokens: number;
+  elapsedMs: number;
+  outputTokensPerSec: number | null;
+  estimated: boolean;
+}
+
+export interface SessionStatsLoadState {
+  loading: boolean;
+  error: string | null;
+}
+
+interface StreamSpeedTracker {
+  messageId: string;
+  startedAt: number;
+  firstDeltaAt: number | null;
+  lastUpdatedAt: number;
+  streamedText: string;
+  hasExactProgress: boolean;
+}
 
 export interface SubagentRunSummary {
   subSession: AgentSessionRecord;
@@ -63,6 +89,10 @@ export interface MarisaStore {
   activeSessionId: string | null;
   setActiveSessionId: (id: string | null) => void;
   messagesBySession: Record<string, ChatMessageView[]>;
+  sessionStatsBySession: Record<string, SessionTokenStats>;
+  sessionStatsStateBySession: Record<string, SessionStatsLoadState>;
+  liveSpeedBySession: Record<string, LiveStreamingSpeed>;
+  tokenUsageRevision: number;
   subagentsByParent: Record<string, SubagentRunSummary[]>;
   pendingApprovals: ApprovalRequest[];
   updateState: UpdateState | null;
@@ -121,6 +151,10 @@ export interface MarisaStore {
   createSession: (input: CreateSessionInput) => Promise<AgentSessionRecord>;
   deleteSession: (sessionId: string) => Promise<void>;
   loadSessionMessages: (sessionId: string) => Promise<void>;
+  loadSessionTokenStats: (sessionId: string) => Promise<SessionTokenStats | null>;
+  getGlobalTokenStats: (
+    query?: GlobalTokenStatsQuery
+  ) => Promise<GlobalTokenStatsResponse>;
   sendPrompt: (
     sessionId: string,
     text: string,
@@ -158,6 +192,16 @@ export function useMarisaStore(): MarisaStore {
   const [messagesBySession, setMessagesBySession] = useState<
     Record<string, ChatMessageView[]>
   >({});
+  const [sessionStatsBySession, setSessionStatsBySession] = useState<
+    Record<string, SessionTokenStats>
+  >({});
+  const [sessionStatsStateBySession, setSessionStatsStateBySession] = useState<
+    Record<string, SessionStatsLoadState>
+  >({});
+  const [liveSpeedBySession, setLiveSpeedBySession] = useState<
+    Record<string, LiveStreamingSpeed>
+  >({});
+  const [tokenUsageRevision, setTokenUsageRevision] = useState(0);
   const [subagentsByParent, setSubagentsByParent] = useState<
     Record<string, SubagentRunSummary[]>
   >({});
@@ -167,7 +211,14 @@ export function useMarisaStore(): MarisaStore {
   const activeProjectRef = useRef<string | null>(null);
   activeProjectRef.current = activeProjectId;
   const projectRefreshSeqRef = useRef(0);
+  const activeSessionRef = useRef<string | null>(null);
+  activeSessionRef.current = activeSessionId;
+  const sessionsRef = useRef<AgentSessionRecord[]>(sessions);
+  sessionsRef.current = sessions;
   const streamEpochRef = useRef<Record<string, number>>({});
+  const speedTrackersRef = useRef<Record<string, StreamSpeedTracker>>({});
+  const sessionStatsLoadedRef = useRef<Set<string>>(new Set());
+  const sessionStatsSeqRef = useRef<Record<string, number>>({});
 
   const clearError = useCallback(() => setError(null), []);
   const latestUpdateRevisionRef = useRef<number>(-1);
@@ -379,16 +430,151 @@ export function useMarisaStore(): MarisaStore {
     setMessagesBySession((prev) => ({ ...prev, [sessionId]: msgs }));
   }, []);
 
+  const evictSessionStats = useCallback((sessionIds: Iterable<string>) => {
+    const removed = new Set(sessionIds);
+    if (removed.size === 0) return;
+    for (const sid of removed) {
+      // Bump sequence so any in-flight load for this session is discarded on arrival
+      sessionStatsSeqRef.current[sid] = (sessionStatsSeqRef.current[sid] ?? 0) + 1;
+      sessionStatsLoadedRef.current.delete(sid);
+      delete speedTrackersRef.current[sid];
+    }
+    setSessionStatsBySession((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const sid of removed) {
+        if (sid in next) {
+          delete next[sid];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setSessionStatsStateBySession((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const sid of removed) {
+        if (sid in next) {
+          delete next[sid];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setLiveSpeedBySession((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const sid of removed) {
+        if (sid in next) {
+          delete next[sid];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const loadSessionTokenStats = useCallback(async (sessionId: string) => {
+    const seq = (sessionStatsSeqRef.current[sessionId] ?? 0) + 1;
+    sessionStatsSeqRef.current[sessionId] = seq;
+    setSessionStatsStateBySession((prev) => ({
+      ...prev,
+      [sessionId]: { loading: true, error: null },
+    }));
+    try {
+      const stats = await invokeCmd("get_session_token_stats", { sessionId });
+      if (sessionStatsSeqRef.current[sessionId] !== seq) {
+        return null;
+      }
+      sessionStatsLoadedRef.current.add(sessionId);
+      setSessionStatsBySession((prev) => ({ ...prev, [sessionId]: stats }));
+      setSessionStatsStateBySession((prev) => ({
+        ...prev,
+        [sessionId]: { loading: false, error: null },
+      }));
+      return stats;
+    } catch (e) {
+      if (sessionStatsSeqRef.current[sessionId] !== seq) {
+        return null;
+      }
+      const msg = e instanceof Error ? e.message : String(e);
+      setSessionStatsStateBySession((prev) => ({
+        ...prev,
+        [sessionId]: { loading: false, error: msg },
+      }));
+      return null;
+    }
+  }, []);
+
+  const getGlobalTokenStats = useCallback(
+    (query?: GlobalTokenStatsQuery) =>
+      wrapErr(async () => {
+        return invokeCmd("get_global_token_stats", { query });
+      }),
+    [wrapErr]
+  );
+
   useEffect(() => {
     if (activeSessionId) {
       void loadSessionMessages(activeSessionId);
+      void loadSessionTokenStats(activeSessionId);
     }
-  }, [activeSessionId, loadSessionMessages]);
+  }, [activeSessionId, loadSessionMessages, loadSessionTokenStats]);
 
   // Subscribe to real-time Tauri push events
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
+
+    const clearLiveSpeed = (sid: string) => {
+      delete speedTrackersRef.current[sid];
+      setLiveSpeedBySession((prev) => {
+        if (!(sid in prev)) return prev;
+        const next = { ...prev };
+        delete next[sid];
+        return next;
+      });
+    };
+
+    const recordEstimatedDelta = (sid: string, messageId: string, delta: string) => {
+      if (!delta) return;
+      const now = performance.now();
+      let tracker = speedTrackersRef.current[sid];
+      if (!tracker || tracker.messageId !== messageId) {
+        tracker = {
+          messageId,
+          startedAt: now,
+          firstDeltaAt: now,
+          lastUpdatedAt: 0,
+          streamedText: "",
+          hasExactProgress: false,
+        };
+        speedTrackersRef.current[sid] = tracker;
+      }
+      if (tracker.firstDeltaAt === null) {
+        tracker.firstDeltaAt = now;
+      }
+      tracker.streamedText += delta;
+      if (tracker.hasExactProgress) return;
+      if (now - tracker.lastUpdatedAt < 250) return;
+      tracker.lastUpdatedAt = now;
+      const elapsedMs = Math.max(0, Math.round(now - tracker.firstDeltaAt));
+      const estTokens = estimateTokensFromText(tracker.streamedText);
+      const speed =
+        elapsedMs >= 150 && estTokens > 0
+          ? Math.round((estTokens / (elapsedMs / 1000)) * 10) / 10
+          : null;
+      setLiveSpeedBySession((prev) => ({
+        ...prev,
+        [sid]: {
+          messageId,
+          outputTokens: estTokens,
+          elapsedMs,
+          outputTokensPerSec: speed,
+          estimated: true,
+        },
+      }));
+    };
 
     const applyStreamEvent = (evt: SessionStreamEvent) => {
       const { sessionId, rootSessionId, timestamp, payload } = evt;
@@ -401,9 +587,26 @@ export function useMarisaStore(): MarisaStore {
               s.id === sessionId ? { ...s, status: payload.status } : s
             )
           );
+          if (
+            payload.status === "idle" ||
+            payload.status === "error" ||
+            payload.status === "closed"
+          ) {
+            clearLiveSpeed(sessionId);
+          }
           break;
         }
         case "message_start": {
+          if (payload.role === "assistant") {
+            speedTrackersRef.current[sessionId] = {
+              messageId: payload.messageId,
+              startedAt: performance.now(),
+              firstDeltaAt: null,
+              lastUpdatedAt: 0,
+              streamedText: "",
+              hasExactProgress: false,
+            };
+          }
           setMessagesBySession((prev) => {
             const list = [...(prev[sessionId] ?? [])];
             if (payload.role === "user") {
@@ -434,6 +637,7 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "text_delta": {
+          recordEstimatedDelta(sessionId, payload.messageId, payload.delta);
           setMessagesBySession((prev) => {
             const list = [...(prev[sessionId] ?? [])];
             const idx = list.findIndex((m) => m.id === payload.messageId);
@@ -457,6 +661,7 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "thinking_delta": {
+          recordEstimatedDelta(sessionId, payload.messageId, payload.delta);
           setMessagesBySession((prev) => {
             const list = [...(prev[sessionId] ?? [])];
             const idx = list.findIndex((m) => m.id === payload.messageId);
@@ -479,7 +684,25 @@ export function useMarisaStore(): MarisaStore {
           });
           break;
         }
+        case "usage_progress": {
+          const tracker = speedTrackersRef.current[sessionId];
+          if (tracker && tracker.messageId === payload.messageId) {
+            tracker.hasExactProgress = true;
+          }
+          setLiveSpeedBySession((prev) => ({
+            ...prev,
+            [sessionId]: {
+              messageId: payload.messageId,
+              outputTokens: payload.outputTokens,
+              elapsedMs: payload.elapsedMs,
+              outputTokensPerSec: payload.outputTokensPerSec,
+              estimated: payload.estimated,
+            },
+          }));
+          break;
+        }
         case "message_end": {
+          clearLiveSpeed(sessionId);
           setMessagesBySession((prev) => {
             const list = [...(prev[sessionId] ?? [])];
             const idx = list.findIndex((m) => m.id === payload.messageId);
@@ -488,6 +711,7 @@ export function useMarisaStore(): MarisaStore {
                 ...list[idx],
                 content: payload.text || list[idx].content,
                 thinking: payload.thinking ?? list[idx].thinking,
+                usage: payload.usage ?? list[idx].usage,
               };
             }
             return { ...prev, [sessionId]: list };
@@ -645,6 +869,10 @@ export function useMarisaStore(): MarisaStore {
           }));
           break;
         }
+        case "agent_end": {
+          clearLiveSpeed(sessionId);
+          break;
+        }
         default:
           break;
       }
@@ -719,6 +947,25 @@ export function useMarisaStore(): MarisaStore {
           applyUpdateState(next);
         })
       ),
+      register(
+        listenEvent(TAURI_EVENTS.TOKEN_USAGE_UPDATED, (evt) => {
+          setTokenUsageRevision((r) => r + 1);
+          const activeId = activeSessionRef.current;
+          const targets = new Set<string>();
+          if (activeId && (evt.sessionId === activeId || evt.rootSessionId === activeId)) {
+            targets.add(activeId);
+          }
+          if (sessionStatsLoadedRef.current.has(evt.sessionId)) {
+            targets.add(evt.sessionId);
+          }
+          if (sessionStatsLoadedRef.current.has(evt.rootSessionId)) {
+            targets.add(evt.rootSessionId);
+          }
+          for (const targetId of targets) {
+            void loadSessionTokenStats(targetId);
+          }
+        })
+      ),
     ]);
 
     return () => {
@@ -728,7 +975,7 @@ export function useMarisaStore(): MarisaStore {
         fn?.();
       }
     };
-  }, [applyUpdateState]);
+  }, [applyUpdateState, loadSessionTokenStats]);
 
   // Mutation wrappers
   const updateSettings = useCallback(
@@ -956,6 +1203,16 @@ export function useMarisaStore(): MarisaStore {
     (id: string) =>
       wrapErr(async () => {
         await invokeCmd("delete_project", { id });
+        const affectedSessions = sessionsRef.current
+          .filter((s) => s.projectId === id)
+          .map((s) => s.id);
+        evictSessionStats(affectedSessions);
+        if (
+          activeSessionRef.current &&
+          affectedSessions.includes(activeSessionRef.current)
+        ) {
+          setActiveSessionId(null);
+        }
         setProjects((prev) => {
           const next = prev.filter((p) => p.id !== id);
           if (activeProjectRef.current === id) {
@@ -964,7 +1221,7 @@ export function useMarisaStore(): MarisaStore {
           return next;
         });
       }),
-    [wrapErr]
+    [evictSessionStats, wrapErr]
   );
 
   const addFolder = useCallback(
@@ -995,9 +1252,20 @@ export function useMarisaStore(): MarisaStore {
     (id: string) =>
       wrapErr(async () => {
         await invokeCmd("remove_folder", { id });
+        const affectedSessions = sessionsRef.current
+          .filter((s) => s.folderId === id)
+          .map((s) => s.id);
+        evictSessionStats(affectedSessions);
+        setSessions((prev) => prev.filter((s) => s.folderId !== id));
+        if (
+          activeSessionRef.current &&
+          affectedSessions.includes(activeSessionRef.current)
+        ) {
+          setActiveSessionId(null);
+        }
         setFolders((prev) => prev.filter((f) => f.id !== id));
       }),
-    [wrapErr]
+    [evictSessionStats, wrapErr]
   );
 
   const createTask = useCallback(
@@ -1087,6 +1355,11 @@ export function useMarisaStore(): MarisaStore {
       wrapErr(async () => {
         await invokeCmd("delete_session", { sessionId });
         const deletedIds = new Set<string>([sessionId]);
+        for (const s of sessionsRef.current) {
+          if (s.parentSessionId === sessionId) {
+            deletedIds.add(s.id);
+          }
+        }
         setSessions((prev) => {
           for (const s of prev) {
             if (s.parentSessionId === sessionId) {
@@ -1132,9 +1405,10 @@ export function useMarisaStore(): MarisaStore {
           }
           return changed ? next : prev;
         });
+        evictSessionStats(deletedIds);
         setActiveSessionId((curr) => (curr && deletedIds.has(curr) ? null : curr));
       }),
-    [wrapErr]
+    [evictSessionStats, wrapErr]
   );
 
   const sendPrompt = useCallback(
@@ -1169,9 +1443,11 @@ export function useMarisaStore(): MarisaStore {
         }
         if (!isTauriRuntime()) {
           await loadSessionMessages(sessionId);
+          await loadSessionTokenStats(sessionId);
+          setTokenUsageRevision((r) => r + 1);
         }
       }),
-    [loadSessionMessages, wrapErr]
+    [loadSessionMessages, loadSessionTokenStats, wrapErr]
   );
 
   const abortSession = useCallback(
@@ -1237,6 +1513,10 @@ export function useMarisaStore(): MarisaStore {
     activeSessionId,
     setActiveSessionId,
     messagesBySession,
+    sessionStatsBySession,
+    sessionStatsStateBySession,
+    liveSpeedBySession,
+    tokenUsageRevision,
     subagentsByParent,
     pendingApprovals,
     updateState,
@@ -1273,6 +1553,8 @@ export function useMarisaStore(): MarisaStore {
     createSession,
     deleteSession,
     loadSessionMessages,
+    loadSessionTokenStats,
+    getGlobalTokenStats,
     sendPrompt,
     abortSession,
     updateSessionConfig,

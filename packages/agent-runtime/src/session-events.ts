@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import type { SessionEventPayload } from "@marisa/shared";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { MessageTokenUsage, SessionEventPayload } from "@marisa/shared";
 import { isRecord } from "./rpc-transport.js";
 
 function textOf(value: unknown, kind = "text"): string {
@@ -9,15 +10,63 @@ function textOf(value: unknown, kind = "text"): string {
   return value.flatMap(block => isRecord(block) && block.type === kind && typeof block[kind] === "string" ? [block[kind]] : []).join("");
 }
 
-export function eventTranslator(emit: (event: SessionEventPayload) => void) {
+function count(n: number | undefined): number {
+  return n !== undefined && Number.isFinite(n) && n > 0 ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(n)) : 0;
+}
+
+function rate(tokens: number, ms: number | null): number | null {
+  return tokens > 0 && ms !== null && ms > 0 ? Math.round(tokens * 10_000 / ms) / 10 : null;
+}
+
+function messageUsage(m: AssistantMessage, startedAt: number | null, firstTokenAt: number | null,
+  lastTokenAt: number | null, deltaCount: number): MessageTokenUsage {
+  const now = performance.now();
+  const inputTokens = count(m.usage.input);
+  const outputTokens = count(m.usage.output);
+  const cacheReadTokens = count(m.usage.cacheRead);
+  const cacheWriteTokens = count(m.usage.cacheWrite);
+  const model = m.responseModel ?? m.model ?? null;
+  const durationMs = m.durationMs !== undefined && Number.isSafeInteger(m.durationMs) && m.durationMs > 0
+    ? m.durationMs : startedAt === null ? null : Math.round(now - startedAt);
+  const ttftMs = startedAt !== null && firstTokenAt !== null
+    ? Math.min(durationMs ?? Infinity, Math.max(0, Math.round(firstTokenAt - startedAt))) : null;
+  const generationDurationMs = firstTokenAt !== null && lastTokenAt !== null && deltaCount >= 2
+    ? Math.max(0, Math.round(lastTokenAt - firstTokenAt)) : null;
+  const cost = m.usage.cost?.total;
+  return {
+    inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens: count(m.usage.reasoning),
+    totalTokens: count(m.usage.totalTokens) || count(inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens),
+    costUsd: Number.isFinite(cost) && cost >= 0 ? cost : 0,
+    provider: m.provider ?? null, model: m.provider && model && !model.startsWith(`${m.provider}/`) ? `${m.provider}/${model}` : model,
+    durationMs, ttftMs, generationDurationMs,
+    outputTokensPerSec: rate(outputTokens, generationDurationMs !== null && generationDurationMs >= 50 ? generationDurationMs : durationMs),
+  };
+}
+
+export function eventTranslator(emit: (event: SessionEventPayload) => void,
+  entryIdFor?: (message: AssistantMessage) => string | undefined) {
   const ids = { user: "", assistant: "" };
+  let startedAt: number | null = null;
+  let lastTokenAt: number | null = null;
+  let firstTokenAt: number | null = null;
+  let outputDeltaCount = 0;
+  let lastProgressAt = 0;
   const toolOutputs = new Map<string, string>();
   return (event: AgentSessionEvent) => {
     switch (event.type) {
       case "agent_start": return emit({ kind: "status_changed", status: "running" });
+      case "turn_start":
+        startedAt = performance.now();
+        return;
       case "message_start": {
         const role = event.message.role;
         if (role === "assistant" || role === "user") {
+          if (role === "assistant") {
+            startedAt ??= performance.now();
+            lastTokenAt = firstTokenAt = null;
+            outputDeltaCount = 0;
+            lastProgressAt = 0;
+          }
           ids[role] = randomUUID();
           emit({ kind: "message_start", messageId: ids[role], role });
         }
@@ -28,12 +77,35 @@ export function eventTranslator(emit: (event: SessionEventPayload) => void) {
         if (update.type === "thinking_delta" || update.type === "text_delta") {
           emit({ kind: update.type, messageId: ids.assistant, delta: update.delta });
         }
+        if (update.type === "thinking_delta" || update.type === "text_delta" || update.type === "toolcall_delta") {
+          const now = performance.now();
+          firstTokenAt ??= now;
+          lastTokenAt = now;
+          outputDeltaCount++;
+          const outputTokens = count(update.partial?.usage?.output);
+          if (outputTokens > 0 && now - lastProgressAt >= 250) {
+            lastProgressAt = now;
+            const elapsed = now - firstTokenAt;
+            emit({ kind: "usage_progress", messageId: ids.assistant, outputTokens, elapsedMs: Math.round(elapsed),
+              outputTokensPerSec: elapsed >= 50 ? rate(outputTokens, elapsed) : null, estimated: false });
+          }
+        }
         return;
       }
       case "message_end": {
         const m = event.message;
         if (m.role === "assistant" || m.role === "user") {
-          emit({ kind: "message_end", messageId: ids[m.role], text: textOf(m.content), thinking: textOf(m.content, "thinking") || null });
+          const entryId = m.role === "assistant" ? entryIdFor?.(m) : undefined;
+          emit({ kind: "message_end", messageId: ids[m.role], text: textOf(m.content), thinking: textOf(m.content, "thinking") || null,
+            ...(entryId ? { entryId } : {}),
+            ...(m.role === "assistant" && (m.usage || entryId) && Number.isSafeInteger(m.timestamp) && m.timestamp > 0
+              ? { assistantTimestampMs: m.timestamp } : {}),
+            ...(m.role === "assistant" && m.usage ? { usage: messageUsage(m, startedAt, firstTokenAt, lastTokenAt, outputDeltaCount) } : {}),
+          });
+          if (m.role === "assistant") {
+            startedAt = lastTokenAt = firstTokenAt = null;
+            outputDeltaCount = 0;
+          }
           if (m.role === "assistant" && m.stopReason === "error") emit({ kind: "error", message: m.errorMessage || "Model request failed" });
         }
         return;

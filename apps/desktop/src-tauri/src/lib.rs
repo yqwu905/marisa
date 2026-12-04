@@ -14,6 +14,8 @@ mod sidecar;
 mod ssh;
 mod ssh_config;
 mod terminal;
+mod token_stats;
+mod token_usage;
 mod updater;
 use coordinator::Core;
 use std::sync::Arc;
@@ -86,6 +88,8 @@ pub fn run() {
             commands::create_session,
             commands::delete_session,
             commands::get_session_messages,
+            commands::get_session_token_stats,
+            commands::get_global_token_stats,
             commands::send_session_prompt,
             commands::abort_session,
             commands::update_session_config,

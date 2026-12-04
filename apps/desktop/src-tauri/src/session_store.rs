@@ -1,6 +1,7 @@
 use crate::{
     credentials::{component, private_dir},
     models::*,
+    token_usage::UsageEntry,
 };
 use anyhow::{ensure, Result};
 use parking_lot::Mutex;
@@ -8,7 +9,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    io::{BufRead, BufReader, ErrorKind, Write},
     path::{Path, PathBuf},
 };
 pub struct SessionStore {
@@ -27,20 +28,42 @@ impl SessionStore {
     fn path(&self, id: &str) -> Result<PathBuf> {
         Ok(self.dir.join(format!("{}.jsonl", component(id)?)))
     }
-    pub fn append(&self, id: &str, lines: &[String]) -> Result<()> {
+    pub fn append(&self, id: &str, lines: &[String]) -> Result<Vec<UsageEntry>> {
         let path = self.path(id)?;
-        for line in lines {
+        let mut entries = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            let value: Value = serde_json::from_str(line)?;
             ensure!(
-                !line.contains(['\r', '\n']) && serde_json::from_str::<Value>(line)?.is_object(),
+                !line.contains(['\r', '\n']) && value.is_object(),
                 "invalid JSONL entry"
             );
+            entries.extend(UsageEntry::parse(&value, idx));
         }
         if lines.is_empty() {
-            return Ok(());
+            return Ok(entries);
         }
         let _g = self.gate.lock();
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
         let len = file.metadata()?.len();
+        if len > 0 && entries.iter().any(|entry| entry.id.is_none()) {
+            // Line numbers only link the stats index to history views.
+            // A write-only history can still accept the chat append.
+            match fs::File::open(&path).and_then(|f| {
+                BufReader::new(f)
+                    .split(b'\n')
+                    .try_fold(0usize, |n, line| line.map(|_| n + 1))
+            }) {
+                Ok(previous) => {
+                    for entry in &mut entries {
+                        entry.index += previous;
+                    }
+                }
+                Err(e) => {
+                    log::warn!("Could not locate idless token usage in {id}: {e}");
+                    entries.retain(|entry| entry.id.is_some());
+                }
+            }
+        }
         let mut data = lines.join("\n");
         data.push('\n');
         if let Err(e) = file
@@ -50,7 +73,23 @@ impl SessionStore {
             file.set_len(len)?;
             return Err(e.into());
         }
-        Ok(())
+        Ok(entries)
+    }
+    pub fn usage_entries(&self, id: &str) -> Result<Vec<UsageEntry>> {
+        let _g = self.gate.lock();
+        let file = match fs::File::open(self.path(id)?) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut entries = Vec::new();
+        for (idx, line) in BufReader::new(file).split(b'\n').enumerate() {
+            match serde_json::from_slice(&line?) {
+                Ok(value) => entries.extend(UsageEntry::parse(&value, idx)),
+                Err(e) => log::warn!("Invalid history entry for {id} at line {}: {e}", idx + 1),
+            }
+        }
+        Ok(entries)
     }
     pub fn lines(&self, id: &str) -> Result<Vec<String>> {
         let _g = self.gate.lock();
@@ -148,6 +187,11 @@ fn parse(lines: &[String]) -> Result<Vec<ChatMessageView>> {
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("line-{idx}")),
+            usage: if role == ChatMessageViewRole::Assistant {
+                MessageTokenUsage::from_pi(m)
+            } else {
+                None
+            },
             role,
             content: content(body, "text"),
             thinking: (!thinking.is_empty()).then_some(thinking),

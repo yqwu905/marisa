@@ -263,7 +263,22 @@ pub async fn delete_session(c: App<'_>, session_id: String) -> Reply<bool> {
 #[tauri::command]
 pub async fn get_session_messages(c: App<'_>, session_id: String) -> Reply<Vec<ChatMessageView>> {
     c.db.get(Sessions, &session_id)?;
-    Ok(c.history.messages(&session_id)?)
+    let mut messages = c.history.messages(&session_id)?;
+    if let Err(e) = c.db.enrich_messages(&session_id, &mut messages) {
+        log::warn!("Could not enrich chat history for {session_id}: {e:#}");
+    }
+    Ok(messages)
+}
+#[tauri::command]
+pub async fn get_session_token_stats(c: App<'_>, session_id: String) -> Reply<SessionTokenStats> {
+    Ok(c.db.session_token_stats(&session_id)?)
+}
+#[tauri::command]
+pub async fn get_global_token_stats(
+    c: App<'_>,
+    query: Option<GlobalTokenStatsQuery>,
+) -> Reply<GlobalTokenStatsResponse> {
+    Ok(c.db.global_token_stats(query.unwrap_or_default())?)
 }
 #[tauri::command]
 pub async fn send_session_prompt(

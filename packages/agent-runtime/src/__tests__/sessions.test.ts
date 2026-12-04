@@ -138,7 +138,11 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     ]));
     await rt.call("session.close", { sessionId: "s" });
     const history = [...rt.lines];
-    expect(history.map(line => JSON.parse(line).type)).toContain("message");
+    const assistantEntries = history.map(line => JSON.parse(line)).filter(e => e.type === "message" && e.message.role === "assistant");
+    const completedTimestamps = rt.events.flatMap(({ payload }) =>
+      payload.kind === "message_end" && payload.usage ? [payload.assistantTimestampMs] : []);
+    expect(assistantEntries).toHaveLength(requests.length);
+    expect(completedTimestamps).toEqual(assistantEntries.map(e => e.message.timestamp));
     expect(history.join("\n")).not.toContain("ephemeral");
     p.initialJsonlLines = [JSON.stringify({ ...JSON.parse(history[0]), id: "other" }), ...history.slice(1)];
     await expect(rt.call("session.open", p)).rejects.toThrow("JSONL header");

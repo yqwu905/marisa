@@ -1,9 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Activity,
+  BarChart3,
   Brain,
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Clock,
   CornerDownLeft,
   Laptop,
   Loader2,
@@ -13,6 +16,7 @@ import {
   Sparkles,
   Square,
   Wrench,
+  Zap,
 } from "lucide-react";
 import type {
   AgentSessionRecord,
@@ -22,9 +26,20 @@ import type {
   ChatMessageView,
   ProjectFolder,
   ProjectTask,
+  SessionTokenStats,
   SshServer,
 } from "@marisa/shared";
-import type { SubagentRunSummary } from "../state/useMarisaStore";
+import type {
+  LiveStreamingSpeed,
+  SubagentRunSummary,
+} from "../state/useMarisaStore";
+import {
+  formatCostUsd,
+  formatDurationMs,
+  formatTokenCount,
+  formatTokenExact,
+  formatTokenSpeed,
+} from "../lib/tokenFormat";
 import { DiffViewer, LightweightMarkdown } from "../lib/markdown";
 import { ApprovalCard } from "./ApprovalCard";
 import { SubagentCard } from "./SubagentCard";
@@ -35,6 +50,10 @@ interface ChatPaneProps {
   session: AgentSessionRecord | null;
   messages: ChatMessageView[];
   messagesBySession: Record<string, ChatMessageView[]>;
+  sessionStats: SessionTokenStats | null;
+  sessionStatsLoading: boolean;
+  sessionStatsError: string | null;
+  liveSpeed: LiveStreamingSpeed | null;
   subagentRuns: SubagentRunSummary[];
   pendingApprovals: ApprovalRequest[];
   folders: ProjectFolder[];
@@ -59,8 +78,10 @@ interface ChatPaneProps {
   ) => Promise<void>;
   onRespondApproval: (decision: ApprovalDecision) => Promise<void>;
   onLoadSessionMessages: (sessionId: string) => Promise<void>;
+  onRetrySessionStats: (sessionId: string) => void;
   onCreateQuickProjectSession: () => void;
   onFocusTask: (taskId: string) => void;
+  onOpenGlobalTokenStats: (projectId?: string | null) => void;
 }
 
 const THINKING_LEVELS = ["off", "low", "medium", "high"];
@@ -69,6 +90,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   session,
   messages,
   messagesBySession,
+  sessionStats,
+  sessionStatsLoading,
+  sessionStatsError,
+  liveSpeed,
   subagentRuns,
   pendingApprovals,
   folders,
@@ -82,13 +107,20 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onUpdateConfig,
   onRespondApproval,
   onLoadSessionMessages,
+  onRetrySessionStats,
   onCreateQuickProjectSession,
   onFocusTask,
+  onOpenGlobalTokenStats,
 }) => {
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [openThinkingIds, setOpenThinkingIds] = useState<Record<string, boolean>>({});
+  const [statsExpanded, setStatsExpanded] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setStatsExpanded(false);
+  }, [session?.id]);
 
   const serverMap = React.useMemo(
     () => new Map(servers.map((s) => [s.id, s])),
@@ -249,6 +281,258 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         </div>
       </div>
 
+      {/* Session Token Telemetry Strip */}
+      <div className="border-b border-zinc-800/70 bg-[#0b0b0e] px-4 py-1.5 text-[11px]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-zinc-400">
+            {sessionStatsError && !sessionStats ? (
+              <button
+                type="button"
+                onClick={() => onRetrySessionStats(session.id)}
+                title={sessionStatsError}
+                className="inline-flex items-center gap-1.5 rounded bg-rose-500/15 px-2 py-0.5 text-rose-300 transition hover:bg-rose-500/25"
+              >
+                <Activity className="h-3 w-3" />
+                <span>Token 统计加载失败（点击重试）</span>
+              </button>
+            ) : sessionStatsLoading && !sessionStats ? (
+              <span className="inline-flex items-center gap-1.5 text-zinc-500">
+                <Loader2 className="h-3 w-3 animate-spin text-indigo-400" />
+                <span>Token 统计加载中...</span>
+              </span>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setStatsExpanded((v) => !v)}
+                  title="展开或收起本会话 Token 与输出速度明细"
+                  className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-zinc-300 transition hover:bg-zinc-800/80 hover:text-zinc-100"
+                >
+                  {statsExpanded ? (
+                    <ChevronDown className="h-3 w-3 text-zinc-500" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3 text-zinc-500" />
+                  )}
+                  <Activity className="h-3 w-3 text-indigo-400" />
+                  <span
+                    className="font-mono-code font-medium text-zinc-100"
+                    title={
+                      sessionStats
+                        ? `总计 ${formatTokenExact(sessionStats.total.totalTokens)} tokens`
+                        : "暂无 Token 记录"
+                    }
+                  >
+                    {formatTokenCount(sessionStats?.total.totalTokens ?? 0)} tokens
+                  </span>
+                </button>
+
+                <span
+                  className="font-mono-code text-zinc-400"
+                  title={`输入 ${formatTokenExact(sessionStats?.total.inputTokens ?? 0)} / 输出 ${formatTokenExact(sessionStats?.total.outputTokens ?? 0)}`}
+                >
+                  输入{" "}
+                  <span className="text-indigo-300">
+                    {formatTokenCount(sessionStats?.total.inputTokens ?? 0)}
+                  </span>
+                  {" · "}输出{" "}
+                  <span className="text-emerald-300">
+                    {formatTokenCount(sessionStats?.total.outputTokens ?? 0)}
+                  </span>
+                </span>
+              </>
+            )}
+
+            {sessionStatsError && sessionStats && (
+              <button
+                type="button"
+                onClick={() => onRetrySessionStats(session.id)}
+                title={sessionStatsError}
+                className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10.5px] text-rose-300 hover:bg-rose-500/25"
+              >
+                刷新失败，点击重试
+              </button>
+            )}
+
+            {sessionStats &&
+              (sessionStats.total.cacheReadTokens > 0 ||
+                sessionStats.total.cacheWriteTokens > 0) && (
+                <span
+                  className="font-mono-code text-zinc-500"
+                  title={`缓存读 ${formatTokenExact(sessionStats.total.cacheReadTokens)} / 缓存写 ${formatTokenExact(sessionStats.total.cacheWriteTokens)}`}
+                >
+                  缓存{" "}
+                  <span className="text-sky-300">
+                    {formatTokenCount(sessionStats.total.cacheReadTokens)}
+                  </span>
+                  {sessionStats.total.cacheWriteTokens > 0 && (
+                    <>
+                      {" / "}
+                      <span className="text-amber-300">
+                        {formatTokenCount(sessionStats.total.cacheWriteTokens)}
+                      </span>
+                    </>
+                  )}
+                </span>
+              )}
+
+            {sessionStats && sessionStats.total.reasoningTokens > 0 && (
+              <span
+                className="font-mono-code text-violet-300/90"
+                title={`思考 Token（已计入输出）：${formatTokenExact(sessionStats.total.reasoningTokens)}`}
+              >
+                思考 {formatTokenCount(sessionStats.total.reasoningTokens)}
+              </span>
+            )}
+
+            {sessionStats && sessionStats.subagents.totalTokens > 0 && (
+              <span
+                className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono-code text-[10.5px] text-indigo-300"
+                title={`本会话直接消耗 ${formatTokenExact(sessionStats.direct.totalTokens)}，子 Agent 消耗 ${formatTokenExact(sessionStats.subagents.totalTokens)}`}
+              >
+                含子 Agent +{formatTokenCount(sessionStats.subagents.totalTokens)}
+              </span>
+            )}
+
+            {/* Live or historical output speed */}
+            {liveSpeed && liveSpeed.outputTokensPerSec != null ? (
+              <span
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 font-mono-code font-medium text-emerald-300 ring-1 ring-emerald-500/25"
+                title={
+                  liveSpeed.estimated
+                    ? "实时流式输出估算速度，响应结束后更新为模型精确回报"
+                    : "模型实时流式输出速度"
+                }
+              >
+                <Zap className="h-3 w-3 animate-pulse" />
+                {formatTokenSpeed(liveSpeed.outputTokensPerSec, liveSpeed.estimated)}
+              </span>
+            ) : sessionStats?.avgOutputTokensPerSec != null ? (
+              <span
+                className="inline-flex items-center gap-1 font-mono-code text-emerald-300"
+                title={[
+                  `加权平均输出速度：${formatTokenSpeed(sessionStats.avgOutputTokensPerSec)}`,
+                  sessionStats.lastOutputTokensPerSec != null
+                    ? `最近响应：${formatTokenSpeed(sessionStats.lastOutputTokensPerSec)}`
+                    : null,
+                  sessionStats.peakOutputTokensPerSec != null
+                    ? `峰值速度：${formatTokenSpeed(sessionStats.peakOutputTokensPerSec)}`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" | ")}
+              >
+                <Zap className="h-3 w-3" />
+                <span>{formatTokenSpeed(sessionStats.avgOutputTokensPerSec)}</span>
+                {sessionStats.lastOutputTokensPerSec != null &&
+                  sessionStats.directResponseCount > 1 && (
+                    <span className="text-zinc-500">
+                      (最近 {formatTokenSpeed(sessionStats.lastOutputTokensPerSec)})
+                    </span>
+                  )}
+              </span>
+            ) : null}
+
+            {sessionStats?.avgTtftMs != null && (
+              <span
+                className="inline-flex items-center gap-1 font-mono-code text-zinc-500"
+                title="平均首字延迟 (TTFT)"
+              >
+                <Clock className="h-2.5 w-2.5" />
+                首字 {formatDurationMs(sessionStats.avgTtftMs)}
+              </span>
+            )}
+
+            {sessionStats && sessionStats.total.costUsd > 0 && (
+              <span className="font-mono-code text-zinc-400">
+                {formatCostUsd(sessionStats.total.costUsd)}
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onOpenGlobalTokenStats(session.projectId)}
+            className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-zinc-400 transition hover:bg-zinc-800 hover:text-indigo-300"
+            title="打开全局 Token 统计面板"
+          >
+            <BarChart3 className="h-3 w-3" />
+            <span>全局统计</span>
+          </button>
+        </div>
+
+        {/* Expanded Per-Session Telemetry Details */}
+        {statsExpanded && (
+          <div className="mt-2 space-y-2 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5 text-[11px]">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="rounded-md bg-zinc-950/60 px-2.5 py-1.5">
+                <div className="text-[10px] text-zinc-500">本会话响应 / 总响应</div>
+                <div className="mt-0.5 font-mono-code font-medium text-zinc-200">
+                  {sessionStats?.directResponseCount ?? 0} /{" "}
+                  {sessionStats?.totalResponseCount ?? 0} 次
+                </div>
+              </div>
+              <div className="rounded-md bg-zinc-950/60 px-2.5 py-1.5">
+                <div className="text-[10px] text-zinc-500">平均 / 最近 / 峰值速度</div>
+                <div className="mt-0.5 font-mono-code font-medium text-emerald-300">
+                  {formatTokenSpeed(sessionStats?.avgOutputTokensPerSec)} ·{" "}
+                  {formatTokenSpeed(sessionStats?.lastOutputTokensPerSec)} ·{" "}
+                  {formatTokenSpeed(sessionStats?.peakOutputTokensPerSec)}
+                </div>
+              </div>
+              <div className="rounded-md bg-zinc-950/60 px-2.5 py-1.5">
+                <div className="text-[10px] text-zinc-500">本会话直接 / 子 Agent</div>
+                <div className="mt-0.5 font-mono-code font-medium text-zinc-200">
+                  {formatTokenCount(sessionStats?.direct.totalTokens ?? 0)} /{" "}
+                  {formatTokenCount(sessionStats?.subagents.totalTokens ?? 0)}
+                </div>
+              </div>
+              <div className="rounded-md bg-zinc-950/60 px-2.5 py-1.5">
+                <div className="text-[10px] text-zinc-500">累计生成耗时 / 估算费用</div>
+                <div className="mt-0.5 font-mono-code font-medium text-zinc-200">
+                  {formatDurationMs(sessionStats?.totalDurationMs ?? 0)}
+                  {sessionStats && sessionStats.total.costUsd > 0
+                    ? ` · ${formatCostUsd(sessionStats.total.costUsd)}`
+                    : ""}
+                </div>
+              </div>
+            </div>
+
+            {sessionStats && sessionStats.byModel.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[10.5px] font-medium text-zinc-500">
+                  本会话模型消耗分布
+                </div>
+                <div className="divide-y divide-zinc-800/60 rounded-md border border-zinc-800/70 bg-zinc-950/50">
+                  {sessionStats.byModel.map((m) => (
+                    <div
+                      key={m.key}
+                      className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 font-mono-code text-[11px]"
+                    >
+                      <span className="text-zinc-200">{m.label}</span>
+                      <div className="flex flex-wrap items-center gap-3 text-zinc-400">
+                        <span>总计 {formatTokenCount(m.totalTokens)}</span>
+                        <span className="text-indigo-300">
+                          入 {formatTokenCount(m.inputTokens)}
+                        </span>
+                        <span className="text-emerald-300">
+                          出 {formatTokenCount(m.outputTokens)}
+                        </span>
+                        {m.avgOutputTokensPerSec != null && (
+                          <span className="text-emerald-300">
+                            {formatTokenSpeed(m.avgOutputTokensPerSec)}
+                          </span>
+                        )}
+                        <span className="text-zinc-500">{m.sharePercent.toFixed(1)}%</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Messages & Subagents Stream */}
       <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
         {messages.length === 0 && (
@@ -369,6 +653,45 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     ))}
                   </div>
                 )}
+
+                {!isUser && !isSystem && msg.usage && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-zinc-800/70 pt-1.5 font-mono-code text-[10.5px] text-zinc-500">
+                    {msg.usage.model && (
+                      <span className="text-zinc-400">{msg.usage.model}</span>
+                    )}
+                    <span
+                      title={`输入 ${formatTokenExact(msg.usage.inputTokens)} / 输出 ${formatTokenExact(msg.usage.outputTokens)} / 总计 ${formatTokenExact(msg.usage.totalTokens)}`}
+                    >
+                      入 {formatTokenCount(msg.usage.inputTokens)} · 出{" "}
+                      {formatTokenCount(msg.usage.outputTokens)}
+                    </span>
+                    {msg.usage.cacheReadTokens > 0 && (
+                      <span className="text-sky-400/80">
+                        缓存读 {formatTokenCount(msg.usage.cacheReadTokens)}
+                      </span>
+                    )}
+                    {msg.usage.cacheWriteTokens > 0 && (
+                      <span className="text-amber-400/80">
+                        缓存写 {formatTokenCount(msg.usage.cacheWriteTokens)}
+                      </span>
+                    )}
+                    {msg.usage.outputTokensPerSec != null && (
+                      <span className="inline-flex items-center gap-0.5 text-emerald-400/90">
+                        <Zap className="h-2.5 w-2.5" />
+                        {formatTokenSpeed(msg.usage.outputTokensPerSec)}
+                      </span>
+                    )}
+                    {msg.usage.durationMs != null && (
+                      <span>耗时 {formatDurationMs(msg.usage.durationMs)}</span>
+                    )}
+                    {msg.usage.ttftMs != null && (
+                      <span>首字 {formatDurationMs(msg.usage.ttftMs)}</span>
+                    )}
+                    {msg.usage.costUsd > 0 && (
+                      <span>{formatCostUsd(msg.usage.costUsd)}</span>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           );
@@ -446,7 +769,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               ) : isRunning ? (
                 <span className="inline-flex items-center gap-1.5 text-indigo-300">
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Pi Agent 运行中
+                  <span>Pi Agent 运行中</span>
+                  {liveSpeed && liveSpeed.outputTokensPerSec != null && (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono-code text-[11px] text-emerald-300">
+                      <Zap className="h-3 w-3" />
+                      {formatTokenSpeed(liveSpeed.outputTokensPerSec, liveSpeed.estimated)}
+                    </span>
+                  )}
                 </span>
               ) : (
                 <span>就绪 · Enter 发送</span>

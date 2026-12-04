@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { SessionEventPayload } from "@marisa/shared";
 import { eventTranslator } from "../session-events.js";
@@ -23,4 +23,72 @@ it("correlates thinking and text, converts cumulative tool output to deltas and 
     { kind: "message_end", messageId: id, text: "say", thinking: "think" }, { kind: "error", message: "fixture error" },
     { kind: "tool_update", toolCallId: "tool", outputDelta: "one" }, { kind: "tool_update", toolCallId: "tool", outputDelta: " two" },
   ]);
+});
+
+it("measures the first output delta, throttles provider counts, and keeps reasoning within output", () => {
+  let now = 1000;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  try {
+    const events: SessionEventPayload[] = [];
+    const translate = eventTranslator(e => events.push(e), () => "persisted-id");
+    const send = (event: unknown) => translate(event as AgentSessionEvent);
+    const message = { role: "assistant", timestamp: 123, content: [], provider: "openai", model: "alias", responseModel: "actual",
+      usage: { input: 12, output: 30, reasoning: 10, cacheRead: 5, cacheWrite: 3, totalTokens: 0, cost: { total: 0.12 } } };
+    send({ type: "turn_start" });
+    now = 1060;
+    send({ type: "message_start", message });
+    const delta = (ms: number, type: string, output: number) => {
+      now = ms;
+      send({ type: "message_update", assistantMessageEvent: { type, delta: "x", partial: { usage: { output } } } });
+    };
+    delta(1100, "thinking_delta", 1);
+    delta(1250, "text_delta", 7);
+    delta(1350, "toolcall_delta", 15);
+    now = 1600;
+    send({ type: "message_end", message });
+    expect(events.filter(e => e.kind === "usage_progress")).toEqual([
+      { kind: "usage_progress", messageId: expect.any(String), elapsedMs: 0, outputTokens: 1, outputTokensPerSec: null, estimated: false },
+      { kind: "usage_progress", messageId: expect.any(String), elapsedMs: 250, outputTokens: 15, outputTokensPerSec: 60, estimated: false },
+    ]);
+    expect(events.at(-1)).toMatchObject({ kind: "message_end", entryId: "persisted-id", assistantTimestampMs: 123, usage: {
+      model: "openai/actual", provider: "openai", inputTokens: 12, outputTokens: 30, reasoningTokens: 10,
+      cacheReadTokens: 5, cacheWriteTokens: 3, totalTokens: 50, costUsd: 0.12,
+      durationMs: 600, ttftMs: 100, generationDurationMs: 250, outputTokensPerSec: 120,
+    } });
+    send({ type: "message_start", message });
+    delta(1650, "toolcall_delta", 0);
+    now = 2800;
+    send({ type: "message_end", message: { ...message, responseModel: "other/full", durationMs: 25,
+      usage: { output: 20, input: -1, totalTokens: 99, cost: { total: -1 } } } });
+    expect(events.at(-1)).toMatchObject({ usage: { model: "openai/other/full", inputTokens: 0, totalTokens: 99,
+      costUsd: 0, durationMs: 25, ttftMs: 25, generationDurationMs: null, outputTokensPerSec: 800 } });
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("leaves unavailable output rates null for usage-only completions", () => {
+  const events: SessionEventPayload[] = [];
+  const translate = eventTranslator(e => events.push(e));
+  for (const [output, durationMs] of [[2, undefined], [0, 50]] as const) {
+    translate({ type: "message_end", message: { role: "assistant", content: [], durationMs,
+      usage: { input: 2, output } } } as unknown as AgentSessionEvent);
+  }
+  expect(events).toMatchObject([
+    { kind: "message_end", usage: { provider: null, model: null, durationMs: null, ttftMs: null,
+      generationDurationMs: null, outputTokensPerSec: null, totalTokens: 4 } },
+    { kind: "message_end", usage: { durationMs: 50, outputTokensPerSec: null, totalTokens: 2 } },
+  ]);
+});
+
+
+it("keeps provider-qualified models distinct and caps counts at the JS safe integer", () => {
+  const events: SessionEventPayload[] = [];
+  const translate = eventTranslator(e => events.push(e));
+  for (const provider of ["openrouter", "anthropic"]) {
+    translate({ type: "message_end", message: { role: "assistant", provider, model: "anthropic/claude-sonnet-4-5",
+      usage: { input: 1e25, output: 5 } } } as unknown as AgentSessionEvent);
+  }
+  expect(events).toMatchObject(["openrouter/anthropic/claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"]
+    .map(model => ({ usage: { model, inputTokens: Number.MAX_SAFE_INTEGER, totalTokens: Number.MAX_SAFE_INTEGER } })));
 });

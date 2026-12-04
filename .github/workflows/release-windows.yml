@@ -132,10 +132,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           Get-ChildItem -Path "apps/desktop/src-tauri/target/release/bundle/nsis" -Filter "*.exe" | Copy-Item -Destination release-assets
           Get-ChildItem -Path "apps/desktop/src-tauri/target/release/bundle/msi" -Filter "*.msi" | Copy-Item -Destination release-assets
-          Get-ChildItem -Path release-assets -File | Sort-Object Name | ForEach-Object {
-            $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
-            "$hash  $($_.Name)"
-          } | Out-File -FilePath "release-assets/SHA256SUMS.txt" -Encoding ascii
+          $files = @(Get-ChildItem -Path release-assets -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name)
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower()
+            "$hash  $($f.Name)"
+          }
+          $lines | Out-File -FilePath "release-assets/SHA256SUMS.txt" -Encoding ascii
           Get-ChildItem -Path release-assets
 
       - name: Publish GitHub Release

@@ -11,13 +11,23 @@ import type {
   AppSettings,
   ApprovalMode,
   ModelCatalogItem,
+  ModelSettings,
+  SaveModelSettingsInput,
   ProxyMode,
   UpdateState,
 } from "@marisa/shared";
 
+import { ModelPicker } from "./ModelPicker";
+import { ModelSettingsPanel } from "./ModelSettingsPanel";
+import type { ModelOption } from "../lib/modelOptions";
+
 interface SettingsModalProps {
   settings: AppSettings;
-  models: ModelCatalogItem[];
+  models: ModelOption[];
+  modelCatalog: Map<string, ModelOption>;
+  builtinModels: ModelCatalogItem[];
+  modelSettings: ModelSettings;
+  onSaveModels: (input: SaveModelSettingsInput) => Promise<ModelSettings>;
   updateState: UpdateState | null;
   onClose: () => void;
   onSave: (patch: Partial<AppSettings>) => Promise<void>;
@@ -28,6 +38,10 @@ interface SettingsModalProps {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   models,
+  modelCatalog,
+  builtinModels,
+  modelSettings,
+  onSaveModels,
   updateState,
   onClose,
   onSave,
@@ -36,6 +50,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [form, setForm] = useState<AppSettings>({ ...settings });
   const [checking, setChecking] = useState(false);
+  const [tab, setTab] = useState<"general" | "models">("general");
 
   const hasUnsavedUpdateConfig =
     form.defaultUpstreamProxyMode !== settings.defaultUpstreamProxyMode ||
@@ -78,7 +93,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-[#101014] shadow-2xl">
+      <div className={`flex max-h-[90vh] w-full flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-[#101014] shadow-2xl ${tab === "models" ? "h-[730px] max-w-2xl" : "max-w-lg"}`}>
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <Settings className="h-4 w-4 text-indigo-400" />
@@ -93,9 +108,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
+        <nav aria-label="设置分类" className="flex gap-4 border-b border-zinc-800 px-5 text-[12px]">
+          {([["general", "通用"], ["models", "模型与 Provider"]] as const).map(([id, name]) => (
+            <button type="button" key={id} onClick={() => setTab(id)} aria-pressed={tab === id}
+              className={`border-b-2 py-2 ${tab === id ? "border-indigo-400 text-indigo-200" : "border-transparent text-zinc-400 hover:text-zinc-200"}`}>
+              {name}
+            </button>
+          ))}
+        </nav>
+
+        <div className={tab === "models" ? "flex min-h-0 flex-1" : "hidden"}>
+          <ModelSettingsPanel settings={modelSettings} catalog={builtinModels} onSave={onSaveModels} onClose={onClose} />
+        </div>
+
         <form
           onSubmit={(e) => void handleSubmit(e)}
-          className="flex-1 space-y-4 overflow-y-auto p-5 text-[12px]"
+          className={tab === "general" ? "flex-1 space-y-4 overflow-y-auto p-5 text-[12px]" : "hidden"}
         >
           <label className="block space-y-1">
             <span className="text-zinc-400">默认工具审批模式</span>
@@ -115,25 +143,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </select>
           </label>
 
-          <label className="block space-y-1">
-            <span className="text-zinc-400">
-              模型智能审批专用判定模型（建议选用快速低延迟模型，留空则复用当前会话模型）
-            </span>
-            <select
+          <div className="space-y-1">
+            <span className="text-zinc-400">模型智能审批专用判定模型</span>
+            <ModelPicker models={models} current={modelCatalog.get(form.smartApprovalModel ?? "")}
               value={form.smartApprovalModel ?? ""}
-              onChange={(e) =>
-                setForm({ ...form, smartApprovalModel: e.target.value || null })
-              }
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-zinc-100"
-            >
-              <option value="">复用当前会话模型</option>
-              {models.map((m) => (
-                <option key={m.fullId} value={m.fullId}>
-                  {m.fullId}
-                </option>
-              ))}
-            </select>
-          </label>
+              onChange={value => setForm({ ...form, smartApprovalModel: value || null })}
+              defaultLabel="复用当前会话模型" label="智能审批模型" className="w-full px-3 py-1.5" />
+          </div>
 
           <div className="grid grid-cols-2 gap-3">
             <label className="space-y-1">

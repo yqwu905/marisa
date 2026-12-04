@@ -2,6 +2,7 @@ use crate::{
     credentials::{self, Vault},
     db::{self, field, Db, Table::*},
     memory::Memory,
+    model_settings::{ModelSettings, CUSTOM_PREFIX},
     models::*,
     rpc_peer::{Handler, Peer},
     session_store::SessionStore,
@@ -24,7 +25,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, RwLock, RwLockReadGuard};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, OnceCell, RwLock, RwLockReadGuard};
 use tokio_util::sync::CancellationToken;
 
 pub struct Node {
@@ -32,6 +33,7 @@ pub struct Node {
     pub remote: Option<Arc<Remote>>,
     exited: Option<watch::Receiver<bool>>,
     generation: String,
+    local_model_gateway: OnceCell<(String, String)>,
 }
 struct Binding {
     generation: String,
@@ -57,6 +59,7 @@ pub struct Core {
     pub vault: Vault,
     terminals: Terminals,
     pub settings: Mutex<AppSettings>,
+    pub model_settings: Arc<ModelSettings>,
     pub updater: crate::updater::Updater,
     work_admission: RwLock<()>,
     shutting_down_for_update: AtomicBool,
@@ -229,6 +232,7 @@ impl Core {
             history: SessionStore::new(&root)?,
             terminals: Default::default(),
             settings: Mutex::new(settings),
+            model_settings: Arc::new(ModelSettings::new(&root)?),
             updater: crate::updater::Updater::new(&root, version, events.clone()),
             work_admission: Default::default(),
             shutting_down_for_update: AtomicBool::new(false),
@@ -341,6 +345,7 @@ impl Core {
                 exited: Some(exited),
                 remote: None,
                 generation,
+                local_model_gateway: OnceCell::new(),
             }
         } else {
             let s: SshServer = serde_json::from_value(self.db.get(Servers, host)?)?;
@@ -371,6 +376,7 @@ impl Core {
                 remote: Some(Arc::new(r)),
                 exited: None,
                 generation,
+                local_model_gateway: OnceCell::new(),
             }
         };
         let n = Arc::new(node);
@@ -854,6 +860,73 @@ impl Core {
             .await?;
         Ok(serde_json::from_value(r["models"].clone())?)
     }
+    async fn custom_model_gateway(&self, node: &Node, model: &Value) -> Result<Value> {
+        let uses_custom = model
+            .as_str()
+            .is_some_and(|model| model.starts_with(CUSTOM_PREFIX));
+        let providers = self.model_settings.providers()?;
+        let (url, token) = if let Some(remote) = &node.remote {
+            let gateway = remote.proxy.as_ref().and_then(|proxy| {
+                Some((
+                    proxy.llm_gateway_url.as_ref()?,
+                    proxy.llm_gateway_token.as_ref()?,
+                ))
+            });
+            ensure!(
+                !uses_custom || gateway.is_some(),
+                "请在 SSH 服务器设置中开启代理以使用自定义 Provider"
+            );
+            ensure!(
+                !uses_custom || remote.custom_models,
+                "请重新部署 SSH Agent 以使用自定义 Provider"
+            );
+            let Some((url, token)) = gateway.filter(|_| remote.custom_models) else {
+                return Ok(Value::Null);
+            };
+            (url, token)
+        } else {
+            if providers.is_empty() {
+                return Ok(Value::Null);
+            }
+            let gateway = node
+                .local_model_gateway
+                .get_or_try_init(|| async {
+                    let settings = self.settings.lock().clone();
+                    let mode = &settings.default_upstream_proxy_mode;
+                    let upstream = settings.default_upstream_proxy_url.as_deref();
+                    let closed = node.peer.closed();
+                    let home = dirs::home_dir().context("missing home")?;
+                    let proxy = Arc::new(
+                        crate::proxy::Proxy::new(mode, upstream, &home, closed.clone())?
+                            .with_custom_models(self.model_settings.clone(), mode, upstream)?,
+                    );
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                    let url = format!("http://{}", listener.local_addr()?);
+                    let token = proxy.token().into();
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = closed.cancelled() => break,
+                                connection = listener.accept() => {
+                                    let Ok((stream, _)) = connection else { break };
+                                    tokio::spawn(proxy.clone().serve(stream, true));
+                                }
+                            }
+                        }
+                    });
+                    Ok::<_, anyhow::Error>((url, token))
+                })
+                .await;
+            match gateway {
+                Ok((url, token)) => (url, token),
+                Err(error) if uses_custom => return Err(error),
+                Err(_) => return Ok(Value::Null),
+            }
+        };
+        Ok(json!({"llmGatewayUrl":url, "llmGatewayToken":token, "providers":providers}))
+    }
+
     pub async fn create_session(
         self: &Arc<Self>,
         input: &CreateSessionInput,
@@ -949,13 +1022,21 @@ impl Core {
                     .await?,
             );
         }
+        let project_record = self.db.get(Projects, project)?;
+        let model = if s["model"].is_null() {
+            &project_record["defaultModel"]
+        } else {
+            &s["model"]
+        };
+        let custom_gateway = self.custom_model_gateway(&node, model).await?;
         let params = json!({
             "session": s,
             "rootSessionId": s["parentSessionId"].as_str().unwrap_or(id),
             "cwd": folder.as_ref().and_then(|f|f["path"].as_str()),
-            "context": {"project":self.db.get(Projects,project)?,"folders":self.db.list(Folders,Some(project))?,"currentFolder":folder,"linkedTask":task,"memoryIndexContent":self.memory.read(project,"MEMORY.md")?.unwrap_or_default()},
+            "context": {"project":project_record,"folders":self.db.list(Folders,Some(project))?,"currentFolder":folder,"linkedTask":task,"memoryIndexContent":self.memory.read(project,"MEMORY.md")?.unwrap_or_default()},
             "initialJsonlLines": self.history.lines(id)?,
             "proxyConfig": proxy,
+            "customModelGateway": custom_gateway,
             "smartApprovalModel": self.settings.lock().smart_approval_model,
         });
         self.bindings.lock().insert(
@@ -1026,6 +1107,9 @@ impl Core {
         let n = self.open(id).await?;
         let _permit = self.admit_work().await?;
         ensure!(!stop.is_cancelled(), "Delegation aborted");
+        let session = self.db.get(Sessions, id)?;
+        let custom_gateway = self.custom_model_gateway(&n, &session["model"]).await?;
+        let smart_model = self.settings.lock().smart_approval_model.clone();
         let already_running = {
             let mut bindings = self.bindings.lock();
             let binding = bindings
@@ -1037,7 +1121,8 @@ impl Core {
         if !already_running {
             self.set_status(id, "running")?;
         }
-        let mut p = json!({"sessionId":id,"text":text});
+        let mut p = json!({"sessionId":id,"text":text,"customModelGateway":custom_gateway,
+            "smartApprovalModel":smart_model});
         if let Some(v) = behavior {
             p["streamingBehavior"] = json!(v)
         }
@@ -1122,6 +1207,8 @@ impl Core {
         if let Some(n) = self.live_node(id) {
             let mut rpc = p.clone();
             rpc["sessionId"] = json!(id);
+            let model = rpc.get("model").unwrap_or(&s["model"]);
+            rpc["customModelGateway"] = self.custom_model_gateway(&n, model).await?;
             ensure!(
                 n.peer.request("session.updateConfig", rpc).await?["ok"] == true,
                 "config rejected"
@@ -1683,6 +1770,7 @@ mod tests {
                 remote: None,
                 generation,
                 peer,
+                local_model_gateway: OnceCell::new(),
             }),
         );
         let (r, w) = tokio::io::split(runtime);

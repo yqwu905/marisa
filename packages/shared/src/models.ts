@@ -378,6 +378,55 @@ export interface ModelCatalogItem {
   hasAuth: boolean;
 }
 
+export const MODEL_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ModelThinkingLevel = (typeof MODEL_THINKING_LEVELS)[number];
+export type ModelModality = "text" | "image";
+
+export interface BuiltinModelSelection {
+  enabled: boolean;
+  modelIds: string[];
+}
+
+export interface CustomModel {
+  id: string;
+  name: string;
+  enabled: boolean;
+  contextWindow: number;
+  maxTokens: number;
+  modalities: ModelModality[];
+  thinkingLevels: ModelThinkingLevel[];
+  defaultThinkingLevel: ModelThinkingLevel;
+}
+
+export interface CustomProvider {
+  id: string;
+  name: string;
+  baseUrl: string;
+  enabled: boolean;
+  maxTokensField: "max_tokens" | "max_completion_tokens";
+  models: CustomModel[];
+}
+
+export interface CustomProviderSettings extends CustomProvider {
+  hasApiKey: boolean;
+}
+
+export interface ModelSettings {
+  builtinProviders: Record<string, BuiltinModelSelection>;
+  customProviders: CustomProviderSettings[];
+}
+
+export interface SaveModelSettingsInput {
+  builtinProviders: ModelSettings["builtinProviders"];
+  customProviders: (CustomProvider & { apiKey?: string })[];
+}
+
+export interface DiscoverModelsInput {
+  id: string;
+  baseUrl: string;
+  apiKey?: string;
+}
+
 export interface AppSettings {
   defaultUpstreamProxyMode: ProxyMode;
   defaultUpstreamProxyUrl: string | null;

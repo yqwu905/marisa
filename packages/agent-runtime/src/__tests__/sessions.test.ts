@@ -396,3 +396,54 @@ it.each([false, true])("aborts an unfinished gateway response (headers sent: %s)
     await rm(home, { recursive: true, force: true });
   }
 }, 10000);
+
+it("runs a custom OpenAI-compatible model through the SSH agent gateway", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-custom-"));
+  const requests: { url: string; auth: string | undefined; token: string | string[] | undefined; body: any }[] = [];
+  const gateway = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk.toString();
+    requests.push({ url: decodeURIComponent(req.url!), auth: req.headers.authorization,
+      token: req.headers["x-marisa-gateway-token"], body: JSON.parse(body) });
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end([
+      { delta: { role: "assistant", content: "custom SSH reply" }, finish_reason: null },
+      { delta: {}, finish_reason: "stop" },
+    ].map(choice => "data: " + JSON.stringify({ id: "test", object: "chat.completion.chunk", created: 1,
+      model: "test/reasoner", choices: [{ index: 0, ...choice }] }) + "\n\n").join("") + "data: [DONE]\n\n");
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const rt = start("remote-agent", home);
+  try {
+    const p = openParams("subagent");
+    p.cwd = home;
+    const url = "http://127.0.0.1:" + (gateway.address() as AddressInfo).port;
+    const provider = "marisa-custom-test";
+    p.session.model = provider + "/test/reasoner";
+    p.proxyConfig = { httpProxyUrl: null, proxyBashEnabled: false, llmGatewayUrl: url,
+      llmGatewayToken: "custom-token", availableModels: [] };
+    p.customModelGateway = { llmGatewayUrl: url, llmGatewayToken: "custom-token", providers: [{
+      id: provider, name: "Test provider", baseUrl: "http://private-server.test/ai/v1",
+      enabled: true, maxTokensField: "max_tokens", models: [{
+        id: "test/reasoner", name: "Reasoner", enabled: true,
+        modalities: ["text", "image"], maxTokens: 512, contextWindow: 8192,
+        thinkingLevels: ["off", "low"], defaultThinkingLevel: "low",
+      }],
+    }] };
+    expect((await rt.call("runtime.ping", {})).customModels).toBe(true);
+    expect(await rt.call("session.open", p)).toEqual({ sessionId: "s", model: p.session.model });
+    await rt.call("session.prompt", { sessionId: "s", text: "Test the custom model" });
+    await rt.settled;
+    expect(requests).toEqual([expect.objectContaining({
+      url: "/llm/" + provider + "/http://private-server.test/ai/v1/chat/completions",
+      auth: undefined, token: "custom-token",
+      body: expect.objectContaining({ model: "test/reasoner", max_tokens: 512, reasoning_effort: "low" }),
+    })]);
+    expect(rt.events.some(event => event.payload.kind === "message_end" && event.payload.text === "custom SSH reply")).toBe(true);
+  } finally {
+    await rt.end();
+    gateway.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});

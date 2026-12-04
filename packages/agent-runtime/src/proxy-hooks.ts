@@ -1,10 +1,79 @@
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { isDeepStrictEqual } from "node:util";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { ModelRuntime, type BashSpawnHook } from "@earendil-works/pi-coding-agent";
-import type { RemoteProxyConfig } from "@marisa/shared";
+import { MODEL_THINKING_LEVELS, type CustomModelGateway, type RemoteProxyConfig } from "@marisa/shared";
+
+export const CUSTOM_PROVIDER_PREFIX = "marisa-custom-";
+const customGateway = new WeakMap<ModelRuntime, CustomModelGateway>();
+const gatewayKey = "marisa-gateway";
+
+export function syncCustomModels(runtime: ModelRuntime, config: CustomModelGateway | null) {
+  const previous = customGateway.get(runtime);
+  if ((!config && !previous) || isDeepStrictEqual(previous, config)) return;
+  const providers = config?.providers ?? [];
+  for (const provider of previous?.providers ?? []) {
+    if (!providers.some(item => item.id === provider.id && item.models.length)) runtime.unregisterProvider(provider.id);
+  }
+  if (config) customGateway.set(runtime, config);
+  else customGateway.delete(runtime);
+  for (const provider of providers) {
+    if (!provider.models.length || isDeepStrictEqual(provider, previous?.providers.find(item => item.id === provider.id))) continue;
+    runtime.registerProvider(provider.id, {
+      name: provider.name,
+      baseUrl: provider.baseUrl,
+      api: "openai-completions",
+      apiKey: gatewayKey,
+      models: provider.models.map(model => ({
+        id: model.id,
+        name: model.name,
+        input: model.modalities,
+        reasoning: model.thinkingLevels.some(level => level !== "off"),
+        thinkingLevelMap: Object.fromEntries(MODEL_THINKING_LEVELS.filter(level => level !== "off").map(level =>
+          [level, model.thinkingLevels.includes(level) ? level : null])),
+        contextWindow: model.contextWindow,
+        maxTokens: model.maxTokens,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        compat: { supportsStore: false, maxTokensField: provider.maxTokensField },
+      })),
+    });
+  }
+}
+
+export function customThinkingLevel(runtime: ModelRuntime, model?: { provider: string; id: string }) {
+  return customGateway.get(runtime)?.providers.find(provider => provider.id === model?.provider)
+    ?.models.find(item => item.id === model?.id)?.defaultThinkingLevel;
+}
+
+function customModelListed(runtime: ModelRuntime, model: { provider: string; id: string }) {
+  if (!model.provider.startsWith(CUSTOM_PROVIDER_PREFIX)) return true;
+  return customGateway.get(runtime)?.providers.some(provider =>
+    provider.id === model.provider && provider.enabled && provider.models.some(item => item.id === model.id && item.enabled));
+}
+
+function customOptions(runtime: ModelRuntime, model: { provider: string; id: string }) {
+  if (!model.provider.startsWith(CUSTOM_PROVIDER_PREFIX)) return undefined;
+  const config = customGateway.get(runtime);
+  if (!config || !runtime.getModel(model.provider, model.id)) {
+    throw new Error("Custom model unavailable: " + model.provider + "/" + model.id);
+  }
+  return { apiKey: gatewayKey, fetch: gatewayFetch(model.provider, config), transport: "sse" as const };
+}
+
+export function installLocalModelGateway(runtime: ModelRuntime) {
+  const available = runtime.getAvailable.bind(runtime);
+  const snapshot = runtime.getAvailableSnapshot.bind(runtime);
+  runtime.getAvailable = async (provider, options) => (await available(provider, options)).filter(model => customModelListed(runtime, model));
+  runtime.getAvailableSnapshot = () => snapshot().filter(model => customModelListed(runtime, model));
+  const simple = runtime.streamSimple.bind(runtime);
+  runtime.streamSimple = (model, context, options) => simple(model, context, { ...options, ...customOptions(runtime, model) });
+  const stream = runtime.stream.bind(runtime);
+  runtime.stream = (model, context, options) => stream(model, context, Object.assign({}, options, customOptions(runtime, model)));
+  return runtime;
+}
 
 export function bashProxyHook(config?: RemoteProxyConfig | null): BashSpawnHook {
   return context => {
@@ -29,7 +98,7 @@ function bypassLoopbackInBun() {
   process.env.no_proxy = process.env.NO_PROXY = value;
 }
 
-export function gatewayFetch(provider: string, config: RemoteProxyConfig): typeof fetch {
+export function gatewayFetch(provider: string, config: Pick<RemoteProxyConfig, "llmGatewayUrl" | "llmGatewayToken">): typeof fetch {
   if (!config.llmGatewayUrl || !config.llmGatewayToken) throw new Error("Missing remote LLM gateway credentials");
   const base = new URL(config.llmGatewayUrl);
   if (!["http:", "https:"].includes(base.protocol) || !["localhost", "127.0.0.1", "[::1]"].includes(base.hostname) ||
@@ -103,28 +172,34 @@ export async function remoteModelRuntime(config?: RemoteProxyConfig | null) {
   const authenticated = catalog?.filter(m => m.hasAuth);
   const providers = authenticated && new Set(authenticated.map(m => m.provider));
   const modelIds = authenticated && new Set(authenticated.map(m => m.provider + "/" + m.id));
-  const allowed = (provider: string) => enabled && (!providers || providers.has(provider));
+  const registeredCustom = (provider: string) => customGateway.get(runtime)?.providers.some(item => item.id === provider);
+  const allowed = (provider: string) => enabled && (provider.startsWith(CUSTOM_PROVIDER_PREFIX)
+    ? !!registeredCustom(provider) : !providers || providers.has(provider));
   const modelAllowed = (model: { provider: string; api: string; id: string }) =>
-    allowed(model.provider) && httpApis.has(model.api) && (!modelIds || modelIds.has(model.provider + "/" + model.id));
-  const dummy = "marisa-gateway";
+    allowed(model.provider) && httpApis.has(model.api) && (model.provider.startsWith(CUSTOM_PROVIDER_PREFIX)
+      ? !!runtime.getModel(model.provider, model.id) : !modelIds || modelIds.has(model.provider + "/" + model.id));
   // Own this SDK instance per session. Supplying a credential store alone still lets
   // Pi probe ambient cloud credentials. All runtime auth queries go to this snapshot.
   runtime.getAuth = async target => {
     const available = typeof target === "string" ? allowed(target) : modelAllowed(target);
-    return available ? { auth: { apiKey: dummy }, source: "Marisa gateway" } : undefined;
+    return available ? { auth: { apiKey: gatewayKey }, source: "Marisa gateway" } : undefined;
   };
   runtime.checkAuth = async provider => allowed(provider) ? { type: "api_key", source: "Marisa gateway" } : undefined;
   runtime.hasConfiguredAuth = allowed;
-  runtime.getAvailableSnapshot = () => runtime.getModels().filter(modelAllowed);
-  runtime.getAvailable = async provider => runtime.getModels(provider).filter(modelAllowed);
+  const listed = (model: { provider: string; api: string; id: string }) =>
+    modelAllowed(model) && customModelListed(runtime, model);
+  runtime.getAvailableSnapshot = () => runtime.getModels().filter(listed);
+  runtime.getAvailable = async provider => runtime.getModels(provider).filter(listed);
   const optionsFor = (model: { provider: string; api: string; id: string }) => {
+    const custom = customOptions(runtime, model);
+    if (custom) return custom;
     const { provider, api } = model;
     if (!modelAllowed(model)) throw new Error("Remote LLM gateway is unavailable for " + provider + "/" + model.id);
     // The Codex adapter parses an account claim before it opens an HTTP stream.
     // Both placeholder headers are removed by gatewayFetch before transmission.
     const claim = { "https://api.openai.com/auth": { chatgpt_account_id: "gateway" } };
     const apiKey = api === "openai-codex-responses"
-      ? "e30." + Buffer.from(JSON.stringify(claim)).toString("base64url") + ".placeholder" : dummy;
+      ? "e30." + Buffer.from(JSON.stringify(claim)).toString("base64url") + ".placeholder" : gatewayKey;
     return { apiKey, fetch: gatewayFetch(provider, config!), transport: "sse" as const };
   };
   // Both complete variants delegate to their corresponding stream method, including

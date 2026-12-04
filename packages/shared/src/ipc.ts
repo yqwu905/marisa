@@ -13,6 +13,10 @@ import type {
   InstallUpdateResult,
   MemoryFileEntry,
   ModelCatalogItem,
+  ModelSettings,
+  SaveModelSettingsInput,
+  DiscoverModelsInput,
+  CustomModel,
   Project,
   ProjectFolder,
   ProjectFolderInput,
@@ -75,6 +79,9 @@ export interface TauriCommandMap {
   // Settings & Models
   get_settings: { args: Record<string, never>; result: AppSettings };
   update_settings: { args: { settings: Partial<AppSettings> }; result: AppSettings };
+  get_model_settings: { args: Record<string, never>; result: ModelSettings };
+  save_model_settings: { args: { input: SaveModelSettingsInput }; result: ModelSettings };
+  discover_provider_models: { args: { input: DiscoverModelsInput }; result: CustomModel[] };
   list_models: { args: Record<string, never>; result: ModelCatalogItem[] };
 
   // SSH Servers

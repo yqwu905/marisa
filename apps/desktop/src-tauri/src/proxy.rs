@@ -1,5 +1,8 @@
 //! Serve HTTP directly on forwarded SSH channels. The gateway never follows redirects.
-use crate::models::{ModelCatalogItem, ProxyMode};
+use crate::{
+    model_settings::{ModelSettings, CUSTOM_PREFIX},
+    models::{ModelCatalogItem, ProxyMode},
+};
 use anyhow::{ensure, Context, Result};
 use base64::Engine;
 use bytes::Bytes;
@@ -45,6 +48,7 @@ fn plain(code: StatusCode, msg: &'static str) -> Response<Body> {
 pub struct Proxy {
     route: Route,
     client: reqwest::Client,
+    custom: Option<(Arc<ModelSettings>, reqwest::Client)>,
     closed: tokio_util::sync::CancellationToken,
     token: String,
     forward_password: String,
@@ -59,6 +63,24 @@ enum Route {
     System(Arc<Matcher>),
     Custom(Url),
 }
+pub fn upstream_client(mode: &ProxyMode, upstream: Option<&str>) -> Result<reqwest::ClientBuilder> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15));
+    Ok(match mode {
+        ProxyMode::Direct => client.no_proxy(),
+        ProxyMode::System => client,
+        ProxyMode::Custom => {
+            let url = Url::parse(upstream.context("custom proxy URL required")?)?;
+            ensure!(
+                url.scheme() == "http" && url.host_str().is_some(),
+                "expected HTTP upstream proxy"
+            );
+            client.no_proxy().proxy(reqwest::Proxy::all(url.as_str())?)
+        }
+    })
+}
+
 impl Proxy {
     pub fn new(
         mode: &ProxyMode,
@@ -66,23 +88,12 @@ impl Proxy {
         home: &std::path::Path,
         closed: tokio_util::sync::CancellationToken,
     ) -> Result<Self> {
-        let mut b = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15));
+        let mut b = upstream_client(mode, upstream)?;
         let route = match mode {
-            ProxyMode::Direct => {
-                b = b.no_proxy();
-                Route::Direct
-            }
+            ProxyMode::Direct => Route::Direct,
             ProxyMode::System => Route::System(Arc::new(Matcher::from_system())),
             ProxyMode::Custom => {
-                let u = Url::parse(upstream.context("custom proxy URL required")?)?;
-                ensure!(
-                    u.scheme() == "http" && u.host_str().is_some(),
-                    "expected HTTP upstream proxy"
-                );
-                b = b.no_proxy().proxy(reqwest::Proxy::all(u.as_str())?);
-                Route::Custom(u)
+                Route::Custom(Url::parse(upstream.context("custom proxy URL required")?)?)
             }
         };
         if !matches!(route, Route::Custom(_)) {
@@ -98,6 +109,7 @@ impl Proxy {
             route,
             closed,
             client: b.build()?,
+            custom: None,
             token: random_token(),
             forward_password,
             forward_auth_digest,
@@ -106,6 +118,16 @@ impl Proxy {
             test_loopback_origin: None,
         })
     }
+    pub fn with_custom_models(
+        mut self,
+        settings: Arc<ModelSettings>,
+        mode: &ProxyMode,
+        upstream: Option<&str>,
+    ) -> Result<Self> {
+        self.custom = Some((settings, upstream_client(mode, upstream)?.build()?));
+        Ok(self)
+    }
+
     pub fn forward_url(&self, port: u32) -> String {
         format!("http://marisa:{}@127.0.0.1:{port}", self.forward_password)
     }
@@ -329,7 +351,16 @@ impl Proxy {
         if req.method() != Method::POST {
             return Ok(plain(StatusCode::METHOD_NOT_ALLOWED, "Expected POST"));
         }
-        let Some(auth) = self.auth_for(provider, &url).await? else {
+        let custom = provider.starts_with(CUSTOM_PREFIX);
+        let (auth, client) = if custom {
+            let Some((settings, client)) = &self.custom else {
+                return Ok(plain(StatusCode::FORBIDDEN, "Custom providers unavailable"));
+            };
+            (settings.auth_for(provider, &url)?, client)
+        } else {
+            (self.auth_for(provider, &url).await?, &self.client)
+        };
+        let Some(auth) = auth else {
             return Ok(plain(
                 StatusCode::FORBIDDEN,
                 "Provider or credential unavailable",
@@ -337,6 +368,16 @@ impl Proxy {
         };
         let (parts, body) = req.into_parts();
         let mut headers = parts.headers;
+        if custom {
+            // A configured private endpoint only receives the headers the inference adapter needs.
+            let mut allowed = HeaderMap::new();
+            for name in ["content-type", "accept"] {
+                if let Some(value) = headers.remove(name) {
+                    allowed.insert(name, value);
+                }
+            }
+            headers = allowed;
+        }
         strip(&mut headers);
         for k in [
             "host",
@@ -370,8 +411,7 @@ impl Proxy {
         }
         #[cfg(test)]
         let url = self.test_loopback_origin.clone().unwrap_or(url);
-        let r = self
-            .client
+        let r = client
             .request(parts.method, url)
             .headers(headers)
             .headers(auth)

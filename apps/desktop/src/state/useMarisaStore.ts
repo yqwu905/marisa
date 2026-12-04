@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   TAURI_EVENTS,
   type AgentSessionRecord,
@@ -13,6 +13,8 @@ import {
   type InstallUpdateResult,
   type MemoryFileEntry,
   type ModelCatalogItem,
+  type ModelSettings,
+  type SaveModelSettingsInput,
   type Project,
   type ProjectFolder,
   type ProjectFolderInput,
@@ -27,6 +29,7 @@ import {
   type UpdateTaskInput,
 } from "@marisa/shared";
 import { invokeCmd, isTauriRuntime, listenEvent } from "../lib/tauri";
+import { buildModelOptions, EMPTY_MODEL_SETTINGS, type ModelOption } from "../lib/modelOptions";
 
 export interface SubagentRunSummary {
   subSession: AgentSessionRecord;
@@ -42,7 +45,10 @@ export interface MarisaStore {
   error: string | null;
   clearError: () => void;
   settings: AppSettings | null;
-  models: ModelCatalogItem[];
+  models: ModelOption[];
+  modelCatalog: Map<string, ModelOption>;
+  builtinModels: ModelCatalogItem[];
+  modelSettings: ModelSettings;
   servers: SshServer[];
   projects: Project[];
   activeProjectId: string | null;
@@ -61,6 +67,7 @@ export interface MarisaStore {
   // Actions
   refreshAll: () => Promise<void>;
   refreshProjectData: (projectId: string) => Promise<void>;
+  saveModelSettings: (input: SaveModelSettingsInput) => Promise<ModelSettings>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   checkForUpdates: (silent?: boolean) => Promise<UpdateState | null>;
   downloadUpdate: () => Promise<UpdateState | null>;
@@ -127,7 +134,9 @@ export function useMarisaStore(): MarisaStore {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [models, setModels] = useState<ModelCatalogItem[]>([]);
+  const [builtinModels, setBuiltinModels] = useState<ModelCatalogItem[]>([]);
+  const [modelSettings, setModelSettings] = useState(EMPTY_MODEL_SETTINGS);
+  const modelOptions = useMemo(() => buildModelOptions(builtinModels, modelSettings), [builtinModels, modelSettings]);
   const [servers, setServers] = useState<SshServer[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
@@ -227,16 +236,18 @@ export function useMarisaStore(): MarisaStore {
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [cfg, mdls, srvs, projs, approvals, upd] = await Promise.all([
+      const [cfg, mdls, modelCfg, srvs, projs, approvals, upd] = await Promise.all([
         invokeCmd("get_settings", {}),
         invokeCmd("list_models", {}).catch(() => [] as ModelCatalogItem[]),
+        invokeCmd("get_model_settings", {}),
         invokeCmd("list_servers", {}),
         invokeCmd("list_projects", {}),
         invokeCmd("list_pending_approvals", {}),
         invokeCmd("get_update_state", {}).catch(() => null),
       ]);
       setSettings(cfg);
-      setModels(mdls);
+      setBuiltinModels(mdls);
+      setModelSettings(modelCfg);
       setServers(srvs);
       setProjects(projs);
       setPendingApprovals(approvals);
@@ -651,6 +662,12 @@ export function useMarisaStore(): MarisaStore {
       }),
     [wrapErr]
   );
+
+  const saveModelSettings = useCallback(async (input: SaveModelSettingsInput) => {
+    const next = await invokeCmd("save_model_settings", { input });
+    setModelSettings(next);
+    return next;
+  }, []);
 
   const checkForUpdates = useCallback(
     async (silent = false) => {
@@ -1067,7 +1084,10 @@ export function useMarisaStore(): MarisaStore {
     error,
     clearError,
     settings,
-    models,
+    models: modelOptions.enabled,
+    modelCatalog: modelOptions.catalog,
+    builtinModels,
+    modelSettings,
     servers,
     projects,
     activeProjectId,
@@ -1085,6 +1105,7 @@ export function useMarisaStore(): MarisaStore {
     refreshAll,
     refreshProjectData,
     updateSettings,
+    saveModelSettings,
     checkForUpdates,
     downloadUpdate,
     cancelUpdateDownload,

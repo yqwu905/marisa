@@ -5,6 +5,7 @@ mod credentials;
 mod db;
 mod files;
 mod memory;
+mod model_settings;
 mod models;
 mod proxy;
 mod rpc_peer;
@@ -52,6 +53,9 @@ pub fn run() {
             commands::install_update,
             commands::open_update_release_page,
             commands::list_models,
+            commands::get_model_settings,
+            commands::save_model_settings,
+            commands::discover_provider_models,
             commands::list_servers,
             commands::create_server,
             commands::update_server,

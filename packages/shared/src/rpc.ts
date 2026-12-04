@@ -6,6 +6,7 @@ import type {
   CreateTaskInput,
   MemoryFileEntry,
   ModelCatalogItem,
+  CustomProvider,
   Project,
   ProjectFolder,
   ProjectTask,
@@ -72,6 +73,12 @@ export interface RemoteProxyConfig {
   availableModels?: ModelCatalogItem[];
 }
 
+export interface CustomModelGateway {
+  providers: CustomProvider[];
+  llmGatewayUrl: string;
+  llmGatewayToken: string;
+}
+
 export interface SessionInitContext {
   project: Project;
   folders: ProjectFolder[];
@@ -86,7 +93,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean };
   };
   "runtime.listModels": {
     params: Record<string, never>;
@@ -101,6 +108,7 @@ export interface RuntimeRpcMethods {
       /** Persisted JSONL history lines from local ~/.marisa/sessions/<id>.jsonl */
       initialJsonlLines: string[];
       proxyConfig?: RemoteProxyConfig | null;
+      customModelGateway?: CustomModelGateway | null;
       smartApprovalModel?: string | null;
     };
     result: { sessionId: string; model: string | null };
@@ -110,6 +118,8 @@ export interface RuntimeRpcMethods {
       sessionId: string;
       text: string;
       streamingBehavior?: "steer" | "followUp";
+      customModelGateway?: CustomModelGateway | null;
+      smartApprovalModel?: string | null;
     };
     result: { accepted: boolean };
   };
@@ -122,6 +132,7 @@ export interface RuntimeRpcMethods {
       sessionId: string;
       model?: string | null;
       thinkingLevel?: string | null;
+      customModelGateway?: CustomModelGateway | null;
       approvalMode?: ApprovalMode;
       smartApprovalModel?: string | null;
     };

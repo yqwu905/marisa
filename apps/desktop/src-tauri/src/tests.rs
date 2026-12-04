@@ -410,3 +410,166 @@ async fn local_terminal_accepts_input_resize_and_reports_exit() -> Result<()> {
     assert!(result?);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires built Marisa Pi runtime or a development Node installation"]
+async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
+    use http_body_util::{BodyExt, Full};
+    use hyper::{body::Incoming, service::service_fn, Method, Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use tokio::{net::TcpListener, sync::mpsc};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://{}/api/v1", listener.local_addr()?);
+    let (sent, mut received) = mpsc::unbounded_channel();
+    let upstream = tokio::spawn(async move {
+        while let Ok((conn, _)) = listener.accept().await {
+            let sent = sent.clone();
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(
+                    TokioIo::new(conn),
+                    service_fn(move |req: Request<Incoming>| {
+                        let sent = sent.clone();
+                        async move {
+                            let (parts, body) = req.into_parts();
+                            let body = body.collect().await?.to_bytes();
+                            let auth = parts.headers.get("authorization").cloned();
+                            let _ = sent.send((parts.method.clone(), parts.uri.path().to_owned(), auth, body));
+                            let mut response = Response::builder();
+                            let data = match (parts.method, parts.uri.path()) {
+                                (Method::GET, "/api/v1/models") => {
+                                    response = response.header("content-type", "application/json");
+                                    r#"{"data":[{"id":"team/reasoner","name":"Reasoner","context_length":32000,"max_output_tokens":768,"architecture":{"input_modalities":["text","image"]}},{"id":"team/reasoner"}]}"#
+                                }
+                                (Method::POST, "/api/v1/chat/completions") => {
+                                    response = response.header("content-type", "text/event-stream");
+                                    concat!(
+                                        "data: {\"id\":\"completion\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"team/reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Custom model reply\"},\"finish_reason\":null}]}\n\n",
+                                        "data: {\"id\":\"completion\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"team/reasoner\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                                        "data: [DONE]\n\n"
+                                    )
+                                }
+                                _ => {
+                                    response = response.status(StatusCode::NOT_FOUND);
+                                    ""
+                                }
+                            };
+                            Ok::<_, hyper::Error>(response.body(Full::new(bytes::Bytes::from_static(data.as_bytes()))).unwrap())
+                        }
+                    }),
+                ).await;
+            });
+        }
+    });
+    let root = tempdir()?;
+    let (events, mut stream) = mpsc::unbounded_channel();
+    let core = coordinator::Core::new(
+        root.path().join("app"),
+        Path::new(".").into(),
+        Arc::new(move |name, value| {
+            if name == "marisa://session-stream" {
+                let _ = events.send(value);
+            }
+            Ok(())
+        }),
+    )?;
+    core.update_settings(&json!({"defaultUpstreamProxyMode":"direct"}))?;
+    let provider = format!("marisa-custom-{}", uuid::Uuid::new_v4());
+    let model = format!("{provider}/team/reasoner");
+    let discovery = core.model_settings.discover(
+        serde_json::from_value(json!({"id":provider,"baseUrl":base_url,"apiKey":"fixture-key"}))?,
+        core.settings.lock().clone(),
+    );
+    let detected = serde_json::to_value(discovery.await?)?;
+    assert_eq!(detected.as_array().unwrap().len(), 1);
+    assert_eq!(detected[0]["modalities"], json!(["text", "image"]));
+    assert_eq!(detected[0]["contextWindow"], 32000);
+    let (method, path, auth, _) = received.recv().await.unwrap();
+    assert_eq!((method, path.as_str()), (Method::GET, "/api/v1/models"));
+    assert_eq!(auth.unwrap(), "Bearer fixture-key");
+
+    let mut configured = detected[0].clone();
+    configured["enabled"] = json!(true);
+    configured["thinkingLevels"] = json!(["off", "high", "low"]);
+    configured["defaultThinkingLevel"] = json!("high");
+    let mut input = json!({
+        "builtinProviders": {},
+        "customProviders": [{
+            "id":provider, "name":"Local Fixture", "baseUrl":base_url, "enabled":true,
+            "maxTokensField":"max_completion_tokens","apiKey":"fixture-key","models":[configured]
+        }]
+    });
+    let saved = core
+        .model_settings
+        .save(serde_json::from_value(input.clone())?)?;
+    assert_eq!(saved["customProviders"][0]["hasApiKey"], true);
+    assert!(!saved.to_string().contains("fixture-key"));
+    assert!(
+        !std::fs::read_to_string(core.root.join("model-settings.json"))?.contains("fixture-key")
+    );
+
+    let project = core.db.project(
+        None,
+        &json!({"name":"custom provider","defaultModel":model}),
+        &ApprovalMode::Ask,
+    )?;
+    let folder = core.db.folder(
+        None,
+        &json!({
+            "projectId":project["id"],"alias":"work","path":root.path(),"locationType":"local"
+        }),
+    )?;
+    let session = core
+        .create_session(&serde_json::from_value(json!({
+            "projectId": project["id"], "scope": "folder", "folderId": folder["id"]
+        }))?)
+        .await?;
+    assert_eq!(session.model.as_deref(), Some(model.as_str()));
+
+    for (max_tokens, effort) in [(768, "high"), (512, "low")] {
+        assert!(
+            core.prompt(&session.id, "Reply with one line.", None)
+                .await?
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut reply = false;
+            while let Some(event) = stream.recv().await {
+                let payload = &event["payload"];
+                if payload["kind"] == "error" {
+                    anyhow::bail!("runtime error: {payload}");
+                }
+                if payload["kind"] == "message_end" && payload["text"] == "Custom model reply" {
+                    reply = true;
+                }
+                if payload["kind"] == "agent_end" {
+                    anyhow::ensure!(reply, "missing streamed model reply");
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("runtime event pipe closed");
+        })
+        .await??;
+        let (method, path, auth, body) = received.recv().await.unwrap();
+        assert_eq!(
+            (method, path.as_str()),
+            (Method::POST, "/api/v1/chat/completions")
+        );
+        assert_eq!(auth.unwrap(), "Bearer fixture-key");
+        let body: Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["model"], "team/reasoner");
+        assert_eq!(body["max_completion_tokens"], max_tokens);
+        assert_eq!(body["reasoning_effort"], effort);
+
+        input["customProviders"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("apiKey");
+        input["customProviders"][0]["models"][0]["maxTokens"] = json!(512);
+        input["customProviders"][0]["models"][0]["defaultThinkingLevel"] = json!("low");
+        core.model_settings
+            .save(serde_json::from_value(input.clone())?)?;
+    }
+    core.shutdown().await;
+    upstream.abort();
+    Ok(())
+}

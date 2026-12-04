@@ -11,6 +11,9 @@ import type {
   InstallUpdateResult,
   MemoryFileEntry,
   ModelCatalogItem,
+  ModelSettings,
+  SaveModelSettingsInput,
+  DiscoverModelsInput,
   Project,
   ProjectFolder,
   ProjectTask,
@@ -23,6 +26,7 @@ import type {
   TerminalSessionInfo,
   UpdateState,
 } from "@marisa/shared";
+import { EMPTY_MODEL_SETTINGS } from "./modelOptions";
 
 export function isTauriRuntime(): boolean {
   return (
@@ -78,8 +82,10 @@ const mockState: {
   messages: Record<string, ChatMessageView[]>;
   approvals: ApprovalRequest[];
   models: ModelCatalogItem[];
+  modelSettings: ModelSettings;
   updateState: UpdateState;
 } = {
+  modelSettings: EMPTY_MODEL_SETTINGS,
   settings: {
     defaultUpstreamProxyMode: "system",
     defaultUpstreamProxyUrl: "http://127.0.0.1:7890",
@@ -232,6 +238,29 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         ...(a.settings as Partial<AppSettings>),
       };
       return { ...mockState.settings } as TauriCommandMap[K]["result"];
+    }
+    case "get_model_settings":
+      return mockState.modelSettings as TauriCommandMap[K]["result"];
+    case "save_model_settings": {
+      const input = a.input as SaveModelSettingsInput;
+      const old = new Map(mockState.modelSettings.customProviders.map(provider => [provider.id, provider]));
+      mockState.modelSettings = {
+        builtinProviders: input.builtinProviders,
+        customProviders: input.customProviders.map(({ apiKey, ...provider }) => ({
+          ...provider, hasApiKey: apiKey === undefined
+            ? !!old.get(provider.id)?.hasApiKey && old.get(provider.id)?.baseUrl === provider.baseUrl
+            : !!apiKey.trim(),
+        })),
+      };
+      return mockState.modelSettings as TauriCommandMap[K]["result"];
+    }
+    case "discover_provider_models": {
+      const input = a.input as DiscoverModelsInput;
+      if (!input.baseUrl.trim()) throw new Error("请输入 API Base URL");
+      return [{
+        id: "preview/model", name: "Preview Model", enabled: false, contextWindow: 32_768, maxTokens: 4096,
+        modalities: ["text"], thinkingLevels: ["off"], defaultThinkingLevel: "off",
+      }] as TauriCommandMap[K]["result"];
     }
     case "list_models":
       return [...mockState.models] as TauriCommandMap[K]["result"];

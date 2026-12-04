@@ -411,6 +411,8 @@ export const App: React.FC = () => {
               servers={store.servers}
               tasks={store.tasks}
               models={store.models}
+              modelCatalog={store.modelCatalog}
+              projectModel={activeProject?.defaultModel ?? null}
               onSendPrompt={store.sendPrompt}
               onAbort={store.abortSession}
               onUpdateConfig={store.updateSessionConfig}
@@ -532,6 +534,7 @@ export const App: React.FC = () => {
           folders={store.folders}
           servers={store.servers}
           models={store.models}
+          modelCatalog={store.modelCatalog}
           onClose={() => setProjectModalMode(null)}
           onCreateProject={store.createProject}
           onUpdateProject={store.updateProject}
@@ -545,6 +548,10 @@ export const App: React.FC = () => {
         <SettingsModal
           settings={store.settings}
           models={store.models}
+          modelCatalog={store.modelCatalog}
+          builtinModels={store.builtinModels}
+          modelSettings={store.modelSettings}
+          onSaveModels={store.saveModelSettings}
           updateState={store.updateState}
           onClose={() => setSettingsModalOpen(false)}
           onSave={store.updateSettings}

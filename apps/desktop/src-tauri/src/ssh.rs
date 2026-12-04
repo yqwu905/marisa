@@ -174,6 +174,7 @@ pub struct Remote {
     pub closing: CancellationToken,
     pub pty_tasks: TaskTracker,
     pub proxy: Option<RemoteProxyConfig>,
+    pub custom_models: bool,
     pub version: String,
     pub os: String,
     pub arch: String,
@@ -312,12 +313,19 @@ impl Remote {
         }
         let closing = CancellationToken::new();
         let proxy = if server.proxy_enabled {
-            let proxy = Arc::new(Proxy::new(
-                &server.upstream_proxy_mode,
-                server.upstream_proxy_url.as_deref(),
-                &dirs::home_dir().context("missing home")?,
-                closing.clone(),
-            )?);
+            let proxy = Arc::new(
+                Proxy::new(
+                    &server.upstream_proxy_mode,
+                    server.upstream_proxy_url.as_deref(),
+                    &dirs::home_dir().context("missing home")?,
+                    closing.clone(),
+                )?
+                .with_custom_models(
+                    Arc::new(crate::model_settings::ModelSettings::new(root)?),
+                    &server.upstream_proxy_mode,
+                    server.upstream_proxy_url.as_deref(),
+                )?,
+            );
             let http_proxy_url = if server.proxy_bash_enabled {
                 let port = client.tcpip_forward("127.0.0.1", 0).await?;
                 routes.write().insert(port, (proxy.clone(), false));
@@ -368,10 +376,11 @@ impl Remote {
             peer.request("runtime.ping", serde_json::json!({})),
         )
         .await;
-        let version = match check {
-            Ok(Ok(v)) if v["mode"] == "remote-agent" && v["version"].is_string() => {
-                v["version"].as_str().unwrap().to_owned()
-            }
+        let (version, custom_models) = match check {
+            Ok(Ok(v)) if v["mode"] == "remote-agent" && v["version"].is_string() => (
+                v["version"].as_str().unwrap().to_owned(),
+                v["customModels"] == true,
+            ),
             _ => {
                 peer.close();
                 let _ = process.signal(Sig::TERM).await;
@@ -391,6 +400,7 @@ impl Remote {
             closing,
             pty_tasks: Default::default(),
             proxy,
+            custom_models,
             version,
             os,
             arch,

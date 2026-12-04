@@ -12,6 +12,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@lobehub/icons-static-svg": "1.107.0",
     "@marisa/shared": "workspace:*",
     "@tauri-apps/api": "^2.9.0",
     "@xterm/addon-fit": "^0.10.0",

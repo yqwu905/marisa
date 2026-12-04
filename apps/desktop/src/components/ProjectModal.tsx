@@ -3,7 +3,6 @@ import { FolderPlus, Laptop, Server, Trash2, X } from "lucide-react";
 import type {
   ApprovalMode,
   FolderLocationType,
-  ModelCatalogItem,
   Project,
   ProjectFolder,
   ProjectFolderInput,
@@ -11,12 +10,16 @@ import type {
   SshServer,
 } from "@marisa/shared";
 
+import { ModelPicker } from "./ModelPicker";
+import type { ModelOption } from "../lib/modelOptions";
+
 interface ProjectModalProps {
   mode: "create" | "edit";
   project: Project | null;
   folders: ProjectFolder[];
   servers: SshServer[];
-  models: ModelCatalogItem[];
+  models: ModelOption[];
+  modelCatalog: Map<string, ModelOption>;
   onClose: () => void;
   onCreateProject: (input: ProjectInput) => Promise<Project>;
   onUpdateProject: (id: string, input: Partial<ProjectInput>) => Promise<Project>;
@@ -31,6 +34,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
   folders,
   servers,
   models,
+  modelCatalog,
   onClose,
   onCreateProject,
   onUpdateProject,
@@ -141,21 +145,12 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
               </label>
             </div>
 
-            <label className="block space-y-1 text-[12px]">
-              <span className="text-zinc-400">默认模型（可选，留空继承 ~/.pi/agent 默认）</span>
-              <select
-                value={defaultModel}
-                onChange={(e) => setDefaultModel(e.target.value)}
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100"
-              >
-                <option value="">继承本机 Pi 默认模型</option>
-                {models.map((m) => (
-                  <option key={m.fullId} value={m.fullId}>
-                    {m.fullId}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="space-y-1 text-[12px]">
+              <span className="text-zinc-400">默认模型（可选）</span>
+              <ModelPicker models={models} current={modelCatalog.get(defaultModel)} value={defaultModel}
+                onChange={setDefaultModel} defaultLabel="继承本机 Pi 默认模型" label="项目默认模型"
+                className="w-full px-2.5 py-1.5" />
+            </div>
 
             <label className="block space-y-1 text-[12px]">
               <span className="text-zinc-400">项目简介</span>

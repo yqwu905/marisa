@@ -20,7 +20,6 @@ import type {
   ApprovalMode,
   ApprovalRequest,
   ChatMessageView,
-  ModelCatalogItem,
   ProjectFolder,
   ProjectTask,
   SshServer,
@@ -29,6 +28,8 @@ import type { SubagentRunSummary } from "../state/useMarisaStore";
 import { DiffViewer, LightweightMarkdown } from "../lib/markdown";
 import { ApprovalCard } from "./ApprovalCard";
 import { SubagentCard } from "./SubagentCard";
+import { ModelPicker } from "./ModelPicker";
+import type { ModelOption } from "../lib/modelOptions";
 
 interface ChatPaneProps {
   session: AgentSessionRecord | null;
@@ -39,7 +40,9 @@ interface ChatPaneProps {
   folders: ProjectFolder[];
   servers: SshServer[];
   tasks: ProjectTask[];
-  models: ModelCatalogItem[];
+  models: ModelOption[];
+  modelCatalog: Map<string, ModelOption>;
+  projectModel: string | null;
   onSendPrompt: (
     sessionId: string,
     text: string,
@@ -72,6 +75,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   servers,
   tasks,
   models,
+  modelCatalog,
+  projectModel,
   onSendPrompt,
   onAbort,
   onUpdateConfig,
@@ -124,6 +129,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       </div>
     );
   }
+
+  const currentModel = session.model ? modelCatalog.get(session.model) : undefined;
+  const inheritedModel = projectModel ? modelCatalog.get(projectModel) : undefined;
+  const customModel = (currentModel ?? (!session.model ? inheritedModel : undefined))?.custom;
+  const levels = customModel?.thinkingLevels ?? THINKING_LEVELS;
+  const defaultThinking = customModel?.defaultThinkingLevel ?? "medium";
+  const currentThinking = session.thinkingLevel ?? defaultThinking;
 
   const isRunning =
     session.status === "running" ||
@@ -190,36 +202,28 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
-          {/* Model Picker */}
-          <select
+          <ModelPicker
+            models={models}
+            current={currentModel}
             value={session.model ?? ""}
-            onChange={(e) =>
-              void onUpdateConfig(session.id, { model: e.target.value || null })
-            }
-            className="max-w-[200px] rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-200 outline-none focus:border-indigo-500/60"
-            title="切换 Pi 模型"
-          >
-            <option value="">默认 Pi 模型</option>
-            {models.map((m) => (
-              <option key={m.fullId} value={m.fullId}>
-                {m.fullId}
-              </option>
-            ))}
-          </select>
+            defaultLabel={projectModel ? "项目默认模型" : "默认 Pi 模型"}
+            label="切换会话模型"
+            className="max-w-[200px] text-[11.5px]"
+            onChange={value => {
+              void onUpdateConfig(session.id, { model: value || null, thinkingLevel: null }).catch(() => {});
+            }}
+          />
 
-          {/* Thinking Level */}
           <select
-            value={session.thinkingLevel ?? "medium"}
-            onChange={(e) =>
-              void onUpdateConfig(session.id, { thinkingLevel: e.target.value })
-            }
+            aria-label="思考等级"
+            value={levels.includes(currentThinking) ? currentThinking : defaultThinking}
+            onChange={event => {
+              void onUpdateConfig(session.id, { thinkingLevel: event.target.value }).catch(() => {});
+            }}
             className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11.5px] text-zinc-300 outline-none focus:border-indigo-500/60"
-            title="思考深度"
           >
-            {THINKING_LEVELS.map((lvl) => (
-              <option key={lvl} value={lvl}>
-                思考: {lvl}
-              </option>
+            {levels.map(level => (
+              <option key={level} value={level}>思考 · {level}</option>
             ))}
           </select>
 

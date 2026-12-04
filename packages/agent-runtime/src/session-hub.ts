@@ -11,7 +11,10 @@ import type { RuntimeRpcMethods, SessionEventPayload } from "@marisa/shared";
 import { ApprovalPolicy, modelClassifier } from "./approval.js";
 import { HostClient } from "./host-client.js";
 import { orientation } from "./prompt.js";
-import { bashProxyHook, remoteModelRuntime } from "./proxy-hooks.js";
+import {
+  bashProxyHook, CUSTOM_PROVIDER_PREFIX, customThinkingLevel, installLocalModelGateway,
+  remoteModelRuntime, syncCustomModels,
+} from "./proxy-hooks.js";
 import { RpcError, RpcTransport, isRecord } from "./rpc-transport.js";
 import { eventTranslator } from "./session-events.js";
 import { marisaTools, registerTools } from "./tools/index.js";
@@ -24,12 +27,12 @@ export type Mode = Methods["runtime.ping"]["result"]["mode"];
 export const version = pkg.version;
 const native = ["read", "write", "edit", "bash", "grep", "find", "ls"];
 
-function modelByName(runtime: ModelRuntime, name?: string | null) {
+function modelByName(runtime: ModelRuntime, name?: string | null, required = true) {
   if (!name) return undefined;
   const split = name.indexOf("/");
   const model = split >= 0 ? runtime.getModel(name.slice(0, split), name.slice(split + 1)) :
     runtime.getModels().find(m => m.id === name);
-  if (!model) throw new RpcError(-32602, "Unknown model: " + name);
+  if (!model && required) throw new RpcError(-32602, "Unknown model: " + name);
   return model;
 }
 
@@ -68,7 +71,7 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true }),
       "runtime.listModels": async () => ({ models: await this.models() }),
       "session.open": p => this.open(p),
       "session.prompt": p => this.withSession(p.sessionId, live => this.prompt(live, p)),
@@ -116,12 +119,13 @@ export class SessionHub {
   private runtime(config?: Open["proxyConfig"]) {
     if (this.mode === "remote-agent") return remoteModelRuntime(config);
     return this.localModels ??= ModelRuntime.create({ authPath: this.agentDir + "/auth.json", modelsPath: this.agentDir + "/models.json" })
+      .then(installLocalModelGateway)
       .catch(error => { this.localModels = undefined; throw error; });
   }
 
   private async models() {
     const runtime = await this.runtime();
-    return runtime.getModels().map(({ provider, id, name }) => ({
+    return runtime.getModels().filter(model => !model.provider.startsWith(CUSTOM_PROVIDER_PREFIX)).map(({ provider, id, name }) => ({
       provider, id, name, fullId: provider + "/" + id, hasAuth: runtime.hasConfiguredAuth(provider),
     }));
   }
@@ -170,6 +174,9 @@ export class SessionHub {
     }
     const remote = this.mode === "remote-agent";
     const runtime = await this.runtime(proxyConfig);
+    syncCustomModels(runtime, params.customModelGateway ?? null);
+    const modelName = session.model ?? context.project.defaultModel;
+    const model = modelByName(runtime, modelName, !modelName?.startsWith(CUSTOM_PROVIDER_PREFIX));
     const trust = { projectTrusted: false };
     const settings = remote ? SettingsManager.inMemory({}, trust) : SettingsManager.create(cwd, this.agentDir, trust);
     // reload() resolves packages before it checks noExtensions. Give resource discovery
@@ -212,7 +219,7 @@ export class SessionHub {
       ({ session: pi } = await createAgentSession({
         cwd, agentDir: this.agentDir, settingsManager: settings, modelRuntime: runtime, sessionManager: manager,
         resourceLoader: loader, noTools: coordinator ? "builtin" : undefined, tools: names,
-        model: modelByName(runtime, session.model ?? context.project.defaultModel), thinkingLevel: thinkingLevel(session.thinkingLevel),
+        model, thinkingLevel: thinkingLevel(session.thinkingLevel) ?? customThinkingLevel(runtime, model),
       }));
       await pi.bindExtensions({ mode: "rpc", onError: error => console.error(error.error) });
       const active = new Set(pi.getActiveToolNames());
@@ -227,6 +234,22 @@ export class SessionHub {
 
   private async prompt(live: Live, p: Methods["session.prompt"]["params"]) {
     if (typeof p.text !== "string") throw new RpcError(-32602, "Expected prompt text");
+    if (live.pi.isIdle && p.customModelGateway !== undefined) {
+      const { pi, params } = live;
+      const runtime = pi.modelRuntime;
+      syncCustomModels(runtime, p.customModelGateway);
+      const selected = params.session.model ?? params.context.project.defaultModel;
+      const active = pi.model;
+      if (selected?.startsWith(CUSTOM_PROVIDER_PREFIX) || active?.provider.startsWith(CUSTOM_PROVIDER_PREFIX)) {
+        const current = selected
+          ? modelByName(runtime, selected)
+          : active && runtime.getModel(active.provider, active.id);
+        if (!current) throw new RpcError(-32602, "Select an available model before sending a prompt");
+        if (!isDeepStrictEqual(current, active)) await pi.setModel(current);
+        pi.setThinkingLevel(thinkingLevel(params.session.thinkingLevel) ?? customThinkingLevel(runtime, current) ?? "off");
+      }
+    }
+    if (p.smartApprovalModel !== undefined) live.params.smartApprovalModel = p.smartApprovalModel;
     return new Promise<{ accepted: boolean }>((resolve, reject) => {
       let accepted = false;
       const accept = () => { accepted = true; resolve({ accepted: true }); };
@@ -239,14 +262,22 @@ export class SessionHub {
   }
 
   private async update({ pi, params, flush }: Live, p: Update) {
-    const thinking = thinkingLevel(p.thinkingLevel);
+    thinkingLevel(p.thinkingLevel);
     if (p.approvalMode !== undefined && !["ask", "smart", "auto"].includes(p.approvalMode)) throw new RpcError(-32602, "Invalid approval mode");
+    if (p.customModelGateway !== undefined) syncCustomModels(pi.modelRuntime, p.customModelGateway);
     if (p.model !== undefined) {
       const model = modelByName(pi.modelRuntime, p.model ?? params.context.project.defaultModel) ?? pi.modelRuntime.getAvailableSnapshot()[0];
       if (!model) throw new RpcError(-32602, "No available default model");
       await pi.setModel(model);
+      params.session.model = p.model;
     }
-    if (p.thinkingLevel !== undefined) pi.setThinkingLevel(thinking ?? pi.settingsManager.getDefaultThinkingLevel() ?? "medium");
+    if (p.thinkingLevel !== undefined) params.session.thinkingLevel = p.thinkingLevel;
+    if (p.model !== undefined || p.thinkingLevel !== undefined) {
+      const level = thinkingLevel(params.session.thinkingLevel) ?? customThinkingLevel(pi.modelRuntime, pi.model);
+      if (p.thinkingLevel !== undefined || level !== undefined) {
+        pi.setThinkingLevel(level ?? pi.settingsManager.getDefaultThinkingLevel() ?? "medium");
+      }
+    }
     if (p.approvalMode) params.session.approvalMode = p.approvalMode;
     if (p.smartApprovalModel !== undefined) params.smartApprovalModel = p.smartApprovalModel;
     flush();

@@ -44,6 +44,25 @@ pub async fn list_models(c: App<'_>) -> Reply<Vec<ModelCatalogItem>> {
     Ok(c.models().await?)
 }
 #[tauri::command]
+pub fn get_model_settings(c: App<'_>) -> Reply<Value> {
+    Ok(c.model_settings.public()?)
+}
+#[tauri::command]
+pub fn save_model_settings(
+    c: App<'_>,
+    input: crate::model_settings::SaveModelSettingsInput,
+) -> Reply<Value> {
+    Ok(c.model_settings.save(input)?)
+}
+#[tauri::command]
+pub async fn discover_provider_models(
+    c: App<'_>,
+    input: crate::model_settings::DiscoverModelsInput,
+) -> Reply<Vec<crate::model_settings::CustomModel>> {
+    let settings = c.settings.lock().clone();
+    Ok(c.model_settings.discover(input, settings).await?)
+}
+#[tauri::command]
 pub async fn list_servers(c: App<'_>) -> Reply<Vec<SshServer>> {
     take(json!(c.db.list(Servers, None)?))
 }

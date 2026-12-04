@@ -754,11 +754,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             <div className="ml-auto flex flex-wrap items-center gap-1.5">
               {/* Approval Mode */}
               <div
-                className={`inline-flex h-7 items-center gap-1 rounded-[7px] px-2 transition hover:bg-[var(--surface-2)] ${approvalToneClass(
+                className={`relative inline-flex h-7 items-center rounded-[7px] transition hover:bg-[var(--surface-2)] ${approvalToneClass(
                   session.approvalMode
                 )}`}
               >
-                <Shield className="h-3.5 w-3.5 shrink-0" />
+                <Shield
+                  aria-hidden
+                  className="pointer-events-none absolute left-2 h-3.5 w-3.5 shrink-0"
+                />
                 <select
                   aria-label="审批规则"
                   value={session.approvalMode}
@@ -767,7 +770,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       approvalMode: e.target.value as ApprovalMode,
                     })
                   }
-                  className="cursor-pointer bg-transparent text-[12px] font-medium outline-none"
+                  className="h-full cursor-pointer rounded-[7px] bg-transparent pl-7 pr-[26px] text-[12px] font-medium outline-none"
                 >
                   <option value="smart" className="bg-[var(--popover)] text-[var(--fg)]">
                     智能审批
@@ -809,7 +812,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     thinkingLevel: event.target.value,
                   }).catch(() => {});
                 }}
-                className="h-7 cursor-pointer rounded-[7px] bg-transparent px-2 text-[12px] font-medium text-[var(--fg-2)] outline-none transition hover:bg-[var(--surface-2)] hover:text-[var(--fg)]"
+                className="h-7 cursor-pointer rounded-[7px] bg-transparent pl-2 pr-[26px] text-[12px] font-medium text-[var(--fg-2)] outline-none transition hover:bg-[var(--surface-2)] hover:text-[var(--fg)]"
               >
                 {levels.map((level) => (
                   <option

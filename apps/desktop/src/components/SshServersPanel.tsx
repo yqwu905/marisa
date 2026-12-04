@@ -1064,7 +1064,7 @@ export const SshServersPanel: React.FC<SshServersPanelProps> = ({
                                   upstreamProxyMode: e.target.value as ProxyMode,
                                 })
                               }
-                              className="orca-input h-8 w-full px-2 text-[12px]"
+                              className="orca-input h-8 w-full pl-2 pr-7 text-[12px]"
                             >
                               <option value="direct">直连</option>
                               <option value="system">系统代理</option>
@@ -1081,7 +1081,7 @@ export const SshServersPanel: React.FC<SshServersPanelProps> = ({
                                   defaultApprovalMode: e.target.value as ApprovalMode,
                                 })
                               }
-                              className="orca-input h-8 w-full px-2 text-[12px]"
+                              className="orca-input h-8 w-full pl-2 pr-7 text-[12px]"
                             >
                               <option value="smart">模型智能审批</option>
                               <option value="ask">人工审批</option>
@@ -1149,7 +1149,7 @@ export const SshServersPanel: React.FC<SshServersPanelProps> = ({
                                   setApplyDefaultsOnOverwrite(false);
                                 }
                               }}
-                              className="orca-input h-7 px-2 text-[11.5px]"
+                              className="orca-input h-7 pl-2 pr-7 text-[11.5px]"
                             >
                               <option value="skip">跳过</option>
                               <option value="overwrite">覆盖</option>
@@ -1271,7 +1271,7 @@ export const SshServersPanel: React.FC<SshServersPanelProps> = ({
                         onChange={(e) =>
                           setForm({ ...form, authMethod: e.target.value as AuthMethod })
                         }
-                        className="orca-input h-8 w-full px-2.5 text-[12.5px]"
+                        className="orca-input h-8 w-full pl-2.5 pr-7 text-[12.5px]"
                       >
                         <option value="key">SSH 私钥</option>
                         <option value="password">密码</option>
@@ -1353,7 +1353,7 @@ export const SshServersPanel: React.FC<SshServersPanelProps> = ({
                             upstreamProxyMode: e.target.value as ProxyMode,
                           })
                         }
-                        className="orca-input h-8 w-full px-2.5 text-[12.5px]"
+                        className="orca-input h-8 w-full pl-2.5 pr-7 text-[12.5px]"
                       >
                         <option value="direct">直连</option>
                         <option value="system">系统代理</option>
@@ -1370,7 +1370,7 @@ export const SshServersPanel: React.FC<SshServersPanelProps> = ({
                             defaultApprovalMode: e.target.value as ApprovalMode,
                           })
                         }
-                        className="orca-input h-8 w-full px-2.5 text-[12.5px]"
+                        className="orca-input h-8 w-full pl-2.5 pr-7 text-[12.5px]"
                       >
                         <option value="smart">模型智能审批</option>
                         <option value="ask">人工审批</option>

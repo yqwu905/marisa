@@ -283,7 +283,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             defaultApprovalMode: e.target.value as ApprovalMode,
                           });
                         }}
-                        className="orca-input h-8 w-52 px-2.5 text-[12.5px]"
+                        className="orca-input h-8 w-52 pl-2.5 pr-7 text-[12.5px]"
                       >
                         <option value="smart">模型智能审批</option>
                         <option value="auto">自动执行</option>
@@ -327,7 +327,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             defaultUpstreamProxyMode: e.target.value as ProxyMode,
                           });
                         }}
-                        className="orca-input h-8 w-52 px-2.5 text-[12.5px]"
+                        className="orca-input h-8 w-52 pl-2.5 pr-7 text-[12.5px]"
                       >
                         <option value="direct">直连</option>
                         <option value="system">系统代理</option>

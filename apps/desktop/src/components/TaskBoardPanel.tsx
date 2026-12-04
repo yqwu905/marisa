@@ -205,7 +205,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
                 status: e.target.value as TaskStatus,
               })
             }
-            className="orca-input h-7 px-2 text-[11.5px]"
+            className="orca-input h-7 pl-2 pr-7 text-[11.5px]"
           >
             {(Object.keys(STATUS_META) as TaskStatus[]).map((st) => (
               <option key={st} value={st}>
@@ -217,7 +217,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
           <select
             value={newPriority}
             onChange={(e) => setNewPriority(e.target.value as TaskPriority)}
-            className="orca-input h-7 px-2 text-[11.5px]"
+            className="orca-input h-7 pl-2 pr-7 text-[11.5px]"
           >
             <option value="low">低</option>
             <option value="medium">中</option>
@@ -330,7 +330,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
                   })
                 }
                 aria-label="优先级"
-                className="orca-input h-7 px-2 text-[11.5px]"
+                className="orca-input h-7 pl-2 pr-7 text-[11.5px]"
               >
                 {(Object.keys(PRIORITY_META) as TaskPriority[]).map((p) => (
                   <option key={p} value={p}>
@@ -346,7 +346,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
                   })
                 }
                 aria-label="状态"
-                className="orca-input h-7 px-2 text-[11.5px]"
+                className="orca-input h-7 pl-2 pr-7 text-[11.5px]"
               >
                 {(Object.keys(STATUS_META) as TaskStatus[]).map((st) => (
                   <option key={st} value={st}>
@@ -721,7 +721,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
           value={filterFolderId}
           onChange={(e) => setFilterFolderId(e.target.value)}
           aria-label="按文件夹筛选"
-          className="orca-input h-7 min-w-0 flex-1 px-2 text-[11.5px]"
+          className="orca-input h-7 min-w-0 flex-1 pl-2 pr-7 text-[11.5px]"
         >
           <option value="">全部目录</option>
           {folders.map((f) => (

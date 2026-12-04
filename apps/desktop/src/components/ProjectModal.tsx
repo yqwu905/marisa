@@ -391,7 +391,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                   onChange={(e) =>
                     setDefaultApprovalMode(e.target.value as ApprovalMode)
                   }
-                  className="orca-input h-8 w-full px-2.5 text-[12.5px]"
+                  className="orca-input h-8 w-full pl-2.5 pr-7 text-[12.5px]"
                 >
                   <option value="smart">模型智能审批</option>
                   <option value="auto">自动执行</option>
@@ -563,7 +563,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                                       setEditSshServerId(servers[0].id);
                                     }
                                   }}
-                                  className="orca-input h-8 px-2.5 text-[12.5px] disabled:cursor-not-allowed disabled:opacity-55"
+                                  className="orca-input h-8 pl-2.5 pr-7 text-[12.5px] disabled:cursor-not-allowed disabled:opacity-55"
                                 >
                                   <option value="local">本地</option>
                                   <option value="ssh">SSH</option>
@@ -576,7 +576,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                                   disabled={boundSessions.length > 0}
                                   value={editSshServerId}
                                   onChange={(e) => setEditSshServerId(e.target.value)}
-                                  className="orca-input h-8 w-full px-2.5 text-[12.5px] disabled:cursor-not-allowed disabled:opacity-55"
+                                  className="orca-input h-8 w-full pl-2.5 pr-7 text-[12.5px] disabled:cursor-not-allowed disabled:opacity-55"
                                 >
                                   <option value="">选择 SSH 服务器</option>
                                   {servers.map((s) => (
@@ -737,7 +737,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                             setSshServerId(servers[0].id);
                           }
                         }}
-                        className="orca-input h-8 px-2.5 text-[12.5px]"
+                        className="orca-input h-8 pl-2.5 pr-7 text-[12.5px]"
                       >
                         <option value="local">本地</option>
                         <option value="ssh">SSH</option>
@@ -752,7 +752,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                           setSshServerId(e.target.value);
                           setAddFolderError(null);
                         }}
-                        className="orca-input h-8 w-full px-2.5 text-[12.5px]"
+                        className="orca-input h-8 w-full pl-2.5 pr-7 text-[12.5px]"
                       >
                         <option value="">选择 SSH 服务器</option>
                         {servers.map((s) => (

@@ -629,7 +629,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 value={activeProjectId ?? ""}
                 onChange={(e) => onSelectProject(e.target.value)}
                 aria-label="选择项目"
-                className="orca-input h-8 min-w-0 flex-1 bg-[var(--sidebar-card)] px-2.5 text-[12.5px] font-medium"
+                className="orca-input h-8 min-w-0 flex-1 bg-[var(--sidebar-card)] pl-2.5 pr-7 text-[12.5px] font-medium"
               >
                 {projects.map((p) => (
                   <option key={p.id} value={p.id}>

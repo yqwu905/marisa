@@ -21,6 +21,7 @@ import { invokeCmd } from "../lib/tauri";
 import { ProviderIcon } from "./ProviderIcon";
 
 const field = "orca-input h-8 w-full min-w-0 px-2.5 text-[12.5px]";
+const selectField = "orca-input h-8 w-full min-w-0 pl-2.5 pr-7 text-[12.5px]";
 const action = "orca-btn-ghost h-8 px-2.5 text-[12px]";
 const checkClass = "h-3.5 w-3.5 shrink-0 cursor-pointer accent-[var(--primary)]";
 const pageSize = 40;
@@ -528,7 +529,7 @@ function CustomProviderEditor({
           <label className="space-y-1 text-[var(--fg-2)]">
             <span className="text-[11.5px] text-[var(--fg-3)]">最大输出参数</span>
             <select
-              className={field + " font-mono-code"}
+              className={selectField + " font-mono-code"}
               value={provider.maxTokensField}
               onChange={(event) =>
                 onChange({
@@ -888,7 +889,7 @@ function CustomModelEditor({
         <label className="space-y-1">
           <span className="text-[11px] text-[var(--fg-3)]">默认思考等级</span>
           <select
-            className={field}
+            className={selectField}
             value={model.defaultThinkingLevel}
             onChange={(event) =>
               onChange({

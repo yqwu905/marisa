@@ -681,7 +681,7 @@ export const TokenStatsPanel: React.FC<TokenStatsPanelProps> = ({
               onChange={(e) =>
                 setGranularity(e.target.value as TokenStatsTimeGranularity | "auto")
               }
-              className="orca-input h-7 px-2 text-[11.5px]"
+              className="orca-input h-7 pl-2 pr-7 text-[11.5px]"
             >
               <option value="auto">自动</option>
               <option value="hour">按小时</option>
@@ -692,8 +692,11 @@ export const TokenStatsPanel: React.FC<TokenStatsPanelProps> = ({
         </div>
 
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="orca-input flex h-8 items-center gap-1.5 px-2.5">
-            <FolderKanban className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+          <div className="relative flex h-8 items-center">
+            <FolderKanban
+              aria-hidden
+              className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--fg-3)]"
+            />
             <select
               value={projectId}
               onChange={(e) => {
@@ -701,7 +704,7 @@ export const TokenStatsPanel: React.FC<TokenStatsPanelProps> = ({
                 setFolderId("");
               }}
               aria-label="按项目筛选"
-              className="min-w-0 flex-1 bg-transparent text-[12px] text-[var(--fg)] outline-none"
+              className="orca-input h-full w-full min-w-0 pl-[30px] pr-7 text-[12px]"
             >
               <option value="">全部项目</option>
               {(activeFilterOptions?.projects ?? []).map((opt) => (
@@ -712,13 +715,16 @@ export const TokenStatsPanel: React.FC<TokenStatsPanelProps> = ({
             </select>
           </div>
 
-          <div className="orca-input flex h-8 items-center gap-1.5 px-2.5">
-            <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+          <div className="relative flex h-8 items-center">
+            <Cpu
+              aria-hidden
+              className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--fg-3)]"
+            />
             <select
               value={model}
               onChange={(e) => setModel(e.target.value)}
               aria-label="按模型筛选"
-              className="font-mono-code min-w-0 flex-1 bg-transparent text-[11.5px] text-[var(--fg)] outline-none"
+              className="orca-input font-mono-code h-full w-full min-w-0 pl-[30px] pr-7 text-[11.5px]"
             >
               <option value="">全部模型</option>
               {(activeFilterOptions?.models ?? []).map((opt) => (
@@ -729,13 +735,16 @@ export const TokenStatsPanel: React.FC<TokenStatsPanelProps> = ({
             </select>
           </div>
 
-          <div className="orca-input flex h-8 items-center gap-1.5 px-2.5">
-            <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+          <div className="relative flex h-8 items-center">
+            <Folder
+              aria-hidden
+              className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--fg-3)]"
+            />
             <select
               value={folderId}
               onChange={(e) => setFolderId(e.target.value)}
               aria-label="按目录筛选"
-              className="min-w-0 flex-1 bg-transparent text-[12px] text-[var(--fg)] outline-none"
+              className="orca-input h-full w-full min-w-0 pl-[30px] pr-7 text-[12px]"
             >
               <option value="">全部目录</option>
               {folderOptions.map((opt) => (

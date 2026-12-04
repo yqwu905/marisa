@@ -1,0 +1,264 @@
+import type {
+  AgentSessionRecord,
+  ApprovalDecision,
+  ApprovalMode,
+  ApprovalRequest,
+  CreateTaskInput,
+  MemoryFileEntry,
+  ModelCatalogItem,
+  Project,
+  ProjectFolder,
+  ProjectTask,
+  SessionEventPayload,
+  SshServerPublicInfo,
+  TaskStatus,
+  UpdateTaskInput,
+} from "./models.js";
+
+/**
+ * Strict LF-delimited JSON-RPC 2.0 envelope exchanged over stdio between
+ * Tauri Rust Control Plane and Pi Agent Runtime (both local sidecar and remote marisa-agent).
+ */
+export interface JsonRpcRequest<TParams = unknown> {
+  jsonrpc: "2.0";
+  id: string | number;
+  method: string;
+  params?: TParams;
+}
+
+export interface JsonRpcNotification<TParams = unknown> {
+  jsonrpc: "2.0";
+  method: string;
+  params?: TParams;
+}
+
+export interface JsonRpcSuccess<TResult = unknown> {
+  jsonrpc: "2.0";
+  id: string | number;
+  result: TResult;
+}
+
+export interface JsonRpcErrorObject {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+export interface JsonRpcFailure {
+  jsonrpc: "2.0";
+  id: string | number | null;
+  error: JsonRpcErrorObject;
+}
+
+export type JsonRpcMessage =
+  | JsonRpcRequest
+  | JsonRpcNotification
+  | JsonRpcSuccess
+  | JsonRpcFailure;
+
+/**
+ * Proxy & LLM Gateway runtime parameters passed by Rust Control Plane to a remote marisa-agent.
+ */
+export interface RemoteProxyConfig {
+  /** Local loopback proxy URL on the SSH server, e.g. http://127.0.0.1:43210 */
+  httpProxyUrl: string | null;
+  /** Inject HTTP_PROXY/HTTPS_PROXY into bash subprocesses */
+  proxyBashEnabled: boolean;
+  /** Local loopback LLM Gateway base URL on the SSH server, e.g. http://127.0.0.1:43211 */
+  llmGatewayUrl: string | null;
+  /** Ephemeral per-connection bearer token accepted by Rust Local LLM Gateway (NOT a real API key!) */
+  llmGatewayToken: string | null;
+  /** Available models hydrated from local ~/.pi/agent so remote agent knows configured models without auth.json */
+  availableModels?: ModelCatalogItem[];
+}
+
+export interface SessionInitContext {
+  project: Project;
+  folders: ProjectFolder[];
+  currentFolder: ProjectFolder | null;
+  linkedTask: ProjectTask | null;
+  memoryIndexContent: string;
+}
+
+/**
+ * Control Plane -> Agent Runtime requests (Rust calls Sidecar or Remote marisa-agent)
+ */
+export interface RuntimeRpcMethods {
+  "runtime.ping": {
+    params: Record<string, never>;
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number };
+  };
+  "runtime.listModels": {
+    params: Record<string, never>;
+    result: { models: ModelCatalogItem[] };
+  };
+  "session.open": {
+    params: {
+      session: AgentSessionRecord;
+      rootSessionId: string;
+      cwd: string | null;
+      context: SessionInitContext;
+      /** Persisted JSONL history lines from local ~/.marisa/sessions/<id>.jsonl */
+      initialJsonlLines: string[];
+      proxyConfig?: RemoteProxyConfig | null;
+      smartApprovalModel?: string | null;
+    };
+    result: { sessionId: string; model: string | null };
+  };
+  "session.prompt": {
+    params: {
+      sessionId: string;
+      text: string;
+      streamingBehavior?: "steer" | "followUp";
+    };
+    result: { accepted: boolean };
+  };
+  "session.abort": {
+    params: { sessionId: string };
+    result: { aborted: boolean };
+  };
+  "session.updateConfig": {
+    params: {
+      sessionId: string;
+      model?: string | null;
+      thinkingLevel?: string | null;
+      approvalMode?: ApprovalMode;
+      smartApprovalModel?: string | null;
+    };
+    result: { ok: boolean };
+  };
+  "session.close": {
+    params: { sessionId: string };
+    result: { closed: boolean };
+  };
+  "approval.resolve": {
+    params: ApprovalDecision;
+    result: { ok: boolean };
+  };
+}
+
+/**
+ * Agent Runtime -> Control Plane callback requests (Sidecar or Remote marisa-agent calls Rust Core)
+ */
+export interface HostCallbackRpcMethods {
+  "host.server.list": {
+    params: { projectId: string };
+    result: { servers: SshServerPublicInfo[] };
+  };
+  "host.server.get": {
+    params: { projectId: string; serverIdOrName: string };
+    result: { server: SshServerPublicInfo | null };
+  };
+  "host.project.get": {
+    params: { projectId: string };
+    result: { project: Project; folders: ProjectFolder[] };
+  };
+  "host.folder.list": {
+    params: { projectId: string };
+    result: { folders: ProjectFolder[] };
+  };
+  "host.folder.get": {
+    params: { projectId: string; folderIdOrAlias: string };
+    result: { folder: ProjectFolder | null; server: SshServerPublicInfo | null };
+  };
+  "host.task.list": {
+    params: {
+      projectId: string;
+      status?: TaskStatus;
+      folderId?: string;
+      parentTaskId?: string | null;
+    };
+    result: { tasks: ProjectTask[] };
+  };
+  "host.task.get": {
+    params: { projectId: string; taskIdOrKey: string };
+    result: { task: ProjectTask | null; subtasks: ProjectTask[] };
+  };
+  "host.task.create": {
+    params: CreateTaskInput & { sessionId: string };
+    result: { task: ProjectTask };
+  };
+  "host.task.update": {
+    params: {
+      projectId: string;
+      taskIdOrKey: string;
+      sessionId: string;
+      patch: UpdateTaskInput;
+    };
+    result: { task: ProjectTask };
+  };
+  "host.memory.list": {
+    params: { projectId: string };
+    result: { files: MemoryFileEntry[] };
+  };
+  "host.memory.read": {
+    params: { projectId: string; path: string };
+    result: { path: string; content: string | null };
+  };
+  "host.memory.write": {
+    params: { projectId: string; path: string; content: string };
+    result: { path: string; sizeBytes: number };
+  };
+  "host.memory.edit": {
+    params: {
+      projectId: string;
+      path: string;
+      oldText: string;
+      newText: string;
+    };
+    result: { path: string; replaced: boolean; sizeBytes: number };
+  };
+  /** Called only by Project Coordinator session to spawn or continue a Folder Subagent */
+  "host.subagent.delegate": {
+    params: {
+      projectId: string;
+      parentSessionId: string;
+      folderIdOrAlias: string;
+      prompt: string;
+      subSessionId?: string | null;
+      title?: string | null;
+    };
+    result: {
+      subSessionId: string;
+      folderAlias: string;
+      summary: string;
+      isError: boolean;
+    };
+  };
+  /** Called by Project Coordinator to read recent messages of an existing Folder Subagent */
+  "host.subagent.read": {
+    params: {
+      projectId: string;
+      parentSessionId: string;
+      subSessionId: string;
+      maxMessages?: number;
+    };
+    result: {
+      subSession: AgentSessionRecord;
+      messages: Array<{ role: string; text: string; timestamp: string }>;
+    };
+  };
+  /** Ask Rust Core to surface an approval card in UI and block until user decides */
+  "host.approval.request": {
+    params: {
+      request: ApprovalRequest;
+    };
+    result: ApprovalDecision;
+  };
+}
+
+/**
+ * Unidirectional notifications from Agent Runtime -> Control Plane
+ */
+export interface RuntimeToHostNotifications {
+  "event.session": {
+    sessionId: string;
+    rootSessionId: string;
+    timestamp: string;
+    payload: SessionEventPayload;
+  };
+  "event.jsonlAppend": {
+    sessionId: string;
+    lines: string[];
+  };
+}

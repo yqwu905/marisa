@@ -1,0 +1,16 @@
+{
+  "name": "marisa-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@11.1.2",
+  "scripts": {
+    "build:shared": "pnpm --filter @marisa/shared build",
+    "build:runtime": "pnpm --filter @marisa/agent-runtime build",
+    "build:agent-bin": "pnpm --filter @marisa/agent-runtime build:binary",
+    "dev:desktop": "pnpm --filter @marisa/desktop dev",
+    "dev:tauri": "pnpm --filter @marisa/desktop tauri dev",
+    "build:desktop": "pnpm --filter @marisa/desktop build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  }
+}

@@ -1,0 +1,275 @@
+import { existsSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import { isAbsolute, join } from "node:path";
+import { stat } from "node:fs/promises";
+import {
+  createAgentSession, createBashToolDefinition, DefaultResourceLoader, getAgentDir, ModelRuntime,
+  SessionManager, SettingsManager, type AgentSession, type FileEntry,
+} from "@earendil-works/pi-coding-agent";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { RuntimeRpcMethods, SessionEventPayload } from "@marisa/shared";
+import { ApprovalPolicy, modelClassifier } from "./approval.js";
+import { HostClient } from "./host-client.js";
+import { orientation } from "./prompt.js";
+import { bashProxyHook, remoteModelRuntime } from "./proxy-hooks.js";
+import { RpcError, RpcTransport, isRecord } from "./rpc-transport.js";
+import { eventTranslator } from "./session-events.js";
+import { marisaTools, registerTools } from "./tools/index.js";
+import pkg from "../package.json" with { type: "json" };
+
+type Methods = RuntimeRpcMethods;
+type Open = Methods["session.open"]["params"];
+type Update = Methods["session.updateConfig"]["params"];
+export type Mode = Methods["runtime.ping"]["result"]["mode"];
+export const version = pkg.version;
+const native = ["read", "write", "edit", "bash", "grep", "find", "ls"];
+
+function modelByName(runtime: ModelRuntime, name?: string | null) {
+  if (!name) return undefined;
+  const split = name.indexOf("/");
+  const model = split >= 0 ? runtime.getModel(name.slice(0, split), name.slice(split + 1)) :
+    runtime.getModels().find(m => m.id === name);
+  if (!model) throw new RpcError(-32602, "Unknown model: " + name);
+  return model;
+}
+
+function thinkingLevel(level?: string | null): ThinkingLevel | undefined {
+  if (level == null) return undefined;
+  switch (level) {
+    case "off": case "minimal": case "low": case "medium": case "high": case "xhigh": case "max": return level;
+    default: throw new RpcError(-32602, "Unknown thinking level: " + level);
+  }
+}
+
+interface Live {
+  pi: AgentSession;
+  params: Open;
+  approval: ApprovalPolicy;
+  flush(): void;
+  emit(payload: SessionEventPayload): void;
+}
+
+export class SessionHub {
+  private sessions = new Map<string, Promise<Live>>();
+  private ready = new Map<string, Live>();
+  private operations = new Map<string, Promise<void>>();
+  private closing = new Map<string, Promise<{ closed: boolean }>>();
+  private localModels?: Promise<ModelRuntime>;
+  private stopped = false;
+  private invocations = 0;
+  private host: HostClient;
+  get activeSessions() { return this.sessions.size; }
+
+  get idle() {
+    return this.invocations === 0 && !this.operations.size && this.ready.size === this.sessions.size &&
+      [...this.ready.values()].every(live => live.pi.isIdle);
+  }
+
+  constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
+    this.host = new HostClient(transport);
+    const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions }),
+      "runtime.listModels": async () => ({ models: await this.models() }),
+      "session.open": p => this.open(p),
+      "session.prompt": p => this.withSession(p.sessionId, live => this.prompt(live, p)),
+      "session.abort": p => this.withSession(p.sessionId, async ({ pi }) => {
+        pi.clearQueue();
+        await pi.abort();
+        return { aborted: true };
+      }),
+      "session.updateConfig": p => this.withSession(p.sessionId, live => this.update(live, p)),
+      "session.close": p => this.close(p.sessionId),
+      "approval.resolve": decision => {
+        for (const live of this.ready.values()) {
+          if (live.approval.resolve(decision)) return { ok: true };
+        }
+        return { ok: false };
+      },
+    };
+    for (const [method, fn] of Object.entries(handlers)) transport.on(method, async params => {
+      if (this.stopped) throw new RpcError(-32000, "Runtime is closing");
+      if (!isRecord(params)) throw new RpcError(-32602, "Expected named parameters");
+      this.invocations++;
+      try { return await fn(params as never); }
+      finally { this.invocations--; }
+    });
+  }
+
+  private get(id: string) {
+    const live = this.sessions.get(id);
+    if (!live || this.closing.has(id)) throw new RpcError(-32001, "Session is closed or missing: " + id);
+    return live;
+  }
+
+  // Serialize configuration changes and prompt acceptance for the same session.
+  // The accepted Pi turn continues independently, so abort and steering remain available.
+  private withSession<T>(id: string, operation: (live: Live) => Promise<T>): Promise<T> {
+    const opening = this.get(id);
+    const previous = this.operations.get(id);
+    const result = Promise.all([previous, opening]).then(([, live]) => operation(live));
+    const tail = result.then(() => {}, () => {});
+    this.operations.set(id, tail);
+    void tail.then(() => { if (this.operations.get(id) === tail) this.operations.delete(id); });
+    return result;
+  }
+
+  private runtime(config?: Open["proxyConfig"]) {
+    if (this.mode === "remote-agent") return remoteModelRuntime(config);
+    return this.localModels ??= ModelRuntime.create({ authPath: this.agentDir + "/auth.json", modelsPath: this.agentDir + "/models.json" })
+      .catch(error => { this.localModels = undefined; throw error; });
+  }
+
+  private async models() {
+    const runtime = await this.runtime();
+    return runtime.getModels().map(({ provider, id, name }) => ({
+      provider, id, name, fullId: provider + "/" + id, hasAuth: runtime.hasConfiguredAuth(provider),
+    }));
+  }
+
+  private async open(p: Open) {
+    const id = p.session?.id;
+    if (!id || !p.context || !p.rootSessionId || !Array.isArray(p.initialJsonlLines) ||
+      !["project", "folder", "subagent"].includes(p.session.scope) ||
+      !["ask", "smart", "auto"].includes(p.session.approvalMode)) throw new RpcError(-32602, "Invalid session.open parameters");
+    if ((this.mode === "local-sidecar") !== (p.session.nodeHost === "local") ||
+      (p.session.scope === "project" && (this.mode !== "local-sidecar" || p.cwd !== null))) {
+      throw new RpcError(-32602, "Invalid session host or coordinator cwd");
+    }
+    const entries: FileEntry[] = p.initialJsonlLines.map(line => {
+      let entry: unknown;
+      try { entry = JSON.parse(line); } catch { throw new RpcError(-32602, "Invalid session JSONL entry"); }
+      if (!isRecord(entry) || typeof entry.type !== "string") throw new RpcError(-32602, "Invalid session JSONL entry");
+      return entry as unknown as FileEntry;
+    });
+    if (entries.length && (entries[0].type !== "session" || entries[0].id !== id || entries.slice(1).some(e => e.type === "session"))) {
+      throw new RpcError(-32602, "Invalid session JSONL header");
+    }
+    if (this.closing.has(id)) throw new RpcError(-32001, "Session is closing");
+    let started = this.sessions.get(id);
+    if (!started) {
+      started = this.create(p, entries).catch(error => { this.sessions.delete(id); throw error; });
+      this.sessions.set(id, started);
+    }
+    const live = await started;
+    if (p.cwd !== live.params.cwd || p.session.scope !== live.params.session.scope ||
+        p.session.nodeHost !== live.params.session.nodeHost || p.session.projectId !== live.params.session.projectId ||
+        p.session.folderId !== live.params.session.folderId || p.rootSessionId !== live.params.rootSessionId ||
+        !isDeepStrictEqual(p.proxyConfig ?? null, live.params.proxyConfig ?? null)) {
+      throw new RpcError(-32602, "Session binding changed. Close the session before reopening it.");
+    }
+    this.ready.set(id, live);
+    const { pi } = live;
+    return { sessionId: id, model: pi.model ? pi.model.provider + "/" + pi.model.id : null };
+  }
+
+  private async create(params: Open, entries: FileEntry[]): Promise<Live> {
+    const { session, rootSessionId, context, proxyConfig } = params;
+    const cwd = params.cwd ?? this.agentDir;
+    if (session.scope !== "project" && (!params.cwd || !isAbsolute(cwd) || !(await stat(cwd)).isDirectory())) {
+      throw new RpcError(-32602, "Folder sessions require an absolute directory");
+    }
+    const remote = this.mode === "remote-agent";
+    const runtime = await this.runtime(proxyConfig);
+    const trust = { projectTrusted: false };
+    const settings = remote ? SettingsManager.inMemory({}, trust) : SettingsManager.create(cwd, this.agentDir, trust);
+    // reload() resolves packages before it checks noExtensions. Give resource discovery
+    // an install-free snapshot while preserving Pi's file-backed user preferences.
+    const resourceSettings = SettingsManager.inMemory({ ...settings.getGlobalSettings(), packages: [] }, trust);
+    const skillDir = join(cwd, ".pi", "skills");
+    const manager = SessionManager.inMemory(cwd, { id: session.id }, entries.length ? entries : undefined);
+    let cursor = manager.getEntryCount();
+    let needsHeader = entries.length === 0;
+    const flush = () => {
+      if (!needsHeader && manager.getEntryCount() === cursor) return;
+      const added = manager.getEntries().slice(cursor);
+      const lines = (needsHeader ? [manager.getHeader(), ...added] : added).map(e => JSON.stringify(e));
+      this.host.emit("event.jsonlAppend", { sessionId: session.id, lines });
+      cursor += added.length;
+      needsHeader = false;
+    };
+    const emit = (payload: SessionEventPayload) => this.host.emit("event.session", {
+      sessionId: session.id, rootSessionId, timestamp: new Date().toISOString(), payload,
+    });
+    const tools = marisaTools(this.host, session);
+    let pi: AgentSession | undefined;
+    const approval = new ApprovalPolicy(this.host, { sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
+      modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model));
+    const loader = new DefaultResourceLoader({
+      cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
+      additionalSkillPaths: session.scope !== "project" && existsSync(skillDir) ? [skillDir] : [],
+      noExtensions: true, noThemes: true, noSkills: remote, noPromptTemplates: remote,
+      extensionFactories: [extension => {
+        registerTools(extension, tools);
+        if (remote && session.scope !== "project") extension.registerTool(createBashToolDefinition(cwd, { spawnHook: bashProxyHook(proxyConfig) }));
+        extension.on("before_agent_start", e => ({ systemPrompt: orientation(session.scope, context) + "\n\n" + e.systemPrompt }));
+        extension.on("tool_call", (call, ctx) => approval.check(session.approvalMode, call, ctx.signal));
+      }],
+    });
+    await loader.reload();
+    const coordinator = session.scope === "project";
+    const names = [...(coordinator ? [] : native), ...tools.map(t => t.name)];
+    try {
+      ({ session: pi } = await createAgentSession({
+        cwd, agentDir: this.agentDir, settingsManager: settings, modelRuntime: runtime, sessionManager: manager,
+        resourceLoader: loader, noTools: coordinator ? "builtin" : undefined, tools: names,
+        model: modelByName(runtime, session.model ?? context.project.defaultModel), thinkingLevel: thinkingLevel(session.thinkingLevel),
+      }));
+      await pi.bindExtensions({ mode: "rpc", onError: error => console.error(error.error) });
+      const active = new Set(pi.getActiveToolNames());
+      if (names.some(name => !active.has(name)) || active.size !== names.length) throw new Error("Pi tool registration mismatch");
+      const translate = eventTranslator(emit);
+      pi.subscribe(event => { flush(); translate(event); });
+      flush();
+      emit({ kind: "status_changed", status: "idle" });
+      return { pi, params, approval, flush, emit };
+    } catch (error) { pi?.dispose(); throw error; }
+  }
+
+  private async prompt(live: Live, p: Methods["session.prompt"]["params"]) {
+    if (typeof p.text !== "string") throw new RpcError(-32602, "Expected prompt text");
+    return new Promise<{ accepted: boolean }>((resolve, reject) => {
+      let accepted = false;
+      const accept = () => { accepted = true; resolve({ accepted: true }); };
+      void live.pi.prompt(p.text, { streamingBehavior: p.streamingBehavior, source: "rpc", preflightResult: accept })
+        .then(accept, error => {
+          if (!accepted) reject(error);
+          live.emit({ kind: "error", message: error instanceof Error ? error.message : String(error) });
+        }).finally(live.flush);
+    });
+  }
+
+  private async update({ pi, params, flush }: Live, p: Update) {
+    const thinking = thinkingLevel(p.thinkingLevel);
+    if (p.approvalMode !== undefined && !["ask", "smart", "auto"].includes(p.approvalMode)) throw new RpcError(-32602, "Invalid approval mode");
+    if (p.model !== undefined) {
+      const model = modelByName(pi.modelRuntime, p.model ?? params.context.project.defaultModel) ?? pi.modelRuntime.getAvailableSnapshot()[0];
+      if (!model) throw new RpcError(-32602, "No available default model");
+      await pi.setModel(model);
+    }
+    if (p.thinkingLevel !== undefined) pi.setThinkingLevel(thinking ?? pi.settingsManager.getDefaultThinkingLevel() ?? "medium");
+    if (p.approvalMode) params.session.approvalMode = p.approvalMode;
+    if (p.smartApprovalModel !== undefined) params.smartApprovalModel = p.smartApprovalModel;
+    flush();
+    return { ok: true };
+  }
+
+  private close(id: string) {
+    const existing = this.closing.get(id);
+    if (existing) return existing;
+    const live = this.sessions.get(id);
+    if (!live) return Promise.resolve({ closed: false });
+    const closing = this.withSession(id, async ({ pi, flush, emit }) => {
+      try { await pi.abort(); flush(); emit({ kind: "status_changed", status: "closed" }); }
+      finally { pi.dispose(); }
+      return { closed: true };
+    }).finally(() => { this.ready.delete(id); this.sessions.delete(id); this.closing.delete(id); });
+    this.closing.set(id, closing);
+    return closing;
+  }
+
+  async shutdown() {
+    this.stopped = true;
+    await Promise.allSettled([...this.sessions.keys()].map(id => this.close(id)));
+    await (await this.localModels)?.settleCredentialWrites();
+  }
+}

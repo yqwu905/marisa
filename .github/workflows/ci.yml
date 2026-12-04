@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typescript:
+    name: TypeScript Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build shared contracts
+        run: pnpm --filter @marisa/shared build
+
+      - name: Typecheck, build, and test agent-runtime
+        run: |
+          pnpm --filter @marisa/agent-runtime typecheck
+          pnpm --filter @marisa/agent-runtime build
+          pnpm --filter @marisa/agent-runtime test
+
+      - name: Typecheck and build desktop UI
+        run: pnpm --filter @marisa/desktop build
+
+  rust-windows:
+    name: Rust Check & Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+
+      - name: Install and build frontend assets
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @marisa/shared build
+          pnpm --filter @marisa/desktop build
+
+      - name: Rust format, clippy, and unit tests
+        working-directory: apps/desktop/src-tauri
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test

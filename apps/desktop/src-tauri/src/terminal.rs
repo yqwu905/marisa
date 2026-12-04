@@ -1,0 +1,255 @@
+use crate::{
+    db::id,
+    models::*,
+    ssh::{quote, Remote},
+    Events,
+};
+use anyhow::{ensure, Context, Result};
+use parking_lot::Mutex;
+use portable_pty::{CommandBuilder, PtySize};
+use russh::{client, ChannelMsg};
+use serde_json::json;
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    sync::Arc,
+};
+
+enum Handle {
+    Local {
+        master: Box<dyn portable_pty::MasterPty + Send>,
+        writer: Box<dyn Write + Send>,
+        killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    },
+    Remote(
+        Arc<russh::ChannelWriteHalf<client::Msg>>,
+        tokio_util::sync::CancellationToken,
+    ),
+}
+#[derive(Clone, Default)]
+pub struct Terminals(Arc<Mutex<HashMap<String, Handle>>>);
+impl Terminals {
+    pub async fn open(
+        &self,
+        f: ProjectFolder,
+        remote: Option<&Remote>,
+        cols: u16,
+        rows: u16,
+        events: Events,
+    ) -> Result<TerminalSessionInfo> {
+        let size = size(cols, rows)?;
+        let id = id();
+        let info = TerminalSessionInfo {
+            id: id.clone(),
+            folder_id: f.id,
+            location_type: f.location_type,
+            node_host: f.ssh_server_id.unwrap_or_else(|| "local".into()),
+            cwd: f.path.clone(),
+            cols: cols.into(),
+            rows: rows.into(),
+        };
+        let registry = self.clone();
+        if let Some(r) = remote {
+            let task = r.pty_tasks.token();
+            ensure!(!r.closing.is_cancelled(), "SSH connection closing");
+            let open = async {
+                let mut ch = r.channel().await?;
+                ch.request_pty(true, "xterm-256color", cols.into(), rows.into(), 0, 0, &[])
+                    .await?;
+                wait_success(&mut ch).await?;
+                ch.request_shell(true).await?;
+                wait_success(&mut ch).await?;
+                let (rd, wr) = ch.split();
+                wr.data_bytes(format!("cd -- {} || exit\n", quote(&f.path)))
+                    .await?;
+                Ok::<_, anyhow::Error>((rd, wr))
+            };
+            let (mut rd, wr) = tokio::select! { biased;
+                _ = r.closing.cancelled() => anyhow::bail!("SSH connection closing"),
+                opened = open => opened?
+            };
+            let closing = r.closing.clone();
+            let stop = closing.child_token();
+            let wr = Arc::new(wr);
+            self.0
+                .lock()
+                .insert(id.clone(), Handle::Remote(wr.clone(), stop.clone()));
+            tokio::spawn(async move {
+                let _task = task;
+                let mut code = None;
+                let mut decoder = Decoder::default();
+                while let Some(m) = tokio::select! {_=stop.cancelled()=>None, m=rd.wait()=>m} {
+                    match m {
+                        ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                            decoder.emit(&events, &id, &data)
+                        }
+                        ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                        ChannelMsg::Close => break,
+                        _ => {}
+                    }
+                }
+                if closing.is_cancelled() {
+                    let _ = wr.eof().await;
+                    let _ = wr.close().await;
+                }
+                decoder.finish(&events, &id);
+                registry.finished(&events, &id, code);
+            });
+        } else {
+            let pair = portable_pty::native_pty_system().openpty(size)?;
+            let mut read = pair.master.try_clone_reader()?;
+            let writer = pair.master.take_writer()?;
+            let mut cmd = CommandBuilder::new_default_prog();
+            cmd.cwd(&f.path);
+            cmd.env("TERM", "xterm-256color");
+            let mut child = pair.slave.spawn_command(cmd)?;
+            drop(pair.slave);
+            let killer = child.clone_killer();
+            self.0.lock().insert(
+                id.clone(),
+                Handle::Local {
+                    master: pair.master,
+                    writer,
+                    killer,
+                },
+            );
+            tokio::task::spawn_blocking(move || {
+                let mut buf = [0; 8192];
+                let mut decoder = Decoder::default();
+                while let Ok(n) = read.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    decoder.emit(&events, &id, &buf[..n]);
+                }
+                decoder.finish(&events, &id);
+                let code = child.wait().ok().map(|s| s.exit_code());
+                registry.finished(&events, &id, code);
+            });
+        }
+        Ok(info)
+    }
+    fn finished(&self, events: &Events, id: &str, code: Option<u32>) {
+        self.0.lock().remove(id);
+        let _ = events(
+            "marisa://terminal-closed",
+            json!({"terminalId":id,"exitCode":code}),
+        );
+    }
+    pub async fn write(&self, id: &str, data: String) -> Result<bool> {
+        let remote = {
+            let mut reg = self.0.lock();
+            match reg.get_mut(id).context("terminal not found")? {
+                Handle::Remote(ch, _) => ch.clone(),
+                Handle::Local { writer, .. } => {
+                    writer.write_all(data.as_bytes())?;
+                    writer.flush()?;
+                    return Ok(true);
+                }
+            }
+        };
+        remote.data_bytes(data).await?;
+        Ok(true)
+    }
+    pub async fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<bool> {
+        let s = size(cols, rows)?;
+        let remote = {
+            let reg = self.0.lock();
+            match reg.get(id).context("terminal not found")? {
+                Handle::Remote(ch, _) => ch.clone(),
+                Handle::Local { master, .. } => {
+                    master.resize(s)?;
+                    return Ok(true);
+                }
+            }
+        };
+        remote.window_change(cols.into(), rows.into(), 0, 0).await?;
+        Ok(true)
+    }
+    pub async fn close(&self, id: &str) -> Result<bool> {
+        let h = self.0.lock().remove(id);
+        match h {
+            Some(Handle::Local { mut killer, .. }) => killer.kill()?,
+            Some(Handle::Remote(ch, stop)) => {
+                stop.cancel();
+                let _ = ch.eof().await;
+                ch.close().await?
+            }
+            None => return Ok(false),
+        }
+        Ok(true)
+    }
+    pub async fn shutdown(&self) {
+        let ids: Vec<_> = self.0.lock().keys().cloned().collect();
+        for id in ids {
+            let _ = self.close(&id).await;
+        }
+    }
+}
+fn size(cols: u16, rows: u16) -> Result<PtySize> {
+    ensure!(cols > 0 && rows > 0, "empty terminal size");
+    Ok(PtySize {
+        cols,
+        rows,
+        pixel_width: 0,
+        pixel_height: 0,
+    })
+}
+#[derive(Default)]
+struct Decoder(Vec<u8>);
+impl Decoder {
+    fn emit(&mut self, events: &Events, id: &str, data: &[u8]) {
+        self.0.extend_from_slice(data);
+        let mut pos = 0;
+        let mut text = String::new();
+        while pos < self.0.len() {
+            match std::str::from_utf8(&self.0[pos..]) {
+                Ok(s) => {
+                    text.push_str(s);
+                    pos = self.0.len()
+                }
+                Err(e) => {
+                    let end = pos + e.valid_up_to();
+                    text.push_str(std::str::from_utf8(&self.0[pos..end]).unwrap());
+                    pos = end;
+                    if let Some(n) = e.error_len() {
+                        text.push('\u{fffd}');
+                        pos += n
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        self.0.drain(..pos);
+        if !text.is_empty() {
+            let _ = events(
+                "marisa://terminal-output",
+                json!({"terminalId":id,"data":text}),
+            );
+        }
+    }
+    fn finish(&mut self, events: &Events, id: &str) {
+        if !self.0.is_empty() {
+            let _ = events(
+                "marisa://terminal-output",
+                json!({"terminalId":id,"data":"\u{fffd}"}),
+            );
+        }
+    }
+}
+
+async fn wait_success(ch: &mut russh::Channel<client::Msg>) -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match ch.wait().await {
+                Some(ChannelMsg::Success) => return Ok(()),
+                Some(ChannelMsg::Failure | ChannelMsg::Close | ChannelMsg::Eof) | None => {
+                    anyhow::bail!("SSH server rejected terminal request")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await?
+}

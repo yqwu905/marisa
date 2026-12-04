@@ -1,0 +1,1525 @@
+use crate::{
+    credentials::{self, Vault},
+    db::{self, field, Db, Table::*},
+    memory::Memory,
+    models::*,
+    rpc_peer::{Handler, Peer},
+    session_store::SessionStore,
+    sidecar,
+    ssh::Remote,
+    terminal::Terminals,
+    Events,
+};
+use anyhow::{bail, ensure, Context, Result};
+use futures_util::FutureExt;
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio_util::sync::CancellationToken;
+
+pub struct Node {
+    pub peer: Peer,
+    pub remote: Option<Arc<Remote>>,
+    generation: String,
+}
+struct Binding {
+    generation: String,
+    project: String,
+    busy: bool,
+    closing: bool,
+}
+struct PendingApproval {
+    request: ApprovalRequest,
+    reply: oneshot::Sender<ApprovalDecision>,
+}
+struct Turn {
+    stop: CancellationToken,
+    last: String,
+    assistant: Option<String>,
+    error: Option<String>,
+    reply: oneshot::Sender<(String, bool)>,
+}
+pub struct Core {
+    pub db: Db,
+    pub memory: Memory,
+    pub history: SessionStore,
+    pub vault: Vault,
+    pub terminals: Terminals,
+    pub settings: Mutex<AppSettings>,
+    credentials_gate: Mutex<()>,
+    root: PathBuf,
+    resources: PathBuf,
+    events: Events,
+    nodes: Mutex<HashMap<String, Arc<Node>>>,
+    bindings: Mutex<HashMap<String, Binding>>,
+    locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    approvals: Mutex<HashMap<String, PendingApproval>>,
+    aborting: Mutex<HashMap<String, usize>>,
+    turns: Mutex<HashMap<String, Turn>>,
+    last_local: Mutex<Instant>,
+}
+pub fn defaults() -> AppSettings {
+    AppSettings {
+        default_upstream_proxy_mode: ProxyMode::System,
+        default_upstream_proxy_url: None,
+        default_approval_mode: ApprovalMode::Smart,
+        smart_approval_model: None,
+        sidecar_idle_timeout_sec: 300,
+    }
+}
+impl Core {
+    pub fn new(root: PathBuf, resources: PathBuf, events: Events) -> Result<Arc<Self>> {
+        credentials::private_dir(&root)?;
+        let settings = match std::fs::read(root.join("settings.json")) {
+            Ok(b) => serde_json::from_slice(&b)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => defaults(),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Arc::new(Self {
+            db: Db::open(&root.join("marisa.db"))?,
+            vault: Vault::new(&root)?,
+            memory: Memory::new(&root)?,
+            history: SessionStore::new(&root)?,
+            terminals: Default::default(),
+            settings: Mutex::new(settings),
+            credentials_gate: Default::default(),
+            root,
+            resources,
+            events,
+            nodes: Default::default(),
+            bindings: Default::default(),
+            locks: Default::default(),
+            approvals: Default::default(),
+            aborting: Default::default(),
+            turns: Default::default(),
+            last_local: Mutex::new(Instant::now()),
+        }))
+    }
+    pub fn events(&self) -> Events {
+        self.events.clone()
+    }
+    pub fn update_settings(&self, patch: &Value) -> Result<AppSettings> {
+        let mut s = self.settings.lock();
+        let v = db::patch(
+            serde_json::to_value(&*s)?,
+            patch,
+            &[
+                "defaultUpstreamProxyMode",
+                "defaultUpstreamProxyUrl",
+                "defaultApprovalMode",
+                "smartApprovalModel",
+                "sidecarIdleTimeoutSec",
+            ],
+        )?;
+        let next = serde_json::from_value(v)?;
+        credentials::atomic(
+            &self.root.join("settings.json"),
+            &serde_json::to_vec_pretty(&next)?,
+        )?;
+        *s = next;
+        Ok(s.clone())
+    }
+    fn lock(&self, key: String) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.locks.lock();
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, v| v.strong_count() > 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+    fn emit(&self, name: &str, v: Value) -> Result<()> {
+        (self.events)(name, v)
+    }
+    pub fn server_state(&self, id: &str, p: Value) -> Result<Value> {
+        let s = self.db.server_state(id, p)?;
+        self.emit("marisa://server-status",json!({"serverId":id,"status":s["status"],"deployedAgentVersion":s["deployedAgentVersion"],"lastError":s["lastError"]}))?;
+        Ok(s)
+    }
+    fn handler(self: &Arc<Self>, gen: String) -> Handler {
+        let weak = Arc::downgrade(self);
+        Arc::new(move |method, p| {
+            let c = weak.clone();
+            let g = gen.clone();
+            async move {
+                c.upgrade()
+                    .context("desktop closed")?
+                    .callback(&g, &method, p)
+                    .await
+            }
+            .boxed()
+        })
+    }
+    pub async fn node(self: &Arc<Self>, host: &str, force: bool) -> Result<Arc<Node>> {
+        let lock = self.lock(format!("node/{host}"));
+        let _g = lock.lock().await;
+        if host == "local" {
+            *self.last_local.lock() = Instant::now()
+        }
+        let existing = self.nodes.lock().get(host).cloned();
+        if let Some(n) = existing {
+            if n.peer.alive() && !force {
+                return Ok(n);
+            }
+            self.stop_node(host).await?;
+        }
+        let generation = db::id();
+        let handler = self.handler(generation.clone());
+        let node = if host == "local" {
+            Node {
+                peer: sidecar::spawn(&self.root, &self.resources, handler).await?,
+                remote: None,
+                generation,
+            }
+        } else {
+            let s: SshServer = serde_json::from_value(self.db.get(Servers, host)?)?;
+            let secret = self.vault.read(host)?;
+            self.server_state(host, json!({"status":"connecting","lastError":null}))?;
+            let r = Remote::connect(
+                &s,
+                secret,
+                &self.root,
+                &self.resources,
+                handler,
+                force,
+                || {
+                    let _ = self.server_state(host, json!({"status":"deploying"}));
+                },
+            )
+            .await;
+            let r = match r {
+                Ok(v) => v,
+                Err(e) => {
+                    self.server_state(host, json!({"status":"error","lastError":e.to_string()}))?;
+                    return Err(e);
+                }
+            };
+            self.server_state(host,json!({"status":"connected","os":r.os,"arch":r.arch,"deployedAgentVersion":r.version,"lastError":null}))?;
+            Node {
+                peer: r.peer.clone(),
+                remote: Some(Arc::new(r)),
+                generation,
+            }
+        };
+        let n = Arc::new(node);
+        self.nodes.lock().insert(host.into(), n.clone());
+        let weak = Arc::downgrade(self);
+        let closed = n.peer.closed();
+        let gen = n.generation.clone();
+        let h = host.to_owned();
+        tokio::spawn(async move {
+            closed.cancelled().await;
+            if let Some(c) = weak.upgrade() {
+                let lock = c.lock(format!("node/{h}"));
+                let _g = lock.lock().await;
+                let current = c.nodes.lock().get(&h).is_some_and(|n| n.generation == gen);
+                if current {
+                    let _ = c.stop_node(&h).await;
+                    if h != "local" {
+                        let _ = c.server_state(
+                            &h,
+                            json!({"status":"error","lastError":"SSH agent disconnected"}),
+                        );
+                    }
+                }
+            }
+        });
+        Ok(n)
+    }
+    pub fn start_reaper(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(c) = weak.upgrade() else { break };
+                let lock = c.lock("node/local".into());
+                let _g = lock.lock().await;
+                let timeout = c.settings.lock().sidecar_idle_timeout_sec;
+                let reap = timeout > 0
+                    && c.nodes.lock().get("local").is_some_and(|n| {
+                        Arc::strong_count(n) == 1
+                            && !c
+                                .bindings
+                                .lock()
+                                .values()
+                                .any(|b| b.generation == n.generation && b.busy)
+                    })
+                    && c.last_local.lock().elapsed().as_secs() >= timeout;
+                if reap {
+                    let _ = c.stop_node("local").await;
+                }
+            }
+        });
+    }
+    async fn stop_node(&self, host: &str) -> Result<()> {
+        let n = self.nodes.lock().remove(host);
+        if let Some(n) = n {
+            n.peer.close();
+            let ids: Vec<_> = self
+                .bindings
+                .lock()
+                .iter()
+                .filter(|(_, b)| b.generation == n.generation)
+                .map(|(s, _)| s.clone())
+                .collect();
+            for id in ids {
+                self.release(&id);
+                let _ = self.set_status(&id, "idle");
+            }
+            if let Some(r) = &n.remote {
+                r.close().await;
+            }
+        }
+        Ok(())
+    }
+    pub async fn save_server(&self, id: Option<&str>, input: Value) -> Result<Value> {
+        let fresh = db::id();
+        let existing = id.is_some();
+        let id = id.unwrap_or(&fresh);
+        let lock = self.lock(format!("node/{id}"));
+        let _lifecycle = lock.lock().await;
+        let previous = existing.then(|| self.db.get(Servers, id)).transpose()?;
+        let (saved, secret_changed) = self.persist_server(id, existing, input)?;
+        if let Some(old) = previous {
+            let old_mode: ApprovalMode =
+                serde_json::from_value(old["defaultApprovalMode"].clone())?;
+            let new_mode: ApprovalMode =
+                serde_json::from_value(saved["defaultApprovalMode"].clone())?;
+            let invalidate = secret_changed
+                || new_mode > old_mode
+                || [
+                    "host",
+                    "port",
+                    "username",
+                    "authMethod",
+                    "privateKeyPath",
+                    "proxyEnabled",
+                    "proxyBashEnabled",
+                    "upstreamProxyMode",
+                    "upstreamProxyUrl",
+                ]
+                .iter()
+                .any(|key| old[key] != saved[key]);
+            if invalidate && self.nodes.lock().contains_key(id) {
+                self.stop_node(id).await?;
+                return self.server_state(id, json!({"status":"disconnected","lastError":null}));
+            }
+        }
+        Ok(saved)
+    }
+    fn persist_server(&self, id: &str, existing: bool, mut input: Value) -> Result<(Value, bool)> {
+        let _g = self.credentials_gate.lock();
+        let secret = input
+            .as_object_mut()
+            .context("expected server input")?
+            .remove("secret");
+        let old = self.vault.read(id)?;
+        let new = match secret.as_ref() {
+            None => old.as_deref(),
+            Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().context("expected secret string")?),
+        };
+        let changed = new != old.as_deref();
+        if changed {
+            self.vault.set(id, new)?;
+        }
+        let result = self
+            .db
+            .server(id, existing, &input, new.is_some(), &self.settings.lock());
+        if result.is_err() && changed {
+            self.vault.set(id, old.as_deref())?;
+        }
+        Ok((result?, changed))
+    }
+    pub async fn delete_server(&self, id: &str) -> Result<bool> {
+        let lock = self.lock(format!("node/{id}"));
+        let _lifecycle = lock.lock().await;
+        if self.db.get(Servers, id).is_err() {
+            return Ok(false);
+        }
+        if self
+            .db
+            .list(Folders, None)?
+            .iter()
+            .any(|f| f["sshServerId"] == id)
+        {
+            bail!("remove server folders before deleting this server");
+        }
+        self.stop_node(id).await?;
+        self.server_state(id, json!({"status":"disconnected","lastError":null}))?;
+        let _g = self.credentials_gate.lock();
+        let removed = self.db.delete(Servers, id)?;
+        self.vault.set(id, None)?;
+        Ok(removed)
+    }
+    pub async fn disconnect(&self, id: &str) -> Result<Value> {
+        let lock = self.lock(format!("node/{id}"));
+        let _g = lock.lock().await;
+        self.stop_node(id).await?;
+        self.server_state(id, json!({"status":"disconnected","lastError":null}))
+    }
+    pub async fn shutdown(&self) {
+        self.terminals.shutdown().await;
+        let hosts: Vec<_> = self.nodes.lock().keys().cloned().collect();
+        for h in hosts {
+            let _ = self.stop_node(&h).await;
+        }
+    }
+    fn release(&self, id: &str) {
+        self.bindings.lock().remove(id);
+        self.cancel_pending(id, "Session closed or disconnected");
+        if let Some(t) = self.turns.lock().remove(id) {
+            let _ = t.reply.send(("Session closed".into(), true));
+        }
+    }
+    fn cancel_pending(&self, id: &str, reason: &str) {
+        let mut pending = self.approvals.lock();
+        for (rid, p) in pending.extract_if(|_, p| p.request.session_id == id) {
+            let decision = ApprovalDecision {
+                request_id: rid.clone(),
+                approved: false,
+                reason: Some(reason.into()),
+            };
+            let _ = p.reply.send(decision);
+            let payload = SessionEventPayload::ApprovalResolved {
+                request_id: rid,
+                approved: false,
+                reason: Some(reason.into()),
+            };
+            if let Err(e) = self.emit("marisa://session-stream", json!({
+                "sessionId":id, "rootSessionId":p.request.root_session_id, "timestamp":db::now(), "payload":payload
+            })) { log::warn!("Could not emit approval resolution: {e}"); }
+        }
+    }
+    pub async fn remote(self: &Arc<Self>, f: &ProjectFolder) -> Result<Option<Arc<Remote>>> {
+        match &f.ssh_server_id {
+            None => Ok(None),
+            Some(id) => Ok(Some(
+                self.node(id, false)
+                    .await?
+                    .remote
+                    .clone()
+                    .context("missing SSH transport")?,
+            )),
+        }
+    }
+    pub fn folder(&self, id: &str) -> Result<ProjectFolder> {
+        Ok(serde_json::from_value(self.db.get(Folders, id)?)?)
+    }
+    pub async fn models(self: &Arc<Self>) -> Result<Vec<ModelCatalogItem>> {
+        let r = self
+            .node("local", false)
+            .await?
+            .peer
+            .request("runtime.listModels", json!({}))
+            .await?;
+        Ok(serde_json::from_value(r["models"].clone())?)
+    }
+    pub async fn open(self: &Arc<Self>, id: &str) -> Result<Arc<Node>> {
+        let lock = self.lock(format!("session/{id}"));
+        let _g = lock.lock().await;
+        let mut s = self.db.get(Sessions, id)?;
+        let host = field(&s, "nodeHost")?.to_owned();
+        let node = self.node(&host, false).await?;
+        let lifecycle = self.lock(format!("node/{host}"));
+        let _connected = lifecycle.lock().await;
+        ensure!(
+            self.nodes
+                .lock()
+                .get(&host)
+                .is_some_and(|n| Arc::ptr_eq(n, &node)),
+            "session disconnected"
+        );
+        let mode = json!(self.db.effective_mode(&host, &s["approvalMode"])?);
+        if mode != s["approvalMode"] {
+            s = self.db.update::<AgentSessionRecord>(
+                Sessions,
+                id,
+                json!({"approvalMode":mode}),
+                &["approvalMode"],
+            )?;
+        }
+        if self
+            .bindings
+            .lock()
+            .get(id)
+            .is_some_and(|b| b.generation == node.generation)
+        {
+            return Ok(node);
+        }
+        let project = field(&s, "projectId")?;
+        let folder = s["folderId"]
+            .as_str()
+            .map(|s| self.db.get(Folders, s))
+            .transpose()?;
+        let task = s["linkedTaskId"]
+            .as_str()
+            .map(|s| self.db.get(Tasks, s))
+            .transpose()?;
+        let mut proxy = node.remote.as_ref().and_then(|r| r.proxy.clone());
+        if let Some(p) = &mut proxy {
+            let catalog = node.peer.request("runtime.listModels", json!({})).await?;
+            let models = serde_json::from_value(catalog["models"].clone())?;
+            p.available_models = Some(
+                crate::proxy::hydrate_catalog(models, &dirs::home_dir().context("missing home")?)
+                    .await?,
+            );
+        }
+        let params = json!({
+            "session": s,
+            "rootSessionId": s["parentSessionId"].as_str().unwrap_or(id),
+            "cwd": folder.as_ref().and_then(|f|f["path"].as_str()),
+            "context": {"project":self.db.get(Projects,project)?,"folders":self.db.list(Folders,Some(project))?,"currentFolder":folder,"linkedTask":task,"memoryIndexContent":self.memory.read(project,"MEMORY.md")?.unwrap_or_default()},
+            "initialJsonlLines": self.history.lines(id)?,
+            "proxyConfig": proxy,
+            "smartApprovalModel": self.settings.lock().smart_approval_model,
+        });
+        self.bindings.lock().insert(
+            id.into(),
+            Binding {
+                generation: node.generation.clone(),
+                project: project.into(),
+                busy: false,
+                closing: false,
+            },
+        );
+        let result = node.peer.request("session.open", params).await;
+        match result {
+            // A null configured model means the runtime selects its current default
+            // on every open. Pi can return a placeholder when no accounts are set up.
+            Ok(v) if v["sessionId"] == id => {}
+            r => {
+                self.release(id);
+                self.set_status(id, "error")?;
+                bail!(
+                    "could not open session: {}",
+                    r.err()
+                        .map(|e| e.to_string())
+                        .unwrap_or("invalid runtime response".into())
+                )
+            }
+        }
+        Ok(node)
+    }
+    fn set_status(&self, id: &str, status: &str) -> Result<()> {
+        let s = self.db.update::<AgentSessionRecord>(
+            Sessions,
+            id,
+            json!({"status":status}),
+            &["status"],
+        )?;
+        self.stream(&s, json!({"kind":"status_changed","status":status}))
+    }
+    fn stream(&self, s: &Value, p: Value) -> Result<()> {
+        self.emit("marisa://session-stream",json!({"sessionId":s["id"],"rootSessionId":s["parentSessionId"].as_str().unwrap_or(field(s,"id")?),"timestamp":db::now(),"payload":p}))
+    }
+    pub async fn prompt(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        behavior: Option<&str>,
+    ) -> Result<bool> {
+        self.prompt_unless_cancelled(id, text, behavior, &Default::default())
+            .await
+    }
+    async fn prompt_unless_cancelled(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        behavior: Option<&str>,
+        stop: &CancellationToken,
+    ) -> Result<bool> {
+        ensure!(
+            behavior.is_none_or(|b| matches!(b, "steer" | "followUp")),
+            "invalid streaming behavior"
+        );
+        let serial = self.lock(format!("prompt/{id}"));
+        let _acceptance = tokio::select! { biased;
+            _ = stop.cancelled() => bail!("Delegation aborted"),
+            guard = serial.lock() => guard
+        };
+        let n = self.open(id).await?;
+        ensure!(!stop.is_cancelled(), "Delegation aborted");
+        let already_running = {
+            let mut bindings = self.bindings.lock();
+            let binding = bindings
+                .get_mut(id)
+                .filter(|b| b.generation == n.generation)
+                .context("session disconnected")?;
+            std::mem::replace(&mut binding.busy, true)
+        };
+        if !already_running {
+            self.set_status(id, "running")?;
+        }
+        let mut p = json!({"sessionId":id,"text":text});
+        if let Some(v) = behavior {
+            p["streamingBehavior"] = json!(v)
+        }
+        let r = n.peer.request("session.prompt", p).await;
+        let accepted = r.as_ref().is_ok_and(|r| r["accepted"] == true);
+        if !accepted && !already_running {
+            if let Some(b) = self.bindings.lock().get_mut(id) {
+                b.busy = false;
+            }
+            self.set_status(id, "error")?;
+        }
+        r?;
+        Ok(accepted)
+    }
+    fn live_node(&self, id: &str) -> Option<Arc<Node>> {
+        let gen = self.bindings.lock().get(id)?.generation.clone();
+        self.nodes
+            .lock()
+            .values()
+            .find(|n| n.generation == gen && n.peer.alive())
+            .cloned()
+    }
+    pub async fn abort(&self, id: &str) -> Result<bool> {
+        let s = self.db.get(Sessions, id)?;
+        let _parent_gate = AbortGuard::enter(self, id);
+        let mut ids = Vec::new();
+        if s["scope"] == "project" {
+            for child in self.db.list(Sessions, Some(field(&s, "projectId")?))? {
+                if child["parentSessionId"] == id {
+                    ids.push(field(&child, "id")?.to_owned());
+                }
+            }
+        }
+        ids.push(id.into());
+        let _child_gates: Vec<_> = ids
+            .iter()
+            .filter(|sid| sid.as_str() != id)
+            .map(|sid| AbortGuard::enter(self, sid))
+            .collect();
+        for sid in &ids {
+            if let Some(t) = self.turns.lock().get(sid) {
+                t.stop.cancel();
+            }
+            self.cancel_pending(sid, "Session aborted");
+        }
+        let results = futures_util::future::join_all(ids.iter().map(|sid| async move {
+            // A prompt already dispatched must finish admission before its abort.
+            let lock = self.lock(format!("prompt/{sid}"));
+            let _admission = lock.lock().await;
+            if let Some(n) = self.live_node(sid) {
+                return n
+                    .peer
+                    .request("session.abort", json!({"sessionId":sid}))
+                    .await
+                    .map(|v| v["aborted"] == true)
+                    .with_context(|| format!("abort {sid}"));
+            }
+            Ok(false)
+        }))
+        .await;
+        let mut aborted = false;
+        let mut errors = Vec::new();
+        for result in results {
+            match result {
+                Ok(v) => aborted |= v,
+                Err(e) => errors.push(format!("{e:#}")),
+            }
+        }
+        ensure!(errors.is_empty(), "{}", errors.join(", "));
+        Ok(aborted)
+    }
+    pub async fn config(&self, id: &str, mut p: Value) -> Result<Value> {
+        let lock = self.lock(format!("session/{id}"));
+        let _g = lock.lock().await;
+        let s = self.db.get(Sessions, id)?;
+        let host = field(&s, "nodeHost")?;
+        let lifecycle = self.lock(format!("node/{host}"));
+        let _connected = lifecycle.lock().await;
+        if let Some(mode) = p.get_mut("approvalMode") {
+            *mode = json!(self.db.effective_mode(host, mode)?);
+        }
+        if let Some(n) = self.live_node(id) {
+            let mut rpc = p.clone();
+            rpc["sessionId"] = json!(id);
+            ensure!(
+                n.peer.request("session.updateConfig", rpc).await?["ok"] == true,
+                "config rejected"
+            );
+        }
+        self.db.update::<AgentSessionRecord>(
+            Sessions,
+            id,
+            p,
+            &["model", "thinkingLevel", "approvalMode"],
+        )
+    }
+    pub async fn delete_session(&self, id: &str) -> Result<bool> {
+        let Ok(s) = self.db.get(Sessions, id) else {
+            return Ok(false);
+        };
+        let _gate = AbortGuard::enter(self, id);
+        let mut ids: Vec<_> = self
+            .db
+            .list(Sessions, Some(field(&s, "projectId")?))?
+            .into_iter()
+            .filter(|s| s["parentSessionId"] == id)
+            .map(|s| s["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.push(id.into());
+        for child in &ids {
+            let lock = self.lock(format!("session/{child}"));
+            let _g = lock.lock().await;
+            if let Some(b) = self.bindings.lock().get_mut(child) {
+                b.closing = true;
+            }
+            self.cancel_pending(child, "Session closing");
+            if let Some(n) = self.live_node(child) {
+                if let Err(e) = n
+                    .peer
+                    .request("session.close", json!({"sessionId":child}))
+                    .await
+                {
+                    if let Some(b) = self.bindings.lock().get_mut(child) {
+                        b.closing = false;
+                    }
+                    return Err(e);
+                }
+            }
+            self.release(child);
+            self.db.delete(Sessions, child)?;
+            self.history.remove(child)?;
+        }
+        Ok(true)
+    }
+    pub fn approval_list(&self) -> Vec<ApprovalRequest> {
+        self.approvals
+            .lock()
+            .values()
+            .map(|p| p.request.clone())
+            .collect()
+    }
+    pub fn approve(&self, d: ApprovalDecision) -> Result<bool> {
+        let mut pending = self.approvals.lock();
+        let Some(p) = pending.remove(&d.request_id) else {
+            return Ok(false);
+        };
+        let s = self.db.get(Sessions, &p.request.session_id)?;
+        let sent = p.reply.send(d.clone()).is_ok();
+        self.stream(&s,json!({"kind":"approval_resolved","requestId":d.request_id,"approved":d.approved,"reason":d.reason}))?;
+        self.set_status(&p.request.session_id, "running")?;
+        Ok(sent)
+    }
+    pub fn task(&self, id: Option<&str>, p: &Value, session: Option<&str>) -> Result<Value> {
+        let task = self.db.task(id, p, session)?;
+        self.emit(
+            "marisa://task-updated",
+            json!({"projectId":task["projectId"],"task":task}),
+        )?;
+        Ok(task)
+    }
+    pub fn memory_event(&self, project: &str, path: &str) -> Result<()> {
+        self.emit(
+            "marisa://memory-updated",
+            json!({"projectId":project,"path":path}),
+        )
+    }
+    fn owned(&self, gen: &str, id: &str) -> Result<Value> {
+        ensure!(
+            self.bindings
+                .lock()
+                .get(id)
+                .is_some_and(|b| b.generation == gen),
+            "session is not bound to this peer"
+        );
+        self.db.get(Sessions, id)
+    }
+    fn incoming(&self, gen: &str, method: &str, p: Value) -> Result<Value> {
+        let id = field(&p, "sessionId")?;
+        let s = self.owned(gen, id)?;
+        if s["nodeHost"] == "local" {
+            *self.last_local.lock() = Instant::now();
+        }
+        if method == "event.jsonlAppend" {
+            let lines: Vec<String> = serde_json::from_value(p["lines"].clone())?;
+            self.history.append(id, &lines)?;
+            return Ok(Value::Null);
+        }
+        let mut event: SessionStreamEvent = serde_json::from_value(p)?;
+        let id = &event.session_id;
+        event.root_session_id = s["parentSessionId"].as_str().unwrap_or(id).into();
+        let payload = serde_json::to_value(&event.payload)?;
+        let kind = field(&payload, "kind")?;
+        if matches!(
+            kind,
+            "subagent_spawned" | "subagent_completed" | "approval_required" | "approval_resolved"
+        ) {
+            bail!("host-owned event")
+        }
+        if kind == "status_changed" {
+            self.db.update::<AgentSessionRecord>(
+                Sessions,
+                id,
+                json!({"status":payload["status"]}),
+                &["status"],
+            )?;
+        }
+        if kind == "status_changed" {
+            let settled = matches!(
+                payload["status"].as_str(),
+                Some("idle" | "error" | "closed")
+            );
+            if let Some(b) = self.bindings.lock().get_mut(id) {
+                b.busy = !settled;
+                b.closing |= payload["status"] == "closed";
+            }
+            if settled {
+                self.cancel_pending(id, "Session settled");
+            }
+        }
+        let mut turns = self.turns.lock();
+        if let Some(t) = turns.get_mut(id) {
+            match kind {
+                "message_start" if payload["role"] == "assistant" => {
+                    t.assistant = payload["messageId"].as_str().map(str::to_owned)
+                }
+                "message_end" if payload["messageId"].as_str() == t.assistant.as_deref() => {
+                    t.last = field(&payload, "text")?.into()
+                }
+                "error" => t.error = Some(field(&payload, "message")?.into()),
+                _ => {}
+            }
+            if kind == "agent_end" || kind == "error" {
+                let t = turns.remove(id).unwrap();
+                let failed = t.error.is_some();
+                let _ = t.reply.send((t.error.unwrap_or(t.last), failed));
+            }
+        }
+        drop(turns);
+        self.emit("marisa://session-stream", serde_json::to_value(event)?)?;
+        Ok(Value::Null)
+    }
+    async fn callback(self: &Arc<Self>, gen: &str, m: &str, mut p: Value) -> Result<Value> {
+        if matches!(m, "event.session" | "event.jsonlAppend") {
+            return self.incoming(gen, m, p);
+        }
+        if m == "host.approval.request" {
+            let mut a: ApprovalRequest = serde_json::from_value(p["request"].clone())?;
+            let s = self.owned(gen, &a.session_id)?;
+            a.root_session_id = s["parentSessionId"]
+                .as_str()
+                .unwrap_or(&a.session_id)
+                .into();
+            a.node_host = field(&s, "nodeHost")?.into();
+            let (tx, rx) = oneshot::channel();
+            {
+                let aborting = self.aborting.lock();
+                ensure!(!aborting.contains_key(&a.session_id), "Session aborting");
+                let mut pending = self.approvals.lock();
+                ensure!(
+                    self.bindings
+                        .lock()
+                        .get(&a.session_id)
+                        .is_some_and(|b| b.generation == gen && !b.closing),
+                    "Session closed"
+                );
+                ensure!(!pending.contains_key(&a.id), "duplicate approval");
+                pending.insert(
+                    a.id.clone(),
+                    PendingApproval {
+                        request: a.clone(),
+                        reply: tx,
+                    },
+                );
+                self.set_status(&a.session_id, "waiting_approval")?;
+                self.stream(&s, json!({"kind":"approval_required","request":a}))?;
+                self.emit("marisa://approval-required", json!(a))?;
+            }
+            return Ok(serde_json::to_value(
+                rx.await.context("approval cancelled")?,
+            )?);
+        }
+        let project = field(&p, "projectId")?.to_owned();
+        ensure!(
+            self.bindings
+                .lock()
+                .values()
+                .any(|b| b.generation == gen && b.project == project),
+            "project is not bound to this peer"
+        );
+        let project = project.as_str();
+        let find = |rows: Vec<Value>, key: &str, alias: &str| {
+            rows.into_iter().find(|v| v["id"] == key || v[alias] == key)
+        };
+        let r = match m {
+            "host.server.list" => json!({"servers":self.db.public_servers(project)?}),
+            "host.server.get" => {
+                json!({"server":find(self.db.public_servers(project)?,field(&p,"serverIdOrName")?,"name")})
+            }
+            "host.folder.list" => json!({"folders":self.db.list(Folders,Some(project))?}),
+            "host.project.get" => {
+                json!({"project":self.db.get(Projects,project)?,"folders":self.db.list(Folders,Some(project))?})
+            }
+            "host.folder.get" => {
+                let f = find(
+                    self.db.list(Folders, Some(project))?,
+                    field(&p, "folderIdOrAlias")?,
+                    "alias",
+                );
+                let server = f
+                    .as_ref()
+                    .and_then(|v| v["sshServerId"].as_str())
+                    .map(|id| {
+                        self.db
+                            .public_servers(project)
+                            .map(|rows| find(rows, id, "id"))
+                    })
+                    .transpose()?
+                    .flatten();
+                json!({"folder":f,"server":server})
+            }
+            "host.task.list" => {
+                let mut rows = self.tasks(project, p["status"].as_str(), p["folderId"].as_str())?;
+                if let Some(parent) = p.get("parentTaskId") {
+                    rows.retain(|t| &t["parentTaskId"] == parent)
+                }
+                json!({"tasks":rows})
+            }
+            "host.task.get" => {
+                let tasks = self.db.list(Tasks, Some(project))?;
+                let t = find(tasks.clone(), field(&p, "taskIdOrKey")?, "key");
+                let children: Vec<_> = tasks
+                    .into_iter()
+                    .filter(|v| t.as_ref().is_some_and(|t| v["parentTaskId"] == t["id"]))
+                    .collect();
+                json!({"task":t,"subtasks":children})
+            }
+            "host.task.create" | "host.task.update" => {
+                let sid = field(&p, "sessionId")?.to_owned();
+                let session = self.owned(gen, &sid)?;
+                ensure!(session["projectId"] == project, "foreign session");
+                if m == "host.task.create" {
+                    p.as_object_mut().unwrap().remove("sessionId");
+                    json!({"task":self.task(None,&p,Some(&sid))?})
+                } else {
+                    let t = find(
+                        self.db.list(Tasks, Some(project))?,
+                        field(&p, "taskIdOrKey")?,
+                        "key",
+                    )
+                    .context("task not found")?;
+                    let patch = &mut p["patch"];
+                    if let Some(note) = patch.get_mut("appendNote") {
+                        note["author"] = json!("agent");
+                        note["sessionId"] = json!(sid);
+                    }
+                    json!({"task":self.task(Some(field(&t,"id")?),patch,Some(&sid))?})
+                }
+            }
+            "host.memory.list" => json!({"files":self.memory.list(project)?}),
+            "host.memory.read" => {
+                json!({"path":field(&p,"path")?,"content":self.memory.read(project,field(&p,"path")?)?})
+            }
+            "host.memory.write" => {
+                let path = field(&p, "path")?;
+                let e = self.memory.write(project, path, field(&p, "content")?)?;
+                self.memory_event(project, path)?;
+                json!({"path":path,"sizeBytes":e.size_bytes})
+            }
+            "host.memory.edit" => {
+                let path = field(&p, "path")?;
+                let (replaced, size) = self.memory.edit(
+                    project,
+                    path,
+                    field(&p, "oldText")?,
+                    field(&p, "newText")?,
+                )?;
+                if replaced {
+                    self.memory_event(project, path)?
+                }
+                json!({"path":path,"sizeBytes":size,"replaced":replaced})
+            }
+            "host.subagent.delegate" | "host.subagent.read" => {
+                let parent = self.owned(gen, field(&p, "parentSessionId")?)?;
+                ensure!(
+                    parent["scope"] == "project" && parent["projectId"] == project,
+                    "invalid coordinator"
+                );
+                if m == "host.subagent.delegate" {
+                    self.delegate(&parent, &p).await?
+                } else {
+                    let id = field(&p, "subSessionId")?;
+                    let child = self.db.get(Sessions, id)?;
+                    ensure!(
+                        child["parentSessionId"] == parent["id"],
+                        "foreign subsession"
+                    );
+                    let messages = self.history.messages(id)?;
+                    let start = messages
+                        .len()
+                        .saturating_sub(p["maxMessages"].as_u64().unwrap_or(20).min(1000) as usize);
+                    json!({"subSession":child,"messages":messages[start..].iter().map(|m|json!({"role":m.role,"text":m.content,"timestamp":m.timestamp})).collect::<Vec<_>>()})
+                }
+            }
+            _ => bail!("unknown host method {m}"),
+        };
+        Ok(r)
+    }
+    pub fn tasks(
+        &self,
+        project: &str,
+        status: Option<&str>,
+        folder: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        Ok(self
+            .db
+            .list(Tasks, Some(project))?
+            .into_iter()
+            .filter(|t| {
+                status.is_none_or(|s| t["status"] == s)
+                    && folder.is_none_or(|id| {
+                        t["folderIds"]
+                            .as_array()
+                            .is_some_and(|v| v.iter().any(|v| v == id))
+                    })
+            })
+            .collect())
+    }
+    async fn delegate(self: &Arc<Self>, parent: &Value, p: &Value) -> Result<Value> {
+        let project = field(parent, "projectId")?;
+        let pid = field(parent, "id")?;
+        let prompt = field(p, "prompt")?;
+        let (folder, mut child, stop, rx, _turn) = {
+            let aborting = self.aborting.lock();
+            ensure!(!aborting.contains_key(pid), "Coordinator aborting");
+            let key = field(p, "folderIdOrAlias")?;
+            let folder = self
+                .db
+                .list(Folders, Some(project))?
+                .into_iter()
+                .find(|f| f["id"] == key || f["alias"] == key)
+                .context("folder not found")?;
+
+            let child = if let Some(id) = p["subSessionId"].as_str() {
+                let c = self.db.get(Sessions, id)?;
+                ensure!(
+                    c["parentSessionId"] == pid && c["folderId"] == folder["id"],
+                    "invalid subsession"
+                );
+                c
+            } else {
+                self.db.session(
+                    &json!({
+                        "projectId": project,
+                        "scope": "subagent",
+                        "folderId": folder["id"],
+                        "model": parent["model"],
+                        "thinkingLevel": parent["thinkingLevel"],
+                        "title": p["title"].as_str().or(folder["alias"].as_str()),
+                        "linkedTaskId": parent["linkedTaskId"],
+                    }),
+                    Some(pid),
+                )?
+            };
+            let id = field(&child, "id")?;
+            ensure!(!aborting.contains_key(id), "Session aborting");
+            let turn = self
+                .lock(format!("delegate/{id}"))
+                .try_lock_owned()
+                .context("subagent already working")?;
+            let stop = CancellationToken::new();
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut t = self.turns.lock();
+                ensure!(!t.contains_key(id), "subagent already working");
+                t.insert(
+                    id.into(),
+                    Turn {
+                        stop: stop.clone(),
+                        last: String::new(),
+                        assistant: None,
+                        error: None,
+                        reply: tx,
+                    },
+                );
+            }
+            (folder, child, stop, rx, turn)
+        };
+        let child_id = field(&child, "id")?.to_owned();
+        let id = child_id.as_str();
+        let cleanup = TurnGuard { core: self, id };
+        if p["subSessionId"].is_string() {
+            let mode = self
+                .db
+                .effective_mode(field(&child, "nodeHost")?, &parent["approvalMode"])?;
+            let saved: ApprovalMode = serde_json::from_value(child["approvalMode"].clone())?;
+            if saved < mode {
+                child = self.config(id, json!({"approvalMode":mode})).await?;
+            }
+        }
+        self.stream(parent,json!({"kind":"subagent_spawned","folderAlias":folder["alias"],"subSession":child,"prompt":prompt}))?;
+        let (summary, err) = match self.prompt_unless_cancelled(id, prompt, None, &stop).await {
+            Ok(true) => tokio::select! { biased;
+                _ = stop.cancelled() => ("Delegation aborted".into(), true),
+                result = rx => result.unwrap_or_else(|_| ("Subagent disconnected".into(), true))
+            },
+            Ok(false) => ("Prompt rejected".into(), true),
+            Err(e) => (e.to_string(), true),
+        };
+        drop(cleanup);
+        let result = json!({"subSessionId":id,"folderAlias":folder["alias"],"summary":summary,"isError":err});
+        let mut event = result.clone();
+        event["kind"] = json!("subagent_completed");
+        self.stream(parent, event)?;
+        Ok(result)
+    }
+}
+struct AbortGuard<'a> {
+    core: &'a Core,
+    id: &'a str,
+}
+impl<'a> AbortGuard<'a> {
+    fn enter(core: &'a Core, id: &'a str) -> Self {
+        *core.aborting.lock().entry(id.to_owned()).or_default() += 1;
+        Self { core, id }
+    }
+}
+impl Drop for AbortGuard<'_> {
+    fn drop(&mut self) {
+        let mut aborting = self.core.aborting.lock();
+        let count = aborting.get_mut(self.id).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            aborting.remove(self.id);
+        }
+    }
+}
+struct TurnGuard<'a> {
+    core: &'a Core,
+    id: &'a str,
+}
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        self.core.turns.lock().remove(self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+    // Exercise both directions of a real byte stream while the runtimes are deterministic.
+    fn attach(core: &Arc<Core>, host: &str) -> (Peer, mpsc::UnboundedReceiver<(String, Value)>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let peer = attach_with(
+            core,
+            host,
+            Arc::new(move |m, p| {
+                let tx = tx.clone();
+                async move {
+                    tx.send((m.clone(), p.clone()))?;
+                    Ok(match m.as_str() {
+                        "session.open" => json!({"sessionId":p["session"]["id"],"model":null}),
+                        "session.prompt" => json!({"accepted":true}),
+                        "session.close" => json!({"closed":true}),
+                        "session.updateConfig" => json!({"ok":true}),
+                        _ => bail!("unexpected RPC {m}"),
+                    })
+                }
+                .boxed()
+            }),
+        );
+        (peer, rx)
+    }
+    fn attach_with(core: &Arc<Core>, host: &str, handler: Handler) -> Peer {
+        let (desktop, runtime) = tokio::io::duplex(131072);
+        let (r, w) = tokio::io::split(desktop);
+        let generation = db::id();
+        let peer = Peer::spawn(r, w, core.handler(generation.clone()));
+        core.nodes.lock().insert(
+            host.into(),
+            Arc::new(Node {
+                remote: None,
+                generation,
+                peer,
+            }),
+        );
+        let (r, w) = tokio::io::split(runtime);
+        Peer::spawn(r, w, handler)
+    }
+    async fn exercise() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (tx, mut ui) = mpsc::unbounded_channel();
+        let core = Core::new(
+            tmp.path().join("marisa"),
+            tmp.path().into(),
+            Arc::new(move |name, p| {
+                tx.send((name.to_string(), p))?;
+                Ok(())
+            }),
+        )?;
+        let project = core
+            .db
+            .project(None, &json!({"name":"P"}), &ApprovalMode::Auto)?;
+        let project = field(&project, "id")?;
+        core.db.server(
+            "remote",
+            false,
+            &json!({"name":"R","host":"127.0.0.1","authMethod":"key","username":"user","defaultApprovalMode":"ask"}),
+            false,
+            &defaults(),
+        )?;
+        core.db.folder(None,&json!({"projectId":project,"alias":"backend","locationType":"ssh","sshServerId":"remote","path":"/app"}))?;
+        let (local, mut local_calls) = attach(&core, "local");
+        let (remote, mut remote_calls) = attach(&core, "remote");
+        let parent = core
+            .db
+            .session(&json!({"projectId":project,"scope":"project"}), None)?;
+        let pid = field(&parent, "id")?;
+        assert_eq!(parent["approvalMode"], "auto");
+        core.open(pid).await?;
+        let (_, open) = local_calls.recv().await.unwrap();
+        assert_eq!(open["rootSessionId"], pid);
+        assert!(open["cwd"].is_null());
+        let delegate=local.request("host.subagent.delegate",json!({"projectId":project,"parentSessionId":pid,"folderIdOrAlias":"backend","prompt":"Review tests"}));
+        let run = async {
+            let (m, p) = remote_calls.recv().await.unwrap();
+            assert_eq!(m, "session.open");
+            assert_eq!(p["cwd"], "/app");
+            assert_eq!(p["session"]["nodeHost"], "remote");
+            assert_eq!(p["session"]["approvalMode"], "ask");
+            assert_eq!(p["rootSessionId"], pid);
+            let sid = p["session"]["id"].as_str().unwrap();
+            let e = |p: Value| json!({"sessionId":sid,"rootSessionId":"untrusted","timestamp":"now","payload":p});
+            remote
+                .notify(
+                    "event.session",
+                    e(json!({"kind":"status_changed","status":"idle"})),
+                )
+                .await?;
+            let (m, _) = remote_calls.recv().await.unwrap();
+            assert_eq!(m, "session.prompt");
+            let a = json!({
+                "id": "approval",
+                "sessionId": sid,
+                "rootSessionId": "foreign",
+                "toolCallId": "tool",
+                "toolName": "edit",
+                "args": {},
+                "cwd": "/app",
+                "nodeHost": "spoof",
+                "source": "ask_mode",
+                "riskSummary": null,
+                "createdAt": "now",
+            });
+            let approval = remote.request("host.approval.request", json!({"request":a}));
+            let respond = async {
+                loop {
+                    let (name, v) = ui.recv().await.unwrap();
+                    if name == "marisa://approval-required" {
+                        assert_eq!(v["rootSessionId"], pid);
+                        assert_eq!(v["nodeHost"], "remote");
+                        break;
+                    }
+                }
+                assert_eq!(core.approval_list().len(), 1);
+                core.approve(ApprovalDecision {
+                    request_id: "approval".into(),
+                    approved: true,
+                    reason: None,
+                })
+            };
+            let (decision, res) = tokio::join!(approval, respond);
+            assert!(res?);
+            assert_eq!(decision?["approved"], true);
+            assert!(core.approval_list().is_empty());
+            let line=json!({"type":"message","id":"a","timestamp":"now","message":{"role":"assistant","content":"Tests pass"}}).to_string();
+            remote
+                .notify("event.jsonlAppend", json!({"sessionId":sid,"lines":[line]}))
+                .await?;
+            for payload in [
+                json!({"kind":"status_changed","status":"running"}),
+                json!({"kind":"message_start","messageId":"a","role":"assistant"}),
+                json!({"kind":"message_end","messageId":"a","text":"Tests pass"}),
+                json!({"kind":"agent_end"}),
+            ] {
+                remote.notify("event.session", e(payload)).await?
+            }
+            Ok::<_, anyhow::Error>(sid.to_string())
+        };
+        let (result, id) = tokio::join!(delegate, run);
+        let id = id?;
+        assert_eq!(
+            result?,
+            json!({"subSessionId":id,"folderAlias":"backend","summary":"Tests pass","isError":false})
+        );
+        assert!(core.bindings.lock()[&id].busy);
+        let generation = core.bindings.lock()[&id].generation.clone();
+        core.incoming(
+            &generation,
+            "event.session",
+            json!({"sessionId":id,"rootSessionId":pid,
+            "timestamp":"now","payload":{"kind":"status_changed","status":"idle"}}),
+        )?;
+        assert!(!core.bindings.lock()[&id].busy);
+        let config = core.config(&id, json!({"approvalMode":"auto"})).await?;
+        assert_eq!(config["approvalMode"], "ask");
+        let (method, config_rpc) = remote_calls.recv().await.unwrap();
+        assert_eq!(method, "session.updateConfig");
+        assert_eq!(config_rpc["approvalMode"], "ask");
+        let read = local
+            .request(
+                "host.subagent.read",
+                json!({"projectId":project,"parentSessionId":pid,"subSessionId":id}),
+            )
+            .await?;
+        assert_eq!(read["messages"][0]["text"], "Tests pass");
+        assert!(remote
+            .request(
+                "host.subagent.read",
+                json!({"projectId":project,"parentSessionId":pid,"subSessionId":id})
+            )
+            .await
+            .is_err());
+        assert!(remote
+            .request(
+                "host.memory.read",
+                json!({"projectId":"unbound","path":"MEMORY.md"})
+            )
+            .await
+            .is_err());
+        assert!(core.delete_session(pid).await?);
+        assert!(core.db.list(Sessions, Some(project))?.is_empty());
+        core.shutdown().await;
+        Ok(())
+    }
+    async fn abort_during_delegation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (events, mut ui) = mpsc::unbounded_channel();
+        let core = Core::new(
+            tmp.path().join("core"),
+            tmp.path().into(),
+            Arc::new(move |_, v| Ok(events.send(v)?)),
+        )?;
+        let proj = core
+            .db
+            .project(None, &json!({"name":"P"}), &ApprovalMode::Auto)?;
+        let project = field(&proj, "id")?;
+        let f = core.db.folder(
+            None,
+            &json!({"projectId":project,"alias":"work","locationType":"local","path":"/work"}),
+        )?;
+        let p = core
+            .db
+            .session(&json!({"projectId":project,"scope":"project"}), None)?;
+        let parent = field(&p, "id")?;
+        let child_input = json!({"projectId":project,"scope":"subagent","folderId":f["id"]});
+        let a = core.db.session(&child_input, Some(parent))?;
+        let b = core.db.session(&child_input, Some(parent))?;
+        let failing = field(&a, "id")?.to_owned();
+        let queued = field(&b, "id")?;
+        let (calls, mut aborts) = mpsc::unbounded_channel();
+        let finish = CancellationToken::new();
+        let runtime = attach_with(
+            &core,
+            "local",
+            Arc::new({
+                let failing = failing.clone();
+                let finish = finish.clone();
+                move |method, p| {
+                    let calls = calls.clone();
+                    let failing = failing.clone();
+                    let finish = finish.clone();
+                    async move {
+                        match method.as_str() {
+                            "session.open" => Ok(json!({"sessionId":p["session"]["id"]})),
+                            "session.abort" => {
+                                let id = field(&p, "sessionId")?;
+                                calls.send(id.to_owned())?;
+                                ensure!(id != failing, "fixture child error");
+                                finish.cancelled().await;
+                                Ok(json!({"aborted":true}))
+                            }
+                            _ => bail!("unexpected {method}"),
+                        }
+                    }
+                    .boxed()
+                }
+            }),
+        );
+        for id in [parent, failing.as_str(), queued] {
+            core.open(id).await?;
+        }
+        let lock = core.lock(format!("prompt/{queued}"));
+        let hold = lock.lock().await;
+        let params = json!({"projectId":project,"parentSessionId":parent,"subSessionId":queued,"folderIdOrAlias":"work","prompt":"queued"});
+        let waiting = tokio::spawn({
+            let agent = runtime.clone();
+            let params = params.clone();
+            async move { agent.request("host.subagent.delegate", params).await }
+        });
+        while ui.recv().await.context("events closed")?["payload"]["kind"] != "subagent_spawned" {}
+        let abort = tokio::spawn({
+            let core = core.clone();
+            let parent = parent.to_owned();
+            async move { core.abort(&parent).await }
+        });
+        let first = aborts.recv().await.context("missing abort")?;
+        let denied = runtime
+            .request("host.subagent.delegate", params)
+            .await
+            .unwrap_err();
+        assert!(denied.to_string().contains("aborting"));
+        let cancelled = waiting.await??;
+        assert_eq!(cancelled["isError"], true);
+        assert!(cancelled["summary"].as_str().unwrap().contains("aborted"));
+        drop(hold);
+        let mut called = vec![
+            first,
+            aborts.recv().await.unwrap(),
+            aborts.recv().await.unwrap(),
+        ];
+        called.sort();
+        let mut expected = vec![parent.to_owned(), failing.clone(), queued.to_owned()];
+        expected.sort();
+        assert_eq!(called, expected);
+        finish.cancel();
+        let errors = abort.await?.unwrap_err().to_string();
+        assert!(errors.contains(&failing) && errors.contains("fixture child error"));
+        assert!(core.aborting.lock().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parent_abort_rejects_delegations_and_attempts_every_session() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), abort_during_delegation()).await?
+    }
+
+    async fn cleanup_approvals(action: &str) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (events, mut ui) = mpsc::unbounded_channel();
+        let core = Core::new(
+            tmp.path().join("core"),
+            tmp.path().into(),
+            Arc::new(move |_, p| Ok(events.send(p)?)),
+        )?;
+        let project = core
+            .db
+            .project(None, &json!({"name":"p"}), &ApprovalMode::Ask)?;
+        core.db.server(
+            "remote",
+            false,
+            &json!({"name":"r","host":"r","username":"u","authMethod":"key"}),
+            false,
+            &defaults(),
+        )?;
+        let folder = core.db.folder(None,&json!({"projectId":project["id"],"alias":"f","locationType":"ssh","sshServerId":"remote","path":"/f"}))?;
+        let session = core.db.session(
+            &json!({"projectId":project["id"],"scope":"folder","folderId":folder["id"]}),
+            None,
+        )?;
+        let id = field(&session, "id")?;
+        let close_started = CancellationToken::new();
+        let finish = CancellationToken::new();
+        let agent = attach_with(
+            &core,
+            "remote",
+            Arc::new({
+                let started = close_started.clone();
+                let finish = finish.clone();
+                move |method, p| {
+                    let started = started.clone();
+                    let finish = finish.clone();
+                    async move {
+                        match method.as_str() {
+                            "session.open" => Ok(json!({"sessionId":p["session"]["id"]})),
+                            "session.abort" | "session.close" => {
+                                started.cancel();
+                                finish.cancelled().await;
+                                Ok(json!({"aborted":true, "closed":true}))
+                            }
+                            _ => bail!("unexpected {method}"),
+                        }
+                    }
+                    .boxed()
+                }
+            }),
+        );
+        core.open(id).await?;
+        let request = |rid: &str| {
+            json!({"request":{"id":rid,"sessionId":id,"rootSessionId":id,
+            "toolCallId":"call","toolName":"edit","args":{},"cwd":"/f","nodeHost":"remote","source":"ask_mode","createdAt":"now"}})
+        };
+        let mut waiters = vec![];
+        for rid in ["one", "two"] {
+            let agent = agent.clone();
+            let params = request(rid);
+            waiters.push(tokio::spawn(async move {
+                agent.request("host.approval.request", params).await
+            }));
+            while ui.recv().await.context("events closed")?["payload"]["kind"]
+                != "approval_required"
+            {}
+        }
+        let closing = async {
+            match action {
+                "close" => {
+                    core.delete_session(id).await?;
+                }
+                "abort" => {
+                    core.abort(id).await?;
+                }
+                _ => {
+                    core.disconnect("remote").await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let verify = async {
+            if action != "disconnect" {
+                close_started.cancelled().await;
+                assert!(agent
+                    .request("host.approval.request", request("late"))
+                    .await
+                    .is_err());
+                finish.cancel();
+            }
+            let mut resolved = vec![];
+            while resolved.len() < 2 {
+                let event = ui.recv().await.context("events closed")?;
+                let payload = &event["payload"];
+                if payload["kind"] == "approval_resolved" {
+                    assert_eq!(event["rootSessionId"], id);
+                    assert_eq!(payload["approved"], false);
+                    assert!(payload["reason"].is_string());
+                    resolved.push(field(payload, "requestId")?.to_owned());
+                }
+            }
+            resolved.sort();
+            assert_eq!(resolved, ["one", "two"]);
+            assert!(core.approval_list().is_empty());
+            for waiter in waiters {
+                let reply = waiter.await?;
+                if action != "disconnect" {
+                    assert_eq!(reply?["approved"], false);
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(closing, verify)?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn closing_aborting_and_disconnecting_resolve_each_approval() -> Result<()> {
+        for action in ["close", "abort", "disconnect"] {
+            tokio::time::timeout(Duration::from_secs(5), cleanup_approvals(action)).await??;
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn coordinator_delegates_to_native_host_and_waits_through_approval() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(6), exercise()).await?
+    }
+}

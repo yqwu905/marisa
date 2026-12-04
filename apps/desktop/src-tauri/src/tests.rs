@@ -1,0 +1,412 @@
+use super::*;
+use crate::{
+    coordinator::defaults,
+    db::{Db, Table::*},
+    models::*,
+    rpc_peer::Peer,
+};
+use anyhow::Result;
+use futures_util::FutureExt;
+use serde_json::{json, Value};
+use std::{path::Path, sync::Arc, time::Duration};
+use tempfile::tempdir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+#[test]
+fn database_relations_survive_restart_and_cascade_atomically() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("marisa.db");
+    let db = Db::open(&path)?;
+    let project = db.project(None, &json!({"name":"app"}), &ApprovalMode::Auto)?;
+    let p = project["id"].as_str().unwrap();
+    let other = db.project(None, &json!({"name":"other"}), &ApprovalMode::Smart)?;
+    let s=db.server("host",false,&json!({"name":"build","host":"example.test","defaultApprovalMode":"ask","username":"user","authMethod":"key","privateKeyPath":"/private/identity","upstreamProxyUrl":"http://sensitive","notes":"owned"}),true,&defaults())?;
+    assert_eq!(s["hasStoredSecret"], true);
+    assert!(db
+        .server("host", true, &json!({"secret":"unsafe"}), true, &defaults())
+        .is_err());
+    let f=db.folder(None,&json!({"projectId":p,"locationType":"ssh","sshServerId":"host","alias":"api","path":"/app"}))?;
+    let public = db.public_servers(p)?;
+    assert_eq!(public.len(), 1);
+    for field in [
+        "secret",
+        "privateKeyPath",
+        "hasStoredSecret",
+        "authMethod",
+        "upstreamProxyUrl",
+        "lastError",
+    ] {
+        assert!(public[0].get(field).is_none())
+    }
+    assert_eq!(db.public_servers(other["id"].as_str().unwrap())?.len(), 0);
+    assert!(db.delete(Servers, "host").is_err());
+    let a = db.task(
+        None,
+        &json!({"projectId":p,"title":"API","folderIds":[f["id"]]}),
+        None,
+    )?;
+    assert_eq!(a["key"], "TASK-1");
+    let b = db.task(
+        None,
+        &json!({"projectId":p,"parentTaskId":a["id"],"title":"child","blockedBy":[a["id"]]}),
+        None,
+    )?;
+    assert_eq!(b["key"], "TASK-2");
+    assert!(db
+        .task(
+            None,
+            &json!({"projectId":p,"parentTaskId":b["id"],"title":"third level"}),
+            None
+        )
+        .is_err());
+    assert!(db
+        .task(
+            None,
+            &json!({"projectId":other["id"],"parentTaskId":a["id"],"title":"foreign"}),
+            None
+        )
+        .is_err());
+    let aid = a["id"].as_str().unwrap();
+    assert!(db
+        .task(Some(aid), &json!({"blockedBy":[b["id"]]}), None)
+        .is_err());
+    assert_eq!(db.get(Tasks, aid)?["blockedBy"], json!([]));
+    let session = db.session(
+        &json!({"projectId":p,"scope":"folder","folderId":f["id"],"linkedTaskId":a["id"]}),
+        None,
+    )?;
+    assert_eq!(session["nodeHost"], "host");
+    assert_eq!(session["approvalMode"], "ask");
+    let explicit = db.session(
+        &json!({"projectId":p,"scope":"folder","folderId":f["id"],
+        "linkedTaskId":a["id"],"approvalMode":"auto"}),
+        None,
+    )?;
+    assert_eq!(explicit["approvalMode"], "ask");
+    db.delete(Sessions, explicit["id"].as_str().unwrap())?;
+    assert_eq!(db.get(Tasks, aid)?["sessionIds"], json!([session["id"]]));
+    for note in ["one", "two"] {
+        db.task(Some(aid),&json!({"status":"in_review","appendNote":{"author":"agent","sessionId":session["id"],"content":note}}),None)?;
+    }
+    assert!(db.task(Some(aid), &json!({"notes":[]}), None).is_err());
+    assert!(db
+        .task(Some(aid), &json!({"status":"invalid"}), None)
+        .is_err());
+    drop(db);
+    let db = Db::open(&path)?;
+    let saved = db.get(Tasks, aid)?;
+    assert_eq!(saved["notes"][0]["content"], "one");
+    assert_eq!(saved["notes"][1]["content"], "two");
+    assert_eq!(saved["folderIds"], json!([f["id"]]));
+    assert!(db.delete(Tasks, aid)?);
+    assert!(db.list(Tasks, Some(p))?.is_empty());
+    assert!(db.get(Sessions, session["id"].as_str().unwrap())?["linkedTaskId"].is_null());
+    assert_eq!(
+        db.task(None, &json!({"title":"next","projectId":p}), None)?["key"],
+        "TASK-3"
+    );
+    assert!(db.delete(Projects, p)?);
+    assert!(db.delete(Servers, "host")?);
+    let raw = rusqlite::Connection::open(path)?;
+    assert_eq!(
+        raw.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))?,
+        "wal"
+    );
+    Ok(())
+}
+
+#[test]
+fn memory_is_confined_and_edits_are_exact() -> Result<()> {
+    let tmp = tempdir()?;
+    let m = memory::Memory::new(tmp.path())?;
+    assert_eq!(m.list("p")?[0].path, "MEMORY.md");
+    assert!(m.read("p", "missing.md")?.is_none());
+    assert_eq!(
+        m.write("p", "topics/hello.md", "日本語 world")?.size_bytes,
+        15
+    );
+    assert_eq!(m.edit("p", "topics/hello.md", "world", "Pi")?, (true, 12));
+    assert_eq!(m.edit("p", "topics/hello.md", "absent", "X")?, (false, 12));
+    assert_eq!(
+        m.read("p", "topics/hello.md")?.as_deref(),
+        Some("日本語 Pi")
+    );
+    for p in [
+        "../bad.md",
+        "nested/../../bad.md",
+        "/etc/private.md",
+        "C:\\bad.md",
+        "payload.js",
+        "a.md/../../bad.md",
+    ] {
+        assert!(m.write("p", p, "x").is_err(), "{p}");
+        assert!(m.read("p", p).is_err());
+    }
+    assert!(m.write("../p", "bad.md", "x").is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(tmp.path(), tmp.path().join("projects/p/memory/escape"))?;
+        assert!(m.write("p", "escape/out.md", "x").is_err());
+        assert!(!tmp.path().join("out.md").exists());
+    }
+    assert!(m.delete("p", "topics/hello.md")?);
+    assert!(!m.delete("p", "topics/hello.md")?);
+    assert!(m.delete("p", "MEMORY.md")?);
+    assert!(m.read("p", "MEMORY.md")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn private_vault_replaces_and_removes_secrets() -> Result<()> {
+    let tmp = tempdir()?;
+    let vault = credentials::Vault::new(tmp.path())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        vault.set("id", Some("original"))?;
+        vault.set("id", Some("new"))?;
+        assert_eq!(vault.read("id")?.as_deref(), Some("new"));
+        assert_eq!(
+            std::fs::metadata(tmp.path().join("credentials/id"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    assert!(vault.read("../invalid").is_err());
+    vault.set("id", None)?;
+    assert!(vault.read("id")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn history_reads_pi_text_thinking_and_tool_results_offline() -> Result<()> {
+    let tmp = tempdir()?;
+    let store = session_store::SessionStore::new(tmp.path())?;
+    let entries = [
+        json!({"type":"session","id":"s"}),
+        json!({"type":"message","id":"u","timestamp":"now","message":{"role":"user","content":"Hello\u{2028}world"}}),
+        json!({"type":"message","id":"a","message":{"role":"assistant","timestamp":1000,"content":[{"type":"thinking","thinking":"think"},{"type":"text","text":"answer"},{"type":"toolCall","id":"tool","name":"edit","arguments":{"path":"a"}}]}}),
+        json!({"type":"message","id":"r","message":{"role":"toolResult","toolCallId":"tool","content":[{"type":"text","text":"failed"}],"isError":true,"details":{"diff":"diff","patch":"patch"}}}),
+    ];
+    let lines: Vec<_> = entries.iter().map(Value::to_string).collect();
+    store.append("s", &lines[..2])?;
+    store.append("s", &lines[2..])?;
+    assert!(store.append("s", &["{}".into(), "{\n}".into()]).is_err());
+    drop(store);
+    let store = session_store::SessionStore::new(tmp.path())?;
+    assert_eq!(store.lines("s")?, lines);
+    let m = store.messages("s")?;
+    assert_eq!(m.len(), 2);
+    assert_eq!(m[0].content, "Hello\u{2028}world");
+    assert_eq!(m[1].thinking.as_deref(), Some("think"));
+    let t = &m[1].tool_calls.as_ref().unwrap()[0];
+    assert_eq!(t.status, ChatToolCallViewStatus::Error);
+    assert_eq!(t.diff.as_deref(), Some("diff"));
+    assert_eq!(t.output, "failed");
+    assert!(store.lines("../s").is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rpc_correlates_out_of_order_and_services_callbacks_on_same_stream() -> Result<()> {
+    let (host, agent) = tokio::io::duplex(1024);
+    let (r, w) = tokio::io::split(host);
+    let peer = Peer::spawn(
+        r,
+        w,
+        Arc::new(|m, p| {
+            async move {
+                assert_eq!(m, "host.echo");
+                Ok(p)
+            }
+            .boxed()
+        }),
+    );
+    let (r, mut w) = tokio::io::split(agent);
+    let mut lines = BufReader::new(r).lines();
+    let a = peer.clone();
+    let b = peer.clone();
+    let x = tokio::spawn(async move { a.request("first", json!({})).await });
+    let y = tokio::spawn(async move { b.request("second", json!({})).await });
+    let mut pending = vec![];
+    for _ in 0..2 {
+        let req: Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+        assert!(req["id"].as_str().unwrap().starts_with("host-"));
+        pending.push(req)
+    }
+    let sample = "a\u{2028}b\u{2029}c";
+    let callback = format!(
+        "{}\n",
+        json!({"jsonrpc":"2.0","id":"rt-9","method":"host.echo","params":{"s":sample}})
+    );
+    for chunk in callback.as_bytes().chunks(3) {
+        w.write_all(chunk).await?;
+    }
+    let reply: Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+    assert_eq!(reply["id"], "rt-9");
+    assert_eq!(reply["result"]["s"], sample);
+    w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}\n").await?;
+    for req in pending.iter().rev() {
+        w.write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":req["id"],"result":req["method"]})
+            )
+            .as_bytes(),
+        )
+        .await?;
+    }
+    assert_eq!(x.await??, "first");
+    assert_eq!(y.await??, "second");
+    let p = peer.clone();
+    let waiting = tokio::spawn(async move { p.request("blocked", json!({})).await });
+    lines.next_line().await?;
+    w.write_all(b"{\"jsonrpc\":\"2.0\"}\r\n").await?;
+    assert!(tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await??
+        .is_err());
+    assert!(!peer.alive());
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_file_preview_respects_folder_and_binary_limits() -> Result<()> {
+    let tmp = tempdir()?;
+    std::fs::write(tmp.path().join("file"), "ABC東京")?;
+    std::fs::write(tmp.path().join("binary"), b"A\0B")?;
+    let f: ProjectFolder = serde_json::from_value(
+        json!({"id":"f","projectId":"p","alias":"F","locationType":"local","sshServerId":null,"path":tmp.path(),"description":"","createdAt":"","updatedAt":""}),
+    )?;
+    assert_eq!(files::list(&f, "", None).await?.len(), 2);
+    let text = files::preview(&f, "file", Some(4), None).await?;
+    assert_eq!(text.content, "ABC");
+    assert!(text.truncated && !text.is_binary);
+    assert!(files::preview(&f, "binary", None, None).await?.is_binary);
+    assert!(files::preview(&f, "../outside", None, None).await.is_err());
+    Ok(())
+}
+
+// Runs only when a local Pi runtime is supplied by the enclosing workspace.
+#[tokio::test]
+#[ignore = "requires built Marisa Pi runtime or a development Node installation"]
+async fn workspace_sidecar_rpc_smoke() -> Result<()> {
+    let root = tempdir()?;
+    let core = coordinator::Core::new(
+        root.path().join("app"),
+        Path::new(".").into(),
+        Arc::new(|_, _| Ok(())),
+    )?;
+    let models = core.models().await?;
+    assert!(!models.is_empty());
+    let project = core
+        .db
+        .project(None, &json!({"name":"smoke"}), &ApprovalMode::Ask)?;
+    let folder=core.db.folder(None,&json!({"projectId":project["id"],"alias":"work","path":root.path(),"locationType":"local"}))?;
+    let session = core.db.session(
+        &json!({"projectId":project["id"],"scope":"folder","folderId":folder["id"]}),
+        None,
+    )?;
+    let sid = session["id"].as_str().unwrap();
+    let node = core.open(sid).await?;
+    assert_eq!(
+        node.peer.request("runtime.ping", json!({})).await?["activeSessions"],
+        1
+    );
+    let history = core.history.lines(sid)?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&history[0])?["type"],
+        "session"
+    );
+    let closed = node.peer.closed();
+    drop(node);
+    core.update_settings(&json!({"sidecarIdleTimeoutSec":1}))?;
+    core.start_reaper();
+    tokio::time::timeout(Duration::from_secs(6), closed.cancelled()).await?;
+    let _resumed = core.open(sid).await?;
+    assert_eq!(
+        core.history
+            .lines(sid)?
+            .iter()
+            .filter(|l| serde_json::from_str::<Value>(l).unwrap()["type"] == "session")
+            .count(),
+        1
+    );
+    assert!(core.delete_session(sid).await?);
+    core.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn registers_the_entire_ipc_contract_once() {
+    use std::collections::BTreeSet;
+    let ipc = include_str!("../../../../packages/shared/src/ipc.ts")
+        .split("export interface TauriCommandMap {")
+        .nth(1)
+        .unwrap()
+        .split("\n}")
+        .next()
+        .unwrap();
+    let expected: BTreeSet<_> = ipc
+        .lines()
+        .filter_map(|l| {
+            let s = l.strip_prefix("  ")?;
+            if s.starts_with(' ') {
+                return None;
+            }
+            let (k, _) = s.split_once(": {")?;
+            Some(k)
+        })
+        .collect();
+    let lib = include_str!("lib.rs");
+    let handlers: Vec<_> = lib
+        .lines()
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix("commands::")
+                .map(|s| s.trim_end_matches(','))
+        })
+        .collect();
+    let actual: BTreeSet<_> = handlers.iter().copied().collect();
+    assert_eq!(handlers.len(), actual.len());
+    assert_eq!(expected, actual);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_terminal_accepts_input_resize_and_reports_exit() -> Result<()> {
+    let tmp = tempdir()?;
+    let folder = serde_json::from_value(
+        json!({"id":"f","projectId":"p","alias":"F","locationType":"local","sshServerId":null,"path":tmp.path(),"description":"","createdAt":"","updatedAt":""}),
+    )?;
+    let terms = terminal::Terminals::default();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let events: Events = Arc::new(move |name, v| {
+        tx.send((name.to_string(), v))?;
+        Ok(())
+    });
+    let info = terms.open(folder, None, 80, 24, events).await?;
+    terms.resize(&info.id, 79, 23).await?;
+    terms
+        .write(&info.id, "printf 'PTY-%s\\n' ready; exit 3\n".into())
+        .await?;
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut output = String::new();
+        while let Some((event, v)) = rx.recv().await {
+            assert_eq!(v["terminalId"], info.id);
+            if event == "marisa://terminal-output" {
+                output.push_str(v["data"].as_str().unwrap())
+            } else {
+                assert!(output.contains("PTY-ready"));
+                assert_eq!(v["exitCode"], 3);
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    let _ = terms.close(&info.id).await;
+    assert!(result?);
+    Ok(())
+}

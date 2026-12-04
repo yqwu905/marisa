@@ -1,0 +1,10 @@
+node_modules/
+dist/
+target/
+.DS_Store
+*.log
+.vite/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/binaries/
+packages/agent-runtime/dist/
+packages/agent-runtime/bin/

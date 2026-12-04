@@ -1,0 +1,159 @@
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { ApprovalPolicy, modelClassifier, type Classifier } from "../approval.js";
+import { bashProxyHook, gatewayFetch } from "../proxy-hooks.js";
+import type { HostClient } from "../host-client.js";
+import type { ApprovalRequest } from "@marisa/shared";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+
+const context = { sessionId: "s", rootSessionId: "r", cwd: "/work", nodeHost: "server" };
+const tool = { toolCallId: "tc", toolName: "bash", input: { command: "pwd" } };
+const allow = vi.fn<Classifier>(async () => ({ decision: "allow", reason: "folder work" }));
+const config = { llmGatewayUrl: "http://127.0.0.1:7777", llmGatewayToken: "connection-token",
+  httpProxyUrl: "http://127.0.0.1:8888", proxyBashEnabled: true };
+
+function policy(classify: Classifier = allow, approved = true) {
+  const call = vi.fn(async (_method: string, { request }: { request: ApprovalRequest }) => ({
+    requestId: request.id, approved, reason: "UI decision",
+  }));
+  return { instance: new ApprovalPolicy({ call } as unknown as HostClient, context, classify), call };
+}
+it("always passes reads and auto mode; ask waits for the UI decision", async () => {
+  const { instance, call } = policy(allow, false);
+  for (const name of ["read", "grep", "find", "ls", "server_list", "project_get", "folder_list", "folder_get", "task_list", "task_get",
+    "memory_list", "memory_read", "folder_subsession_read"]) expect(await instance.check("ask", { ...tool, toolName: name })).toBeUndefined();
+  expect(await instance.check("auto", tool)).toBeUndefined();
+  expect(call).not.toHaveBeenCalled();
+  expect(await instance.check("ask", tool)).toEqual({ block: true, reason: "UI decision" });
+  expect(call.mock.calls[0][1].request).toMatchObject({ ...context, toolCallId: "tc", source: "ask_mode", riskSummary: null });
+  expect(await policy().instance.check("ask", tool)).toBeUndefined();
+});
+it.each([
+  ["bash", { command: "rm -rf /" }], ["bash", { command: "mkfs.ext4 /dev/disk" }],
+  ["bash", { command: "dd if=data of=/dev/disk" }], ["bash", { command: ":(){ :|:& };:" }],
+  ["bash", { command: "echo hi > ../outside" }], ["write", { path: "/etc/hosts" }],
+  ["edit", { path: "~/.ssh/config" }], ["edit", { path: "../work2/file" }],
+] as const)("short-circuits deterministic escalation for %s %o", async (toolName, input) => {
+  const judge = vi.fn<Classifier>();
+  const { instance, call } = policy(judge);
+  await instance.check("smart", { ...tool, toolName, input });
+  expect(judge).not.toHaveBeenCalled();
+  expect(call.mock.calls[0][1].request).toMatchObject({ source: "smart_escalated", riskSummary: expect.any(String) });
+});
+it("uses smart verdicts, escalates classifier failures and blocks callback failures", async () => {
+  const judge = vi.fn<Classifier>()
+    .mockResolvedValueOnce({ decision: "allow", reason: "safe" })
+    .mockResolvedValueOnce({ decision: "escalate", reason: "sensitive" })
+    .mockRejectedValueOnce(new Error("judge failed"));
+  const { instance, call } = policy(judge);
+  await instance.check("smart", tool);
+  expect(call).not.toHaveBeenCalled();
+  await instance.check("smart", tool);
+  expect(call.mock.calls[0][1].request.riskSummary).toBe("sensitive");
+  await instance.check("smart", tool);
+  expect(call.mock.calls[1][1].request.riskSummary).toContain("could not verify");
+  call.mockRejectedValueOnce(new Error("disconnected"));
+  expect(await instance.check("ask", tool)).toMatchObject({ block: true });
+});
+it("rejects non-strict model verdicts", async () => {
+  const completeSimple = vi.fn(async () => ({ stopReason: "stop", content: [{ type: "text", text: '{"decision":"allow","reason":"ok","extra":1}' }] }));
+  const judge = modelClassifier({ completeSimple } as unknown as ModelRuntime, () => ({ id: "judge" }) as never);
+  await expect(judge(tool, "/work", new AbortController().signal)).rejects.toThrow("Invalid approval verdict");
+  expect(completeSimple.mock.calls).toHaveLength(1);
+});
+it("encodes the full target URL, strips provider credentials, and refuses gateway redirects", async () => {
+  const seen: { path: string; headers: Record<string, unknown>; body: string }[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.push({ path: req.url!, headers: req.headers, body });
+    res.writeHead(302, { location: "/another-location" }).end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const gateway = gatewayFetch("a/b", { ...config, llmGatewayUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port });
+    const url = "https://api.example/v1/messages?stream=true&key=%23";
+    await expect(gateway(url, { method: "POST", body: "test", headers: { "x-api-key": "dummy", authorization: "dummy" } }))
+      .rejects.toThrow("redirect");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ path: "/llm/a%2Fb/" + encodeURIComponent(url), body: "test",
+      headers: { "x-marisa-gateway-token": config.llmGatewayToken } });
+    expect(seen[0].headers).not.toHaveProperty("authorization");
+    expect(seen[0].headers).not.toHaveProperty("x-api-key");
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it("requires the gateway to be loopback", () => {
+  expect(() => gatewayFetch("p", { ...config, llmGatewayUrl: "https://external.example" })).toThrow();
+});
+it.each(["length", "toolUse", "aborted", "error", "unexpected"])("escalates a valid allow verdict on %s", async stopReason => {
+  const completeSimple = async () => ({ stopReason, content: [{ type: "text", text: '{"decision":"allow","reason":"ok"}' }] });
+  const judge = modelClassifier({ completeSimple } as unknown as ModelRuntime, () => ({ id: "judge" }) as never);
+  const { instance, call } = policy(judge);
+  await instance.check("smart", tool);
+  expect(call.mock.calls[0][1].request.source).toBe("smart_escalated");
+});
+it("resolves existing and future write targets against the real workspace", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "marisa-links-"));
+  try {
+    const cwd = join(tmp, "workspace");
+    const outside = join(tmp, "other");
+    await Promise.all([mkdir(cwd), mkdir(outside)]);
+    await writeFile(join(outside, "existing"), "");
+    await symlink(outside, join(cwd, "linked-dir"));
+    await symlink(join(outside, "existing"), join(cwd, "linked-file"));
+    await symlink(join(outside, "missing"), join(cwd, "dangling"));
+    const { call } = policy();
+    const judge = vi.fn<Classifier>(async () => ({ decision: "allow", reason: "safe" }));
+    const instance = new ApprovalPolicy({ call } as unknown as HostClient, { ...context, cwd }, judge);
+    for (const path of ["linked-dir/new/child", "linked-file", "dangling"]) {
+      await instance.check("smart", { ...tool, toolName: "write", input: { path } });
+      expect(call.mock.lastCall?.[1].request.source).toBe("smart_escalated");
+    }
+    expect(judge).not.toHaveBeenCalled();
+    await instance.check("smart", { ...tool, toolName: "write", input: { path: "new/child" } });
+    expect(judge).toHaveBeenCalledOnce();
+  } finally { await rm(tmp, { recursive: true, force: true }); }
+});
+it("injects all bash proxy variables without exposing gateway credentials", () => {
+  const base = { command: "env", cwd: "/work", env: { LANG: "C" } };
+  const { env } = bashProxyHook(config)(base);
+  for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) expect(env[key]).toBe(config.httpProxyUrl);
+  expect(env).toMatchObject({ NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost", LANG: "C" });
+  expect(JSON.stringify(env)).not.toContain(config.llmGatewayToken);
+  expect(bashProxyHook({ ...config, proxyBashEnabled: false })(base)).toBe(base);
+});
+
+it("escalates on deadline even when the classifier ignores cancellation", async () => {
+  const deadline = new AbortController();
+  const timer = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  try {
+    const { instance, call } = policy(() => new Promise(() => {}));
+    const checking = instance.check("smart", tool);
+    deadline.abort();
+    await checking;
+    expect(call.mock.calls[0][1].request.source).toBe("smart_escalated");
+  } finally { timer.mockRestore(); }
+});
+
+it("accepts approval.resolve for the matching pending request and releases its callback", async () => {
+  const call = vi.fn((_method: string, _params: { request: ApprovalRequest }, signal: AbortSignal) =>
+    new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true })));
+  const policy = new ApprovalPolicy({ call } as unknown as HostClient, context, allow);
+  const checking = policy.check("ask", tool);
+  const id = call.mock.calls[0][1].request.id;
+  expect(policy.resolve({ requestId: "unknown", approved: true })).toBe(false);
+  expect(policy.resolve({ requestId: id, approved: false, reason: "Denied separately" })).toBe(true);
+  expect(await checking).toEqual({ block: true, reason: "Denied separately" });
+  expect(call.mock.calls[0][2].aborted).toBe(true);
+  expect(policy.resolve({ requestId: id, approved: true })).toBe(false);
+});

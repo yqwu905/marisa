@@ -1,0 +1,18 @@
+import type { SessionInitContext, SessionScope } from "@marisa/shared";
+
+export function orientation(scope: SessionScope, context: SessionInitContext): string {
+  const { project, currentFolder, linkedTask, folders, memoryIndexContent } = context;
+  const alias = currentFolder?.alias ?? "?";
+  const role = scope === "project" ? "Project Coordinator"
+    : (scope === "subagent" ? "Folder Subagent" : "Folder Agent") + " [" + alias + "]";
+  const cell = (s: string) => s.replaceAll("|", "\\|").replace(/[\r\n]+/g, " ");
+  return [
+    "Role: " + role, "Project: " + project.name,
+    scope === "project" ? "Delegate directory work to the corresponding folder agent." : "",
+    linkedTask && "Linked task: " + linkedTask.key + " [" + linkedTask.status + "] "
+      + linkedTask.title + (linkedTask.description ? " — " + linkedTask.description : ""),
+    "Folders\n| Alias | Host | Directory | Description |\n| --- | --- | --- | --- |",
+    ...folders.map(f => "| " + [f.alias, f.sshServerId ?? "local", f.path, f.description].map(cell).join(" | ") + " |"),
+    "MEMORY.md\n" + memoryIndexContent.split("\n", 200).join("\n"),
+  ].filter(Boolean).join("\n");
+}

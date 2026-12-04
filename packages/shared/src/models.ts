@@ -1,0 +1,349 @@
+export type ApprovalMode = "auto" | "smart" | "ask";
+
+export type AuthMethod = "key" | "password";
+
+export type ProxyMode = "direct" | "system" | "custom";
+
+export type ServerStatus =
+  | "disconnected"
+  | "connecting"
+  | "deploying"
+  | "connected"
+  | "error";
+
+export interface SshServer {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: AuthMethod;
+  privateKeyPath: string | null;
+  hasStoredSecret: boolean;
+  os: string | null;
+  arch: string | null;
+  notes: string;
+  proxyEnabled: boolean;
+  proxyBashEnabled: boolean;
+  upstreamProxyMode: ProxyMode;
+  upstreamProxyUrl: string | null;
+  defaultApprovalMode: ApprovalMode;
+  status: ServerStatus;
+  deployedAgentVersion: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SshServerPublicInfo {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  os: string | null;
+  arch: string | null;
+  notes: string;
+  proxyEnabled: boolean;
+  proxyBashEnabled: boolean;
+  status: ServerStatus;
+  deployedAgentVersion: string | null;
+}
+
+export interface SshServerInput {
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: AuthMethod;
+  privateKeyPath?: string | null;
+  /** Password or key passphrase; persisted only in secure secret store. */
+  secret?: string | null;
+  notes?: string;
+  proxyEnabled?: boolean;
+  proxyBashEnabled?: boolean;
+  upstreamProxyMode?: ProxyMode;
+  upstreamProxyUrl?: string | null;
+  defaultApprovalMode?: ApprovalMode;
+}
+
+export type FolderLocationType = "local" | "ssh";
+
+export interface Project {
+  id: string;
+  name: string;
+  description: string;
+  defaultModel: string | null;
+  defaultApprovalMode: ApprovalMode;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectInput {
+  name: string;
+  description?: string;
+  defaultModel?: string | null;
+  defaultApprovalMode?: ApprovalMode;
+}
+
+export interface ProjectFolder {
+  id: string;
+  projectId: string;
+  alias: string;
+  locationType: FolderLocationType;
+  sshServerId: string | null;
+  path: string;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectFolderInput {
+  projectId: string;
+  alias: string;
+  locationType: FolderLocationType;
+  sshServerId?: string | null;
+  path: string;
+  description?: string;
+}
+
+export type TaskStatus =
+  | "todo"
+  | "in_progress"
+  | "blocked"
+  | "in_review"
+  | "done"
+  | "cancelled";
+
+export type TaskPriority = "low" | "medium" | "high" | "urgent";
+
+export interface TaskNote {
+  id: string;
+  taskId: string;
+  author: "user" | "agent";
+  sessionId: string | null;
+  content: string;
+  createdAt: string;
+}
+
+export interface ProjectTask {
+  id: string;
+  key: string;
+  projectId: string;
+  parentTaskId: string | null;
+  title: string;
+  description: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  blockedBy: string[];
+  folderIds: string[];
+  sessionIds: string[];
+  notes: TaskNote[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateTaskInput {
+  projectId: string;
+  parentTaskId?: string | null;
+  title: string;
+  description?: string;
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  blockedBy?: string[];
+  folderIds?: string[];
+}
+
+export interface UpdateTaskInput {
+  title?: string;
+  description?: string;
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  blockedBy?: string[];
+  folderIds?: string[];
+  appendNote?: {
+    author: "user" | "agent";
+    sessionId?: string | null;
+    content: string;
+  };
+}
+
+export type SessionScope = "project" | "folder" | "subagent";
+
+export type SessionStatus =
+  | "idle"
+  | "starting"
+  | "running"
+  | "waiting_approval"
+  | "error"
+  | "closed";
+
+export interface AgentSessionRecord {
+  id: string;
+  projectId: string;
+  scope: SessionScope;
+  folderId: string | null;
+  parentSessionId: string | null;
+  linkedTaskId: string | null;
+  title: string;
+  model: string | null;
+  thinkingLevel: string | null;
+  approvalMode: ApprovalMode;
+  status: SessionStatus;
+  /** "local" or an SshServer.id */
+  nodeHost: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateSessionInput {
+  projectId: string;
+  scope: "project" | "folder";
+  folderId?: string | null;
+  linkedTaskId?: string | null;
+  title?: string;
+  model?: string | null;
+  thinkingLevel?: string | null;
+  approvalMode?: ApprovalMode;
+}
+
+export interface MemoryFileEntry {
+  path: string;
+  sizeBytes: number;
+  updatedAt: string;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  sessionId: string;
+  rootSessionId: string;
+  toolCallId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  cwd: string;
+  nodeHost: string;
+  source: "smart_escalated" | "ask_mode";
+  riskSummary: string | null;
+  createdAt: string;
+}
+
+export interface ApprovalDecision {
+  requestId: string;
+  approved: boolean;
+  reason?: string | null;
+}
+
+export interface ChatToolCallView {
+  toolCallId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  status: "running" | "done" | "error";
+  output: string;
+  diff?: string | null;
+  patch?: string | null;
+  isError?: boolean;
+}
+
+export interface ChatMessageView {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  thinking?: string;
+  toolCalls?: ChatToolCallView[];
+  timestamp: string;
+}
+
+export type SessionEventPayload =
+  | { kind: "status_changed"; status: SessionStatus; detail?: string | null }
+  | { kind: "message_start"; messageId: string; role: "user" | "assistant" }
+  | { kind: "text_delta"; messageId: string; delta: string }
+  | { kind: "thinking_delta"; messageId: string; delta: string }
+  | { kind: "message_end"; messageId: string; text: string; thinking?: string | null }
+  | {
+      kind: "tool_start";
+      toolCallId: string;
+      toolName: string;
+      args: Record<string, unknown>;
+    }
+  | { kind: "tool_update"; toolCallId: string; outputDelta: string }
+  | {
+      kind: "tool_end";
+      toolCallId: string;
+      toolName: string;
+      output: string;
+      isError: boolean;
+      diff?: string | null;
+      patch?: string | null;
+    }
+  | {
+      kind: "subagent_spawned";
+      subSession: AgentSessionRecord;
+      folderAlias: string;
+      prompt: string;
+    }
+  | {
+      kind: "subagent_completed";
+      subSessionId: string;
+      folderAlias: string;
+      summary: string;
+      isError: boolean;
+    }
+  | { kind: "approval_required"; request: ApprovalRequest }
+  | { kind: "approval_resolved"; requestId: string; approved: boolean; reason?: string | null }
+  | { kind: "turn_end" }
+  | { kind: "agent_end" }
+  | { kind: "error"; message: string };
+
+export interface SessionStreamEvent {
+  sessionId: string;
+  rootSessionId: string;
+  timestamp: string;
+  payload: SessionEventPayload;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  sizeBytes: number;
+  modifiedAt: string | null;
+}
+
+export interface FileContentPreview {
+  path: string;
+  content: string;
+  truncated: boolean;
+  sizeBytes: number;
+  isBinary: boolean;
+}
+
+export interface TerminalSessionInfo {
+  id: string;
+  folderId: string;
+  locationType: FolderLocationType;
+  nodeHost: string;
+  cwd: string;
+  cols: number;
+  rows: number;
+}
+
+export interface TerminalOutputEvent {
+  terminalId: string;
+  data: string;
+}
+
+export interface ModelCatalogItem {
+  provider: string;
+  id: string;
+  fullId: string;
+  name: string;
+  hasAuth: boolean;
+}
+
+export interface AppSettings {
+  defaultUpstreamProxyMode: ProxyMode;
+  defaultUpstreamProxyUrl: string | null;
+  defaultApprovalMode: ApprovalMode;
+  smartApprovalModel: string | null;
+  sidecarIdleTimeoutSec: number;
+}

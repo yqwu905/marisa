@@ -1,0 +1,896 @@
+//! Serve HTTP directly on forwarded SSH channels. The gateway never follows redirects.
+use crate::models::{ModelCatalogItem, ProxyMode};
+use anyhow::{ensure, Context, Result};
+use base64::Engine;
+use bytes::Bytes;
+use futures_util::TryStreamExt;
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Empty, Full, StreamBody};
+use hyper::{
+    body::{Frame, Incoming},
+    client::conn::http1 as client,
+    header::{HeaderMap, HeaderName, HeaderValue, HOST, PROXY_AUTHORIZATION},
+    server::conn::http1 as server,
+    service::service_fn,
+    Method, Request, Response, StatusCode, Uri,
+};
+use hyper_util::{client::proxy::matcher::Matcher, rt::TokioIo};
+use rand::RngCore;
+use reqwest::Url;
+use serde_json::Value;
+use std::{
+    convert::Infallible,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+};
+
+type Body = UnsyncBoxBody<Bytes, anyhow::Error>;
+fn plain(code: StatusCode, msg: &'static str) -> Response<Body> {
+    Response::builder()
+        .status(code)
+        .body(
+            Full::new(Bytes::from_static(msg.as_bytes()))
+                .map_err(|e| match e {})
+                .boxed_unsync(),
+        )
+        .unwrap()
+}
+#[derive(Clone)]
+pub struct Proxy {
+    route: Route,
+    client: reqwest::Client,
+    closed: tokio_util::sync::CancellationToken,
+    token: String,
+    forward_password: String,
+    forward_auth_digest: ring::digest::Digest,
+    auth_path: PathBuf,
+    #[cfg(test)]
+    test_loopback_origin: Option<Url>,
+}
+#[derive(Clone)]
+enum Route {
+    Direct,
+    System(Arc<Matcher>),
+    Custom(Url),
+}
+impl Proxy {
+    pub fn new(
+        mode: &ProxyMode,
+        upstream: Option<&str>,
+        home: &std::path::Path,
+        closed: tokio_util::sync::CancellationToken,
+    ) -> Result<Self> {
+        let mut b = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15));
+        let route = match mode {
+            ProxyMode::Direct => {
+                b = b.no_proxy();
+                Route::Direct
+            }
+            ProxyMode::System => Route::System(Arc::new(Matcher::from_system())),
+            ProxyMode::Custom => {
+                let u = Url::parse(upstream.context("custom proxy URL required")?)?;
+                ensure!(
+                    u.scheme() == "http" && u.host_str().is_some(),
+                    "expected HTTP upstream proxy"
+                );
+                b = b.no_proxy().proxy(reqwest::Proxy::all(u.as_str())?);
+                Route::Custom(u)
+            }
+        };
+        if !matches!(route, Route::Custom(_)) {
+            b = b.dns_resolver(Arc::new(GatewayResolver {
+                system_proxy: matches!(route, Route::System(_)),
+            }));
+        }
+        let forward_password = random_token();
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("marisa:{forward_password}"));
+        let forward_auth_digest = auth_digest(encoded.as_bytes());
+        Ok(Self {
+            route,
+            closed,
+            client: b.build()?,
+            token: random_token(),
+            forward_password,
+            forward_auth_digest,
+            auth_path: home.join(".pi/agent/auth.json"),
+            #[cfg(test)]
+            test_loopback_origin: None,
+        })
+    }
+    pub fn forward_url(&self, port: u32) -> String {
+        format!("http://marisa:{}@127.0.0.1:{port}", self.forward_password)
+    }
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+    pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        self: Arc<Self>,
+        stream: S,
+        gateway: bool,
+    ) {
+        let closed = self.closed.clone();
+        let svc = service_fn(move |req| {
+            let this = self.clone();
+            async move {
+                let response = if gateway {
+                    this.gateway(req).await
+                } else {
+                    this.forward(req).await
+                };
+                Ok::<_, Infallible>(
+                    response
+                        .unwrap_or_else(|_| plain(StatusCode::BAD_GATEWAY, "Upstream unavailable")),
+                )
+            }
+        });
+        let connection = server::Builder::new()
+            .max_buf_size(65536)
+            .serve_connection(TokioIo::new(stream), svc)
+            .with_upgrades();
+        tokio::select! { biased; _ = closed.cancelled() => {}, _ = connection => {} }
+    }
+    fn upstream(&self, dest: &Uri) -> Result<Option<(String, u16, Option<HeaderValue>)>> {
+        match &self.route {
+            Route::Direct => Ok(None),
+            Route::Custom(u) => {
+                let auth = if u.username().is_empty() {
+                    None
+                } else {
+                    Some(HeaderValue::from_str(&format!(
+                        "Basic {}",
+                        base64::engine::general_purpose::STANDARD.encode(format!(
+                            "{}:{}",
+                            decode(u.username())?,
+                            decode(u.password().unwrap_or(""))?
+                        ))
+                    ))?)
+                };
+                Ok(Some((
+                    u.host_str().unwrap().into(),
+                    u.port_or_known_default().unwrap(),
+                    auth,
+                )))
+            }
+            Route::System(m) => {
+                let Some(i) = m.intercept(dest) else {
+                    return Ok(None);
+                };
+                ensure!(
+                    i.uri().scheme_str() == Some("http"),
+                    "expected HTTP system proxy"
+                );
+                Ok(Some((
+                    i.uri().host().context("invalid proxy host")?.into(),
+                    i.uri().port_u16().unwrap_or(80),
+                    i.basic_auth().cloned(),
+                )))
+            }
+        }
+    }
+    async fn forward(&self, req: Request<Incoming>) -> Result<Response<Body>> {
+        let credential = req
+            .headers()
+            .get(PROXY_AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Basic"))
+            .map_or("", |(_, value)| value);
+        if !bool::from(
+            auth_digest(credential.as_bytes())
+                .as_ref()
+                .ct_eq(self.forward_auth_digest.as_ref()),
+        ) {
+            let mut response = plain(
+                StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                "Proxy authentication required",
+            );
+            response.headers_mut().insert(
+                hyper::header::PROXY_AUTHENTICATE,
+                HeaderValue::from_static(r#"Basic realm="marisa""#),
+            );
+            return Ok(response);
+        }
+        let tunnel = req.method() == Method::CONNECT;
+        let dest: Uri = if tunnel {
+            format!(
+                "https://{}/",
+                req.uri()
+                    .authority()
+                    .context("CONNECT requires host:port")?
+            )
+            .parse()?
+        } else {
+            req.uri().clone()
+        };
+        ensure!(
+            tunnel || dest.scheme_str() == Some("http"),
+            "use CONNECT for TLS"
+        );
+        let host = dest
+            .host()
+            .context("absolute URL required")?
+            .trim_matches(['[', ']']);
+        let port = dest.port_u16().unwrap_or(if tunnel { 443 } else { 80 });
+        ensure!(!host.contains('@') && port > 0, "invalid destination");
+        let addr = public_address(host, port).await?;
+        self.forward_to(req, dest, addr).await
+    }
+    async fn forward_to(
+        &self,
+        mut req: Request<Incoming>,
+        dest: Uri,
+        addr: SocketAddr,
+    ) -> Result<Response<Body>> {
+        let tunnel = req.method() == Method::CONNECT;
+        let mut upstream = self.upstream(&dest)?;
+        let tcp = if let Some((h, p, _)) = &upstream {
+            connect((h.as_str(), *p)).await?
+        } else {
+            connect(addr).await?
+        };
+        // An absolute-form URI containing a pinned IP would lose virtual-host routing
+        // at the upstream proxy. For DNS names, tunnel to the IP and preserve Host.
+        let needs_tunnel = tunnel
+            || dest
+                .host()
+                .is_some_and(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().is_err());
+        let remote: Box<dyn Duplex> = if needs_tunnel && upstream.is_some() {
+            let (_, _, auth) = upstream.take().unwrap();
+            let (mut sender, conn) = client::handshake(TokioIo::new(tcp)).await?;
+            tokio::spawn(conn.with_upgrades());
+            let mut r = Request::builder()
+                .method(Method::CONNECT)
+                .uri(addr.to_string())
+                .header(HOST, addr.to_string());
+            if let Some(h) = auth {
+                r = r.header(PROXY_AUTHORIZATION, h)
+            }
+            let response = sender.send_request(r.body(Empty::<Bytes>::new())?).await?;
+            ensure!(
+                response.status().is_success(),
+                "upstream proxy rejected CONNECT"
+            );
+            Box::new(TokioIo::new(hyper::upgrade::on(response).await?))
+        } else {
+            Box::new(tcp)
+        };
+        if tunnel {
+            let upgrade = hyper::upgrade::on(&mut req);
+            let closed = self.closed.clone();
+            tokio::spawn(async move {
+                let relay = async move {
+                    if let Ok(up) = upgrade.await {
+                        let mut r = remote;
+                        let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(up), &mut r).await;
+                    }
+                };
+                tokio::select! { biased; _ = closed.cancelled() => {}, _ = relay => {} }
+            });
+            return Ok(plain(StatusCode::OK, ""));
+        }
+        let path = dest.path_and_query().map(|v| v.as_str()).unwrap_or("/");
+        let (mut parts, body) = req.into_parts();
+        strip(&mut parts.headers);
+        parts.headers.remove("x-marisa-gateway-token");
+        parts.headers.insert(
+            HOST,
+            HeaderValue::from_str(dest.authority().unwrap().as_str())?,
+        );
+        parts.uri = if let Some((_, _, auth)) = upstream {
+            if let Some(h) = auth {
+                parts.headers.insert(PROXY_AUTHORIZATION, h);
+            }
+            format!("http://{addr}{path}").parse()?
+        } else {
+            path.parse()?
+        };
+        let (mut sender, conn) = client::handshake(TokioIo::new(remote)).await?;
+        tokio::spawn(conn);
+        let resp = sender
+            .send_request(Request::from_parts(parts, body))
+            .await?;
+        let (mut parts, body) = resp.into_parts();
+        strip(&mut parts.headers);
+        Ok(Response::from_parts(
+            parts,
+            body.map_err(anyhow::Error::from).boxed_unsync(),
+        ))
+    }
+    async fn gateway(&self, req: Request<Incoming>) -> Result<Response<Body>> {
+        let token = req
+            .headers()
+            .get("x-marisa-gateway-token")
+            .map(HeaderValue::as_bytes)
+            .unwrap_or_default();
+        if !bool::from(token.ct_eq(self.token.as_bytes())) {
+            return Ok(plain(StatusCode::FORBIDDEN, "Invalid gateway token"));
+        }
+        let Some((provider, target)) = req
+            .uri()
+            .path()
+            .strip_prefix("/llm/")
+            .and_then(|p| p.split_once('/'))
+        else {
+            return Ok(plain(StatusCode::BAD_REQUEST, "Invalid gateway path"));
+        };
+        let url = match decode(target).and_then(|s| Ok(Url::parse(&s)?)) {
+            Ok(u) => u,
+            Err(_) => return Ok(plain(StatusCode::BAD_REQUEST, "Invalid target URL")),
+        };
+        if req.method() != Method::POST {
+            return Ok(plain(StatusCode::METHOD_NOT_ALLOWED, "Expected POST"));
+        }
+        let Some(auth) = self.auth_for(provider, &url).await? else {
+            return Ok(plain(
+                StatusCode::FORBIDDEN,
+                "Provider or credential unavailable",
+            ));
+        };
+        let (parts, body) = req.into_parts();
+        let mut headers = parts.headers;
+        strip(&mut headers);
+        for k in [
+            "host",
+            "authorization",
+            "x-api-key",
+            "api-key",
+            "x-goog-api-key",
+            "chatgpt-account-id",
+            "x-marisa-gateway-token",
+            "cookie",
+            "forwarded",
+            "x-forwarded-for",
+            "accept-encoding",
+        ] {
+            headers.remove(k);
+        }
+        let mut url = url;
+        if url
+            .query_pairs()
+            .any(|(name, _)| matches!(name.as_ref(), "key" | "api_key" | "access_token"))
+        {
+            let query: Vec<_> = url
+                .query_pairs()
+                .filter(|(name, _)| !matches!(name.as_ref(), "key" | "api_key" | "access_token"))
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            url.set_query(None);
+            if !query.is_empty() {
+                url.query_pairs_mut().extend_pairs(query);
+            }
+        }
+        #[cfg(test)]
+        let url = self.test_loopback_origin.clone().unwrap_or(url);
+        let r = self
+            .client
+            .request(parts.method, url)
+            .headers(headers)
+            .headers(auth)
+            .body(reqwest::Body::wrap_stream(body.into_data_stream()))
+            .send()
+            .await?;
+        let mut resp = Response::builder().status(r.status());
+        let mut headers = r.headers().clone();
+        strip(&mut headers);
+        *resp.headers_mut().unwrap() = headers;
+        let stream = r
+            .bytes_stream()
+            .map_ok(Frame::data)
+            .map_err(anyhow::Error::from);
+        Ok(resp.body(StreamBody::new(stream).boxed_unsync())?)
+    }
+    async fn auth_for(&self, p: &str, u: &Url) -> Result<Option<HeaderMap>> {
+        if u.scheme() != "https"
+            || u.port().is_some()
+            || !u.username().is_empty()
+            || u.password().is_some()
+            || u.fragment().is_some()
+        {
+            return Ok(None);
+        }
+        let Some((domain, _)) = provider(p) else {
+            return Ok(None);
+        };
+        if u.host_str() != Some(domain) {
+            return Ok(None);
+        }
+        let allowed = match p {
+            "anthropic" => u.path() == "/v1/messages",
+            "openai" => matches!(u.path(), "/v1/chat/completions" | "/v1/responses"),
+            "openai-codex" => u.path() == "/backend-api/codex/responses",
+            "openrouter" => matches!(u.path(), "/api/v1/chat/completions" | "/api/v1/responses"),
+            _ => {
+                u.path().starts_with("/v1beta/models/")
+                    && (u.path().ends_with(":generateContent")
+                        || u.path().ends_with(":streamGenerateContent"))
+            }
+        };
+        if !allowed {
+            return Ok(None);
+        }
+        let auth = load_auth(&self.auth_path).await?;
+        let Some((key, oauth)) = credential(p, &auth) else {
+            return Ok(None);
+        };
+        let mut headers = HeaderMap::new();
+        let (name, value) = match (p, oauth) {
+            ("anthropic", false) => ("x-api-key", key.clone()),
+            ("google" | "gemini", false) => ("x-goog-api-key", key.clone()),
+            _ => ("authorization", format!("Bearer {key}")),
+        };
+        let mut value = HeaderValue::from_str(&value)?;
+        value.set_sensitive(true);
+        headers.insert(name, value);
+        if p == "openai-codex" {
+            let account = auth[p]["accountId"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(key.split('.').nth(1)?)
+                        .ok()?;
+                    let json: Value = serde_json::from_slice(&claims).ok()?;
+                    json["https://api.openai.com/auth"]["chatgpt_account_id"]
+                        .as_str()
+                        .map(str::to_owned)
+                });
+            if let Some(account) = account {
+                headers.insert("chatgpt-account-id", HeaderValue::from_str(&account)?);
+            }
+        }
+        Ok(Some(headers))
+    }
+}
+fn random_token() -> String {
+    let mut token = [0; 32];
+    rand::rngs::OsRng.fill_bytes(&mut token);
+    hex::encode(token)
+}
+fn auth_digest(value: &[u8]) -> ring::digest::Digest {
+    ring::digest::digest(&ring::digest::SHA256, value)
+}
+struct GatewayResolver {
+    system_proxy: bool,
+}
+impl reqwest::dns::Resolve for GatewayResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        // With system proxying reqwest may resolve the configured proxy itself.
+        // Direct gateway requests can only target the allowlisted provider hosts.
+        let restrict =
+            !self.system_proxy || PROVIDERS.iter().any(|(_, host, _)| *host == name.as_str());
+        Box::pin(async move {
+            let addrs: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            if restrict {
+                require_public(&addrs)?;
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+const PROVIDERS: &[(&str, &str, &str)] = &[
+    ("anthropic", "api.anthropic.com", "ANTHROPIC_API_KEY"),
+    ("openai", "api.openai.com", "OPENAI_API_KEY"),
+    ("openai-codex", "chatgpt.com", "OPENAI_CODEX_OAUTH_TOKEN"),
+    (
+        "google",
+        "generativelanguage.googleapis.com",
+        "GEMINI_API_KEY",
+    ),
+    (
+        "gemini",
+        "generativelanguage.googleapis.com",
+        "GEMINI_API_KEY",
+    ),
+    ("openrouter", "openrouter.ai", "OPENROUTER_API_KEY"),
+];
+fn provider(id: &str) -> Option<(&'static str, &'static str)> {
+    PROVIDERS
+        .iter()
+        .find(|(p, _, _)| *p == id)
+        .map(|(_, host, env)| (*host, *env))
+}
+async fn load_auth(path: &std::path::Path) -> Result<Value> {
+    match tokio::fs::read(path).await {
+        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(e) => Err(e.into()),
+    }
+}
+fn credential(p: &str, auth: &Value) -> Option<(String, bool)> {
+    let (_, env) = provider(p)?;
+    let r = &auth[p];
+    if let Some(token) = r["access"].as_str().filter(|s| !s.is_empty()) {
+        return Some((token.into(), true));
+    }
+    r["key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| std::env::var(env).ok().filter(|s| !s.is_empty()))
+        .map(|s| (s, false))
+}
+pub async fn hydrate_catalog(
+    mut models: Vec<ModelCatalogItem>,
+    home: &std::path::Path,
+) -> Result<Vec<ModelCatalogItem>> {
+    let snapshot = load_auth(&home.join(".pi/agent/auth.json")).await?;
+    models.retain(|m| provider(&m.provider).is_some());
+    let mut available = std::collections::HashMap::new();
+    for m in &mut models {
+        m.has_auth = *available
+            .entry(m.provider.clone())
+            .or_insert_with(|| credential(&m.provider, &snapshot).is_some());
+    }
+    Ok(models)
+}
+fn decode(s: &str) -> Result<String> {
+    Ok(percent_encoding::percent_decode_str(s)
+        .decode_utf8()?
+        .into_owned())
+}
+trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
+fn strip(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|v| v.trim().parse().ok())
+        .collect();
+    for key in named {
+        headers.remove(key);
+    }
+    for key in [
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(key);
+    }
+}
+async fn connect(a: impl tokio::net::ToSocketAddrs) -> Result<TcpStream> {
+    Ok(tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(a)).await??)
+}
+async fn public_address(host: &str, port: u16) -> Result<SocketAddr> {
+    let addrs: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
+    require_public(&addrs)?;
+    Ok(addrs[0])
+}
+fn require_public(addrs: &[SocketAddr]) -> std::io::Result<()> {
+    if addrs.is_empty() || addrs.iter().any(|a| !public_ip(a.ip())) {
+        return Err(std::io::Error::other("non-public destination"));
+    }
+    Ok(())
+}
+fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let [x, y, ..] = a.octets();
+            !(a.is_private()
+                || a.is_loopback()
+                || a.is_link_local()
+                || a.is_multicast()
+                || a.is_documentation()
+                || x == 0
+                || x >= 224
+                || (x == 100 && (64..128).contains(&y))
+                || (x == 198 && (y == 18 || y == 19))
+                || (x == 192 && (y == 0 || (y == 88 && a.octets()[2] == 99))))
+        }
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            s[0] & 0xe000 == 0x2000
+                && s[0] != 0x2002
+                && !(s[0] == 0x3fff && s[1] < 0x1000)
+                && !(s[0] == 0x2001 && (s[1] <= 0x1ff || s[1] == 0xdb8))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        sync::oneshot,
+    };
+    async fn headers<R: AsyncRead + Unpin>(rd: &mut BufReader<R>) -> Result<String> {
+        let mut buf = String::new();
+        loop {
+            let mut s = String::new();
+            let n = rd.read_line(&mut s).await?;
+            ensure!(n > 0, "EOF");
+            if s == "\r\n" {
+                return Ok(buf);
+            }
+            buf.push_str(&s);
+        }
+    }
+    async fn serve(p: Proxy, gateway: bool) -> Result<SocketAddr> {
+        let l = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = l.local_addr()?;
+        tokio::spawn(async move {
+            let p = Arc::new(p);
+            while let Ok((s, _)) = l.accept().await {
+                tokio::spawn(p.clone().serve(s, gateway));
+            }
+        });
+        Ok(addr)
+    }
+    #[tokio::test]
+    async fn authenticated_sse_starts_before_upstream_finishes() -> Result<()> {
+        let home = tempdir()?;
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let url = Url::parse(&format!("http://{}/v1/responses", origin.local_addr()?))?;
+        let mut proxy = Proxy::new(&ProxyMode::Direct, None, home.path(), Default::default())?;
+        let token = proxy.token().to_owned();
+        assert_eq!(token.len(), 64);
+        assert_ne!(
+            token,
+            Proxy::new(&ProxyMode::Direct, None, home.path(), Default::default())?.token()
+        );
+        proxy.test_loopback_origin = Some(url);
+        let url = Url::parse("https://api.openai.com/v1/responses")?;
+        std::fs::create_dir_all(home.path().join(".pi/agent"))?;
+        std::fs::write(
+            &proxy.auth_path,
+            r#"{"openai":{"type":"api_key","key":"test-key"}}"#,
+        )?;
+        let addr = serve(proxy, true).await?;
+        let gateway = format!(
+            "http://{addr}/llm/openai/{}",
+            percent_encoding::utf8_percent_encode(url.as_str(), percent_encoding::NON_ALPHANUMERIC)
+        );
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        for key in ["", "incorrect"] {
+            assert_eq!(
+                client
+                    .post(&gateway)
+                    .header("X-Marisa-Gateway-Token", key)
+                    .send()
+                    .await?
+                    .status(),
+                403
+            );
+        }
+        let (finish, wait) = oneshot::channel();
+        let captured = tokio::spawn(async move {
+            let (s, _) = origin.accept().await?;
+            let mut r = BufReader::new(s);
+            let raw = headers(&mut r).await?;
+            r.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: first\n\n").await?;
+            wait.await?;
+            r.get_mut().write_all(b"data: final\n\n").await?;
+            Ok::<_, anyhow::Error>(raw)
+        });
+        let mut resp = client
+            .post(&gateway)
+            .header("X-Marisa-Gateway-Token", &token)
+            .header("authorization", "Bearer spoof")
+            .header("x-api-key", "spoof-key")
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["content-type"], "text/event-stream");
+        assert_eq!(resp.chunk().await?.unwrap(), "data: first\n\n");
+        finish.send(()).unwrap();
+        assert_eq!(resp.text().await?, "data: final\n\n");
+        let raw = captured.await??.to_lowercase();
+        assert!(raw.contains("authorization: bearer test-key"));
+        assert!(
+            !raw.contains(&token)
+                && !raw.contains("spoof")
+                && !raw.contains("x-marisa-gateway-token")
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn direct_gateway_resolver_rejects_local_and_mixed_answers() -> Result<()> {
+        use reqwest::dns::Resolve;
+        let resolver = GatewayResolver {
+            system_proxy: false,
+        };
+        assert!(resolver.resolve("localhost".parse()?).await.is_err());
+        assert!(require_public(&["8.8.8.8:443".parse()?, "[::1]:443".parse()?]).is_err());
+        assert!(require_public(&["8.8.8.8:443".parse()?]).is_ok());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn provider_credentials_are_bound_to_https_host_and_inference_route() -> Result<()> {
+        let tmp = tempdir()?;
+        let auth = tmp.path().join(".pi/agent");
+        std::fs::create_dir_all(&auth)?;
+        std::fs::write(
+            auth.join("auth.json"),
+            r#"{"anthropic":{"type":"api_key","key":"local-only"},"openai-codex":{"type":"oauth","access":"test-oauth","accountId":"test-account"}}"#,
+        )?;
+        let p = Proxy::new(&ProxyMode::Direct, None, tmp.path(), Default::default())?;
+        assert_eq!(
+            p.auth_for(
+                "anthropic",
+                &Url::parse("https://api.anthropic.com/v1/messages")?
+            )
+            .await?
+            .unwrap()["x-api-key"],
+            "local-only"
+        );
+        let h = p
+            .auth_for(
+                "openai-codex",
+                &Url::parse("https://chatgpt.com/backend-api/codex/responses")?,
+            )
+            .await?
+            .unwrap();
+        assert_eq!(h["authorization"], "Bearer test-oauth");
+        assert_eq!(h["chatgpt-account-id"], "test-account");
+        for url in [
+            "http://api.anthropic.com/v1/messages",
+            "https://api.anthropic.com.evil.test/v1/messages",
+            "https://api.anthropic.com:444/v1/messages",
+            "https://127.0.0.1/v1/messages",
+            "file:///etc/hosts",
+            "https://u@api.anthropic.com/v1/messages",
+            "https://api.anthropic.com/admin",
+        ] {
+            assert!(
+                p.auth_for("anthropic", &Url::parse(url)?).await?.is_none(),
+                "{url}"
+            );
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn forward_proxy_chains_http_and_connect_without_forwarding_gateway_secrets() -> Result<()>
+    {
+        let tmp = tempdir()?;
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = Proxy::new(
+            &ProxyMode::Custom,
+            Some(&format!("http://user:pass@{}", upstream.local_addr()?)),
+            tmp.path(),
+            Default::default(),
+        )?;
+        let credential = base64::engine::general_purpose::STANDARD
+            .encode(format!("marisa:{}", proxy.forward_password));
+        let addr = serve(proxy, false).await?;
+        for request in ["GET http://93.184.216.34/page", "CONNECT 93.184.216.34:443"] {
+            for authorization in ["", "Proxy-Authorization: Basic wrong\r\n"] {
+                let mut socket = BufReader::new(TcpStream::connect(addr).await?);
+                socket
+                    .get_mut()
+                    .write_all(
+                        format!("{request} HTTP/1.1\r\nHost: example.test\r\n{authorization}\r\n")
+                            .as_bytes(),
+                    )
+                    .await?;
+                let response = headers(&mut socket).await?.to_ascii_lowercase();
+                assert!(response.starts_with("http/1.1 407"));
+                assert!(response.contains("proxy-authenticate: basic realm=\"marisa\""));
+            }
+        }
+        let mock = tokio::spawn(async move {
+            let (s, _) = upstream.accept().await?;
+            let mut r = BufReader::new(s);
+            let head = headers(&mut r).await?.to_lowercase();
+            assert!(head.starts_with("get http://93.184.216.34:80/page "));
+            assert!(head.contains(&format!(
+                "proxy-authorization: basic {}",
+                base64::engine::general_purpose::STANDARD
+                    .encode("user:pass")
+                    .to_lowercase()
+            )));
+            assert!(!head.contains("strip-this") && !head.contains("x-marisa"));
+            r.get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                .await?;
+            let (s, _) = upstream.accept().await?;
+            let mut r = BufReader::new(s);
+            assert!(headers(&mut r)
+                .await?
+                .starts_with("CONNECT 93.184.216.34:443 "));
+            r.get_mut()
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await?;
+            let mut buf = [0; 4];
+            r.read_exact(&mut buf).await?;
+            assert_eq!(&buf, b"ping");
+            r.get_mut().write_all(b"pong").await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut stream = TcpStream::connect(addr).await?;
+        stream.write_all(format!("GET http://93.184.216.34/page HTTP/1.1\r\nProxy-Authorization: Basic {credential}\r\nHost: 93.184.216.34\r\nConnection: strip-this, close\r\nstrip-this: header\r\nX-Marisa-Gateway-Token: private\r\n\r\n").as_bytes()).await?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+        assert!(response.contains("hello"));
+        let mut s = TcpStream::connect(addr).await?;
+        s.write_all(format!("CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\nProxy-Authorization: Basic {credential}\r\n\r\n").as_bytes())
+            .await?;
+        let mut r = BufReader::new(s);
+        assert!(headers(&mut r).await?.starts_with("HTTP/1.1 200"));
+        r.get_mut().write_all(b"ping").await?;
+        let mut reply = [0; 4];
+        r.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"pong");
+        mock.await??;
+        assert!(public_address("127.0.0.1", 80).await.is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn direct_http_and_connect_use_the_selected_address() -> Result<()> {
+        let tmp = tempdir()?;
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let selected = origin.local_addr()?;
+        let proxy = Arc::new(Proxy::new(
+            &ProxyMode::Direct,
+            None,
+            tmp.path(),
+            Default::default(),
+        )?);
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let svc = service_fn(move |req: Request<Incoming>| {
+            let p = proxy.clone();
+            async move {
+                let dest = Uri::from_static("http://example.test/page");
+                p.forward_to(req, dest, selected).await
+            }
+        });
+        tokio::spawn(
+            server::Builder::new()
+                .serve_connection(TokioIo::new(server_io), svc)
+                .with_upgrades(),
+        );
+        let upstream = tokio::spawn(async move {
+            let (s, _) = origin.accept().await?;
+            let mut r = BufReader::new(s);
+            let req = headers(&mut r).await?;
+            assert!(req.starts_with("GET /page HTTP/1.1"));
+            assert!(req.to_ascii_lowercase().contains("host: example.test"));
+            r.get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await?;
+            let (mut echo, _) = origin.accept().await?;
+            let mut bytes = [0; 3];
+            echo.read_exact(&mut bytes).await?;
+            echo.write_all(&bytes).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut client = BufReader::new(client_io);
+        client
+            .get_mut()
+            .write_all(b"GET http://example.test/page HTTP/1.1\r\nHost: unused\r\n\r\n")
+            .await?;
+        assert!(headers(&mut client).await?.contains("200 OK"));
+        let mut body = [0; 2];
+        client.read_exact(&mut body).await?;
+        assert_eq!(&body, b"ok");
+        client
+            .get_mut()
+            .write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
+            .await?;
+        assert!(headers(&mut client).await?.contains("200 OK"));
+        client.get_mut().write_all(b"TLS").await?;
+        let mut echoed = [0; 3];
+        client.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, b"TLS");
+        upstream.await??;
+        Ok(())
+    }
+}

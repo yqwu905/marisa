@@ -1,0 +1,952 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  TAURI_EVENTS,
+  type AgentSessionRecord,
+  type AppSettings,
+  type ApprovalDecision,
+  type ApprovalMode,
+  type ApprovalRequest,
+  type ChatMessageView,
+  type CreateSessionInput,
+  type CreateTaskInput,
+  type MemoryFileEntry,
+  type ModelCatalogItem,
+  type Project,
+  type ProjectFolder,
+  type ProjectFolderInput,
+  type ProjectInput,
+  type ProjectTask,
+  type SessionStreamEvent,
+  type SshServer,
+  type SshServerInput,
+  type UpdateTaskInput,
+} from "@marisa/shared";
+import { invokeCmd, isTauriRuntime, listenEvent } from "../lib/tauri";
+
+export interface SubagentRunSummary {
+  subSession: AgentSessionRecord;
+  folderAlias: string;
+  prompt: string;
+  summary?: string;
+  isError?: boolean;
+  completed: boolean;
+}
+
+export interface MarisaStore {
+  loading: boolean;
+  error: string | null;
+  clearError: () => void;
+  settings: AppSettings | null;
+  models: ModelCatalogItem[];
+  servers: SshServer[];
+  projects: Project[];
+  activeProjectId: string | null;
+  setActiveProjectId: (id: string | null) => void;
+  folders: ProjectFolder[];
+  tasks: ProjectTask[];
+  memoryFiles: MemoryFileEntry[];
+  sessions: AgentSessionRecord[];
+  activeSessionId: string | null;
+  setActiveSessionId: (id: string | null) => void;
+  messagesBySession: Record<string, ChatMessageView[]>;
+  subagentsByParent: Record<string, SubagentRunSummary[]>;
+  pendingApprovals: ApprovalRequest[];
+
+  // Actions
+  refreshAll: () => Promise<void>;
+  refreshProjectData: (projectId: string) => Promise<void>;
+  updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+
+  createServer: (input: SshServerInput) => Promise<SshServer>;
+  updateServer: (id: string, input: Partial<SshServerInput>) => Promise<SshServer>;
+  deleteServer: (id: string) => Promise<void>;
+  connectServer: (id: string) => Promise<SshServer>;
+  disconnectServer: (id: string) => Promise<SshServer>;
+  deployServerAgent: (id: string, force?: boolean) => Promise<SshServer>;
+
+  createProject: (input: ProjectInput) => Promise<Project>;
+  updateProject: (id: string, input: Partial<ProjectInput>) => Promise<Project>;
+  deleteProject: (id: string) => Promise<void>;
+  addFolder: (input: ProjectFolderInput) => Promise<ProjectFolder>;
+  updateFolder: (
+    id: string,
+    input: Partial<Omit<ProjectFolderInput, "projectId">>
+  ) => Promise<ProjectFolder>;
+  removeFolder: (id: string) => Promise<void>;
+
+  createTask: (input: CreateTaskInput) => Promise<ProjectTask>;
+  updateTask: (taskId: string, patch: UpdateTaskInput) => Promise<ProjectTask>;
+  deleteTask: (taskId: string) => Promise<void>;
+
+  readMemoryFile: (projectId: string, path: string) => Promise<string>;
+  writeMemoryFile: (projectId: string, path: string, content: string) => Promise<void>;
+  deleteMemoryFile: (projectId: string, path: string) => Promise<void>;
+
+  createSession: (input: CreateSessionInput) => Promise<AgentSessionRecord>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  loadSessionMessages: (sessionId: string) => Promise<void>;
+  sendPrompt: (
+    sessionId: string,
+    text: string,
+    streamingBehavior?: "steer" | "followUp"
+  ) => Promise<void>;
+  abortSession: (sessionId: string) => Promise<void>;
+  updateSessionConfig: (
+    sessionId: string,
+    patch: {
+      model?: string | null;
+      thinkingLevel?: string | null;
+      approvalMode?: ApprovalMode;
+    }
+  ) => Promise<void>;
+  respondApproval: (decision: ApprovalDecision) => Promise<void>;
+}
+
+export function useMarisaStore(): MarisaStore {
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [models, setModels] = useState<ModelCatalogItem[]>([]);
+  const [servers, setServers] = useState<SshServer[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [folders, setFolders] = useState<ProjectFolder[]>([]);
+  const [tasks, setTasks] = useState<ProjectTask[]>([]);
+  const [memoryFiles, setMemoryFiles] = useState<MemoryFileEntry[]>([]);
+  const [sessions, setSessions] = useState<AgentSessionRecord[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [messagesBySession, setMessagesBySession] = useState<
+    Record<string, ChatMessageView[]>
+  >({});
+  const [subagentsByParent, setSubagentsByParent] = useState<
+    Record<string, SubagentRunSummary[]>
+  >({});
+  const [pendingApprovals, setPendingApprovals] = useState<ApprovalRequest[]>([]);
+
+  const activeProjectRef = useRef<string | null>(null);
+  activeProjectRef.current = activeProjectId;
+  const streamEpochRef = useRef<Record<string, number>>({});
+
+  const clearError = useCallback(() => setError(null), []);
+
+  const wrapErr = useCallback(async <T,>(fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(msg);
+      throw e;
+    }
+  }, []);
+
+  const refreshProjectData = useCallback(async (projectId: string) => {
+    const [flds, tks, mems, sess] = await Promise.all([
+      invokeCmd("list_folders", { projectId }),
+      invokeCmd("list_tasks", { projectId }),
+      invokeCmd("list_memory_files", { projectId }),
+      invokeCmd("list_sessions", { projectId }),
+    ]);
+    if (activeProjectRef.current !== projectId) return;
+    setFolders(flds);
+    setTasks(tks);
+    setMemoryFiles(mems);
+    setSessions(sess);
+
+    // Reconstruct subagent index from persisted child sessions
+    const folderAliasById = new Map(flds.map((f) => [f.id, f.alias]));
+    const grouped: Record<string, SubagentRunSummary[]> = {};
+    for (const s of sess) {
+      if (s.scope === "subagent" && s.parentSessionId) {
+        grouped[s.parentSessionId] = grouped[s.parentSessionId] ?? [];
+        grouped[s.parentSessionId].push({
+          subSession: s,
+          folderAlias: (s.folderId && folderAliasById.get(s.folderId)) || "folder",
+          prompt: s.title,
+          completed: s.status !== "running" && s.status !== "starting",
+        });
+      }
+    }
+    setSubagentsByParent((prev) => {
+      const merged: Record<string, SubagentRunSummary[]> = { ...grouped };
+      for (const [parentId, existingList] of Object.entries(prev)) {
+        const current = merged[parentId] ?? [];
+        for (const item of existingList) {
+          const matchIdx = current.findIndex(
+            (x) => x.subSession.id === item.subSession.id
+          );
+          if (matchIdx >= 0) {
+            current[matchIdx] = {
+              ...current[matchIdx],
+              prompt: item.prompt || current[matchIdx].prompt,
+              summary: item.summary ?? current[matchIdx].summary,
+              isError: item.isError ?? current[matchIdx].isError,
+            };
+          }
+        }
+        merged[parentId] = current;
+      }
+      return merged;
+    });
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [cfg, mdls, srvs, projs, approvals] = await Promise.all([
+        invokeCmd("get_settings", {}),
+        invokeCmd("list_models", {}).catch(() => [] as ModelCatalogItem[]),
+        invokeCmd("list_servers", {}),
+        invokeCmd("list_projects", {}),
+        invokeCmd("list_pending_approvals", {}),
+      ]);
+      setSettings(cfg);
+      setModels(mdls);
+      setServers(srvs);
+      setProjects(projs);
+      setPendingApprovals(approvals);
+
+      const nextProjId =
+        activeProjectRef.current &&
+        projs.some((p) => p.id === activeProjectRef.current)
+          ? activeProjectRef.current
+          : projs[0]?.id ?? null;
+
+      setActiveProjectId(nextProjId);
+      if (nextProjId) {
+        activeProjectRef.current = nextProjId;
+        await refreshProjectData(nextProjId);
+      } else {
+        setFolders([]);
+        setTasks([]);
+        setMemoryFiles([]);
+        setSessions([]);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [refreshProjectData]);
+
+  useEffect(() => {
+    void refreshAll();
+  }, [refreshAll]);
+
+  useEffect(() => {
+    if (!activeProjectId) {
+      setFolders([]);
+      setTasks([]);
+      setMemoryFiles([]);
+      setSessions([]);
+      setActiveSessionId(null);
+      return;
+    }
+    void refreshProjectData(activeProjectId);
+  }, [activeProjectId, refreshProjectData]);
+
+  const loadSessionMessages = useCallback(async (sessionId: string) => {
+    const startEpoch = streamEpochRef.current[sessionId] ?? 0;
+    const msgs = await invokeCmd("get_session_messages", { sessionId });
+    // Avoid overwriting newer live streaming events received while snapshot was in flight
+    if ((streamEpochRef.current[sessionId] ?? 0) !== startEpoch) {
+      return;
+    }
+    setMessagesBySession((prev) => ({ ...prev, [sessionId]: msgs }));
+  }, []);
+
+  useEffect(() => {
+    if (activeSessionId) {
+      void loadSessionMessages(activeSessionId);
+    }
+  }, [activeSessionId, loadSessionMessages]);
+
+  // Subscribe to real-time Tauri push events
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    const applyStreamEvent = (evt: SessionStreamEvent) => {
+      const { sessionId, rootSessionId, timestamp, payload } = evt;
+      streamEpochRef.current[sessionId] = (streamEpochRef.current[sessionId] ?? 0) + 1;
+
+      switch (payload.kind) {
+        case "status_changed": {
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sessionId ? { ...s, status: payload.status } : s
+            )
+          );
+          break;
+        }
+        case "message_start": {
+          setMessagesBySession((prev) => {
+            const list = [...(prev[sessionId] ?? [])];
+            if (payload.role === "user") {
+              const optIdx = list.findIndex(
+                (m) => m.role === "user" && m.id.startsWith("optimistic-user-")
+              );
+              if (optIdx >= 0) {
+                list[optIdx] = {
+                  ...list[optIdx],
+                  id: payload.messageId,
+                  timestamp,
+                };
+                return { ...prev, [sessionId]: list };
+              }
+            }
+            if (!list.some((m) => m.id === payload.messageId)) {
+              list.push({
+                id: payload.messageId,
+                role: payload.role,
+                content: "",
+                thinking: "",
+                toolCalls: [],
+                timestamp,
+              });
+            }
+            return { ...prev, [sessionId]: list };
+          });
+          break;
+        }
+        case "text_delta": {
+          setMessagesBySession((prev) => {
+            const list = [...(prev[sessionId] ?? [])];
+            const idx = list.findIndex((m) => m.id === payload.messageId);
+            if (idx >= 0) {
+              list[idx] = {
+                ...list[idx],
+                content: list[idx].content + payload.delta,
+              };
+            } else {
+              list.push({
+                id: payload.messageId,
+                role: "assistant",
+                content: payload.delta,
+                thinking: "",
+                toolCalls: [],
+                timestamp,
+              });
+            }
+            return { ...prev, [sessionId]: list };
+          });
+          break;
+        }
+        case "thinking_delta": {
+          setMessagesBySession((prev) => {
+            const list = [...(prev[sessionId] ?? [])];
+            const idx = list.findIndex((m) => m.id === payload.messageId);
+            if (idx >= 0) {
+              list[idx] = {
+                ...list[idx],
+                thinking: (list[idx].thinking ?? "") + payload.delta,
+              };
+            } else {
+              list.push({
+                id: payload.messageId,
+                role: "assistant",
+                content: "",
+                thinking: payload.delta,
+                toolCalls: [],
+                timestamp,
+              });
+            }
+            return { ...prev, [sessionId]: list };
+          });
+          break;
+        }
+        case "message_end": {
+          setMessagesBySession((prev) => {
+            const list = [...(prev[sessionId] ?? [])];
+            const idx = list.findIndex((m) => m.id === payload.messageId);
+            if (idx >= 0) {
+              list[idx] = {
+                ...list[idx],
+                content: payload.text || list[idx].content,
+                thinking: payload.thinking ?? list[idx].thinking,
+              };
+            }
+            return { ...prev, [sessionId]: list };
+          });
+          break;
+        }
+        case "tool_start": {
+          setMessagesBySession((prev) => {
+            const list = [...(prev[sessionId] ?? [])];
+            let target = list[list.length - 1];
+            if (!target || target.role !== "assistant") {
+              target = {
+                id: `assist-${timestamp}`,
+                role: "assistant",
+                content: "",
+                toolCalls: [],
+                timestamp,
+              };
+              list.push(target);
+            } else {
+              target = { ...target, toolCalls: [...(target.toolCalls ?? [])] };
+              list[list.length - 1] = target;
+            }
+            target.toolCalls!.push({
+              toolCallId: payload.toolCallId,
+              toolName: payload.toolName,
+              args: payload.args,
+              status: "running",
+              output: "",
+            });
+            return { ...prev, [sessionId]: list };
+          });
+          break;
+        }
+        case "tool_update": {
+          setMessagesBySession((prev) => {
+            const list = [...(prev[sessionId] ?? [])];
+            for (let i = list.length - 1; i >= 0; i--) {
+              const calls = list[i].toolCalls;
+              if (!calls) continue;
+              const cIdx = calls.findIndex((c) => c.toolCallId === payload.toolCallId);
+              if (cIdx >= 0) {
+                const updatedCalls = [...calls];
+                updatedCalls[cIdx] = {
+                  ...updatedCalls[cIdx],
+                  output: updatedCalls[cIdx].output + payload.outputDelta,
+                };
+                list[i] = { ...list[i], toolCalls: updatedCalls };
+                break;
+              }
+            }
+            return { ...prev, [sessionId]: list };
+          });
+          break;
+        }
+        case "tool_end": {
+          setMessagesBySession((prev) => {
+            const list = [...(prev[sessionId] ?? [])];
+            for (let i = list.length - 1; i >= 0; i--) {
+              const calls = list[i].toolCalls;
+              if (!calls) continue;
+              const cIdx = calls.findIndex((c) => c.toolCallId === payload.toolCallId);
+              if (cIdx >= 0) {
+                const updatedCalls = [...calls];
+                updatedCalls[cIdx] = {
+                  ...updatedCalls[cIdx],
+                  status: payload.isError ? "error" : "done",
+                  output: payload.output,
+                  isError: payload.isError,
+                  diff: payload.diff ?? null,
+                  patch: payload.patch ?? null,
+                };
+                list[i] = { ...list[i], toolCalls: updatedCalls };
+                break;
+              }
+            }
+            return { ...prev, [sessionId]: list };
+          });
+          break;
+        }
+        case "subagent_spawned": {
+          setSessions((prev) => {
+            if (prev.some((s) => s.id === payload.subSession.id)) {
+              return prev.map((s) =>
+                s.id === payload.subSession.id ? payload.subSession : s
+              );
+            }
+            return [payload.subSession, ...prev];
+          });
+          setSubagentsByParent((prev) => {
+            const existing = [...(prev[rootSessionId] ?? [])];
+            const idx = existing.findIndex(
+              (x) => x.subSession.id === payload.subSession.id
+            );
+            const entry: SubagentRunSummary = {
+              subSession: payload.subSession,
+              folderAlias: payload.folderAlias,
+              prompt: payload.prompt,
+              completed: false,
+            };
+            if (idx >= 0) existing[idx] = entry;
+            else existing.push(entry);
+            return { ...prev, [rootSessionId]: existing };
+          });
+          break;
+        }
+        case "subagent_completed": {
+          setSubagentsByParent((prev) => {
+            const existing = [...(prev[rootSessionId] ?? [])];
+            const idx = existing.findIndex(
+              (x) => x.subSession.id === payload.subSessionId
+            );
+            if (idx >= 0) {
+              existing[idx] = {
+                ...existing[idx],
+                summary: payload.summary,
+                isError: payload.isError,
+                completed: true,
+                subSession: {
+                  ...existing[idx].subSession,
+                  status: payload.isError ? "error" : "idle",
+                },
+              };
+            }
+            return { ...prev, [rootSessionId]: existing };
+          });
+          break;
+        }
+        case "approval_required": {
+          setPendingApprovals((prev) =>
+            prev.some((a) => a.id === payload.request.id)
+              ? prev
+              : [...prev, payload.request]
+          );
+          break;
+        }
+        case "approval_resolved": {
+          setPendingApprovals((prev) =>
+            prev.filter((a) => a.id !== payload.requestId)
+          );
+          break;
+        }
+        case "error": {
+          setMessagesBySession((prev) => ({
+            ...prev,
+            [sessionId]: [
+              ...(prev[sessionId] ?? []),
+              {
+                id: `err-${timestamp}`,
+                role: "system",
+                content: `错误：${payload.message}`,
+                timestamp,
+              },
+            ],
+          }));
+          break;
+        }
+        default:
+          break;
+      }
+    };
+
+    const register = (promise: Promise<() => void>) =>
+      promise
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlisteners.push(fn);
+          }
+        })
+        .catch(() => {});
+
+    void Promise.allSettled([
+      register(listenEvent(TAURI_EVENTS.SESSION_STREAM, applyStreamEvent)),
+      register(
+        listenEvent(TAURI_EVENTS.SERVER_STATUS, (evt) => {
+          setServers((prev) =>
+            prev.map((s) =>
+              s.id === evt.serverId
+                ? {
+                    ...s,
+                    status: evt.status,
+                    deployedAgentVersion:
+                      evt.deployedAgentVersion ?? s.deployedAgentVersion,
+                    lastError: evt.lastError ?? null,
+                  }
+                : s
+            )
+          );
+        })
+      ),
+      register(
+        listenEvent(TAURI_EVENTS.TASK_UPDATED, (evt) => {
+          if (evt.projectId !== activeProjectRef.current) return;
+          setTasks((prev) => {
+            const idx = prev.findIndex((t) => t.id === evt.task.id);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = evt.task;
+              return next;
+            }
+            return [...prev, evt.task];
+          });
+        })
+      ),
+      register(
+        listenEvent(TAURI_EVENTS.MEMORY_UPDATED, (evt) => {
+          const targetProjectId = evt.projectId;
+          if (targetProjectId !== activeProjectRef.current) return;
+          void invokeCmd("list_memory_files", { projectId: targetProjectId }).then(
+            (files) => {
+              if (activeProjectRef.current === targetProjectId) {
+                setMemoryFiles(files);
+              }
+            }
+          );
+        })
+      ),
+      register(
+        listenEvent(TAURI_EVENTS.APPROVAL_REQUIRED, (req) => {
+          setPendingApprovals((prev) =>
+            prev.some((a) => a.id === req.id) ? prev : [...prev, req]
+          );
+        })
+      ),
+    ]);
+
+    return () => {
+      disposed = true;
+      while (unlisteners.length > 0) {
+        const fn = unlisteners.pop();
+        fn?.();
+      }
+    };
+  }, []);
+
+  // Mutation wrappers
+  const updateSettings = useCallback(
+    (patch: Partial<AppSettings>) =>
+      wrapErr(async () => {
+        const updated = await invokeCmd("update_settings", { settings: patch });
+        setSettings(updated);
+      }),
+    [wrapErr]
+  );
+
+  const createServer = useCallback(
+    (input: SshServerInput) =>
+      wrapErr(async () => {
+        const srv = await invokeCmd("create_server", { input });
+        setServers((prev) => [...prev, srv]);
+        return srv;
+      }),
+    [wrapErr]
+  );
+
+  const updateServer = useCallback(
+    (id: string, input: Partial<SshServerInput>) =>
+      wrapErr(async () => {
+        const srv = await invokeCmd("update_server", { id, input });
+        setServers((prev) => prev.map((s) => (s.id === id ? srv : s)));
+        return srv;
+      }),
+    [wrapErr]
+  );
+
+  const deleteServer = useCallback(
+    (id: string) =>
+      wrapErr(async () => {
+        await invokeCmd("delete_server", { id });
+        setServers((prev) => prev.filter((s) => s.id !== id));
+      }),
+    [wrapErr]
+  );
+
+  const connectServer = useCallback(
+    (id: string) =>
+      wrapErr(async () => {
+        const srv = await invokeCmd("connect_server", { id });
+        setServers((prev) => prev.map((s) => (s.id === id ? srv : s)));
+        return srv;
+      }),
+    [wrapErr]
+  );
+
+  const disconnectServer = useCallback(
+    (id: string) =>
+      wrapErr(async () => {
+        const srv = await invokeCmd("disconnect_server", { id });
+        setServers((prev) => prev.map((s) => (s.id === id ? srv : s)));
+        return srv;
+      }),
+    [wrapErr]
+  );
+
+  const deployServerAgent = useCallback(
+    (id: string, force = false) =>
+      wrapErr(async () => {
+        const srv = await invokeCmd("deploy_server_agent", { id, force });
+        setServers((prev) => prev.map((s) => (s.id === id ? srv : s)));
+        return srv;
+      }),
+    [wrapErr]
+  );
+
+  const createProject = useCallback(
+    (input: ProjectInput) =>
+      wrapErr(async () => {
+        const proj = await invokeCmd("create_project", { input });
+        setProjects((prev) => [...prev, proj]);
+        setActiveProjectId(proj.id);
+        return proj;
+      }),
+    [wrapErr]
+  );
+
+  const updateProject = useCallback(
+    (id: string, input: Partial<ProjectInput>) =>
+      wrapErr(async () => {
+        const proj = await invokeCmd("update_project", { id, input });
+        setProjects((prev) => prev.map((p) => (p.id === id ? proj : p)));
+        return proj;
+      }),
+    [wrapErr]
+  );
+
+  const deleteProject = useCallback(
+    (id: string) =>
+      wrapErr(async () => {
+        await invokeCmd("delete_project", { id });
+        setProjects((prev) => {
+          const next = prev.filter((p) => p.id !== id);
+          if (activeProjectRef.current === id) {
+            setActiveProjectId(next[0]?.id ?? null);
+          }
+          return next;
+        });
+      }),
+    [wrapErr]
+  );
+
+  const addFolder = useCallback(
+    (input: ProjectFolderInput) =>
+      wrapErr(async () => {
+        const fld = await invokeCmd("add_folder", { input });
+        setFolders((prev) => [...prev, fld]);
+        return fld;
+      }),
+    [wrapErr]
+  );
+
+  const updateFolder = useCallback(
+    (id: string, input: Partial<Omit<ProjectFolderInput, "projectId">>) =>
+      wrapErr(async () => {
+        const fld = await invokeCmd("update_folder", { id, input });
+        setFolders((prev) => prev.map((f) => (f.id === id ? fld : f)));
+        return fld;
+      }),
+    [wrapErr]
+  );
+
+  const removeFolder = useCallback(
+    (id: string) =>
+      wrapErr(async () => {
+        await invokeCmd("remove_folder", { id });
+        setFolders((prev) => prev.filter((f) => f.id !== id));
+      }),
+    [wrapErr]
+  );
+
+  const createTask = useCallback(
+    (input: CreateTaskInput) =>
+      wrapErr(async () => {
+        const t = await invokeCmd("create_task", { input });
+        setTasks((prev) => (prev.some((x) => x.id === t.id) ? prev : [...prev, t]));
+        return t;
+      }),
+    [wrapErr]
+  );
+
+  const updateTask = useCallback(
+    (taskId: string, patch: UpdateTaskInput) =>
+      wrapErr(async () => {
+        const t = await invokeCmd("update_task", { taskId, patch });
+        setTasks((prev) => prev.map((x) => (x.id === taskId ? t : x)));
+        return t;
+      }),
+    [wrapErr]
+  );
+
+  const deleteTask = useCallback(
+    (taskId: string) =>
+      wrapErr(async () => {
+        await invokeCmd("delete_task", { taskId });
+        setTasks((prev) =>
+          prev.filter((t) => t.id !== taskId && t.parentTaskId !== taskId)
+        );
+      }),
+    [wrapErr]
+  );
+
+  const readMemoryFile = useCallback(
+    (projectId: string, path: string) =>
+      wrapErr(async () => {
+        return invokeCmd("read_memory_file", {
+          projectId,
+          path,
+        });
+      }),
+    [wrapErr]
+  );
+
+  const writeMemoryFile = useCallback(
+    (projectId: string, path: string, content: string) =>
+      wrapErr(async () => {
+        await invokeCmd("write_memory_file", { projectId, path, content });
+        const files = await invokeCmd("list_memory_files", { projectId });
+        if (activeProjectRef.current === projectId) {
+          setMemoryFiles(files);
+        }
+      }),
+    [wrapErr]
+  );
+
+  const deleteMemoryFile = useCallback(
+    (projectId: string, path: string) =>
+      wrapErr(async () => {
+        await invokeCmd("delete_memory_file", { projectId, path });
+        const files = await invokeCmd("list_memory_files", { projectId });
+        if (activeProjectRef.current === projectId) {
+          setMemoryFiles(files);
+        }
+      }),
+    [wrapErr]
+  );
+
+  const createSession = useCallback(
+    (input: CreateSessionInput) =>
+      wrapErr(async () => {
+        const rec = await invokeCmd("create_session", { input });
+        setSessions((prev) => [rec, ...prev]);
+        setMessagesBySession((prev) => ({ ...prev, [rec.id]: [] }));
+        setActiveSessionId(rec.id);
+        return rec;
+      }),
+    [wrapErr]
+  );
+
+  const deleteSession = useCallback(
+    (sessionId: string) =>
+      wrapErr(async () => {
+        await invokeCmd("delete_session", { sessionId });
+        setSessions((prev) =>
+          prev.filter((s) => s.id !== sessionId && s.parentSessionId !== sessionId)
+        );
+        if (activeSessionId === sessionId) {
+          setActiveSessionId(null);
+        }
+      }),
+    [activeSessionId, wrapErr]
+  );
+
+  const sendPrompt = useCallback(
+    (sessionId: string, text: string, streamingBehavior?: "steer" | "followUp") =>
+      wrapErr(async () => {
+        const optimisticId = `optimistic-user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        if (isTauriRuntime()) {
+          // Optimistically append user message; reconciled in-place when runtime emits message_start(user)
+          setMessagesBySession((prev) => ({
+            ...prev,
+            [sessionId]: [
+              ...(prev[sessionId] ?? []),
+              {
+                id: optimisticId,
+                role: "user",
+                content: text,
+                timestamp: new Date().toISOString(),
+              },
+            ],
+          }));
+        }
+        try {
+          await invokeCmd("send_session_prompt", { sessionId, text, streamingBehavior });
+        } catch (err) {
+          if (isTauriRuntime()) {
+            setMessagesBySession((prev) => ({
+              ...prev,
+              [sessionId]: (prev[sessionId] ?? []).filter((m) => m.id !== optimisticId),
+            }));
+          }
+          throw err;
+        }
+        if (!isTauriRuntime()) {
+          await loadSessionMessages(sessionId);
+        }
+      }),
+    [loadSessionMessages, wrapErr]
+  );
+
+  const abortSession = useCallback(
+    (sessionId: string) =>
+      wrapErr(async () => {
+        await invokeCmd("abort_session", { sessionId });
+      }),
+    [wrapErr]
+  );
+
+  const updateSessionConfig = useCallback(
+    (
+      sessionId: string,
+      patch: {
+        model?: string | null;
+        thinkingLevel?: string | null;
+        approvalMode?: ApprovalMode;
+      }
+    ) =>
+      wrapErr(async () => {
+        const updated = await invokeCmd("update_session_config", {
+          sessionId,
+          ...patch,
+        });
+        setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+      }),
+    [wrapErr]
+  );
+
+  const respondApproval = useCallback(
+    (decision: ApprovalDecision) =>
+      wrapErr(async () => {
+        const resolved = await invokeCmd("respond_approval", { decision });
+        if (resolved) {
+          setPendingApprovals((prev) => prev.filter((a) => a.id !== decision.requestId));
+        }
+      }),
+    [wrapErr]
+  );
+
+  return {
+    loading,
+    error,
+    clearError,
+    settings,
+    models,
+    servers,
+    projects,
+    activeProjectId,
+    setActiveProjectId,
+    folders,
+    tasks,
+    memoryFiles,
+    sessions,
+    activeSessionId,
+    setActiveSessionId,
+    messagesBySession,
+    subagentsByParent,
+    pendingApprovals,
+    refreshAll,
+    refreshProjectData,
+    updateSettings,
+    createServer,
+    updateServer,
+    deleteServer,
+    connectServer,
+    disconnectServer,
+    deployServerAgent,
+    createProject,
+    updateProject,
+    deleteProject,
+    addFolder,
+    updateFolder,
+    removeFolder,
+    createTask,
+    updateTask,
+    deleteTask,
+    readMemoryFile,
+    writeMemoryFile,
+    deleteMemoryFile,
+    createSession,
+    deleteSession,
+    loadSessionMessages,
+    sendPrompt,
+    abortSession,
+    updateSessionConfig,
+    respondApproval,
+  };
+}

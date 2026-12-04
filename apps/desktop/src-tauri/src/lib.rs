@@ -1,0 +1,94 @@
+mod binaries;
+mod commands;
+mod coordinator;
+mod credentials;
+mod db;
+mod files;
+mod memory;
+mod models;
+mod proxy;
+mod rpc_peer;
+mod session_store;
+mod sidecar;
+mod ssh;
+mod terminal;
+use coordinator::Core;
+use std::sync::Arc;
+use tauri::{Emitter, Manager};
+type Events = Arc<dyn Fn(&str, serde_json::Value) -> anyhow::Result<()> + Send + Sync>;
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let root = dirs::home_dir()
+                .ok_or("home directory unavailable")?
+                .join(".marisa");
+            let core = Core::new(
+                root,
+                app.path().resource_dir()?,
+                Arc::new(move |event, p| {
+                    handle.emit(event, p)?;
+                    Ok(())
+                }),
+            )?;
+            let reaper = core.clone();
+            tauri::async_runtime::spawn(async move { reaper.start_reaper() });
+            app.manage(core);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_settings,
+            commands::update_settings,
+            commands::list_models,
+            commands::list_servers,
+            commands::create_server,
+            commands::update_server,
+            commands::delete_server,
+            commands::connect_server,
+            commands::disconnect_server,
+            commands::deploy_server_agent,
+            commands::list_projects,
+            commands::create_project,
+            commands::update_project,
+            commands::delete_project,
+            commands::list_folders,
+            commands::add_folder,
+            commands::update_folder,
+            commands::remove_folder,
+            commands::list_tasks,
+            commands::create_task,
+            commands::update_task,
+            commands::delete_task,
+            commands::list_memory_files,
+            commands::read_memory_file,
+            commands::write_memory_file,
+            commands::delete_memory_file,
+            commands::list_sessions,
+            commands::create_session,
+            commands::delete_session,
+            commands::get_session_messages,
+            commands::send_session_prompt,
+            commands::abort_session,
+            commands::update_session_config,
+            commands::list_pending_approvals,
+            commands::respond_approval,
+            commands::list_directory,
+            commands::read_file_preview,
+            commands::open_terminal,
+            commands::write_terminal,
+            commands::resize_terminal,
+            commands::close_terminal
+        ])
+        .build(tauri::generate_context!())
+        .expect("initialize Marisa")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                let core = app.state::<Arc<Core>>();
+                tauri::async_runtime::block_on(core.shutdown());
+            }
+        });
+}
+#[cfg(test)]
+mod ssh_tests;
+#[cfg(test)]
+mod tests;

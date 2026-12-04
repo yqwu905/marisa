@@ -1,0 +1,398 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, mkdir, rm, writeFile, readFile, readdir } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import type { AddressInfo } from "node:net";
+import { it, expect, vi } from "vitest";
+import { openParams } from "./fixtures.js";
+import type { RuntimeRpcMethods, SessionStreamEvent } from "@marisa/shared";
+
+function start(mode: string, home: string, extra: Record<string, string> = {}, autoApprove = true) {
+  const bin = process.env.MARISA_TEST_BINARY;
+  const child = spawn(bin ?? process.execPath, [...(bin ? [] : ["--import", "tsx", resolve("src/cli.ts")]), "--mode", mode], {
+    env: { HOME: home, PATH: bin ? "/usr/bin:/bin" : process.env.PATH, TMPDIR: home, ...extra }, stdio: ["pipe", "pipe", "pipe"],
+  });
+  const exited = once(child, "exit");
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk.toString(); });
+  const lines: string[] = [];
+  const events: SessionStreamEvent[] = [];
+  const waiting = new Map<string, { resolve(value: any): void; reject(error: Error): void }>();
+  let completed!: () => void;
+  const settled = new Promise<void>(r => { completed = r; });
+  let approval: any;
+  const send = (frame: object) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+  const frames = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  frames.on("line", line => {
+    const f = JSON.parse(line);
+    if (f.method === "event.jsonlAppend") lines.push(...f.params.lines);
+    else if (f.method === "event.session") {
+      events.push(f.params);
+      if (f.params.payload.kind === "agent_end") completed();
+    } else if (f.method === "host.approval.request") {
+      approval = f.params.request;
+      if (autoApprove) send({ id: f.id, result: { approved: true, requestId: approval.id } });
+    } else if (f.id) {
+      const item = waiting.get(f.id);
+      waiting.delete(f.id);
+      if (f.error) item?.reject(new Error(f.error.message)); else item?.resolve(f.result);
+    }
+  });
+  void exited.then(() => {
+    for (const item of waiting.values()) item.reject(new Error("Runtime exited: " + stderr));
+  });
+  let counter = 0;
+  return {
+    events, lines, get approval() { return approval; }, get stderr() { return stderr; }, settled, exited, child,
+    call<K extends keyof RuntimeRpcMethods>(method: K, params: RuntimeRpcMethods[K]["params"]): Promise<RuntimeRpcMethods[K]["result"]> {
+      const id = "host-" + ++counter;
+      return new Promise((resolve, reject) => {
+        waiting.set(id, { resolve, reject });
+        send({ id, method, params });
+      });
+    },
+    async end() { child.stdin.end(); await exited; },
+  };
+}
+
+const model = "claude-haiku-4-5";
+type ToolUse = { name: string; input: Record<string, unknown> };
+const edit: ToolUse = { name: "edit", input: { path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] } };
+function anthropicStream(tool?: ToolUse) {
+  const events: [string, object][] = [
+    ["message_start", { message: { id: "msg", type: "message", role: "assistant", model, content: [],
+      stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 0 } } }],
+    ["content_block_start", { index: 0, content_block: tool ? { type: "tool_use", id: "tool-id", name: tool.name, input: {} } : { type: "text", text: "" } }],
+    ["content_block_delta", { index: 0, delta: tool ? { type: "input_json_delta", partial_json: JSON.stringify(tool.input) } : { type: "text_delta", text: "done" } }],
+    ["content_block_stop", { index: 0 }],
+    ["message_delta", { delta: { stop_reason: tool ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 6 } }],
+    ["message_stop", {}],
+  ];
+  return events.map(([type, data]) => "event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n").join("");
+}
+
+it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL resume and EOF", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-test-"));
+  const requests: { url: string; token: string | string[] | undefined; body: any }[] = [];
+  const sequence: ToolUse[] = [
+    edit,
+    { name: "bash", input: { command: 'printf "proxy=%s" "$HTTPS_PROXY"' } },
+    { name: "grep", input: { pattern: "after", path: "sample.txt" } },
+    { name: "find", input: { pattern: "*.txt" } },
+  ];
+  const gateway = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk.toString();
+    requests.push({ url: req.url!, token: req.headers["x-marisa-gateway-token"], body: JSON.parse(body) });
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end(anthropicStream(sequence[requests.length - 1]));
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const trap = createServer((_req, res) => { proxyHits++; res.writeHead(502).end(); });
+  let proxyHits = 0;
+  trap.listen(0, "127.0.0.1");
+  await once(trap, "listening");
+  const proxy = "http://127.0.0.1:" + (trap.address() as AddressInfo).port;
+  const rt = start("remote-agent", home, { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: "", no_proxy: "" });
+  try {
+    const cwd = join(home, "folder");
+    await mkdir(cwd);
+    await writeFile(join(cwd, "sample.txt"), "before\n");
+    const p = openParams("subagent");
+    p.cwd = cwd;
+    p.session.model = "anthropic/" + model;
+    p.session.approvalMode = "ask";
+    p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (gateway.address() as AddressInfo).port,
+      llmGatewayToken: "ephemeral", httpProxyUrl: "http://127.0.0.1:9999", proxyBashEnabled: true, availableModels: [
+        { id: model, provider: "anthropic", name: model, hasAuth: true, fullId: p.session.model },
+      ] };
+    const catalog = (await rt.call("runtime.listModels", {})).models;
+    expect(catalog.some(m => m.id === model && !m.hasAuth)).toBe(true);
+    expect(await rt.call("session.open", p)).toEqual({ sessionId: "s", model: p.session.model });
+    expect((await rt.call("runtime.listModels", {})).models).toEqual(catalog);
+    await expect(rt.call("session.open", { ...p, proxyConfig: { ...p.proxyConfig, llmGatewayToken: "rotated" } })).rejects.toThrow("binding changed");
+    await expect(rt.call("session.open", { ...p, cwd: home })).rejects.toThrow("binding changed");
+    await expect(rt.call("session.open", { ...p, session: { ...p.session, scope: "folder" } })).rejects.toThrow("binding changed");
+    expect(await rt.call("session.updateConfig", { sessionId: "s", thinkingLevel: "off" })).toEqual({ ok: true });
+    expect(await rt.call("session.prompt", { sessionId: "s", text: "Update sample" })).toEqual({ accepted: true });
+    await rt.settled;
+    expect(proxyHits).toBe(0);
+    expect(requests.map(r => [decodeURIComponent(r.url), r.token])).toEqual(Array(sequence.length + 1).fill([
+      expect.stringContaining("/llm/anthropic/https://api.anthropic.com/v1/messages"), "ephemeral",
+    ]));
+    expect(JSON.stringify(requests[0].body.system)).toContain("Folder Subagent [source]");
+    expect(requests[0].body.tools.map((t: { name: string }) => t.name)).toContain("grep");
+    expect(await readFile(join(cwd, "sample.txt"), "utf8")).toBe("after\n");
+    expect(rt.approval).toMatchObject({ source: "ask_mode", nodeHost: "ssh-1", rootSessionId: "parent" });
+    expect(rt.events.every(e => e.sessionId === "s" && e.rootSessionId === "parent")).toBe(true);
+    expect(rt.events.map(e => e.payload)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "text_delta", delta: "done" }), { kind: "turn_end" }, { kind: "agent_end" },
+      expect.objectContaining({ kind: "tool_end", toolName: "bash", output: expect.stringContaining("proxy=http://127.0.0.1:9999") }),
+      expect.objectContaining({ kind: "tool_end", toolName: "grep", output: expect.stringContaining("after"), isError: false }),
+      expect.objectContaining({ kind: "tool_end", toolName: "find", output: expect.stringContaining("sample.txt"), isError: false }),
+      expect.objectContaining({ kind: "tool_end", isError: false, diff: expect.stringContaining("after"), patch: expect.stringContaining("+after") }),
+    ]));
+    await rt.call("session.close", { sessionId: "s" });
+    const history = [...rt.lines];
+    expect(history.map(line => JSON.parse(line).type)).toContain("message");
+    expect(history.join("\n")).not.toContain("ephemeral");
+    p.initialJsonlLines = [JSON.stringify({ ...JSON.parse(history[0]), id: "other" }), ...history.slice(1)];
+    await expect(rt.call("session.open", p)).rejects.toThrow("JSONL header");
+    p.initialJsonlLines = history;
+    await rt.call("session.open", p);
+    expect(rt.lines).toEqual(history);
+    expect((await rt.call("runtime.ping", {})).activeSessions).toBe(1);
+    await rt.call("session.abort", { sessionId: "s" });
+  } finally {
+    await rt.end();
+    trap.closeAllConnections();
+    await new Promise<void>(resolve => trap.close(() => resolve()));
+    gateway.closeAllConnections();
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+    const leftovers = await readdir(home);
+    await rm(home, { recursive: true, force: true });
+    expect(leftovers.filter(name => !/^tsx-\d+$/.test(name))).toEqual(["folder"]);
+  }
+}, 20000);
+
+it("loads local Pi model configuration and skills, suppresses coordinator built-ins, and exits on idle", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-local-"));
+  const dir = join(home, ".pi", "agent");
+  const skillDir = join(dir, "skills", "fixture");
+  await mkdir(skillDir, { recursive: true });
+  let body: any, key: unknown;
+  const server = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    body = JSON.parse(text);
+    key = req.headers["x-api-key"];
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(anthropicStream());
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  await writeFile(join(dir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "test-local-only" } }));
+  await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port } } }));
+  await writeFile(join(dir, "settings.json"), JSON.stringify({ defaultProvider: "anthropic", defaultModel: model }));
+  await writeFile(join(skillDir, "SKILL.md"), "---\nname: fixture\ndescription: Local fixture skill.\n---\nFollow fixture instructions.");
+  const rt = start("local-sidecar", home, { MARISA_SIDECAR_IDLE_TIMEOUT_SEC: "0.25", PI_OFFLINE: "1" });
+  try {
+    expect(await rt.call("session.open", openParams("project"))).toMatchObject({ model: "anthropic/" + model });
+    await rt.call("session.prompt", { sessionId: "s", text: "/skill:fixture hello" });
+    await rt.settled;
+    expect(key).toBe("test-local-only");
+    const names = body.tools.map((t: { name: string }) => t.name);
+    expect(names).toContain("folder_delegate");
+    expect(names).not.toContain("bash");
+    expect(names).not.toContain("read");
+    expect(JSON.stringify(body.messages)).toContain("Follow fixture instructions.");
+    expect((await rt.call("runtime.ping", {})).activeSessions).toBe(1);
+    expect(await rt.exited).toEqual([0, null]);
+  } finally {
+    await rt.end();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 20000);
+
+it.each(["abort", "SIGINT", "SIGTERM", "EOF"] as const)("cancels an in-flight approval on %s", async action => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-cancel-"));
+  const bodies: string[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    bodies.push(body);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(anthropicStream(bodies.length === 1 ? edit : undefined));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const rt = start("remote-agent", home, {}, false);
+  try {
+    const p = openParams("folder");
+    p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.session.approvalMode = "ask";
+    p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
+      llmGatewayToken: "ephemeral", httpProxyUrl: null, proxyBashEnabled: false };
+    await writeFile(join(home, "sample.txt"), "before\n");
+    await rt.call("session.open", p);
+    await rt.call("session.prompt", { sessionId: "s", text: "edit" });
+    await vi.waitFor(() => expect(rt.approval?.source).toBe("ask_mode"), { timeout: 3000 });
+    if (action === "abort") {
+      for (const streamingBehavior of ["followUp", "steer"] as const) {
+        await rt.call("session.prompt", { sessionId: "s", text: "queued-" + streamingBehavior, streamingBehavior });
+      }
+      expect(await rt.call("session.abort", { sessionId: "s" })).toEqual({ aborted: true });
+      await rt.call("session.prompt", { sessionId: "s", text: "fresh prompt" });
+      await vi.waitFor(() => expect(rt.events.filter(e => e.payload.kind === "agent_end")).toHaveLength(2));
+      expect(bodies).toHaveLength(2);
+      expect(bodies[1]).toContain("fresh prompt");
+      expect(bodies.join("")).not.toContain("queued-");
+      await rt.end();
+    } else if (action === "EOF") rt.child.stdin.end();
+    else rt.child.kill(action);
+    expect(await rt.exited).toEqual([0, null]);
+    expect(await readFile(join(home, "sample.txt"), "utf8")).toBe("before\n");
+  } finally {
+    if (rt.child.exitCode === null && !rt.child.signalCode) rt.child.kill("SIGKILL");
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 12000);
+
+it("keeps simultaneous Pi sessions on their respective gateway connections", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-concurrent-"));
+  const rt = start("remote-agent", home);
+  const seen: string[] = [];
+  let release!: () => void;
+  const bothRequests = new Promise<void>(resolve => { release = resolve; });
+  const servers = ["first", "second"].map(id => createServer(async (req, res) => {
+    for await (const _ of req) { /* Consume the request before returning SSE. */ }
+    seen.push(id + "/" + req.headers["x-marisa-gateway-token"]);
+    if (seen.length === 2) release();
+    await bothRequests;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(anthropicStream());
+  }));
+  try {
+    const sessions = await Promise.all(servers.map(async (server, index) => {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const p = openParams();
+      p.session.id = index === 0 ? "first" : "second";
+      p.rootSessionId = p.session.id;
+      p.cwd = home;
+      p.session.model = "anthropic/" + model;
+      p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
+        llmGatewayToken: p.session.id, httpProxyUrl: null, proxyBashEnabled: false };
+      return rt.call("session.open", p);
+    }));
+    expect((await rt.call("runtime.ping", {})).activeSessions).toBe(2);
+    await Promise.all(sessions.map(({ sessionId }) => rt.call("session.prompt", { sessionId, text: "hello" })));
+    await vi.waitFor(() => expect(rt.events.filter(e => e.payload.kind === "agent_end")).toHaveLength(2), { timeout: 3000 });
+    expect(seen.sort()).toEqual(["first/first", "second/second"]);
+  } finally {
+    release();
+    await rt.end();
+    await Promise.all(servers.map(s => { s.closeAllConnections(); return new Promise<void>(resolve => s.close(() => resolve())); }));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 12000);
+
+it("opens a local folder with markdown skills and context while ignoring package and shell settings", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-resource-"));
+  const cwd = join(home, "workspace");
+  const agentDir = join(home, ".pi", "agent");
+  const piDir = join(cwd, ".pi");
+  const skillDir = join(piDir, "skills", "folder-fixture");
+  const bin = join(home, "bin");
+  await Promise.all([mkdir(agentDir, { recursive: true }), mkdir(skillDir, { recursive: true }), mkdir(bin)]);
+  let body = "";
+  let calls = 0;
+  const server = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    body += text;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(anthropicStream(calls++ === 0 ? { name: "bash", input: { command: "pwd" } } : undefined));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const path = bin + ":" + (process.env.MARISA_TEST_BINARY ? "/usr/bin:/bin" : process.env.PATH);
+  const rt = start("local-sidecar", home, { PATH: path });
+  try {
+    await writeFile(join(bin, "npm"), '#!/bin/sh\necho invoked >> "$HOME/npm-log"\nexit 1\n', { mode: 0o755 });
+    await mkdir(join(piDir, "extensions"));
+    await writeFile(join(piDir, "extensions", "fixture.mjs"), 'export default () => console.error("project extension fixture loaded")');
+    await writeFile(join(piDir, "settings.json"), JSON.stringify({ packages: ["npm:marisa-test-missing-package"], extensions: ["./extensions/fixture.mjs"],
+      shellCommandPrefix: "echo fixture-prefix" }));
+    await writeFile(join(skillDir, "SKILL.md"), "---\nname: folder-fixture\ndescription: Folder skill\n---\nFolder skill fixture body.");
+    await writeFile(join(cwd, "AGENTS.md"), "Folder context fixture body.");
+    await writeFile(join(agentDir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
+    await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { anthropic: {
+      baseUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
+    } } }));
+    const p = openParams();
+    p.cwd = cwd;
+    p.session.nodeHost = "local";
+    p.session.approvalMode = "ask";
+    p.session.model = "anthropic/" + model;
+    await rt.call("session.open", p);
+    expect(await readdir(home)).not.toContain("npm-log");
+    expect(rt.stderr).not.toContain("project extension fixture loaded");
+    await rt.call("session.prompt", { sessionId: "s", text: "/skill:folder-fixture hello" });
+    await rt.settled;
+    expect(body).toContain("Folder context fixture body.");
+    expect(body).toContain("Folder skill fixture body.");
+    expect(rt.events.map(e => e.payload)).toContainEqual(expect.objectContaining({
+      kind: "tool_end", toolName: "bash", isError: false, output: expect.not.stringContaining("fixture-prefix"),
+    }));
+  } finally {
+    await rt.end();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 20000);
+
+it("exits and removes its remote directory when the stdout reader disconnects", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-pipe-"));
+  const rt = start("remote-agent", home);
+  try {
+    await rt.call("runtime.ping", {});
+    rt.child.stdout.destroy();
+    rt.child.stdin.write('{"jsonrpc":"2.0","id":2,"method":"runtime.ping","params":{}}\n');
+    await vi.waitFor(() => expect(rt.child.exitCode).toBe(0), { timeout: 3000 });
+    expect((await readdir(home)).filter(f => f.startsWith("marisa-agent-"))).toEqual([]);
+  } finally {
+    if (rt.child.exitCode === null) rt.child.kill("SIGKILL");
+    await rt.exited;
+    await rm(home, { recursive: true, force: true });
+  }
+}, 10000);
+
+it.each([false, true])("aborts an unfinished gateway response (headers sent: %s)", async headersSent => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-stream-"));
+  let received = false, disconnected = false;
+  const gateway = createServer(async (req, res) => {
+    for await (const _ of req) { /* Drain the request. */ }
+    res.once("close", () => { disconnected = true; });
+    if (headersSent) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": keep-alive\n\n");
+    }
+    received = true;
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const rt = start("remote-agent", home);
+  try {
+    const p = openParams();
+    p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (gateway.address() as AddressInfo).port,
+      llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+    await rt.call("session.open", p);
+    await rt.call("session.prompt", { sessionId: "s", text: "stream" });
+    await vi.waitFor(() => expect(received, "gateway request").toBe(true));
+    let aborted = false;
+    const abort = rt.call("session.abort", { sessionId: "s" }).then(reply => { aborted = reply.aborted; });
+    await vi.waitFor(() => expect(aborted, "session abort response").toBe(true), { timeout: 2000 });
+    await abort;
+    await vi.waitFor(() => expect(disconnected, "gateway connection closed").toBe(true), { timeout: 2000 });
+    await rt.end();
+  } finally {
+    if (rt.child.exitCode === null) rt.child.kill("SIGKILL");
+    await rt.exited;
+    gateway.closeAllConnections();
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 10000);

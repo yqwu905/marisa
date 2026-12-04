@@ -1,0 +1,404 @@
+import React, { Suspense, useState } from "react";
+import {
+  AlertTriangle,
+  BookOpen,
+  CheckSquare,
+  Eye,
+  Loader2,
+  MessageSquare,
+  PanelRightClose,
+  PanelRightOpen,
+  Terminal as TerminalIcon,
+  X,
+} from "lucide-react";
+import type { ProjectFolder, ProjectTask } from "@marisa/shared";
+import { useMarisaStore } from "./state/useMarisaStore";
+import { Sidebar } from "./components/Sidebar";
+import { ChatPane } from "./components/ChatPane";
+import { TaskBoardPanel } from "./components/TaskBoardPanel";
+import { MemoryPanel } from "./components/MemoryPanel";
+import { ServerManagerModal } from "./components/ServerManagerModal";
+import { ProjectModal } from "./components/ProjectModal";
+import { SettingsModal } from "./components/SettingsModal";
+
+// Lazy-loaded auxiliary panels: 0 MB memory when closed
+const LazyFilePreviewTab = React.lazy(() => import("./components/FilePreviewTab"));
+const LazyTerminalTab = React.lazy(() => import("./components/TerminalTab"));
+
+type AuxTab =
+  | { id: string; kind: "preview"; folder: ProjectFolder }
+  | { id: string; kind: "terminal"; folder: ProjectFolder };
+
+export const App: React.FC = () => {
+  const store = useMarisaStore();
+  const [rightDrawerOpen, setRightDrawerOpen] = useState(true);
+  const [rightTab, setRightTab] = useState<"tasks" | "memory">("tasks");
+  const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
+
+  const [auxTabs, setAuxTabs] = useState<AuxTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<"chat" | string>("chat");
+
+  const [serverModalOpen, setServerModalOpen] = useState(false);
+  const [projectModalMode, setProjectModalMode] = useState<"create" | "edit" | null>(
+    null
+  );
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+
+  const activeProject =
+    store.projects.find((p) => p.id === store.activeProjectId) ?? null;
+  const activeSession =
+    store.sessions.find((s) => s.id === store.activeSessionId) ?? null;
+
+  const openFilePreview = (folder: ProjectFolder) => {
+    const id = `preview-${folder.id}`;
+    setAuxTabs((prev) =>
+      prev.some((t) => t.id === id) ? prev : [...prev, { id, kind: "preview", folder }]
+    );
+    setActiveTabId(id);
+  };
+
+  const openTerminal = (folder: ProjectFolder) => {
+    const id = `term-${folder.id}-${Date.now()}`;
+    setAuxTabs((prev) => [...prev, { id, kind: "terminal", folder }]);
+    setActiveTabId(id);
+  };
+
+  const closeAuxTab = (tabId: string) => {
+    setAuxTabs((prev) => prev.filter((t) => t.id !== tabId));
+    if (activeTabId === tabId) {
+      setActiveTabId("chat");
+    }
+  };
+
+  const handleCreateProjectSession = async () => {
+    if (!activeProject) return;
+    await store.createSession({
+      projectId: activeProject.id,
+      scope: "project",
+      title: `项目协调 · ${new Date().toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      })}`,
+      model: activeProject.defaultModel,
+      approvalMode: activeProject.defaultApprovalMode,
+    });
+    setActiveTabId("chat");
+  };
+
+  const handleCreateFolderSession = async (folder: ProjectFolder) => {
+    if (!activeProject) return;
+    const srv = folder.sshServerId
+      ? store.servers.find((s) => s.id === folder.sshServerId)
+      : undefined;
+    await store.createSession({
+      projectId: activeProject.id,
+      scope: "folder",
+      folderId: folder.id,
+      title: `${folder.alias} · ${new Date().toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      })}`,
+      model: activeProject.defaultModel,
+      approvalMode: srv?.defaultApprovalMode ?? activeProject.defaultApprovalMode,
+    });
+    setActiveTabId("chat");
+  };
+
+  const handleLaunchTaskSession = async (
+    task: ProjectTask,
+    folderId?: string | null
+  ) => {
+    if (!activeProject) return;
+    const folder = folderId ? store.folders.find((f) => f.id === folderId) : null;
+    const srv = folder?.sshServerId
+      ? store.servers.find((s) => s.id === folder.sshServerId)
+      : undefined;
+    await store.createSession({
+      projectId: activeProject.id,
+      scope: folder ? "folder" : "project",
+      folderId: folder?.id ?? null,
+      linkedTaskId: task.id,
+      title: `${task.key}: ${task.title}`,
+      model: activeProject.defaultModel,
+      approvalMode: srv?.defaultApprovalMode ?? activeProject.defaultApprovalMode,
+    });
+    setActiveTabId("chat");
+  };
+
+  const activeAuxTab =
+    activeTabId === "chat"
+      ? null
+      : auxTabs.find((t) => t.id === activeTabId) ?? null;
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
+      {/* Left Sidebar */}
+      <Sidebar
+        projects={store.projects}
+        activeProjectId={store.activeProjectId}
+        onSelectProject={(id) => {
+          store.setActiveProjectId(id);
+          setActiveTabId("chat");
+          setFocusedTaskId(null);
+        }}
+        onOpenNewProject={() => setProjectModalMode("create")}
+        onOpenEditProject={() => setProjectModalMode("edit")}
+        onOpenServers={() => setServerModalOpen(true)}
+        onOpenSettings={() => setSettingsModalOpen(true)}
+        servers={store.servers}
+        folders={store.folders}
+        sessions={store.sessions}
+        activeSessionId={store.activeSessionId}
+        pendingApprovals={store.pendingApprovals}
+        onSelectSession={(id) => {
+          store.setActiveSessionId(id);
+          setActiveTabId("chat");
+        }}
+        onCreateProjectSession={() => void handleCreateProjectSession()}
+        onCreateFolderSession={(f) => void handleCreateFolderSession(f)}
+        onDeleteSession={(id) => void store.deleteSession(id)}
+        onOpenFilePreview={openFilePreview}
+        onOpenTerminal={openTerminal}
+      />
+
+      {/* Center Main Area */}
+      <main className="flex min-w-0 flex-1 flex-col">
+        {/* Global Error Toast Banner */}
+        {store.error && (
+          <div className="flex items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-950/50 px-4 py-2 text-[12px] text-rose-200">
+            <span className="inline-flex items-center gap-2">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+              {store.error}
+            </span>
+            <button
+              type="button"
+              onClick={store.clearError}
+              className="rounded p-0.5 text-rose-300 hover:bg-rose-500/20"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Top Workbench Tab Bar */}
+        <div className="flex items-center justify-between border-b border-zinc-800/80 bg-[#0b0b0e] px-2 pt-1.5">
+          <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+            <button
+              type="button"
+              onClick={() => setActiveTabId("chat")}
+              className={`inline-flex items-center gap-1.5 rounded-t-lg border-x border-t px-3 py-1.5 text-[12px] transition ${
+                activeTabId === "chat"
+                  ? "border-zinc-800 bg-zinc-950 font-medium text-zinc-100"
+                  : "border-transparent text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <MessageSquare className="h-3.5 w-3.5 text-indigo-400" />
+              Agent 对话
+            </button>
+
+            {auxTabs.map((tab) => {
+              const active = activeTabId === tab.id;
+              return (
+                <div
+                  key={tab.id}
+                  onClick={() => setActiveTabId(tab.id)}
+                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-t-lg border-x border-t px-2.5 py-1.5 text-[12px] transition ${
+                    active
+                      ? "border-zinc-800 bg-zinc-950 font-medium text-zinc-100"
+                      : "border-transparent text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {tab.kind === "preview" ? (
+                    <Eye className="h-3.5 w-3.5 text-amber-400" />
+                  ) : (
+                    <TerminalIcon className="h-3.5 w-3.5 text-emerald-400" />
+                  )}
+                  <span className="font-mono-code text-[11.5px]">
+                    {tab.folder.alias}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeAuxTab(tab.id);
+                    }}
+                    className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setRightDrawerOpen((v) => !v)}
+            title={rightDrawerOpen ? "收起右侧任务与 Memory 面板" : "展开右侧面板"}
+            className="mb-1 rounded-md p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+          >
+            {rightDrawerOpen ? (
+              <PanelRightClose className="h-4 w-4" />
+            ) : (
+              <PanelRightOpen className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+
+        {/* Active Center View (keep open auxTabs mounted hidden so switching tabs never kills active PTYs; closing a tab unmounts & frees PTY/memory) */}
+        <div className="flex min-h-0 flex-1">
+          <div className={activeAuxTab ? "hidden" : "flex min-h-0 flex-1"}>
+            <ChatPane
+              session={activeSession}
+              messages={
+                activeSession ? store.messagesBySession[activeSession.id] ?? [] : []
+              }
+              messagesBySession={store.messagesBySession}
+              subagentRuns={
+                activeSession ? store.subagentsByParent[activeSession.id] ?? [] : []
+              }
+              pendingApprovals={store.pendingApprovals}
+              folders={store.folders}
+              servers={store.servers}
+              tasks={store.tasks}
+              models={store.models}
+              onSendPrompt={store.sendPrompt}
+              onAbort={store.abortSession}
+              onUpdateConfig={store.updateSessionConfig}
+              onRespondApproval={store.respondApproval}
+              onLoadSessionMessages={store.loadSessionMessages}
+              onCreateQuickProjectSession={() => void handleCreateProjectSession()}
+              onFocusTask={(taskId) => {
+                setFocusedTaskId(taskId);
+                setRightTab("tasks");
+                setRightDrawerOpen(true);
+              }}
+            />
+          </div>
+
+          {auxTabs.map((tab) => {
+            const visible = activeTabId === tab.id;
+            return (
+              <div
+                key={tab.id}
+                className={visible ? "flex min-h-0 flex-1" : "hidden"}
+              >
+                <Suspense
+                  fallback={
+                    <div className="flex flex-1 items-center justify-center text-zinc-400">
+                      <Loader2 className="h-5 w-5 animate-spin" />
+                    </div>
+                  }
+                >
+                  {tab.kind === "preview" ? (
+                    <LazyFilePreviewTab folder={tab.folder} />
+                  ) : (
+                    <LazyTerminalTab folder={tab.folder} />
+                  )}
+                </Suspense>
+              </div>
+            );
+          })}
+        </div>
+      </main>
+
+      {/* Right Collapsible Drawer: Tasks & Project Memory */}
+      {rightDrawerOpen && activeProject && (
+        <aside className="flex h-full w-84 shrink-0 flex-col border-l border-zinc-800/80 bg-[#0d0d10]">
+          <div className="grid grid-cols-2 border-b border-zinc-800/80 p-1.5">
+            <button
+              type="button"
+              onClick={() => setRightTab("tasks")}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-[12px] font-medium transition ${
+                rightTab === "tasks"
+                  ? "bg-zinc-800 text-zinc-100"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <CheckSquare className="h-3.5 w-3.5 text-indigo-400" />
+              任务 ({store.tasks.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setRightTab("memory")}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-[12px] font-medium transition ${
+                rightTab === "memory"
+                  ? "bg-zinc-800 text-zinc-100"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5 text-violet-400" />
+              Memory ({store.memoryFiles.length})
+            </button>
+          </div>
+
+          <div className="min-h-0 flex-1">
+            {rightTab === "tasks" ? (
+              <TaskBoardPanel
+                projectId={activeProject.id}
+                tasks={store.tasks}
+                folders={store.folders}
+                focusedTaskId={focusedTaskId}
+                onSelectTask={setFocusedTaskId}
+                onCreateTask={store.createTask}
+                onUpdateTask={store.updateTask}
+                onDeleteTask={store.deleteTask}
+                onLaunchTaskSession={(t, fid) => void handleLaunchTaskSession(t, fid)}
+              />
+            ) : (
+              <MemoryPanel
+                key={activeProject.id}
+                projectId={activeProject.id}
+                files={store.memoryFiles}
+                onReadFile={store.readMemoryFile}
+                onWriteFile={store.writeMemoryFile}
+                onDeleteFile={store.deleteMemoryFile}
+              />
+            )}
+          </div>
+        </aside>
+      )}
+
+      {/* Modals */}
+      {serverModalOpen && (
+        <ServerManagerModal
+          servers={store.servers}
+          onClose={() => setServerModalOpen(false)}
+          onCreate={store.createServer}
+          onUpdate={store.updateServer}
+          onDelete={store.deleteServer}
+          onConnect={store.connectServer}
+          onDisconnect={store.disconnectServer}
+          onDeploy={store.deployServerAgent}
+        />
+      )}
+
+      {projectModalMode && (
+        <ProjectModal
+          mode={projectModalMode}
+          project={activeProject}
+          folders={store.folders}
+          servers={store.servers}
+          models={store.models}
+          onClose={() => setProjectModalMode(null)}
+          onCreateProject={store.createProject}
+          onUpdateProject={store.updateProject}
+          onDeleteProject={store.deleteProject}
+          onAddFolder={store.addFolder}
+          onRemoveFolder={store.removeFolder}
+        />
+      )}
+
+      {settingsModalOpen && store.settings && (
+        <SettingsModal
+          settings={store.settings}
+          models={store.models}
+          onClose={() => setSettingsModalOpen(false)}
+          onSave={store.updateSettings}
+        />
+      )}
+    </div>
+  );
+};
+
+export default App;

@@ -1,0 +1,168 @@
+import type {
+  AgentSessionRecord,
+  AppSettings,
+  ApprovalDecision,
+  ApprovalMode,
+  ApprovalRequest,
+  ChatMessageView,
+  CreateSessionInput,
+  CreateTaskInput,
+  FileContentPreview,
+  FileEntry,
+  MemoryFileEntry,
+  ModelCatalogItem,
+  Project,
+  ProjectFolder,
+  ProjectFolderInput,
+  ProjectInput,
+  ProjectTask,
+  SessionStreamEvent,
+  ServerStatus,
+  SshServer,
+  SshServerInput,
+  TaskStatus,
+  TerminalOutputEvent,
+  TerminalSessionInfo,
+  UpdateTaskInput,
+} from "./models.js";
+
+/**
+ * Tauri Event names emitted from Rust Core -> Desktop WebView
+ */
+export const TAURI_EVENTS = {
+  SESSION_STREAM: "marisa://session-stream",
+  SERVER_STATUS: "marisa://server-status",
+  TASK_UPDATED: "marisa://task-updated",
+  MEMORY_UPDATED: "marisa://memory-updated",
+  APPROVAL_REQUIRED: "marisa://approval-required",
+  TERMINAL_OUTPUT: "marisa://terminal-output",
+  TERMINAL_CLOSED: "marisa://terminal-closed",
+} as const;
+
+export interface ServerStatusEvent {
+  serverId: string;
+  status: ServerStatus;
+  deployedAgentVersion?: string | null;
+  lastError?: string | null;
+}
+
+export interface TaskUpdatedEvent {
+  projectId: string;
+  task: ProjectTask;
+}
+
+export interface MemoryUpdatedEvent {
+  projectId: string;
+  path: string;
+}
+
+export interface TerminalClosedEvent {
+  terminalId: string;
+  exitCode: number | null;
+}
+
+/**
+ * Canonical Tauri #[tauri::command] contract between Frontend and Rust Core.
+ * Every command uses snake_case command name and camelCase argument/return JSON keys.
+ */
+export interface TauriCommandMap {
+  // Settings & Models
+  get_settings: { args: Record<string, never>; result: AppSettings };
+  update_settings: { args: { settings: Partial<AppSettings> }; result: AppSettings };
+  list_models: { args: Record<string, never>; result: ModelCatalogItem[] };
+
+  // SSH Servers
+  list_servers: { args: Record<string, never>; result: SshServer[] };
+  create_server: { args: { input: SshServerInput }; result: SshServer };
+  update_server: { args: { id: string; input: Partial<SshServerInput> }; result: SshServer };
+  delete_server: { args: { id: string }; result: boolean };
+  connect_server: { args: { id: string }; result: SshServer };
+  disconnect_server: { args: { id: string }; result: SshServer };
+  deploy_server_agent: { args: { id: string; force?: boolean }; result: SshServer };
+
+  // Projects & Folders
+  list_projects: { args: Record<string, never>; result: Project[] };
+  create_project: { args: { input: ProjectInput }; result: Project };
+  update_project: { args: { id: string; input: Partial<ProjectInput> }; result: Project };
+  delete_project: { args: { id: string }; result: boolean };
+  list_folders: { args: { projectId: string }; result: ProjectFolder[] };
+  add_folder: { args: { input: ProjectFolderInput }; result: ProjectFolder };
+  update_folder: {
+    args: { id: string; input: Partial<Omit<ProjectFolderInput, "projectId">> };
+    result: ProjectFolder;
+  };
+  remove_folder: { args: { id: string }; result: boolean };
+
+  // Tasks
+  list_tasks: {
+    args: { projectId: string; status?: TaskStatus; folderId?: string };
+    result: ProjectTask[];
+  };
+  create_task: { args: { input: CreateTaskInput }; result: ProjectTask };
+  update_task: { args: { taskId: string; patch: UpdateTaskInput }; result: ProjectTask };
+  delete_task: { args: { taskId: string }; result: boolean };
+
+  // Project Memory
+  list_memory_files: { args: { projectId: string }; result: MemoryFileEntry[] };
+  read_memory_file: { args: { projectId: string; path: string }; result: string };
+  write_memory_file: {
+    args: { projectId: string; path: string; content: string };
+    result: MemoryFileEntry;
+  };
+  delete_memory_file: { args: { projectId: string; path: string }; result: boolean };
+
+  // Sessions & Approvals
+  list_sessions: { args: { projectId: string }; result: AgentSessionRecord[] };
+  create_session: { args: { input: CreateSessionInput }; result: AgentSessionRecord };
+  delete_session: { args: { sessionId: string }; result: boolean };
+  get_session_messages: { args: { sessionId: string }; result: ChatMessageView[] };
+  send_session_prompt: {
+    args: {
+      sessionId: string;
+      text: string;
+      streamingBehavior?: "steer" | "followUp";
+    };
+    result: boolean;
+  };
+  abort_session: { args: { sessionId: string }; result: boolean };
+  update_session_config: {
+    args: {
+      sessionId: string;
+      model?: string | null;
+      thinkingLevel?: string | null;
+      approvalMode?: ApprovalMode;
+    };
+    result: AgentSessionRecord;
+  };
+  list_pending_approvals: { args: Record<string, never>; result: ApprovalRequest[] };
+  respond_approval: { args: { decision: ApprovalDecision }; result: boolean };
+
+  // On-demand Read-only File Preview
+  list_directory: { args: { folderId: string; relativePath?: string }; result: FileEntry[] };
+  read_file_preview: {
+    args: { folderId: string; relativePath: string; maxBytes?: number };
+    result: FileContentPreview;
+  };
+
+  // On-demand Embedded Terminal (Local or SSH PTY)
+  open_terminal: {
+    args: { folderId: string; cols: number; rows: number };
+    result: TerminalSessionInfo;
+  };
+  write_terminal: { args: { terminalId: string; data: string }; result: boolean };
+  resize_terminal: {
+    args: { terminalId: string; cols: number; rows: number };
+    result: boolean;
+  };
+  close_terminal: { args: { terminalId: string }; result: boolean };
+}
+
+export type TauriEventPayloadMap = {
+  [TAURI_EVENTS.SESSION_STREAM]: SessionStreamEvent;
+  [TAURI_EVENTS.SERVER_STATUS]: ServerStatusEvent;
+  [TAURI_EVENTS.TASK_UPDATED]: TaskUpdatedEvent;
+  [TAURI_EVENTS.MEMORY_UPDATED]: MemoryUpdatedEvent;
+  [TAURI_EVENTS.APPROVAL_REQUIRED]: ApprovalRequest;
+  [TAURI_EVENTS.TERMINAL_OUTPUT]: TerminalOutputEvent;
+  [TAURI_EVENTS.TERMINAL_CLOSED]: TerminalClosedEvent;
+};

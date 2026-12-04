@@ -821,6 +821,29 @@ pub struct ModelCatalogItem {
     pub name: String,
     pub has_auth: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarProjectMode {
+    Single,
+    All,
+}
+
+pub fn default_theme_mode() -> ThemeMode {
+    ThemeMode::Dark
+}
+
+pub fn default_sidebar_project_mode() -> SidebarProjectMode {
+    SidebarProjectMode::All
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -833,6 +856,10 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub include_prerelease_updates: bool,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: ThemeMode,
+    #[serde(default = "default_sidebar_project_mode")]
+    pub sidebar_project_mode: SidebarProjectMode,
 }
 pub fn default_auto_check_updates() -> bool {
     true

@@ -572,6 +572,10 @@ export interface DiscoverModelsInput {
   apiKey?: string;
 }
 
+export type ThemeMode = "dark" | "light" | "system";
+
+export type SidebarProjectMode = "single" | "all";
+
 export interface AppSettings {
   defaultUpstreamProxyMode: ProxyMode;
   defaultUpstreamProxyUrl: string | null;
@@ -580,6 +584,8 @@ export interface AppSettings {
   sidecarIdleTimeoutSec: number;
   autoCheckUpdates: boolean;
   includePrereleaseUpdates: boolean;
+  themeMode: ThemeMode;
+  sidebarProjectMode: SidebarProjectMode;
 }
 
 export type UpdateStatus =

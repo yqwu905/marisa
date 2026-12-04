@@ -82,10 +82,13 @@ export interface MarisaStore {
   projects: Project[];
   activeProjectId: string | null;
   setActiveProjectId: (id: string | null) => void;
+  selectProjectSession: (projectId: string, sessionId: string | null) => void;
   folders: ProjectFolder[];
+  foldersByProject: Record<string, ProjectFolder[]>;
   tasks: ProjectTask[];
   memoryFiles: MemoryFileEntry[];
   sessions: AgentSessionRecord[];
+  sessionsByProject: Record<string, AgentSessionRecord[]>;
   activeSessionId: string | null;
   setActiveSessionId: (id: string | null) => void;
   messagesBySession: Record<string, ChatMessageView[]>;
@@ -185,9 +188,11 @@ export function useMarisaStore(): MarisaStore {
   const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
   const [projectDataError, setProjectDataError] = useState<string | null>(null);
   const [folders, setFolders] = useState<ProjectFolder[]>([]);
+  const [foldersByProject, setFoldersByProject] = useState<Record<string, ProjectFolder[]>>({});
   const [tasks, setTasks] = useState<ProjectTask[]>([]);
   const [memoryFiles, setMemoryFiles] = useState<MemoryFileEntry[]>([]);
   const [sessions, setSessions] = useState<AgentSessionRecord[]>([]);
+  const [sessionsByProject, setSessionsByProject] = useState<Record<string, AgentSessionRecord[]>>({});
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messagesBySession, setMessagesBySession] = useState<
     Record<string, ChatMessageView[]>
@@ -211,6 +216,11 @@ export function useMarisaStore(): MarisaStore {
   const activeProjectRef = useRef<string | null>(null);
   activeProjectRef.current = activeProjectId;
   const projectRefreshSeqRef = useRef(0);
+  const pendingSessionSwitchRef = useRef<{ projectId: string; sessionId: string | null } | null>(null);
+  const foldersByProjectRef = useRef<Record<string, ProjectFolder[]>>(foldersByProject);
+  foldersByProjectRef.current = foldersByProject;
+  const sessionsByProjectRef = useRef<Record<string, AgentSessionRecord[]>>(sessionsByProject);
+  sessionsByProjectRef.current = sessionsByProject;
   const activeSessionRef = useRef<string | null>(null);
   activeSessionRef.current = activeSessionId;
   const sessionsRef = useRef<AgentSessionRecord[]>(sessions);
@@ -265,6 +275,7 @@ export function useMarisaStore(): MarisaStore {
     const flds = fldsRes.status === "fulfilled" ? fldsRes.value : [];
     if (fldsRes.status === "fulfilled") {
       setFolders(flds);
+      setFoldersByProject((prev) => ({ ...prev, [projectId]: flds }));
     } else {
       errors.push(
         fldsRes.reason instanceof Error
@@ -294,6 +305,7 @@ export function useMarisaStore(): MarisaStore {
     const sess = sessRes.status === "fulfilled" ? sessRes.value : [];
     if (sessRes.status === "fulfilled") {
       setSessions(sess);
+      setSessionsByProject((prev) => ({ ...prev, [projectId]: sess }));
     } else {
       errors.push(
         sessRes.reason instanceof Error
@@ -349,6 +361,54 @@ export function useMarisaStore(): MarisaStore {
     });
   }, []);
 
+  const refreshAllProjectsTree = useCallback(async (projs: Project[]) => {
+    if (projs.length === 0) {
+      setFoldersByProject({});
+      setSessionsByProject({});
+      return;
+    }
+    const entries = await Promise.all(
+      projs.map(async (p) => {
+        const [fRes, sRes] = await Promise.allSettled([
+          invokeCmd("list_folders", { projectId: p.id }),
+          invokeCmd("list_sessions", { projectId: p.id }),
+        ]);
+        return {
+          projectId: p.id,
+          folders: fRes.status === "fulfilled" ? fRes.value : null,
+          sessions: sRes.status === "fulfilled" ? sRes.value : null,
+        };
+      })
+    );
+    setFoldersByProject((prev) => {
+      const next: Record<string, ProjectFolder[]> = {};
+      for (const e of entries) {
+        next[e.projectId] = e.folders ?? prev[e.projectId] ?? [];
+      }
+      return next;
+    });
+    setSessionsByProject((prev) => {
+      const next: Record<string, AgentSessionRecord[]> = {};
+      for (const e of entries) {
+        next[e.projectId] = e.sessions ?? prev[e.projectId] ?? [];
+      }
+      return next;
+    });
+  }, []);
+
+  const selectProjectSession = useCallback(
+    (projectId: string, sessionId: string | null) => {
+      if (activeProjectRef.current === projectId) {
+        setActiveSessionId(sessionId);
+        return;
+      }
+      pendingSessionSwitchRef.current = { projectId, sessionId };
+      setActiveProjectId(projectId);
+      setActiveSessionId(sessionId);
+    },
+    []
+  );
+
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
@@ -378,19 +438,24 @@ export function useMarisaStore(): MarisaStore {
       setActiveProjectId(nextProjId);
       if (nextProjId) {
         activeProjectRef.current = nextProjId;
-        await refreshProjectData(nextProjId);
+        await Promise.all([
+          refreshProjectData(nextProjId),
+          refreshAllProjectsTree(projs),
+        ]);
       } else {
         setFolders([]);
+        setFoldersByProject({});
         setTasks([]);
         setMemoryFiles([]);
         setSessions([]);
+        setSessionsByProject({});
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }
-  }, [applyUpdateState, refreshProjectData]);
+  }, [applyUpdateState, refreshAllProjectsTree, refreshProjectData]);
 
   useEffect(() => {
     void refreshAll();
@@ -399,6 +464,7 @@ export function useMarisaStore(): MarisaStore {
   useEffect(() => {
     if (!activeProjectId) {
       projectRefreshSeqRef.current += 1;
+      pendingSessionSwitchRef.current = null;
       setLoadedProjectId(null);
       setProjectDataError(null);
       setFolders([]);
@@ -409,14 +475,23 @@ export function useMarisaStore(): MarisaStore {
       setActiveSessionId(null);
       return;
     }
+    const pending = pendingSessionSwitchRef.current;
+    const preserveSession = pending && pending.projectId === activeProjectId;
+    if (preserveSession) {
+      pendingSessionSwitchRef.current = null;
+    }
     setLoadedProjectId(null);
     setProjectDataError(null);
-    setFolders([]);
+    setFolders(foldersByProjectRef.current[activeProjectId] ?? []);
     setTasks([]);
     setMemoryFiles([]);
-    setSessions([]);
+    setSessions(sessionsByProjectRef.current[activeProjectId] ?? []);
     setSubagentsByParent({});
-    setActiveSessionId(null);
+    if (preserveSession) {
+      setActiveSessionId(pending.sessionId);
+    } else {
+      setActiveSessionId(null);
+    }
     void refreshProjectData(activeProjectId);
   }, [activeProjectId, refreshProjectData]);
 
@@ -587,6 +662,22 @@ export function useMarisaStore(): MarisaStore {
               s.id === sessionId ? { ...s, status: payload.status } : s
             )
           );
+          setSessionsByProject((prev) => {
+            let changed = false;
+            const next: Record<string, AgentSessionRecord[]> = {};
+            for (const [pid, list] of Object.entries(prev)) {
+              const idx = list.findIndex((s) => s.id === sessionId);
+              if (idx >= 0) {
+                changed = true;
+                const copy = [...list];
+                copy[idx] = { ...copy[idx], status: payload.status };
+                next[pid] = copy;
+              } else {
+                next[pid] = list;
+              }
+            }
+            return changed ? next : prev;
+          });
           if (
             payload.status === "idle" ||
             payload.status === "error" ||
@@ -1183,6 +1274,8 @@ export function useMarisaStore(): MarisaStore {
       wrapErr(async () => {
         const proj = await invokeCmd("create_project", { input });
         setProjects((prev) => [...prev, proj]);
+        setFoldersByProject((prev) => ({ ...prev, [proj.id]: [] }));
+        setSessionsByProject((prev) => ({ ...prev, [proj.id]: [] }));
         setActiveProjectId(proj.id);
         return proj;
       }),
@@ -1203,8 +1296,7 @@ export function useMarisaStore(): MarisaStore {
     (id: string) =>
       wrapErr(async () => {
         await invokeCmd("delete_project", { id });
-        const affectedSessions = sessionsRef.current
-          .filter((s) => s.projectId === id)
+        const affectedSessions = (sessionsByProjectRef.current[id] ?? sessionsRef.current.filter((s) => s.projectId === id))
           .map((s) => s.id);
         evictSessionStats(affectedSessions);
         if (
@@ -1213,6 +1305,16 @@ export function useMarisaStore(): MarisaStore {
         ) {
           setActiveSessionId(null);
         }
+        setFoldersByProject((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        setSessionsByProject((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
         setProjects((prev) => {
           const next = prev.filter((p) => p.id !== id);
           if (activeProjectRef.current === id) {
@@ -1228,6 +1330,13 @@ export function useMarisaStore(): MarisaStore {
     (input: ProjectFolderInput) =>
       wrapErr(async () => {
         const fld = await invokeCmd("add_folder", { input });
+        setFoldersByProject((prev) => {
+          const existing = prev[fld.projectId] ?? [];
+          return {
+            ...prev,
+            [fld.projectId]: existing.some((f) => f.id === fld.id) ? existing : [...existing, fld],
+          };
+        });
         if (activeProjectRef.current === fld.projectId) {
           setFolders((prev) => (prev.some((f) => f.id === fld.id) ? prev : [...prev, fld]));
         }
@@ -1240,6 +1349,10 @@ export function useMarisaStore(): MarisaStore {
     (id: string, input: Partial<Omit<ProjectFolderInput, "projectId">>) =>
       wrapErr(async () => {
         const fld = await invokeCmd("update_folder", { id, input });
+        setFoldersByProject((prev) => ({
+          ...prev,
+          [fld.projectId]: (prev[fld.projectId] ?? []).map((f) => (f.id === id ? fld : f)),
+        }));
         if (activeProjectRef.current === fld.projectId) {
           setFolders((prev) => prev.map((f) => (f.id === id ? fld : f)));
         }
@@ -1252,11 +1365,19 @@ export function useMarisaStore(): MarisaStore {
     (id: string) =>
       wrapErr(async () => {
         await invokeCmd("remove_folder", { id });
-        const affectedSessions = sessionsRef.current
+        const allSess = Object.values(sessionsByProjectRef.current).flat();
+        const affectedSessions = (allSess.length > 0 ? allSess : sessionsRef.current)
           .filter((s) => s.folderId === id)
           .map((s) => s.id);
         evictSessionStats(affectedSessions);
         setSessions((prev) => prev.filter((s) => s.folderId !== id));
+        setSessionsByProject((prev) => {
+          const next: Record<string, AgentSessionRecord[]> = {};
+          for (const [pid, list] of Object.entries(prev)) {
+            next[pid] = list.filter((s) => s.folderId !== id);
+          }
+          return next;
+        });
         if (
           activeSessionRef.current &&
           affectedSessions.includes(activeSessionRef.current)
@@ -1264,6 +1385,13 @@ export function useMarisaStore(): MarisaStore {
           setActiveSessionId(null);
         }
         setFolders((prev) => prev.filter((f) => f.id !== id));
+        setFoldersByProject((prev) => {
+          const next: Record<string, ProjectFolder[]> = {};
+          for (const [pid, list] of Object.entries(prev)) {
+            next[pid] = list.filter((f) => f.id !== id);
+          }
+          return next;
+        });
       }),
     [evictSessionStats, wrapErr]
   );
@@ -1338,16 +1466,25 @@ export function useMarisaStore(): MarisaStore {
     (input: CreateSessionInput) =>
       wrapErr(async () => {
         const rec = await invokeCmd("create_session", { input });
+        setSessionsByProject((prev) => {
+          const existing = prev[rec.projectId] ?? [];
+          return {
+            ...prev,
+            [rec.projectId]: existing.some((s) => s.id === rec.id) ? existing : [rec, ...existing],
+          };
+        });
+        setMessagesBySession((prev) => ({ ...prev, [rec.id]: [] }));
         if (activeProjectRef.current === rec.projectId) {
           setSessions((prev) =>
             prev.some((s) => s.id === rec.id) ? prev : [rec, ...prev]
           );
-          setMessagesBySession((prev) => ({ ...prev, [rec.id]: [] }));
           setActiveSessionId(rec.id);
+        } else {
+          selectProjectSession(rec.projectId, rec.id);
         }
         return rec;
       }),
-    [wrapErr]
+    [selectProjectSession, wrapErr]
   );
 
   const deleteSession = useCallback(
@@ -1355,6 +1492,13 @@ export function useMarisaStore(): MarisaStore {
       wrapErr(async () => {
         await invokeCmd("delete_session", { sessionId });
         const deletedIds = new Set<string>([sessionId]);
+        for (const list of Object.values(sessionsByProjectRef.current)) {
+          for (const s of list) {
+            if (s.parentSessionId === sessionId) {
+              deletedIds.add(s.id);
+            }
+          }
+        }
         for (const s of sessionsRef.current) {
           if (s.parentSessionId === sessionId) {
             deletedIds.add(s.id);
@@ -1370,6 +1514,13 @@ export function useMarisaStore(): MarisaStore {
             streamEpochRef.current[id] = (streamEpochRef.current[id] ?? 0) + 1;
           }
           return prev.filter((s) => !deletedIds.has(s.id));
+        });
+        setSessionsByProject((prev) => {
+          const next: Record<string, AgentSessionRecord[]> = {};
+          for (const [pid, list] of Object.entries(prev)) {
+            next[pid] = list.filter((s) => !deletedIds.has(s.id));
+          }
+          return next;
         });
         setSubagentsByParent((prev) => {
           const next: Record<string, SubagentRunSummary[]> = {};
@@ -1473,6 +1624,12 @@ export function useMarisaStore(): MarisaStore {
           ...patch,
         });
         setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+        setSessionsByProject((prev) => ({
+          ...prev,
+          [updated.projectId]: (prev[updated.projectId] ?? []).map((s) =>
+            s.id === sessionId ? updated : s
+          ),
+        }));
       }),
     [wrapErr]
   );
@@ -1506,10 +1663,13 @@ export function useMarisaStore(): MarisaStore {
     projects,
     activeProjectId,
     setActiveProjectId,
+    selectProjectSession,
     folders,
+    foldersByProject,
     tasks,
     memoryFiles,
     sessions,
+    sessionsByProject,
     activeSessionId,
     setActiveSessionId,
     messagesBySession,

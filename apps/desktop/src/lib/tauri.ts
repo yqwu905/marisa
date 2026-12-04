@@ -180,6 +180,8 @@ const mockState: {
     sidecarIdleTimeoutSec: 300,
     autoCheckUpdates: true,
     includePrereleaseUpdates: false,
+    themeMode: "dark",
+    sidebarProjectMode: "all",
   },
   servers: [
     {

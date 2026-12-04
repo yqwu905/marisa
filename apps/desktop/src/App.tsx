@@ -1,37 +1,45 @@
-import React, { Suspense, useEffect, useRef, useState } from "react";
+import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BarChart3,
-  BookOpen,
-  CheckSquare,
+  Columns3,
   Eye,
   Loader2,
   MessageSquare,
   PanelRightClose,
   PanelRightOpen,
+  Plus,
+  Settings,
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
-import type { ProjectFolder, ProjectTask, UpdateState } from "@marisa/shared";
+import type {
+  ProjectFolder,
+  ProjectTask,
+  SidebarProjectMode,
+  ThemeMode,
+  UpdateState,
+} from "@marisa/shared";
 import { useMarisaStore } from "./state/useMarisaStore";
 import { Sidebar } from "./components/Sidebar";
 import { ChatPane } from "./components/ChatPane";
 import { TaskBoardPanel } from "./components/TaskBoardPanel";
 import { MemoryPanel } from "./components/MemoryPanel";
-import { ServerManagerModal } from "./components/ServerManagerModal";
 import { ProjectModal } from "./components/ProjectModal";
-import { SettingsModal } from "./components/SettingsModal";
+import { SettingsView, type SettingsTabId } from "./components/SettingsView";
 import { TokenStatsPanel } from "./components/TokenStatsPanel";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateModal, type BlockedActiveWorkState } from "./components/UpdateModal";
+import { readStoredThemeMode, useResolvedTheme } from "./lib/theme";
 
-// Lazy-loaded auxiliary panels: 0 MB memory when closed
 const LazyFilePreviewTab = React.lazy(() => import("./components/FilePreviewTab"));
 const LazyTerminalTab = React.lazy(() => import("./components/TerminalTab"));
 
 type AuxTab =
   | { id: string; kind: "preview"; folder: ProjectFolder }
   | { id: string; kind: "terminal"; folder: ProjectFolder };
+
+type CenterTabId = "chat" | "tasks" | "settings" | "token-stats" | string;
 
 export const App: React.FC = () => {
   const store = useMarisaStore();
@@ -40,23 +48,29 @@ export const App: React.FC = () => {
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
 
   const [auxTabs, setAuxTabs] = useState<AuxTab[]>([]);
-  const [activeTabId, setActiveTabId] = useState<"chat" | "token-stats" | string>("chat");
+  const [activeTabId, setActiveTabId] = useState<CenterTabId>("chat");
   const [tokenStatsTabOpen, setTokenStatsTabOpen] = useState(false);
+  const [settingsTabOpen, setSettingsTabOpen] = useState(false);
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsTabId>("general");
   const [tokenStatsFilterSeed, setTokenStatsFilterSeed] = useState<{
     projectId: string | null;
     nonce: number;
   } | null>(null);
 
-  const [serverModalOpen, setServerModalOpen] = useState(false);
-  const [projectModalMode, setProjectModalMode] = useState<"create" | "edit" | null>(
-    null
-  );
-  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [projectModalState, setProjectModalState] = useState<{
+    mode: "create" | "edit";
+    projectId?: string;
+  } | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [dismissedUpdateTag, setDismissedUpdateTag] = useState<string | null>(null);
   const [blockedActiveWork, setBlockedActiveWork] =
     useState<BlockedActiveWorkState | null>(null);
   const [blockedByOtherInstance, setBlockedByOtherInstance] = useState(false);
+
+  const themeMode: ThemeMode = store.settings?.themeMode ?? readStoredThemeMode();
+  const sidebarProjectMode: SidebarProjectMode =
+    store.settings?.sidebarProjectMode ?? "all";
+  const resolvedTheme = useResolvedTheme(themeMode);
 
   const activeSessionCount = store.sessions.filter(
     (s) =>
@@ -74,7 +88,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     const status = store.updateState?.status;
     const artifactKey = store.updateState?.release
-      ? `${store.updateState.release.tagName}:${(store.updateState.release.asset?.sha256 ?? "").toLowerCase()}`
+      ? `${store.updateState.release.tagName}:${(
+          store.updateState.release.asset?.sha256 ?? ""
+        ).toLowerCase()}`
       : null;
     const artifactChanged = artifactKey !== lastBlockedArtifactRef.current;
     lastBlockedArtifactRef.current = artifactKey;
@@ -108,7 +124,10 @@ export const App: React.FC = () => {
       current.release?.tagName === reqTag &&
       (current.release?.asset?.sha256 ?? "").toLowerCase() ===
         (reqSha256 ?? "").toLowerCase();
-    if (!matchesCurrentArtifact && (result.blockedByOtherInstance || result.blockedByActiveWork)) {
+    if (
+      !matchesCurrentArtifact &&
+      (result.blockedByOtherInstance || result.blockedByActiveWork)
+    ) {
       return;
     }
     if (result.blockedByOtherInstance) {
@@ -191,6 +210,14 @@ export const App: React.FC = () => {
   const activeSession =
     activeProjectSessions.find((s) => s.id === store.activeSessionId) ?? null;
 
+  const recentSessions = useMemo(() => {
+    const all = Object.values(store.sessionsByProject).flat();
+    const list = (all.length > 0 ? all : store.sessions).filter(
+      (s) => s.scope !== "subagent"
+    );
+    return [...list].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }, [store.sessions, store.sessionsByProject]);
+
   const openFilePreview = (folder: ProjectFolder) => {
     const id = `preview-${folder.id}`;
     setAuxTabs((prev) =>
@@ -221,6 +248,19 @@ export const App: React.FC = () => {
     }
   };
 
+  const openSettings = (subTab: SettingsTabId = "general") => {
+    setSettingsSubTab(subTab);
+    setSettingsTabOpen(true);
+    setActiveTabId("settings");
+  };
+
+  const closeSettingsTab = () => {
+    setSettingsTabOpen(false);
+    if (activeTabId === "settings") {
+      setActiveTabId("chat");
+    }
+  };
+
   const closeAuxTab = (tabId: string) => {
     setAuxTabs((prev) => prev.filter((t) => t.id !== tabId));
     if (activeTabId === tabId) {
@@ -228,10 +268,12 @@ export const App: React.FC = () => {
     }
   };
 
-  // Keep open file preview / terminal tab metadata synced when folders are edited
+  // Sync open file preview / terminal tab metadata when folders are edited
   useEffect(() => {
-    if (store.folders.length === 0) return;
-    const byId = new Map(store.folders.map((f) => [f.id, f]));
+    const allFolders = Object.values(store.foldersByProject).flat();
+    const source = allFolders.length > 0 ? allFolders : store.folders;
+    if (source.length === 0) return;
+    const byId = new Map(source.map((f) => [f.id, f]));
     setAuxTabs((prev) => {
       let changed = false;
       const next = prev.map((tab) => {
@@ -251,38 +293,45 @@ export const App: React.FC = () => {
       });
       return changed ? next : prev;
     });
-  }, [store.folders]);
+  }, [store.folders, store.foldersByProject]);
 
-  const handleCreateProjectSession = async () => {
-    if (!activeProject) return;
+  const handleCreateProjectSession = async (projectId?: string) => {
+    const target =
+      (projectId ? store.projects.find((p) => p.id === projectId) : activeProject) ??
+      null;
+    if (!target) return;
     await store.createSession({
-      projectId: activeProject.id,
+      projectId: target.id,
       scope: "project",
       title: `项目协调 · ${new Date().toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
       })}`,
-      model: activeProject.defaultModel,
-      approvalMode: activeProject.defaultApprovalMode,
+      model: target.defaultModel,
+      approvalMode: target.defaultApprovalMode,
     });
     setActiveTabId("chat");
   };
 
-  const handleCreateFolderSession = async (folder: ProjectFolder) => {
-    if (!activeProject) return;
+  const handleCreateFolderSession = async (
+    projectId: string,
+    folder: ProjectFolder
+  ) => {
+    const target = store.projects.find((p) => p.id === projectId) ?? activeProject;
+    if (!target) return;
     const srv = folder.sshServerId
       ? store.servers.find((s) => s.id === folder.sshServerId)
       : undefined;
     await store.createSession({
-      projectId: activeProject.id,
+      projectId: target.id,
       scope: "folder",
       folderId: folder.id,
       title: `${folder.alias} · ${new Date().toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
       })}`,
-      model: activeProject.defaultModel,
-      approvalMode: srv?.defaultApprovalMode ?? activeProject.defaultApprovalMode,
+      model: target.defaultModel,
+      approvalMode: srv?.defaultApprovalMode ?? target.defaultApprovalMode,
     });
     setActiveTabId("chat");
   };
@@ -308,364 +357,593 @@ export const App: React.FC = () => {
     setActiveTabId("chat");
   };
 
+  const handleToggleTheme = () => {
+    const next: ThemeMode = resolvedTheme === "dark" ? "light" : "dark";
+    void store.updateSettings({ themeMode: next });
+  };
+
+  const handleToggleSidebarMode = () => {
+    const next: SidebarProjectMode =
+      sidebarProjectMode === "all" ? "single" : "all";
+    void store.updateSettings({ sidebarProjectMode: next });
+  };
+
   const activeAuxTab =
-    activeTabId === "chat" || activeTabId === "token-stats"
+    activeTabId === "chat" ||
+    activeTabId === "tasks" ||
+    activeTabId === "settings" ||
+    activeTabId === "token-stats"
       ? null
       : auxTabs.find((t) => t.id === activeTabId) ?? null;
   const showTokenStats = tokenStatsTabOpen && activeTabId === "token-stats";
+  const showSettings = settingsTabOpen && activeTabId === "settings";
+  const showTasksBoard = activeTabId === "tasks";
+  const showChat = !activeAuxTab && !showTokenStats && !showSettings && !showTasksBoard;
+  const showRightDrawer = rightDrawerOpen && Boolean(activeProject) && showChat;
+
+  const modalProject =
+    projectModalState?.mode === "edit"
+      ? store.projects.find(
+          (p) => p.id === (projectModalState.projectId ?? store.activeProjectId)
+        ) ?? activeProject
+      : null;
+
+  const activeSessionStats = activeSession
+    ? store.sessionStatsBySession[activeSession.id] ?? null
+    : null;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
-      {/* Left Sidebar */}
-      <Sidebar
-        projects={store.projects}
-        activeProjectId={store.activeProjectId}
-        onSelectProject={(id) => {
-          store.setActiveProjectId(id);
-          setActiveTabId("chat");
-          setFocusedTaskId(null);
-        }}
-        onOpenNewProject={() => setProjectModalMode("create")}
-        onOpenEditProject={() => setProjectModalMode("edit")}
-        onOpenServers={() => setServerModalOpen(true)}
-        onOpenTokenStats={() => openTokenStats(null)}
-        tokenStatsActive={showTokenStats}
-        onOpenSettings={() => setSettingsModalOpen(true)}
-        updateState={store.updateState}
-        onOpenUpdates={() => setUpdateModalOpen(true)}
-        servers={store.servers}
-        folders={activeProjectFolders}
-        sessions={activeProjectSessions}
-        activeSessionId={store.activeSessionId}
-        pendingApprovals={store.pendingApprovals}
-        onSelectSession={(id) => {
-          store.setActiveSessionId(id);
-          setActiveTabId("chat");
-        }}
-        onCreateProjectSession={() => void handleCreateProjectSession()}
-        onCreateFolderSession={(f) => void handleCreateFolderSession(f)}
-        onDeleteSession={(id) => void store.deleteSession(id)}
-        onOpenFilePreview={openFilePreview}
-        onOpenTerminal={openTerminal}
-      />
-
-      {/* Center Main Area */}
-      <main className="flex min-w-0 flex-1 flex-col">
-        {/* Global Error Toast Banner */}
-        {store.error && (
-          <div className="flex items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-950/50 px-4 py-2 text-[13px] text-rose-200">
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
-              {store.error}
-            </span>
-            <button
-              type="button"
-              onClick={store.clearError}
-              className="rounded p-1 text-rose-300 hover:bg-rose-500/20"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        )}
-
-        {/* GitHub Update Notification Banner */}
-        {store.updateState && (
-          <UpdateBanner
-            updateState={store.updateState}
-            dismissedTag={dismissedUpdateTag}
-            onDismiss={setDismissedUpdateTag}
-            onOpenModal={() => setUpdateModalOpen(true)}
-            onDownloadAndInstall={() => void handleDownloadAndInstallUpdate()}
-            onInstall={() =>
-              void handleInstallUpdate({
-                force: false,
-                expectedTag: store.updateState?.release?.tagName,
-                expectedSha256:
-                  store.updateState?.release?.asset?.sha256 ?? undefined,
-              })
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Left Sidebar */}
+        <Sidebar
+          projects={store.projects}
+          activeProjectId={store.activeProjectId}
+          sidebarProjectMode={sidebarProjectMode}
+          resolvedTheme={resolvedTheme}
+          onToggleSidebarProjectMode={handleToggleSidebarMode}
+          onToggleTheme={handleToggleTheme}
+          onSelectProject={(id) => {
+            store.setActiveProjectId(id);
+            setActiveTabId("chat");
+            setFocusedTaskId(null);
+          }}
+          onOpenHome={() => {
+            store.setActiveSessionId(null);
+            setActiveTabId("chat");
+          }}
+          onOpenNewProject={() => setProjectModalState({ mode: "create" })}
+          onOpenEditProject={(projectId) => {
+            if (projectId && projectId !== store.activeProjectId) {
+              store.setActiveProjectId(projectId);
             }
-            onCancelDownload={() => void handleCancelUpdateDownload()}
-            onOpenReleasePage={() => void store.openUpdateReleasePage()}
-          />
-        )}
+            setProjectModalState({ mode: "edit", projectId });
+          }}
+          onOpenTasksBoard={() => setActiveTabId("tasks")}
+          tasksBoardActive={showTasksBoard}
+          activeProjectTaskCount={activeProjectTasks.length}
+          onOpenTokenStats={() => openTokenStats(null)}
+          tokenStatsActive={showTokenStats}
+          onOpenSettings={(tab) => openSettings(tab ?? "general")}
+          settingsActive={showSettings}
+          updateState={store.updateState}
+          onOpenUpdates={() => setUpdateModalOpen(true)}
+          servers={store.servers}
+          folders={activeProjectFolders}
+          foldersByProject={store.foldersByProject}
+          sessions={activeProjectSessions}
+          sessionsByProject={store.sessionsByProject}
+          activeSessionId={store.activeSessionId}
+          pendingApprovals={store.pendingApprovals}
+          onSelectSession={(projectId, sessionId) => {
+            store.selectProjectSession(projectId, sessionId);
+            setActiveTabId("chat");
+          }}
+          onCreateProjectSession={(projectId) =>
+            void handleCreateProjectSession(projectId)
+          }
+          onCreateFolderSession={(projectId, f) =>
+            void handleCreateFolderSession(projectId, f)
+          }
+          onDeleteSession={(id) => void store.deleteSession(id)}
+          onOpenFilePreview={openFilePreview}
+          onOpenTerminal={openTerminal}
+        />
 
-        {/* Top Workbench Tab Bar */}
-        <div className="flex items-center justify-between border-b border-zinc-800/80 bg-[#0b0b0e] px-2.5 pt-1.5">
-          <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
-            <button
-              type="button"
-              onClick={() => setActiveTabId("chat")}
-              className={`inline-flex items-center gap-2 rounded-t-lg border-x border-t px-3.5 py-2 text-[13px] transition ${
-                activeTabId === "chat"
-                  ? "border-zinc-800 bg-zinc-950 font-medium text-zinc-100"
-                  : "border-transparent text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              <MessageSquare className="h-4 w-4 text-indigo-400" />
-              Agent 对话
-            </button>
+        {/* Center Main Column */}
+        <main className="flex min-w-0 flex-1 flex-col bg-[var(--bg)]">
+          {/* Global Error Toast Banner */}
+          {store.error && (
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--danger)]/35 bg-[var(--danger-bg)] px-4 py-2 text-[12.5px] text-[var(--danger)]">
+              <span className="inline-flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                {store.error}
+              </span>
+              <button
+                type="button"
+                onClick={store.clearError}
+                className="rounded p-1 hover:bg-black/10"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
 
-            {tokenStatsTabOpen && (
-              <div
-                onClick={() => setActiveTabId("token-stats")}
-                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-t-lg border-x border-t px-2.5 py-1.5 text-[12px] transition ${
-                  activeTabId === "token-stats"
-                    ? "border-zinc-800 bg-zinc-950 font-medium text-zinc-100"
-                    : "border-transparent text-zinc-400 hover:text-zinc-200"
+          {/* GitHub Update Notification Banner */}
+          {store.updateState && (
+            <UpdateBanner
+              updateState={store.updateState}
+              dismissedTag={dismissedUpdateTag}
+              onDismiss={setDismissedUpdateTag}
+              onOpenModal={() => setUpdateModalOpen(true)}
+              onDownloadAndInstall={() => void handleDownloadAndInstallUpdate()}
+              onInstall={() =>
+                void handleInstallUpdate({
+                  force: false,
+                  expectedTag: store.updateState?.release?.tagName,
+                  expectedSha256:
+                    store.updateState?.release?.asset?.sha256 ?? undefined,
+                })
+              }
+              onCancelDownload={() => void handleCancelUpdateDownload()}
+              onOpenReleasePage={() => void store.openUpdateReleasePage()}
+            />
+          )}
+
+          {/* Orca Flat Top Tab Bar */}
+          <div className="flex h-10 shrink-0 items-stretch justify-between border-b border-[var(--border)] bg-[var(--bg-tabbar)]">
+            <div className="flex min-w-0 items-stretch overflow-x-auto">
+              <button
+                type="button"
+                onClick={() => setActiveTabId("chat")}
+                className={`relative inline-flex max-w-[200px] items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
+                  showChat
+                    ? "bg-[var(--bg)] font-medium text-[var(--fg)]"
+                    : "text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg-2)]"
                 }`}
               >
-                <BarChart3 className="h-3.5 w-3.5 text-indigo-400" />
-                <span>Token 统计</span>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    closeTokenStatsTab();
-                  }}
-                  className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
-            )}
+                <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+                <span className="truncate">
+                  {activeSession ? activeSession.title : "主界面"}
+                </span>
+              </button>
 
-            {auxTabs.map((tab) => {
-              const active = activeTabId === tab.id;
-              return (
+              <button
+                type="button"
+                onClick={() => setActiveTabId("tasks")}
+                className={`relative inline-flex items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
+                  showTasksBoard
+                    ? "bg-[var(--bg)] font-medium text-[var(--fg)]"
+                    : "text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg-2)]"
+                }`}
+              >
+                <Columns3 className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+                <span>任务看板</span>
+              </button>
+
+              {settingsTabOpen && (
                 <div
-                  key={tab.id}
-                  onClick={() => setActiveTabId(tab.id)}
-                  className={`inline-flex cursor-pointer items-center gap-2 rounded-t-lg border-x border-t px-3 py-2 text-[13px] transition ${
-                    active
-                      ? "border-zinc-800 bg-zinc-950 font-medium text-zinc-100"
-                      : "border-transparent text-zinc-400 hover:text-zinc-200"
+                  onClick={() => setActiveTabId("settings")}
+                  className={`inline-flex cursor-pointer items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
+                    showSettings
+                      ? "bg-[var(--bg)] font-medium text-[var(--fg)]"
+                      : "text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg-2)]"
                   }`}
                 >
-                  {tab.kind === "preview" ? (
-                    <Eye className="h-4 w-4 text-amber-400" />
-                  ) : (
-                    <TerminalIcon className="h-4 w-4 text-emerald-400" />
-                  )}
-                  <span className="font-mono-code text-[12.5px]">
-                    {tab.folder.alias}
-                  </span>
+                  <Settings className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+                  <span>设置</span>
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      closeAuxTab(tab.id);
+                      closeSettingsTab();
                     }}
-                    className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                    className="rounded p-0.5 text-[var(--fg-4)] hover:bg-[var(--surface-2)] hover:text-[var(--fg)]"
                   >
-                    <X className="h-3.5 w-3.5" />
+                    <X className="h-3 w-3" />
                   </button>
                 </div>
-              );
-            })}
+              )}
+
+              {tokenStatsTabOpen && (
+                <div
+                  onClick={() => setActiveTabId("token-stats")}
+                  className={`inline-flex cursor-pointer items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
+                    showTokenStats
+                      ? "bg-[var(--bg)] font-medium text-[var(--fg)]"
+                      : "text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg-2)]"
+                  }`}
+                >
+                  <BarChart3 className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+                  <span>Token 统计</span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeTokenStatsTab();
+                    }}
+                    className="rounded p-0.5 text-[var(--fg-4)] hover:bg-[var(--surface-2)] hover:text-[var(--fg)]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
+
+              {auxTabs.map((tab) => {
+                const active = activeTabId === tab.id;
+                return (
+                  <div
+                    key={tab.id}
+                    onClick={() => setActiveTabId(tab.id)}
+                    className={`inline-flex cursor-pointer items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
+                      active
+                        ? "bg-[var(--bg)] font-medium text-[var(--fg)]"
+                        : "text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg-2)]"
+                    }`}
+                  >
+                    {tab.kind === "preview" ? (
+                      <Eye className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+                    ) : (
+                      <TerminalIcon className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+                    )}
+                    <span className="font-mono-code text-[12px]">
+                      {tab.folder.alias}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        closeAuxTab(tab.id);
+                      }}
+                      className="rounded p-0.5 text-[var(--fg-4)] hover:bg-[var(--surface-2)] hover:text-[var(--fg)]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() => {
+                  store.setActiveSessionId(null);
+                  setActiveTabId("chat");
+                }}
+                title="新建会话"
+                className="inline-flex w-9 shrink-0 items-center justify-center text-[var(--fg-3)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]"
+              >
+                <Plus className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1 px-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (!showChat) {
+                    setActiveTabId("chat");
+                    setRightDrawerOpen(true);
+                  } else {
+                    setRightDrawerOpen((v) => !v);
+                  }
+                }}
+                data-active={showRightDrawer ? "true" : undefined}
+                title="右侧边栏"
+                className="orca-icon-btn h-7 w-7"
+              >
+                {showRightDrawer ? (
+                  <PanelRightClose className="h-4 w-4" />
+                ) : (
+                  <PanelRightOpen className="h-4 w-4" />
+                )}
+              </button>
+            </div>
           </div>
 
+          {/* Active Workspace Body + Optional Right Drawer */}
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+            <div className="flex min-h-0 min-w-0 flex-1">
+              {/* Chat / Home View */}
+              <div className={showChat ? "flex min-h-0 flex-1" : "hidden"}>
+                <ChatPane
+                  session={activeSession}
+                  recentSessions={recentSessions}
+                  messages={
+                    activeSession
+                      ? store.messagesBySession[activeSession.id] ?? []
+                      : []
+                  }
+                  messagesBySession={store.messagesBySession}
+                  sessionStats={activeSessionStats}
+                  sessionStatsLoading={
+                    activeSession
+                      ? store.sessionStatsStateBySession[activeSession.id]
+                          ?.loading ?? false
+                      : false
+                  }
+                  sessionStatsError={
+                    activeSession
+                      ? store.sessionStatsStateBySession[activeSession.id]
+                          ?.error ?? null
+                      : null
+                  }
+                  liveSpeed={
+                    activeSession
+                      ? store.liveSpeedBySession[activeSession.id] ?? null
+                      : null
+                  }
+                  subagentRuns={
+                    activeSession
+                      ? store.subagentsByParent[activeSession.id] ?? []
+                      : []
+                  }
+                  pendingApprovals={store.pendingApprovals}
+                  folders={activeProjectFolders}
+                  servers={store.servers}
+                  tasks={activeProjectTasks}
+                  models={store.models}
+                  modelCatalog={store.modelCatalog}
+                  projectModel={activeProject?.defaultModel ?? null}
+                  onSendPrompt={store.sendPrompt}
+                  onAbort={store.abortSession}
+                  onUpdateConfig={store.updateSessionConfig}
+                  onRespondApproval={store.respondApproval}
+                  onLoadSessionMessages={store.loadSessionMessages}
+                  onRetrySessionStats={(sid) =>
+                    void store.loadSessionTokenStats(sid)
+                  }
+                  onCreateQuickProjectSession={() =>
+                    void handleCreateProjectSession()
+                  }
+                  onSelectSession={(projectId, sessionId) => {
+                    store.selectProjectSession(projectId, sessionId);
+                    setActiveTabId("chat");
+                  }}
+                  onFocusTask={(taskId) => {
+                    setFocusedTaskId(taskId);
+                    setRightTab("tasks");
+                    setRightDrawerOpen(true);
+                  }}
+                  onOpenTasksBoard={() => setActiveTabId("tasks")}
+                  onOpenSettings={() => openSettings("general")}
+                  onOpenGlobalTokenStats={(pid) => openTokenStats(pid)}
+                />
+              </div>
+
+              {/* Dedicated Full-Page Kanban Tasks View */}
+              {showTasksBoard && (
+                <div className="flex min-h-0 flex-1">
+                  {activeProject ? (
+                    <TaskBoardPanel
+                      variant="kanban"
+                      projectId={activeProject.id}
+                      tasks={activeProjectTasks}
+                      folders={activeProjectFolders}
+                      focusedTaskId={focusedTaskId}
+                      onSelectTask={setFocusedTaskId}
+                      onCreateTask={store.createTask}
+                      onUpdateTask={store.updateTask}
+                      onDeleteTask={store.deleteTask}
+                      onLaunchTaskSession={(t, fid) =>
+                        void handleLaunchTaskSession(t, fid)
+                      }
+                    />
+                  ) : (
+                    <div className="flex flex-1 items-center justify-center text-[13px] text-[var(--fg-3)]">
+                      请先创建项目
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Unified Full-Page Settings View */}
+              {showSettings && store.settings && (
+                <div className="flex min-h-0 flex-1">
+                  <SettingsView
+                    activeTab={settingsSubTab}
+                    onChangeTab={setSettingsSubTab}
+                    settings={store.settings}
+                    models={store.models}
+                    modelCatalog={store.modelCatalog}
+                    builtinModels={store.builtinModels}
+                    modelSettings={store.modelSettings}
+                    onSaveModels={store.saveModelSettings}
+                    updateState={store.updateState}
+                    onSaveSettings={store.updateSettings}
+                    onCheckForUpdates={async () => {
+                      await store.checkForUpdates(false);
+                    }}
+                    onOpenUpdateModal={() => setUpdateModalOpen(true)}
+                    servers={store.servers}
+                    onCreateServer={store.createServer}
+                    onUpdateServer={store.updateServer}
+                    onDeleteServer={store.deleteServer}
+                    onConnectServer={store.connectServer}
+                    onDisconnectServer={store.disconnectServer}
+                    onDeployServer={store.deployServerAgent}
+                    onDiscoverSshConfig={store.discoverSshConfigHosts}
+                    onImportSshConfig={store.importSshConfigHosts}
+                  />
+                </div>
+              )}
+
+              {/* Token Stats Tab */}
+              {tokenStatsTabOpen && (
+                <div className={showTokenStats ? "flex min-h-0 flex-1" : "hidden"}>
+                  <TokenStatsPanel
+                    visible={showTokenStats}
+                    initialProjectFilter={tokenStatsFilterSeed}
+                    tokenUsageRevision={store.tokenUsageRevision}
+                    onFetchGlobalStats={store.getGlobalTokenStats}
+                  />
+                </div>
+              )}
+
+              {/* Aux File Preview & Terminal Tabs (kept mounted when hidden so PTYs persist) */}
+              {auxTabs.map((tab) => {
+                const visible = activeTabId === tab.id;
+                return (
+                  <div
+                    key={tab.id}
+                    className={visible ? "flex min-h-0 flex-1" : "hidden"}
+                  >
+                    <Suspense
+                      fallback={
+                        <div className="flex flex-1 items-center justify-center text-[var(--fg-3)]">
+                          <Loader2 className="h-5 w-5 animate-spin" />
+                        </div>
+                      }
+                    >
+                      {tab.kind === "preview" ? (
+                        <LazyFilePreviewTab folder={tab.folder} />
+                      ) : (
+                        <LazyTerminalTab folder={tab.folder} />
+                      )}
+                    </Suspense>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Right Collapsible Sidebar: Status-Grouped Tasks & Memory */}
+            {showRightDrawer && activeProject && (
+              <aside className="flex h-full w-72 shrink-0 flex-col border-l border-[var(--border)] bg-[var(--bg-drawer)] xl:w-80">
+                <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border)] px-2.5">
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setRightTab("tasks")}
+                      className={`rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition ${
+                        rightTab === "tasks"
+                          ? "bg-[var(--surface-2)] text-[var(--fg)]"
+                          : "text-[var(--fg-3)] hover:text-[var(--fg)]"
+                      }`}
+                    >
+                      任务 ({activeProjectTasks.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRightTab("memory")}
+                      className={`rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition ${
+                        rightTab === "memory"
+                          ? "bg-[var(--surface-2)] text-[var(--fg)]"
+                          : "text-[var(--fg-3)] hover:text-[var(--fg)]"
+                      }`}
+                    >
+                      Memory ({store.memoryFiles.length})
+                    </button>
+                  </div>
+                </div>
+
+                <div className="min-h-0 flex-1">
+                  {rightTab === "tasks" ? (
+                    <TaskBoardPanel
+                      variant="drawer"
+                      projectId={activeProject.id}
+                      tasks={activeProjectTasks}
+                      folders={activeProjectFolders}
+                      focusedTaskId={focusedTaskId}
+                      onSelectTask={setFocusedTaskId}
+                      onCreateTask={store.createTask}
+                      onUpdateTask={store.updateTask}
+                      onDeleteTask={store.deleteTask}
+                      onLaunchTaskSession={(t, fid) =>
+                        void handleLaunchTaskSession(t, fid)
+                      }
+                      onOpenFullBoard={() => setActiveTabId("tasks")}
+                    />
+                  ) : (
+                    <MemoryPanel
+                      key={activeProject.id}
+                      projectId={activeProject.id}
+                      files={store.memoryFiles}
+                      onReadFile={store.readMemoryFile}
+                      onWriteFile={store.writeMemoryFile}
+                      onDeleteFile={store.deleteMemoryFile}
+                    />
+                  )}
+                </div>
+              </aside>
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Orca Bottom Status Strip */}
+      <footer className="font-mono-code flex h-6 shrink-0 items-center justify-between border-t border-[var(--border)] bg-[var(--bg-tabbar)] px-3 text-[11px] text-[var(--fg-3)] select-none">
+        <div className="flex min-w-0 items-center gap-3">
+          {activeSession ? (
+            <>
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    activeSession.status === "running" ||
+                    activeSession.status === "starting"
+                      ? "bg-[var(--working)]"
+                      : activeSession.status === "error"
+                      ? "bg-[var(--danger)]"
+                      : "bg-[var(--success)]"
+                  }`}
+                />
+                <span className="truncate">
+                  {activeSession.model
+                    ? store.modelCatalog.get(activeSession.model)?.name ??
+                      activeSession.model.split("/").pop()
+                    : "默认模型"}
+                </span>
+              </span>
+              {activeSessionStats && (
+                <span>{activeSessionStats.total.totalTokens.toLocaleString()} tok</span>
+              )}
+            </>
+          ) : (
+            <span>Marisa</span>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-3">
+          {activeProject && <span>{activeProject.name}</span>}
           <button
             type="button"
-            onClick={() => setRightDrawerOpen((v) => !v)}
-            title={rightDrawerOpen ? "收起右侧任务与 Memory 面板" : "展开右侧面板"}
-            className="mb-1 rounded-md p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            onClick={() => setUpdateModalOpen(true)}
+            className="transition hover:text-[var(--fg)]"
           >
-            {rightDrawerOpen ? (
-              <PanelRightClose className="h-5 w-5" />
-            ) : (
-              <PanelRightOpen className="h-5 w-5" />
-            )}
+            v{store.updateState?.currentVersion ?? "0.1.2"}
           </button>
         </div>
+      </footer>
 
-        {/* Active Center View (keep open auxTabs mounted hidden so switching tabs never kills active PTYs; closing a tab unmounts & frees PTY/memory) */}
-        <div className="flex min-h-0 flex-1">
-          <div className={activeAuxTab || showTokenStats ? "hidden" : "flex min-h-0 flex-1"}>
-            <ChatPane
-              session={activeSession}
-              messages={
-                activeSession ? store.messagesBySession[activeSession.id] ?? [] : []
-              }
-              messagesBySession={store.messagesBySession}
-              sessionStats={
-                activeSession
-                  ? store.sessionStatsBySession[activeSession.id] ?? null
-                  : null
-              }
-              sessionStatsLoading={
-                activeSession
-                  ? store.sessionStatsStateBySession[activeSession.id]?.loading ?? false
-                  : false
-              }
-              sessionStatsError={
-                activeSession
-                  ? store.sessionStatsStateBySession[activeSession.id]?.error ?? null
-                  : null
-              }
-              liveSpeed={
-                activeSession
-                  ? store.liveSpeedBySession[activeSession.id] ?? null
-                  : null
-              }
-              subagentRuns={
-                activeSession ? store.subagentsByParent[activeSession.id] ?? [] : []
-              }
-              pendingApprovals={store.pendingApprovals}
-              folders={activeProjectFolders}
-              servers={store.servers}
-              tasks={activeProjectTasks}
-              models={store.models}
-              modelCatalog={store.modelCatalog}
-              projectModel={activeProject?.defaultModel ?? null}
-              onSendPrompt={store.sendPrompt}
-              onAbort={store.abortSession}
-              onUpdateConfig={store.updateSessionConfig}
-              onRespondApproval={store.respondApproval}
-              onLoadSessionMessages={store.loadSessionMessages}
-              onRetrySessionStats={(sid) => void store.loadSessionTokenStats(sid)}
-              onCreateQuickProjectSession={() => void handleCreateProjectSession()}
-              onFocusTask={(taskId) => {
-                setFocusedTaskId(taskId);
-                setRightTab("tasks");
-                setRightDrawerOpen(true);
-              }}
-              onOpenGlobalTokenStats={(pid) => openTokenStats(pid)}
-            />
-          </div>
-
-          {tokenStatsTabOpen && (
-            <div className={showTokenStats ? "flex min-h-0 flex-1" : "hidden"}>
-              <TokenStatsPanel
-                visible={showTokenStats}
-                initialProjectFilter={tokenStatsFilterSeed}
-                tokenUsageRevision={store.tokenUsageRevision}
-                onFetchGlobalStats={store.getGlobalTokenStats}
-              />
-            </div>
-          )}
-
-          {auxTabs.map((tab) => {
-            const visible = activeTabId === tab.id;
-            return (
-              <div
-                key={tab.id}
-                className={visible ? "flex min-h-0 flex-1" : "hidden"}
-              >
-                <Suspense
-                  fallback={
-                    <div className="flex flex-1 items-center justify-center text-zinc-400">
-                      <Loader2 className="h-6 w-6 animate-spin" />
-                    </div>
-                  }
-                >
-                  {tab.kind === "preview" ? (
-                    <LazyFilePreviewTab folder={tab.folder} />
-                  ) : (
-                    <LazyTerminalTab folder={tab.folder} />
-                  )}
-                </Suspense>
-              </div>
-            );
-          })}
-        </div>
-      </main>
-
-      {/* Right Collapsible Drawer: Tasks & Project Memory */}
-      {rightDrawerOpen && activeProject && (
-        <aside className="flex h-full w-80 shrink-0 flex-col border-l border-zinc-800/80 bg-[#0d0d10] xl:w-90">
-          <div className="grid grid-cols-2 border-b border-zinc-800/80 p-1.5">
-            <button
-              type="button"
-              onClick={() => setRightTab("tasks")}
-              className={`inline-flex items-center justify-center gap-2 rounded-lg py-2 text-[13px] font-medium transition ${
-                rightTab === "tasks"
-                  ? "bg-zinc-800 text-zinc-100"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              <CheckSquare className="h-4 w-4 text-indigo-400" />
-              任务 ({activeProjectTasks.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setRightTab("memory")}
-              className={`inline-flex items-center justify-center gap-2 rounded-lg py-2 text-[13px] font-medium transition ${
-                rightTab === "memory"
-                  ? "bg-zinc-800 text-zinc-100"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              <BookOpen className="h-4 w-4 text-violet-400" />
-              Memory ({store.memoryFiles.length})
-            </button>
-          </div>
-
-          <div className="min-h-0 flex-1">
-            {rightTab === "tasks" ? (
-              <TaskBoardPanel
-                projectId={activeProject.id}
-                tasks={activeProjectTasks}
-                folders={activeProjectFolders}
-                focusedTaskId={focusedTaskId}
-                onSelectTask={setFocusedTaskId}
-                onCreateTask={store.createTask}
-                onUpdateTask={store.updateTask}
-                onDeleteTask={store.deleteTask}
-                onLaunchTaskSession={(t, fid) => void handleLaunchTaskSession(t, fid)}
-              />
-            ) : (
-              <MemoryPanel
-                key={activeProject.id}
-                projectId={activeProject.id}
-                files={store.memoryFiles}
-                onReadFile={store.readMemoryFile}
-                onWriteFile={store.writeMemoryFile}
-                onDeleteFile={store.deleteMemoryFile}
-              />
-            )}
-          </div>
-        </aside>
-      )}
-
-      {/* Modals */}
-      {serverModalOpen && (
-        <ServerManagerModal
-          servers={store.servers}
-          settings={store.settings}
-          onClose={() => setServerModalOpen(false)}
-          onCreate={store.createServer}
-          onUpdate={store.updateServer}
-          onDelete={store.deleteServer}
-          onConnect={store.connectServer}
-          onDisconnect={store.disconnectServer}
-          onDeploy={store.deployServerAgent}
-          onDiscoverSshConfig={store.discoverSshConfigHosts}
-          onImportSshConfig={store.importSshConfigHosts}
-        />
-      )}
-
-      {projectModalMode && (
+      {/* Project Create / Edit Modal */}
+      {projectModalState && (
         <ProjectModal
           key={
-            projectModalMode === "edit"
-              ? `edit-${activeProject?.id ?? "none"}`
+            projectModalState.mode === "edit"
+              ? `edit-${modalProject?.id ?? "none"}`
               : "create"
           }
-          mode={projectModalMode}
-          project={activeProject}
+          mode={projectModalState.mode}
+          project={modalProject}
           projectDataLoading={store.projectDataLoading}
           projectDataError={store.projectDataError}
           onRetryProjectData={
-            activeProject
-              ? () => store.refreshProjectData(activeProject.id)
+            modalProject
+              ? () => store.refreshProjectData(modalProject.id)
               : undefined
           }
-          folders={activeProjectFolders}
-          sessions={activeProjectSessions}
+          folders={
+            modalProject
+              ? store.foldersByProject[modalProject.id] ?? activeProjectFolders
+              : activeProjectFolders
+          }
+          sessions={
+            modalProject
+              ? store.sessionsByProject[modalProject.id] ?? activeProjectSessions
+              : activeProjectSessions
+          }
           servers={store.servers}
           models={store.models}
           modelCatalog={store.modelCatalog}
-          onClose={() => setProjectModalMode(null)}
+          onClose={() => setProjectModalState(null)}
           onCreateProject={store.createProject}
           onUpdateProject={store.updateProject}
           onDeleteProject={async (id) => {
@@ -697,24 +975,7 @@ export const App: React.FC = () => {
         />
       )}
 
-      {settingsModalOpen && store.settings && (
-        <SettingsModal
-          settings={store.settings}
-          models={store.models}
-          modelCatalog={store.modelCatalog}
-          builtinModels={store.builtinModels}
-          modelSettings={store.modelSettings}
-          onSaveModels={store.saveModelSettings}
-          updateState={store.updateState}
-          onClose={() => setSettingsModalOpen(false)}
-          onSave={store.updateSettings}
-          onCheckForUpdates={async () => {
-            await store.checkForUpdates(false);
-          }}
-          onOpenUpdateModal={() => setUpdateModalOpen(true)}
-        />
-      )}
-
+      {/* Software Update Modal */}
       {updateModalOpen && (
         <UpdateModal
           updateState={

@@ -42,14 +42,14 @@ function renderInline(text: string): React.ReactNode[] {
       tokens.push(
         <code
           key={key++}
-          className="font-mono-code rounded bg-zinc-800/90 px-1.5 py-0.5 text-[13px] text-indigo-300"
+          className="font-mono-code rounded-[4px] border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[12.5px] text-[var(--fg)]"
         >
           {raw.slice(1, -1)}
         </code>
       );
     } else if (raw.startsWith("**")) {
       tokens.push(
-        <strong key={key++} className="font-semibold text-zinc-100">
+        <strong key={key++} className="font-semibold text-[var(--fg)]">
           {raw.slice(2, -2)}
         </strong>
       );
@@ -63,25 +63,25 @@ function renderInline(text: string): React.ReactNode[] {
   return tokens;
 }
 
-export const LightweightMarkdown: React.FC<{ content: string; className?: string }> = React.memo(
-  ({ content, className = "" }) => {
+export const LightweightMarkdown: React.FC<{ content: string; className?: string }> =
+  React.memo(({ content, className = "" }) => {
     const blocks = React.useMemo(() => splitCodeBlocks(content), [content]);
 
     return (
-      <div className={`space-y-2 break-words text-[14px] text-zinc-200 ${className}`}>
+      <div className={`space-y-2 break-words text-[13.5px] text-[var(--fg)] ${className}`}>
         {blocks.map((block, idx) => {
           if (block.type === "code") {
             return (
               <div
                 key={idx}
-                className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950/90"
+                className="overflow-hidden rounded-[9px] border border-[var(--border-card)] bg-[var(--code-bg)]"
               >
                 {block.lang && (
-                  <div className="border-b border-zinc-800/80 bg-zinc-900/70 px-3 py-1.5 text-[12px] font-medium uppercase tracking-wider text-zinc-400">
+                  <div className="border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-[11px] font-medium uppercase tracking-wider text-[var(--fg-3)]">
                     {block.lang}
                   </div>
                 )}
-                <pre className="font-mono-code overflow-x-auto p-3.5 text-[13px] leading-relaxed text-zinc-200">
+                <pre className="font-mono-code overflow-x-auto p-3 text-[12.5px] leading-relaxed text-[var(--fg)]">
                   <code>{block.content}</code>
                 </pre>
               </div>
@@ -97,21 +97,21 @@ export const LightweightMarkdown: React.FC<{ content: string; className?: string
                 }
                 if (line.startsWith("### ")) {
                   return (
-                    <h4 key={lIdx} className="pt-1 text-[15px] font-semibold text-zinc-100">
+                    <h4 key={lIdx} className="pt-1 text-[14.5px] font-semibold text-[var(--fg)]">
                       {renderInline(line.slice(4))}
                     </h4>
                   );
                 }
                 if (line.startsWith("## ")) {
                   return (
-                    <h3 key={lIdx} className="pt-1.5 text-[16px] font-semibold text-zinc-50">
+                    <h3 key={lIdx} className="pt-1.5 text-[15.5px] font-semibold text-[var(--fg)]">
                       {renderInline(line.slice(3))}
                     </h3>
                   );
                 }
                 if (line.startsWith("# ")) {
                   return (
-                    <h2 key={lIdx} className="pt-2 text-[17px] font-bold text-white">
+                    <h2 key={lIdx} className="pt-2 text-[16.5px] font-bold text-[var(--fg)]">
                       {renderInline(line.slice(2))}
                     </h2>
                   );
@@ -120,7 +120,7 @@ export const LightweightMarkdown: React.FC<{ content: string; className?: string
                   const clean = line.replace(/^\s*[-*]\s+/, "");
                   return (
                     <div key={lIdx} className="flex gap-2 pl-1">
-                      <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400" />
+                      <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--fg-3)]" />
                       <span>{renderInline(clean)}</span>
                     </div>
                   );
@@ -136,17 +136,16 @@ export const LightweightMarkdown: React.FC<{ content: string; className?: string
         })}
       </div>
     );
-  }
-);
+  });
 
 LightweightMarkdown.displayName = "LightweightMarkdown";
 
 export const DiffViewer: React.FC<{ diff: string }> = React.memo(({ diff }) => {
   const lines = React.useMemo(() => diff.split("\n"), [diff]);
   return (
-    <pre className="font-mono-code max-h-80 overflow-auto rounded-md border border-zinc-800 bg-zinc-950 p-2.5 text-[12.5px] leading-5">
+    <pre className="font-mono-code max-h-80 overflow-auto rounded-[8px] border border-[var(--border)] bg-[var(--code-bg)] p-2.5 text-[12px] leading-5">
       {lines.map((line, idx) => {
-        let cls = "text-zinc-300";
+        let cls = "text-[var(--fg-2)]";
         if (line.startsWith("+") && !line.startsWith("+++")) cls = "diff-line-add";
         else if (line.startsWith("-") && !line.startsWith("---")) cls = "diff-line-del";
         else if (line.startsWith("@@")) cls = "diff-line-hunk";

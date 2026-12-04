@@ -1,15 +1,13 @@
 import React, { useMemo, useState } from "react";
 import {
-  CheckSquare,
   ChevronDown,
   ChevronRight,
-  Columns3,
-  List,
+  Link2,
+  Maximize2,
   MessageSquarePlus,
   Plus,
-  Trash2,
-  Link2,
   Send,
+  Trash2,
   X,
 } from "lucide-react";
 import type {
@@ -22,6 +20,7 @@ import type {
 } from "@marisa/shared";
 
 interface TaskBoardPanelProps {
+  variant?: "drawer" | "kanban";
   projectId: string;
   tasks: ProjectTask[];
   folders: ProjectFolder[];
@@ -31,27 +30,44 @@ interface TaskBoardPanelProps {
   onUpdateTask: (taskId: string, patch: UpdateTaskInput) => Promise<ProjectTask>;
   onDeleteTask: (taskId: string) => Promise<void>;
   onLaunchTaskSession: (task: ProjectTask, folderId?: string | null) => void;
+  onOpenFullBoard?: () => void;
 }
 
-const STATUS_META: Record<TaskStatus, { label: string; cls: string }> = {
-  todo: { label: "待办", cls: "bg-zinc-800 text-zinc-300" },
-  in_progress: { label: "进行中", cls: "bg-indigo-500/20 text-indigo-300" },
-  blocked: { label: "阻塞", cls: "bg-rose-500/20 text-rose-300" },
-  in_review: { label: "待复核", cls: "bg-amber-500/20 text-amber-300" },
-  done: { label: "已完成", cls: "bg-emerald-500/20 text-emerald-300" },
-  cancelled: { label: "已取消", cls: "bg-zinc-800/60 text-zinc-500 line-through" },
+const STATUS_META: Record<TaskStatus, { label: string; dot: string }> = {
+  in_progress: { label: "进行中", dot: "bg-[var(--working)]" },
+  blocked: { label: "阻塞", dot: "bg-[var(--danger)]" },
+  in_review: { label: "待复核", dot: "bg-[var(--info)]" },
+  todo: { label: "待办", dot: "bg-[var(--fg-4)]" },
+  done: { label: "已完成", dot: "bg-[var(--success)]" },
+  cancelled: { label: "已取消", dot: "bg-[var(--fg-4)] opacity-50" },
 };
 
 const PRIORITY_META: Record<TaskPriority, { label: string; cls: string }> = {
-  low: { label: "低", cls: "text-zinc-400" },
-  medium: { label: "中", cls: "text-sky-300" },
-  high: { label: "高", cls: "text-amber-300" },
-  urgent: { label: "紧急", cls: "text-rose-400 font-semibold" },
+  low: { label: "低", cls: "bg-[var(--surface-2)] text-[var(--fg-3)]" },
+  medium: { label: "中", cls: "bg-[var(--info-bg)] text-[var(--info)]" },
+  high: { label: "高", cls: "bg-[var(--warning-bg)] text-[var(--warning-text)]" },
+  urgent: { label: "紧急", cls: "bg-[var(--danger-bg)] text-[var(--danger)] font-semibold" },
 };
 
-const KANBAN_STATUSES: TaskStatus[] = ["todo", "in_progress", "blocked", "in_review", "done"];
+const DRAWER_GROUP_ORDER: TaskStatus[] = [
+  "in_progress",
+  "blocked",
+  "in_review",
+  "todo",
+  "done",
+  "cancelled",
+];
+
+const KANBAN_COLUMNS: TaskStatus[] = [
+  "todo",
+  "in_progress",
+  "blocked",
+  "in_review",
+  "done",
+];
 
 export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
+  variant = "drawer",
   projectId,
   tasks,
   folders,
@@ -61,19 +77,25 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
   onUpdateTask,
   onDeleteTask,
   onLaunchTaskSession,
+  onOpenFullBoard,
 }) => {
-  const [viewMode, setViewMode] = useState<"list" | "kanban">("list");
   const [filterFolderId, setFilterFolderId] = useState<string>("");
-  const [creatingParentId, setCreatingParentId] = useState<string | null | undefined>(
-    undefined
-  );
+  const [creatingState, setCreatingState] = useState<{
+    parentId: string | null;
+    status: TaskStatus;
+  } | null>(null);
   const [newTitle, setNewTitle] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [newPriority, setNewPriority] = useState<TaskPriority>("medium");
   const [newFolderIds, setNewFolderIds] = useState<string[]>([]);
   const [newBlockedBy, setNewBlockedBy] = useState<string[]>([]);
   const [noteInput, setNoteInput] = useState("");
-  const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({});
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({
+    done: true,
+    cancelled: true,
+  });
+  const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null);
+  const [dragOverStatus, setDragOverStatus] = useState<TaskStatus | null>(null);
 
   const folderMap = useMemo(
     () => new Map(folders.map((f) => [f.id, f])),
@@ -108,12 +130,13 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTitle.trim()) return;
+    if (!creatingState || !newTitle.trim()) return;
     await onCreateTask({
       projectId,
-      parentTaskId: creatingParentId ?? null,
+      parentTaskId: creatingState.parentId,
       title: newTitle.trim(),
       description: newDesc.trim(),
+      status: creatingState.status,
       priority: newPriority,
       folderIds: newFolderIds,
       blockedBy: newBlockedBy,
@@ -123,7 +146,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
     setNewPriority("medium");
     setNewFolderIds([]);
     setNewBlockedBy([]);
-    setCreatingParentId(undefined);
+    setCreatingState(null);
   };
 
   const handleAddNote = async () => {
@@ -134,467 +157,707 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
     setNoteInput("");
   };
 
-  return (
-    <div className="flex h-full flex-col">
-      {/* Toolbar */}
-      <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 px-3 py-2.5">
-        <div className="flex items-center gap-1.5">
+  const renderCreateForm = () => {
+    if (!creatingState) return null;
+    return (
+      <form
+        onSubmit={(e) => void handleCreate(e)}
+        className="space-y-2.5 border-b border-[var(--border)] bg-[var(--surface)] p-3"
+      >
+        <div className="flex items-center justify-between text-[12px] font-semibold text-[var(--fg)]">
+          <span>
+            {creatingState.parentId
+              ? `子任务 · ${taskMap.get(creatingState.parentId)?.key ?? ""}`
+              : "新建任务"}
+          </span>
           <button
             type="button"
-            onClick={() => setViewMode("list")}
-            className={`rounded-md p-1.5 ${
-              viewMode === "list"
-                ? "bg-zinc-800 text-zinc-100"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-            title="层级列表视图"
+            onClick={() => setCreatingState(null)}
+            className="orca-icon-btn h-6 w-6"
           >
-            <List className="h-4 w-4" />
+            <X className="h-3.5 w-3.5" />
           </button>
-          <button
-            type="button"
-            onClick={() => setViewMode("kanban")}
-            className={`rounded-md p-1.5 ${
-              viewMode === "kanban"
-                ? "bg-zinc-800 text-zinc-100"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-            title="看板视图"
-          >
-            <Columns3 className="h-4 w-4" />
-          </button>
+        </div>
 
+        <input
+          type="text"
+          required
+          value={newTitle}
+          onChange={(e) => setNewTitle(e.target.value)}
+          placeholder="任务标题"
+          className="orca-input h-8 w-full px-2.5 text-[12.5px]"
+        />
+
+        <textarea
+          rows={2}
+          value={newDesc}
+          onChange={(e) => setNewDesc(e.target.value)}
+          placeholder="任务描述"
+          className="orca-input w-full resize-none px-2.5 py-1.5 text-[12.5px]"
+        />
+
+        <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
           <select
-            value={filterFolderId}
-            onChange={(e) => setFilterFolderId(e.target.value)}
-            className="max-w-[135px] rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[12px] text-zinc-200 outline-none"
+            value={creatingState.status}
+            onChange={(e) =>
+              setCreatingState({
+                ...creatingState,
+                status: e.target.value as TaskStatus,
+              })
+            }
+            className="orca-input h-7 px-2 text-[11.5px]"
           >
-            <option value="">全部文件夹</option>
-            {folders.map((f) => (
-              <option key={f.id} value={f.id}>
-                {f.alias}
+            {(Object.keys(STATUS_META) as TaskStatus[]).map((st) => (
+              <option key={st} value={st}>
+                {STATUS_META[st].label}
               </option>
             ))}
           </select>
+
+          <select
+            value={newPriority}
+            onChange={(e) => setNewPriority(e.target.value as TaskPriority)}
+            className="orca-input h-7 px-2 text-[11.5px]"
+          >
+            <option value="low">低</option>
+            <option value="medium">中</option>
+            <option value="high">高</option>
+            <option value="urgent">紧急</option>
+          </select>
+
+          {folders.map((f) => {
+            const checked = newFolderIds.includes(f.id);
+            return (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() =>
+                  setNewFolderIds((prev) =>
+                    checked ? prev.filter((x) => x !== f.id) : [...prev, f.id]
+                  )
+                }
+                className={`font-mono-code rounded-[6px] border px-2 py-0.5 text-[11px] transition ${
+                  checked
+                    ? "border-[var(--border-strong)] bg-[var(--surface-2)] font-medium text-[var(--fg)]"
+                    : "border-[var(--border)] text-[var(--fg-3)] hover:text-[var(--fg)]"
+                }`}
+              >
+                {f.alias}
+              </button>
+            );
+          })}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setCreatingParentId(null)}
-          className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1.5 text-[12px] font-medium text-white hover:bg-indigo-500"
-        >
-          <Plus className="h-4 w-4" />
-          新任务
-        </button>
-      </div>
-
-      {/* Create Task Inline Form */}
-      {creatingParentId !== undefined && (
-        <form
-          onSubmit={(e) => void handleCreate(e)}
-          className="space-y-2.5 border-b border-zinc-800 bg-zinc-900/70 p-3"
-        >
-          <div className="flex items-center justify-between text-[12.5px] font-semibold text-zinc-200">
-            <span>
-              {creatingParentId
-                ? `添加子任务 -> ${taskMap.get(creatingParentId)?.key ?? ""}`
-                : "新建项目任务"}
-            </span>
-            <button
-              type="button"
-              onClick={() => setCreatingParentId(undefined)}
-              className="text-zinc-400 hover:text-zinc-100"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-          <input
-            type="text"
-            required
-            value={newTitle}
-            onChange={(e) => setNewTitle(e.target.value)}
-            placeholder="任务标题"
-            className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-[13px] text-zinc-100 outline-none focus:border-indigo-500"
-          />
-          <textarea
-            rows={2}
-            value={newDesc}
-            onChange={(e) => setNewDesc(e.target.value)}
-            placeholder="Markdown 详细说明或验收标准（可选）"
-            className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-[13px] text-zinc-200 outline-none focus:border-indigo-500"
-          />
-          <div className="flex flex-wrap items-center gap-2 text-[12px]">
-            <select
-              value={newPriority}
-              onChange={(e) => setNewPriority(e.target.value as TaskPriority)}
-              className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-zinc-200"
-            >
-              <option value="low">低优先级</option>
-              <option value="medium">中优先级</option>
-              <option value="high">高优先级</option>
-              <option value="urgent">紧急</option>
-            </select>
-            {folders.map((f) => {
-              const checked = newFolderIds.includes(f.id);
+        {tasks.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+            <span className="text-[var(--fg-3)]">依赖</span>
+            {tasks.slice(0, 8).map((t) => {
+              const selected = newBlockedBy.includes(t.id);
               return (
                 <button
-                  key={f.id}
+                  key={t.id}
                   type="button"
                   onClick={() =>
-                    setNewFolderIds((prev) =>
-                      checked ? prev.filter((x) => x !== f.id) : [...prev, f.id]
+                    setNewBlockedBy((prev) =>
+                      selected ? prev.filter((x) => x !== t.id) : [...prev, t.id]
                     )
                   }
-                  className={`rounded border px-2 py-0.5 font-mono-code ${
-                    checked
-                      ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200"
-                      : "border-zinc-800 text-zinc-400"
+                  className={`font-mono-code rounded-[5px] px-1.5 py-0.5 text-[11px] ${
+                    selected
+                      ? "bg-[var(--warning-bg)] text-[var(--warning-text)]"
+                      : "bg-[var(--surface-2)] text-[var(--fg-3)]"
                   }`}
                 >
-                  {f.alias}
+                  {t.key}
                 </button>
               );
             })}
           </div>
-          {tasks.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
-              <span className="text-zinc-400">前置依赖:</span>
-              {tasks.slice(0, 8).map((t) => {
-                const selected = newBlockedBy.includes(t.id);
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() =>
-                      setNewBlockedBy((prev) =>
-                        selected ? prev.filter((x) => x !== t.id) : [...prev, t.id]
-                      )
-                    }
-                    className={`rounded px-1.5 py-0.5 font-mono-code ${
-                      selected
-                        ? "bg-amber-500/20 text-amber-300"
-                        : "bg-zinc-800/70 text-zinc-400"
-                    }`}
-                  >
-                    {t.key}
-                  </button>
-                );
-              })}
+        )}
+
+        <div className="flex justify-end gap-1.5">
+          <button
+            type="button"
+            onClick={() => setCreatingState(null)}
+            className="orca-btn-ghost h-7 px-2.5 text-[12px]"
+          >
+            取消
+          </button>
+          <button type="submit" className="orca-btn-primary h-7 px-3 text-[12px]">
+            创建
+          </button>
+        </div>
+      </form>
+    );
+  };
+
+  const renderTaskDetail = (task: ProjectTask, compact: boolean) => {
+    const subtasks = subtasksByParent.get(task.id) ?? [];
+    return (
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => onSelectTask(null)}
+            className="text-[12px] font-medium text-[var(--fg-2)] transition hover:text-[var(--fg)]"
+          >
+            {compact ? "← 返回" : "关闭"}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void onDeleteTask(task.id);
+              onSelectTask(null);
+            }}
+            className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-[11.5px] font-medium text-[var(--danger)] transition hover:bg-[var(--danger-bg)]"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            删除
+          </button>
+        </div>
+
+        <div className="space-y-3 rounded-[10px] border border-[var(--border-card)] bg-[var(--surface)] p-3.5 shadow-[var(--shadow-card)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-mono-code text-[11.5px] font-semibold text-[var(--fg-3)]">
+              {task.key}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <select
+                value={task.priority}
+                onChange={(e) =>
+                  void onUpdateTask(task.id, {
+                    priority: e.target.value as TaskPriority,
+                  })
+                }
+                aria-label="优先级"
+                className="orca-input h-7 px-2 text-[11.5px]"
+              >
+                {(Object.keys(PRIORITY_META) as TaskPriority[]).map((p) => (
+                  <option key={p} value={p}>
+                    {PRIORITY_META[p].label}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={task.status}
+                onChange={(e) =>
+                  void onUpdateTask(task.id, {
+                    status: e.target.value as TaskStatus,
+                  })
+                }
+                aria-label="状态"
+                className="orca-input h-7 px-2 text-[11.5px]"
+              >
+                {(Object.keys(STATUS_META) as TaskStatus[]).map((st) => (
+                  <option key={st} value={st}>
+                    {STATUS_META[st].label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <h3 className="text-[14px] font-semibold leading-snug text-[var(--fg)]">
+            {task.title}
+          </h3>
+
+          {task.description && (
+            <p className="whitespace-pre-wrap text-[12.5px] leading-relaxed text-[var(--fg-2)]">
+              {task.description}
+            </p>
+          )}
+
+          {task.blockedBy.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--warning-text)]">
+              <Link2 className="h-3.5 w-3.5" />
+              {task.blockedBy.map((bid) => (
+                <span
+                  key={bid}
+                  className="font-mono-code rounded-[5px] bg-[var(--warning-bg)] px-1.5 py-0.5"
+                >
+                  {taskMap.get(bid)?.key ?? bid}
+                </span>
+              ))}
             </div>
           )}
-          <div className="flex justify-end gap-1.5">
+
+          {task.folderIds.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {task.folderIds.map((fid) => (
+                <span
+                  key={fid}
+                  className="font-mono-code rounded-[5px] bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--fg-3)]"
+                >
+                  {folderMap.get(fid)?.alias ?? fid}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-1.5 pt-1">
             <button
-              type="submit"
-              className="rounded-md bg-indigo-600 px-3.5 py-1.5 text-[12.5px] font-medium text-white hover:bg-indigo-500"
+              type="button"
+              onClick={() => onLaunchTaskSession(task, null)}
+              className="orca-btn-primary h-7 px-2.5 text-[12px]"
             >
-              创建
+              <MessageSquarePlus className="h-3.5 w-3.5" />
+              发起会话
+            </button>
+            {task.folderIds.length === 1 && (
+              <button
+                type="button"
+                onClick={() => onLaunchTaskSession(task, task.folderIds[0])}
+                className="orca-btn-ghost h-7 px-2.5 text-[12px]"
+              >
+                目录会话
+              </button>
+            )}
+            {!task.parentTaskId && (
+              <button
+                type="button"
+                onClick={() =>
+                  setCreatingState({ parentId: task.id, status: "todo" })
+                }
+                className="orca-btn-ghost h-7 px-2.5 text-[12px]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                子任务
+              </button>
+            )}
+          </div>
+        </div>
+
+        {subtasks.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-medium text-[var(--fg-3)]">
+              子任务 ({subtasks.length})
+            </div>
+            {subtasks.map((sub) => (
+              <button
+                key={sub.id}
+                type="button"
+                onClick={() => onSelectTask(sub.id)}
+                className="flex w-full items-center justify-between gap-2 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-left text-[12px] transition hover:border-[var(--border-strong)]"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${STATUS_META[sub.status].dot}`}
+                  />
+                  <span className="truncate text-[var(--fg)]">{sub.title}</span>
+                </span>
+                <span className="font-mono-code shrink-0 text-[10.5px] text-[var(--fg-3)]">
+                  {sub.key}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Notes */}
+        <div className="space-y-2">
+          <div className="text-[11px] font-medium text-[var(--fg-3)]">
+            记录 ({task.notes.length})
+          </div>
+          {task.notes.length > 0 && (
+            <div className="space-y-1.5">
+              {task.notes.map((n) => (
+                <div
+                  key={n.id}
+                  className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-2.5 text-[12px]"
+                >
+                  <div className="mb-1 flex items-center justify-between text-[10.5px] text-[var(--fg-3)]">
+                    <span>{n.author === "agent" ? "Agent" : "User"}</span>
+                    <span className="font-mono-code">
+                      {new Date(n.createdAt).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                    </span>
+                  </div>
+                  <div className="whitespace-pre-wrap text-[var(--fg-2)]">
+                    {n.content}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="flex gap-1.5">
+            <input
+              type="text"
+              value={noteInput}
+              onChange={(e) => setNoteInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void handleAddNote();
+                }
+              }}
+              placeholder="添加记录"
+              className="orca-input h-8 flex-1 px-2.5 text-[12px]"
+            />
+            <button
+              type="button"
+              disabled={!noteInput.trim()}
+              onClick={() => void handleAddNote()}
+              className="orca-btn-primary h-8 w-8 p-0"
+            >
+              <Send className="h-3.5 w-3.5" />
             </button>
           </div>
-        </form>
-      )}
+        </div>
+      </div>
+    );
+  };
 
-      {/* Main Task Body */}
-      <div className="flex-1 overflow-y-auto p-3">
-        {selectedTask ? (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
+  /* =========================================================
+     VARIANT A: FULL-PAGE KANBAN BOARD
+     ========================================================= */
+  if (variant === "kanban") {
+    const hasCancelled = rootTasks.some((t) => t.status === "cancelled");
+    const columns: TaskStatus[] = hasCancelled
+      ? [...KANBAN_COLUMNS, "cancelled"]
+      : KANBAN_COLUMNS;
+
+    return (
+      <div className="flex h-full min-h-0 flex-1 flex-col bg-[var(--bg)]">
+        {/* Kanban Toolbar */}
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setFilterFolderId("")}
+              className={`h-7 rounded-[7px] border px-2.5 text-[12px] font-medium transition ${
+                filterFolderId === ""
+                  ? "border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--fg)]"
+                  : "border-[var(--border)] text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]"
+              }`}
+            >
+              全部
+            </button>
+            {folders.map((f) => (
               <button
+                key={f.id}
                 type="button"
-                onClick={() => onSelectTask(null)}
-                className="text-[12.5px] font-medium text-indigo-400 hover:underline"
+                onClick={() => setFilterFolderId(f.id)}
+                className={`font-mono-code h-7 rounded-[7px] border px-2.5 text-[12px] font-medium transition ${
+                  filterFolderId === f.id
+                    ? "border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--fg)]"
+                    : "border-[var(--border)] text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]"
+                }`}
               >
-                ← 返回任务列表
+                {f.alias}
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  void onDeleteTask(selectedTask.id);
-                  onSelectTask(null);
-                }}
-                title="物理删除任务（仅 UI 人工可执行）"
-                className="inline-flex items-center gap-1 rounded px-2 py-1 text-[12px] font-medium text-rose-400 hover:bg-rose-500/15"
-              >
-                <Trash2 className="h-4 w-4" />
-                删除
-              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setCreatingState({ parentId: null, status: "todo" })}
+            className="orca-btn-primary h-8 px-3 text-[12.5px]"
+          >
+            <Plus className="h-4 w-4" />
+            新任务
+          </button>
+        </div>
+
+        {renderCreateForm()}
+
+        <div className="flex min-h-0 flex-1">
+          {/* Kanban Columns */}
+          <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto p-4">
+            {columns.map((status) => {
+              const colTasks = rootTasks.filter((t) => t.status === status);
+              const meta = STATUS_META[status];
+              const isDropTarget = dragOverStatus === status;
+
+              return (
+                <div
+                  key={status}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOverStatus(status);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverStatus === status) setDragOverStatus(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOverStatus(null);
+                    const id =
+                      draggingTaskId ?? e.dataTransfer.getData("text/plain");
+                    setDraggingTaskId(null);
+                    if (id) {
+                      const task = taskMap.get(id);
+                      if (task && task.status !== status) {
+                        void onUpdateTask(id, { status });
+                      }
+                    }
+                  }}
+                  className={`flex min-h-0 w-[236px] shrink-0 flex-col rounded-[11px] border transition xl:w-[252px] ${
+                    isDropTarget
+                      ? "border-[var(--fg-3)] bg-[var(--surface-2)]"
+                      : "border-[var(--border)] bg-[var(--bg-drawer)]"
+                  }`}
+                >
+                  <div className="flex shrink-0 items-center justify-between border-b border-[var(--border)] px-3 py-2.5">
+                    <span className="inline-flex items-center gap-2 text-[12.5px] font-medium text-[var(--fg)]">
+                      <span className={`h-2 w-2 rounded-full ${meta.dot}`} />
+                      {meta.label}
+                      <span className="font-mono-code text-[11px] text-[var(--fg-3)]">
+                        {colTasks.length}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCreatingState({ parentId: null, status })
+                      }
+                      title="新建任务"
+                      className="orca-icon-btn h-6 w-6"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2.5">
+                    {colTasks.map((task) => {
+                      const subs = subtasksByParent.get(task.id) ?? [];
+                      const doneSubs = subs.filter((s) => s.status === "done").length;
+                      const prio = PRIORITY_META[task.priority];
+                      const active = task.id === focusedTaskId;
+
+                      return (
+                        <div
+                          key={task.id}
+                          draggable
+                          onDragStart={(e) => {
+                            setDraggingTaskId(task.id);
+                            e.dataTransfer.setData("text/plain", task.id);
+                          }}
+                          onDragEnd={() => {
+                            setDraggingTaskId(null);
+                            setDragOverStatus(null);
+                          }}
+                          onClick={() => onSelectTask(task.id)}
+                          className={`group cursor-pointer rounded-[9px] border bg-[var(--surface)] p-3 shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)] ${
+                            active
+                              ? "border-[var(--fg-3)]"
+                              : "border-[var(--border-card)]"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono-code text-[11px] text-[var(--fg-3)]">
+                              {task.key}
+                            </span>
+                            <span
+                              className={`rounded-[4px] px-1.5 py-0.5 text-[10px] font-medium ${prio.cls}`}
+                            >
+                              {prio.label}
+                            </span>
+                          </div>
+
+                          <div className="mt-1.5 text-[13px] font-medium leading-snug text-[var(--fg)]">
+                            {task.title}
+                          </div>
+
+                          <div className="mt-2.5 flex items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {task.folderIds.slice(0, 2).map((fid) => (
+                                <span
+                                  key={fid}
+                                  className="font-mono-code rounded-[4px] bg-[var(--surface-2)] px-1.5 py-0.5 text-[10.5px] text-[var(--fg-3)]"
+                                >
+                                  {folderMap.get(fid)?.alias ?? fid}
+                                </span>
+                              ))}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {subs.length > 0 && (
+                                <span className="font-mono-code text-[10.5px] text-[var(--fg-3)]">
+                                  {doneSubs}/{subs.length}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onLaunchTaskSession(task, null);
+                                }}
+                                title="发起会话"
+                                className="orca-icon-btn h-6 w-6 opacity-0 transition group-hover:opacity-100"
+                              >
+                                <MessageSquarePlus className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Right Slide-Over Task Detail inside Kanban */}
+          {selectedTask && (
+            <div className="w-80 shrink-0 overflow-y-auto border-l border-[var(--border)] bg-[var(--bg-drawer)] p-3.5">
+              {renderTaskDetail(selectedTask, false)}
             </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
-            <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono-code text-[12px] font-semibold text-indigo-300">
-                  {selectedTask.key}
-                </span>
-                <select
-                  value={selectedTask.status}
-                  onChange={(e) =>
-                    void onUpdateTask(selectedTask.id, {
-                      status: e.target.value as TaskStatus,
-                    })
-                  }
-                  className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[12px] text-zinc-200"
-                >
-                  {Object.entries(STATUS_META).map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
+  /* =========================================================
+     VARIANT B: RIGHT SIDEBAR — GROUPED BY STATUS
+     ========================================================= */
+  return (
+    <div className="flex h-full flex-col bg-[var(--bg-drawer)]">
+      {/* Compact Drawer Toolbar */}
+      <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border)] px-2.5 py-2">
+        <select
+          value={filterFolderId}
+          onChange={(e) => setFilterFolderId(e.target.value)}
+          aria-label="按文件夹筛选"
+          className="orca-input h-7 min-w-0 flex-1 px-2 text-[11.5px]"
+        >
+          <option value="">全部目录</option>
+          {folders.map((f) => (
+            <option key={f.id} value={f.id}>
+              {f.alias}
+            </option>
+          ))}
+        </select>
 
-              <h3 className="text-[14.5px] font-semibold text-zinc-100">
-                {selectedTask.title}
-              </h3>
+        <div className="flex shrink-0 items-center gap-1">
+          {onOpenFullBoard && (
+            <button
+              type="button"
+              onClick={onOpenFullBoard}
+              title="打开任务看板"
+              className="orca-icon-btn h-7 w-7"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setCreatingState({ parentId: null, status: "todo" })}
+            title="新建任务"
+            className="orca-icon-btn h-7 w-7"
+          >
+            <Plus className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
 
-              {selectedTask.description && (
-                <p className="whitespace-pre-wrap text-[13px] text-zinc-300">
-                  {selectedTask.description}
-                </p>
-              )}
+      {renderCreateForm()}
 
-              {selectedTask.blockedBy.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-amber-300">
-                  <Link2 className="h-4 w-4" />
-                  <span>依赖：</span>
-                  {selectedTask.blockedBy.map((bid) => (
-                    <span
-                      key={bid}
-                      className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono-code"
-                    >
-                      {taskMap.get(bid)?.key ?? bid}
-                    </span>
-                  ))}
-                </div>
-              )}
+      <div className="min-h-0 flex-1 overflow-y-auto p-2.5">
+        {selectedTask ? (
+          renderTaskDetail(selectedTask, true)
+        ) : rootTasks.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-2 py-10 text-center text-[12px] text-[var(--fg-3)]">
+            <span>暂无任务</span>
+            <button
+              type="button"
+              onClick={() => setCreatingState({ parentId: null, status: "todo" })}
+              className="orca-btn-ghost h-7 px-2.5 text-[12px]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              新任务
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {DRAWER_GROUP_ORDER.map((status) => {
+              const groupTasks = rootTasks.filter((t) => t.status === status);
+              if (groupTasks.length === 0) return null;
+              const meta = STATUS_META[status];
+              const isCollapsed = Boolean(collapsedGroups[status]);
 
-              {selectedTask.folderIds.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {selectedTask.folderIds.map((fid) => (
-                    <span
-                      key={fid}
-                      className="rounded bg-zinc-800 px-2 py-0.5 font-mono-code text-[11.5px] text-zinc-300"
-                    >
-                      {folderMap.get(fid)?.alias ?? fid}
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              <div className="flex flex-wrap gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => onLaunchTaskSession(selectedTask, null)}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600/90 px-3 py-1.5 text-[12.5px] font-medium text-white hover:bg-indigo-500"
-                >
-                  <MessageSquarePlus className="h-4 w-4" />
-                  发起项目会话执行
-                </button>
-                {selectedTask.folderIds.length === 1 && (
+              return (
+                <div key={status} className="space-y-1.5">
                   <button
                     type="button"
                     onClick={() =>
-                      onLaunchTaskSession(selectedTask, selectedTask.folderIds[0])
+                      setCollapsedGroups((prev) => ({
+                        ...prev,
+                        [status]: !prev[status],
+                      }))
                     }
-                    className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-[12.5px] text-zinc-200 hover:bg-zinc-700"
+                    className="flex w-full items-center justify-between rounded-[6px] px-1.5 py-1 text-[11.5px] font-medium text-[var(--fg-2)] transition hover:bg-[var(--surface-hover)]"
                   >
-                    在绑定目录发起
-                  </button>
-                )}
-                {!selectedTask.parentTaskId && (
-                  <button
-                    type="button"
-                    onClick={() => setCreatingParentId(selectedTask.id)}
-                    className="inline-flex items-center gap-1 rounded-md border border-zinc-700 px-2.5 py-1.5 text-[12px] text-zinc-200 hover:bg-zinc-800"
-                  >
-                    <Plus className="h-4 w-4" />
-                    子任务
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Append-only Progress Notes */}
-            <div className="space-y-2">
-              <div className="text-[12px] font-semibold uppercase tracking-wider text-zinc-400">
-                进展记录 ({selectedTask.notes.length})
-              </div>
-              <div className="space-y-2">
-                {selectedTask.notes.map((n) => (
-                  <div
-                    key={n.id}
-                    className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5 text-[12.5px]"
-                  >
-                    <div className="mb-1 flex items-center justify-between text-[11.5px] text-zinc-400">
-                      <span
-                        className={
-                          n.author === "agent"
-                            ? "font-medium text-indigo-300"
-                            : "font-medium text-emerald-300"
-                        }
-                      >
-                        {n.author === "agent" ? "Agent" : "用户"}
-                      </span>
-                      <span>{new Date(n.createdAt).toLocaleString()}</span>
-                    </div>
-                    <p className="whitespace-pre-wrap text-zinc-200">{n.content}</p>
-                  </div>
-                ))}
-              </div>
-              <div className="flex gap-1.5">
-                <input
-                  type="text"
-                  value={noteInput}
-                  onChange={(e) => setNoteInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void handleAddNote();
-                  }}
-                  placeholder="追加一条进展备注..."
-                  className="flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[12.5px] text-zinc-200 outline-none focus:border-indigo-500"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleAddNote()}
-                  className="rounded-md bg-zinc-800 px-2.5 py-1.5 text-zinc-200 hover:bg-zinc-700"
-                >
-                  <Send className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-          </div>
-        ) : viewMode === "list" ? (
-          rootTasks.length === 0 ? (
-            <div className="flex flex-col items-center justify-center gap-2.5 py-12 text-center text-[13px] text-zinc-400">
-              <CheckSquare className="h-7 w-7 text-zinc-600" />
-              <p className="font-medium">暂无项目任务</p>
-              <p className="text-[12px] text-zinc-500">用户和 Agent 均可在此创建、拆解与更新任务</p>
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {rootTasks.map((task) => {
-                const subs = subtasksByParent.get(task.id) ?? [];
-                const expanded = expandedParents[task.id] ?? true;
-                return (
-                  <div
-                    key={task.id}
-                    className="rounded-lg border border-zinc-800/80 bg-zinc-900/45 p-2.5 transition hover:border-zinc-700"
-                  >
-                    <div
-                      onClick={() => onSelectTask(task.id)}
-                      className="cursor-pointer space-y-1.5"
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5">
-                          {subs.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setExpandedParents((p) => ({
-                                  ...p,
-                                  [task.id]: !expanded,
-                                }));
-                              }}
-                              className="text-zinc-400 hover:text-zinc-100"
-                            >
-                              {expanded ? (
-                                <ChevronDown className="h-4 w-4" />
-                              ) : (
-                                <ChevronRight className="h-4 w-4" />
-                              )}
-                            </button>
-                          )}
-                          <span className="font-mono-code text-[11.5px] text-zinc-400">
-                            {task.key}
-                          </span>
-                          <span
-                            className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
-                              STATUS_META[task.status].cls
-                            }`}
-                          >
-                            {STATUS_META[task.status].label}
-                          </span>
-                        </div>
-                        <span className={`text-[11.5px] font-medium ${PRIORITY_META[task.priority].cls}`}>
-                          {PRIORITY_META[task.priority].label}
-                        </span>
-                      </div>
-
-                      <div className="text-[13.5px] font-medium text-zinc-100">
-                        {task.title}
-                      </div>
-
-                      {task.folderIds.length > 0 && (
-                        <div className="flex flex-wrap gap-1 pt-0.5">
-                          {task.folderIds.map((fid) => (
-                            <span
-                              key={fid}
-                              className="rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono-code text-[11px] text-zinc-300"
-                            >
-                              {folderMap.get(fid)?.alias ?? fid}
-                            </span>
-                          ))}
-                        </div>
+                    <span className="inline-flex items-center gap-1.5">
+                      {isCollapsed ? (
+                        <ChevronRight className="h-3 w-3 text-[var(--fg-3)]" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3 text-[var(--fg-3)]" />
                       )}
-                    </div>
-
-                    {subs.length > 0 && expanded && (
-                      <div className="mt-2 space-y-1 border-l border-zinc-800 pl-2.5">
-                        {subs.map((sub) => (
-                          <div
-                            key={sub.id}
-                            onClick={() => onSelectTask(sub.id)}
-                            className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 text-[12.5px] hover:bg-zinc-800/60"
-                          >
-                            <span className="truncate text-zinc-200">
-                              <span className="mr-1.5 font-mono-code text-[11px] text-zinc-400">
-                                {sub.key}
-                              </span>
-                              {sub.title}
-                            </span>
-                            <span
-                              className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${
-                                STATUS_META[sub.status].cls
-                              }`}
-                            >
-                              {STATUS_META[sub.status].label}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )
-        ) : (
-          <div className="space-y-3">
-            {KANBAN_STATUSES.map((st) => {
-              const items = filteredTasks.filter((t) => t.status === st);
-              return (
-                <div key={st} className="space-y-1.5">
-                  <div className="flex items-center justify-between px-1 text-[12px] font-medium text-zinc-300">
-                    <span>{STATUS_META[st].label}</span>
-                    <span className="rounded bg-zinc-800 px-1.5 text-[11px]">
-                      {items.length}
+                      <span className={`h-2 w-2 rounded-full ${meta.dot}`} />
+                      <span>{meta.label}</span>
                     </span>
-                  </div>
-                  <div className="space-y-1.5">
-                    {items.map((t) => (
-                      <div
-                        key={t.id}
-                        onClick={() => onSelectTask(t.id)}
-                        className="cursor-pointer rounded-md border border-zinc-800/80 bg-zinc-900/60 p-2.5 hover:border-zinc-700"
-                      >
-                        <div className="flex items-center justify-between text-[11.5px]">
-                          <span className="font-mono-code text-zinc-400">{t.key}</span>
-                          <span className={PRIORITY_META[t.priority].cls}>
-                            {PRIORITY_META[t.priority].label}
-                          </span>
-                        </div>
-                        <div className="mt-1 text-[13px] font-medium text-zinc-100">{t.title}</div>
-                      </div>
-                    ))}
-                  </div>
+                    <span className="font-mono-code text-[11px] text-[var(--fg-3)]">
+                      {groupTasks.length}
+                    </span>
+                  </button>
+
+                  {!isCollapsed && (
+                    <div className="space-y-1.5">
+                      {groupTasks.map((task) => {
+                        const prio = PRIORITY_META[task.priority];
+                        const subs = subtasksByParent.get(task.id) ?? [];
+                        const doneSubs = subs.filter(
+                          (s) => s.status === "done"
+                        ).length;
+
+                        return (
+                          <div
+                            key={task.id}
+                            onClick={() => onSelectTask(task.id)}
+                            className="group cursor-pointer rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-2.5 shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)]"
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="font-mono-code text-[10.5px] text-[var(--fg-3)]">
+                                {task.key}
+                              </span>
+                              <span
+                                className={`rounded-[4px] px-1.5 py-0.5 text-[10px] font-medium ${prio.cls}`}
+                              >
+                                {prio.label}
+                              </span>
+                            </div>
+
+                            <div className="mt-1 text-[12.5px] font-medium leading-snug text-[var(--fg)]">
+                              {task.title}
+                            </div>
+
+                            {(task.folderIds.length > 0 || subs.length > 0) && (
+                              <div className="mt-2 flex items-center justify-between gap-1.5">
+                                <div className="flex flex-wrap gap-1">
+                                  {task.folderIds.slice(0, 2).map((fid) => (
+                                    <span
+                                      key={fid}
+                                      className="font-mono-code rounded-[4px] bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--fg-3)]"
+                                    >
+                                      {folderMap.get(fid)?.alias ?? fid}
+                                    </span>
+                                  ))}
+                                </div>
+                                {subs.length > 0 && (
+                                  <span className="font-mono-code text-[10px] text-[var(--fg-3)]">
+                                    {doneSubs}/{subs.length}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}

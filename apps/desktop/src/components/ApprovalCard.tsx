@@ -29,50 +29,40 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
     }
   };
 
-  const isEscalated = request.source === "smart_escalated";
-
   return (
-    <div className="rounded-xl border border-amber-500/40 bg-amber-950/25 p-4 shadow-lg shadow-black/30">
+    <div className="rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] p-3.5 shadow-[var(--shadow-card)]">
       <div className="flex items-start justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/20 text-amber-400">
-            <ShieldAlert className="h-5 w-5" />
+        <div className="flex min-w-0 items-center gap-2">
+          <ShieldAlert className="h-4 w-4 shrink-0 text-[var(--warning-text)]" />
+          <span className="text-[13px] font-medium text-[var(--warning-text)]">
+            待审批
           </span>
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="text-[14px] font-semibold text-amber-200">
-                {isEscalated ? "模型智能审批升级 · 需要人工确认" : "人工审批确认"}
-              </span>
-              <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono-code text-[12px] text-zinc-200">
-                {request.toolName}
-              </span>
-            </div>
-            <div className="mt-1 flex items-center gap-2 text-[12px] text-zinc-400">
-              <span className="inline-flex items-center gap-1.5">
-                {request.nodeHost === "local" ? (
-                  <Terminal className="h-3.5 w-3.5 text-emerald-400" />
-                ) : (
-                  <Server className="h-3.5 w-3.5 text-sky-400" />
-                )}
-                {request.nodeHost === "local" ? "本机" : serverName || request.nodeHost}
-              </span>
-              <span className="text-zinc-600">•</span>
-              <span className="font-mono-code truncate max-w-[360px]" title={request.cwd}>
-                {request.cwd}
-              </span>
-            </div>
-          </div>
+          <span className="font-mono-code rounded-[5px] border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[11.5px] text-[var(--fg)]">
+            {request.toolName}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5 text-[11.5px] text-[var(--fg-3)]">
+          {request.nodeHost === "local" ? (
+            <Terminal className="h-3.5 w-3.5 text-[var(--success)]" />
+          ) : (
+            <Server className="h-3.5 w-3.5 text-[var(--info)]" />
+          )}
+          <span>{request.nodeHost === "local" ? "local" : serverName || request.nodeHost}</span>
+          <span>·</span>
+          <span className="font-mono-code max-w-[260px] truncate" title={request.cwd}>
+            {request.cwd}
+          </span>
         </div>
       </div>
 
       {request.riskSummary && (
-        <div className="mt-3 rounded-lg border border-amber-500/25 bg-amber-950/40 px-3 py-2 text-[13px] text-amber-200/90">
-          <span className="font-medium text-amber-300">风险评估：</span>
+        <div className="mt-2.5 rounded-[7px] bg-[var(--warning-bg)] px-2.5 py-1.5 text-[12.5px] text-[var(--warning-text)]">
           {request.riskSummary}
         </div>
       )}
 
-      <pre className="font-mono-code mt-3 max-h-40 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950/90 p-3 text-[12.5px] text-zinc-200">
+      <pre className="font-mono-code mt-2.5 max-h-40 overflow-auto rounded-[7px] border border-[var(--border)] bg-[var(--code-bg)] p-2.5 text-[12px] text-[var(--fg-2)]">
         {JSON.stringify(request.args, null, 2)}
       </pre>
 
@@ -81,26 +71,26 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
           type="text"
           value={reason}
           onChange={(e) => setReason(e.target.value)}
-          placeholder="可选：填写批准或拒绝说明反馈给 Agent..."
-          className="min-w-[200px] flex-1 rounded-lg border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-[13px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-amber-500/50"
+          placeholder="备注"
+          className="orca-input h-8 min-w-[180px] flex-1 px-2.5 text-[12.5px]"
         />
         <button
           type="button"
           disabled={submitting}
           onClick={() => void handle(false)}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3.5 py-2 text-[13px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+          className="orca-btn-ghost h-8 px-3 text-[12.5px]"
         >
-          <X className="h-4 w-4" />
+          <X className="h-3.5 w-3.5" />
           拒绝
         </button>
         <button
           type="button"
           disabled={submitting}
           onClick={() => void handle(true)}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-[13px] font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+          className="orca-btn-primary h-8 px-3.5 text-[12.5px]"
         >
-          <Check className="h-4 w-4" />
-          批准执行
+          <Check className="h-3.5 w-3.5" />
+          允许
         </button>
       </div>
     </div>

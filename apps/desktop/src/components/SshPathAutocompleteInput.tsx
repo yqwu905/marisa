@@ -47,7 +47,7 @@ function renderHighlightedName(name: string, prefix: string): React.ReactNode {
   if (name.toLowerCase().startsWith(prefix.toLowerCase())) {
     return (
       <>
-        <span className="font-semibold text-indigo-300">{name.slice(0, prefix.length)}</span>
+        <span className="font-semibold text-[var(--fg)]">{name.slice(0, prefix.length)}</span>
         <span>{name.slice(prefix.length)}</span>
       </>
     );
@@ -64,7 +64,7 @@ export const SshPathAutocompleteInput: React.FC<SshPathAutocompleteInputProps> =
   onResolvedHomeChange,
   disabled = false,
   required = true,
-  placeholder = "/data/projects/trainer（支持 ~ 与路径自动补全）",
+  placeholder = "/data/projects/trainer",
   autoOpenOnInitialMount = true,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -366,42 +366,39 @@ export const SshPathAutocompleteInput: React.FC<SshPathAutocompleteInputProps> =
             }
           }}
           onKeyDown={handleKeyDown}
-          placeholder={serverId ? placeholder : "请先选择 SSH 服务器..."}
+          placeholder={serverId ? placeholder : "选择 SSH 服务器"}
           autoComplete="off"
           spellCheck={false}
-          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-2 pr-10 pl-3 font-mono-code text-[13px] text-zinc-100 outline-none transition focus:border-indigo-500 disabled:cursor-not-allowed disabled:opacity-55"
+          className="orca-input font-mono-code h-9 w-full pr-10 pl-3 text-[12.5px] disabled:cursor-not-allowed disabled:opacity-55"
         />
         {serverId && !disabled && (
           <button
             type="button"
             onClick={handleManualRefresh}
-            title="探测远端匹配目录"
-            className="absolute right-2 rounded-md p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+            title="刷新目录"
+            className="orca-icon-btn absolute right-1.5 h-6.5 w-6.5"
           >
             {loading ? (
-              <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
-              <RefreshCw className="h-4 w-4" />
+              <RefreshCw className="h-3.5 w-3.5" />
             )}
           </button>
         )}
       </div>
 
       {open && serverId && !disabled && (
-        <div className="mt-1.5 overflow-hidden rounded-xl border border-zinc-700/90 bg-[#121218] shadow-xl shadow-black/50">
-          {/* Header bar: current probed directory + quick navigation */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/75 px-3 py-2 text-[12px]">
-            <div className="flex min-w-0 items-center gap-1.5 text-zinc-300">
-              <span className="shrink-0 text-zinc-400">
-                {serverLabel ? `${serverLabel}:` : "远端目录:"}
+        <div className="mt-1.5 overflow-hidden rounded-[10px] border border-[var(--border-strong)] bg-[var(--popover)] shadow-[var(--shadow-popover)]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg-drawer)] px-3 py-2 text-[11.5px]">
+            <div className="flex min-w-0 items-center gap-1.5 text-[var(--fg-2)]">
+              <span className="shrink-0 text-[var(--fg-3)]">
+                {serverLabel ? `${serverLabel}:` : "目录:"}
               </span>
               <span
-                className="truncate font-mono-code text-indigo-300"
+                className="font-mono-code truncate text-[var(--fg)]"
                 title={result?.searchDir ?? value}
               >
-                {loading
-                  ? "正在探测匹配路径..."
-                  : result?.searchDir ?? (value || "~")}
+                {loading ? "探测中…" : result?.searchDir ?? (value || "~")}
               </span>
             </div>
 
@@ -411,18 +408,17 @@ export const SshPathAutocompleteInput: React.FC<SshPathAutocompleteInputProps> =
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => jumpToDirectory(result.resolvedHome)}
-                  title={`跳到主目录 (${result.resolvedHome})`}
-                  className="inline-flex items-center gap-1 rounded-md border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 text-[11.5px] font-medium text-zinc-200 transition hover:bg-zinc-800"
+                  title={result.resolvedHome}
+                  className="orca-btn-ghost h-6 px-2 text-[11px]"
                 >
-                  <Home className="h-3.5 w-3.5 text-sky-400" />~
+                  <Home className="h-3 w-3" />~
                 </button>
               )}
               <button
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => jumpToDirectory("/")}
-                title="跳到根目录 (/)"
-                className="rounded-md border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 font-mono-code text-[11.5px] font-medium text-zinc-200 transition hover:bg-zinc-800"
+                className="orca-btn-ghost font-mono-code h-6 px-2 text-[11px]"
               >
                 /
               </button>
@@ -431,46 +427,40 @@ export const SshPathAutocompleteInput: React.FC<SshPathAutocompleteInputProps> =
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => jumpToDirectory(parentDirectory(freshResult.searchDir))}
-                  title="返回上一级目录"
-                  className="inline-flex items-center gap-1 rounded-md border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 text-[11.5px] font-medium text-zinc-200 transition hover:bg-zinc-800"
+                  className="orca-btn-ghost h-6 px-2 text-[11px]"
                 >
-                  <CornerUpLeft className="h-3.5 w-3.5" />
+                  <CornerUpLeft className="h-3 w-3" />
                   上级
                 </button>
               )}
             </div>
           </div>
 
-          {/* Body: Loading / Error / Fresh Candidate List */}
           {!freshResult && !error ? (
-            <div className="flex items-center gap-2 px-3.5 py-4 text-[13px] text-zinc-400">
-              <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
-              正在连接服务器并探测匹配目录...
+            <div className="flex items-center gap-2 px-3 py-3.5 text-[12.5px] text-[var(--fg-3)]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              探测中…
             </div>
           ) : error ? (
-            <div className="flex items-start justify-between gap-2.5 bg-rose-950/25 px-3.5 py-3 text-[12.5px] text-rose-200">
+            <div className="flex items-start justify-between gap-2 bg-[var(--danger-bg)] px-3 py-2.5 text-[12px] text-[var(--danger)]">
               <div className="flex min-w-0 items-start gap-2">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <div className="min-w-0 break-words">
-                  <div className="font-medium">自动探测失败（仍可手动输入绝对路径）</div>
-                  <div className="mt-0.5 text-[12px] text-rose-200/80">{error}</div>
+                  <div className="font-medium">探测失败</div>
+                  <div className="mt-0.5 text-[11.5px] opacity-85">{error}</div>
                 </div>
               </div>
               <button
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={handleManualRefresh}
-                className="shrink-0 rounded-md border border-rose-400/40 px-2.5 py-1 text-[12px] font-medium text-rose-200 hover:bg-rose-500/20"
+                className="orca-btn-ghost h-6.5 shrink-0 px-2 text-[11.5px]"
               >
                 重试
               </button>
             </div>
           ) : freshResult && freshEntries.length === 0 ? (
-            <div className="px-3.5 py-3.5 text-[12.5px] text-zinc-400">
-              {freshResult.prefix
-                ? `在 ${freshResult.searchDir} 中未找到以 "${freshResult.prefix}" 开头的子目录`
-                : `${freshResult.searchDir} 下没有下级子目录，可直接使用当前路径`}
-            </div>
+            <div className="px-3 py-3 text-[12px] text-[var(--fg-3)]">无下级目录</div>
           ) : (
             <div className="max-h-56 overflow-y-auto p-1.5">
               {freshEntries.map((entry, idx) => {
@@ -481,29 +471,29 @@ export const SshPathAutocompleteInput: React.FC<SshPathAutocompleteInputProps> =
                     onMouseEnter={() => setActiveIndex(idx)}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => selectCandidate(entry, false)}
-                    className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[13px] transition ${
+                    className={`flex cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-[12.5px] transition ${
                       isActive
-                        ? "bg-indigo-500/20 text-zinc-100"
-                        : "text-zinc-200 hover:bg-zinc-800/70"
+                        ? "bg-[var(--surface-2)] text-[var(--fg)]"
+                        : "text-[var(--fg-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]"
                     }`}
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       {entry.isSymlink ? (
-                        <FolderSymlink className="h-4 w-4 shrink-0 text-sky-400" />
+                        <FolderSymlink className="h-3.5 w-3.5 shrink-0 text-[var(--info)]" />
                       ) : (
-                        <Folder className="h-4 w-4 shrink-0 text-amber-400/90" />
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
                       )}
-                      <span className="truncate font-mono-code">
+                      <span className="font-mono-code truncate">
                         {renderHighlightedName(entry.name, freshResult?.prefix ?? "")}
                       </span>
                       {entry.isSymlink && (
-                        <span className="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[11px] text-sky-300">
+                        <span className="shrink-0 rounded bg-[var(--info-bg)] px-1.5 py-0.5 text-[10.5px] text-[var(--info)]">
                           软链
                         </span>
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
-                      <span className="hidden max-w-[220px] truncate font-mono-code text-[12px] text-zinc-500 sm:inline">
+                      <span className="font-mono-code hidden max-w-[200px] truncate text-[11.5px] text-[var(--fg-3)] sm:inline">
                         {entry.path}
                       </span>
                       <button
@@ -513,10 +503,9 @@ export const SshPathAutocompleteInput: React.FC<SshPathAutocompleteInputProps> =
                           e.stopPropagation();
                           selectCandidate(entry, true);
                         }}
-                        title="进入下级目录"
-                        className="rounded p-1 text-zinc-400 hover:bg-zinc-700/80 hover:text-zinc-100"
+                        className="orca-icon-btn h-6 w-6"
                       >
-                        <ChevronRight className="h-4 w-4" />
+                        <ChevronRight className="h-3.5 w-3.5" />
                       </button>
                     </div>
                   </div>
@@ -525,13 +514,11 @@ export const SshPathAutocompleteInput: React.FC<SshPathAutocompleteInputProps> =
             </div>
           )}
 
-          {/* Footer hint */}
-          <div className="flex items-center justify-between border-t border-zinc-800/80 bg-zinc-900/50 px-3 py-1.5 text-[11.5px] text-zinc-400">
-            <span>点击选中目录并探测下级 · ↑↓ 选择 · Tab 进入下级 · Esc 收起</span>
-            {freshResult?.truncated && (
-              <span className="text-amber-300">结果已截断，继续输入可缩小范围</span>
-            )}
-          </div>
+          {freshResult?.truncated && (
+            <div className="border-t border-[var(--border)] bg-[var(--bg-drawer)] px-3 py-1.5 text-[11px] text-[var(--warning-text)]">
+              已截断
+            </div>
+          )}
         </div>
       )}
     </div>

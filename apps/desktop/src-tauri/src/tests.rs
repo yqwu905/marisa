@@ -787,3 +787,49 @@ fn local_folder_paths_keep_windows_drive_roots_absolute() -> Result<()> {
         .is_err());
     Ok(())
 }
+
+#[test]
+fn settings_theme_and_sidebar_mode_default_and_persist() -> Result<()> {
+    let legacy = json!({
+        "defaultModel": "anthropic/claude-sonnet-4-5",
+        "defaultApprovalMode": "smart",
+        "defaultUpstreamProxyMode": "system",
+        "defaultUpstreamProxyUrl": "",
+        "sidecarIdleTimeoutSec": 1800,
+        "remoteBaseDir": "~/.marisa",
+        "autoCheckUpdates": true,
+        "includePrereleaseUpdates": false
+    });
+    let parsed: AppSettings = serde_json::from_value(legacy)?;
+    assert_eq!(parsed.theme_mode, ThemeMode::Dark);
+    assert_eq!(parsed.sidebar_project_mode, SidebarProjectMode::All);
+
+    let root = tempdir()?;
+    let app_dir = root.path().join("app");
+    let core = coordinator::Core::new(
+        app_dir.clone(),
+        Path::new(".").into(),
+        Arc::new(|_, _| Ok(())),
+    )?;
+    let initial = core.settings.lock().clone();
+    assert_eq!(initial.theme_mode, ThemeMode::Dark);
+    assert_eq!(initial.sidebar_project_mode, SidebarProjectMode::All);
+
+    let updated = core.update_settings(&json!({
+        "themeMode": "light",
+        "sidebarProjectMode": "single"
+    }))?;
+    assert_eq!(updated.theme_mode, ThemeMode::Light);
+    assert_eq!(updated.sidebar_project_mode, SidebarProjectMode::Single);
+
+    drop(core);
+    let reopened = coordinator::Core::new(
+        app_dir,
+        Path::new(".").into(),
+        Arc::new(|_, _| Ok(())),
+    )?;
+    let persisted = reopened.settings.lock().clone();
+    assert_eq!(persisted.theme_mode, ThemeMode::Light);
+    assert_eq!(persisted.sidebar_project_mode, SidebarProjectMode::Single);
+    Ok(())
+}

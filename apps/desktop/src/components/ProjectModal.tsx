@@ -349,78 +349,78 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-[#101014] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
-          <h2 className="text-[16px] font-semibold text-zinc-100">
-            {mode === "create" ? "新建项目" : `管理项目 · ${project?.name}`}
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs">
+      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-[14px] border border-[var(--border-strong)] bg-[var(--popover)] shadow-[var(--shadow-popover)]">
+        <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
+          <h2 className="text-[15px] font-semibold text-[var(--fg)]">
+            {mode === "create" ? "新建项目" : project?.name ?? "项目"}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+            className="orca-icon-btn h-7 w-7"
           >
-            <X className="h-5 w-5" />
+            <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="space-y-5 overflow-y-auto p-5">
           {projectError && (
-            <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-950/35 px-3.5 py-2.5 text-[13px] text-rose-200">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+            <div className="flex items-start gap-2 rounded-[9px] bg-[var(--danger-bg)] px-3 py-2 text-[12.5px] text-[var(--danger)]">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
               <span className="min-w-0 break-words">{projectError}</span>
             </div>
           )}
 
           <form onSubmit={(e) => void handleSaveProject(e)} className="space-y-3.5">
-            <div className="grid grid-cols-2 gap-3.5">
-              <label className="space-y-1.5 text-[13px]">
-                <span className="font-medium text-zinc-300">项目名称</span>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="space-y-1 text-[12px]">
+                <span className="text-[var(--fg-3)]">名称</span>
                 <input
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="例如 LLM Training Platform"
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13.5px] text-zinc-100 outline-none focus:border-indigo-500"
+                  placeholder="项目名称"
+                  className="orca-input h-8 w-full px-2.5 text-[12.5px]"
                 />
               </label>
-              <label className="space-y-1.5 text-[13px]">
-                <span className="font-medium text-zinc-300">默认审批策略</span>
+              <label className="space-y-1 text-[12px]">
+                <span className="text-[var(--fg-3)]">默认审批</span>
                 <select
                   value={defaultApprovalMode}
                   onChange={(e) =>
                     setDefaultApprovalMode(e.target.value as ApprovalMode)
                   }
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13.5px] text-zinc-100 outline-none focus:border-indigo-500"
+                  className="orca-input h-8 w-full px-2.5 text-[12.5px]"
                 >
                   <option value="smart">模型智能审批</option>
                   <option value="auto">自动执行</option>
-                  <option value="ask">人工逐条审批</option>
+                  <option value="ask">人工审批</option>
                 </select>
               </label>
             </div>
 
-            <div className="space-y-1.5 text-[13px]">
-              <span className="font-medium text-zinc-300">默认模型（可选）</span>
+            <div className="space-y-1 text-[12px]">
+              <span className="text-[var(--fg-3)]">默认模型</span>
               <ModelPicker
                 models={models}
                 current={modelCatalog.get(defaultModel)}
                 value={defaultModel}
                 onChange={setDefaultModel}
-                defaultLabel="继承本机 Pi 默认模型"
+                defaultLabel="默认模型"
                 label="项目默认模型"
-                className="w-full px-3 py-2 text-[13.5px]"
+                className="h-8 w-full text-[12.5px]"
               />
             </div>
 
-            <label className="block space-y-1.5 text-[13px]">
-              <span className="font-medium text-zinc-300">项目简介</span>
+            <label className="block space-y-1 text-[12px]">
+              <span className="text-[var(--fg-3)]">简介</span>
               <textarea
                 rows={2}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
-                placeholder="简要描述项目目标、仓库关系与整体架构..."
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13.5px] text-zinc-100 outline-none focus:border-indigo-500"
+                placeholder="简介"
+                className="orca-input w-full resize-none px-2.5 py-2 text-[12.5px]"
               />
             </label>
 
@@ -430,9 +430,9 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                   type="button"
                   disabled={projectSaving}
                   onClick={() => void handleDeleteProject()}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium text-rose-400 transition hover:bg-rose-500/15 disabled:opacity-50"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-[7px] px-3 text-[12.5px] font-medium text-[var(--danger)] transition hover:bg-[var(--danger-bg)] disabled:opacity-50"
                 >
-                  <Trash2 className="h-4 w-4" />
+                  <Trash2 className="h-3.5 w-3.5" />
                   删除项目
                 </button>
               ) : (
@@ -441,47 +441,46 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
               <button
                 type="submit"
                 disabled={projectSaving}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-[13px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                className="orca-btn-primary h-8 px-4 text-[12.5px]"
               >
-                {projectSaving && <Loader2 className="h-4 w-4 animate-spin" />}
-                {mode === "create" ? "创建项目" : "保存项目信息"}
+                {projectSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {mode === "create" ? "创建" : "保存"}
               </button>
             </div>
           </form>
 
           {mode === "edit" && project && (
-            <div className="space-y-3.5 border-t border-zinc-800 pt-4">
-              <div className="flex items-center gap-2 text-[14.5px] font-semibold text-zinc-100">
-                <FolderPlus className="h-5 w-5 text-indigo-400" />
-                项目关联文件夹（支持混合本机与多台 SSH 服务器）
+            <div className="space-y-3 border-t border-[var(--border)] pt-4">
+              <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[var(--fg)]">
+                <FolderPlus className="h-4 w-4 text-[var(--fg-3)]" />
+                项目文件夹
               </div>
 
               {projectDataLoading ? (
-                <div className="flex items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900/40 px-4 py-5 text-[13px] text-zinc-400">
-                  <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
-                  正在加载当前项目的关联文件夹...
+                <div className="flex items-center gap-2 rounded-[9px] border border-[var(--border)] bg-[var(--surface)] px-4 py-4 text-[12.5px] text-[var(--fg-3)]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  加载中…
                 </div>
               ) : (
                 <>
                   {projectDataError && (
-                    <div className="flex items-start justify-between gap-2.5 rounded-xl border border-amber-500/35 bg-amber-950/25 px-3.5 py-2.5 text-[12.5px] text-amber-200">
+                    <div className="flex items-start justify-between gap-2 rounded-[9px] bg-[var(--warning-bg)] px-3 py-2 text-[12px] text-[var(--warning-text)]">
                       <div className="flex min-w-0 items-start gap-2">
-                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-                        <span className="min-w-0 break-words">
-                          部分项目数据加载失败：{projectDataError}
-                        </span>
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span className="min-w-0 break-words">{projectDataError}</span>
                       </div>
                       {onRetryProjectData && (
                         <button
                           type="button"
                           onClick={() => void onRetryProjectData()}
-                          className="shrink-0 rounded-md border border-amber-400/40 px-2.5 py-1 text-[12px] font-medium text-amber-200 hover:bg-amber-500/20"
+                          className="orca-btn-ghost h-6.5 shrink-0 px-2 text-[11.5px]"
                         >
                           重试
                         </button>
                       )}
                     </div>
                   )}
+
                   {projectFolders.length > 0 && (
                     <div className="space-y-2">
                       {projectFolders.map((f) => {
@@ -493,52 +492,43 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                             <form
                               key={f.id}
                               onSubmit={(e) => void handleSaveFolderEdit(e, f)}
-                              className="space-y-3 rounded-xl border border-indigo-500/45 bg-indigo-950/15 p-3.5"
+                              className="space-y-2.5 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] p-3.5"
                             >
                               <div className="flex items-center justify-between">
-                                <span className="text-[13px] font-semibold text-indigo-200">
-                                  修改文件夹 · <span className="font-mono-code">{f.alias}</span>
+                                <span className="font-mono-code text-[12.5px] font-semibold text-[var(--fg)]">
+                                  {f.alias}
                                 </span>
                                 <button
                                   type="button"
                                   onClick={cancelEditFolder}
-                                  className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                                  className="orca-icon-btn h-6 w-6"
                                 >
-                                  <X className="h-4 w-4" />
+                                  <X className="h-3.5 w-3.5" />
                                 </button>
                               </div>
 
                               {boundSessions.length > 0 && (
-                                <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-950/25 px-3 py-2.5 text-[12px] text-amber-200">
-                                  <div>
-                                    该文件夹已关联 <strong>{boundSessions.length}</strong>{" "}
-                                    个会话，当前可修改别名与职责说明；如需变更主机或路径，请先删除下方关联会话：
+                                <div className="space-y-1.5 rounded-[8px] bg-[var(--warning-bg)] px-3 py-2 text-[12px] text-[var(--warning-text)]">
+                                  <div className="font-medium">
+                                    关联会话 ({boundSessions.length})
                                   </div>
                                   <div className="max-h-32 space-y-1 overflow-y-auto">
                                     {boundSessions.map((s) => (
                                       <div
                                         key={s.id}
-                                        className="flex items-center justify-between gap-2 rounded-md bg-zinc-950/70 px-2.5 py-1.5 text-[12px]"
+                                        className="flex items-center justify-between gap-2 rounded-[6px] bg-[var(--surface)] px-2.5 py-1 text-[11.5px] text-[var(--fg)]"
                                       >
-                                        <div className="flex min-w-0 items-center gap-2">
-                                          <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[11px] font-medium text-zinc-300">
-                                            {s.scope === "subagent" ? "子 Agent" : "目录会话"}
-                                          </span>
-                                          <span className="truncate text-zinc-200" title={s.title}>
-                                            {s.title}
-                                          </span>
-                                        </div>
+                                        <span className="truncate">{s.title}</span>
                                         <button
                                           type="button"
                                           disabled={deletingSessionId === s.id}
                                           onClick={() => void handleDeleteBoundSession(s.id)}
-                                          title="删除该关联会话以解锁路径/主机编辑"
-                                          className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-[11.5px] font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
+                                          className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--danger)] hover:bg-[var(--danger-bg)] disabled:opacity-50"
                                         >
                                           {deletingSessionId === s.id ? (
-                                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                            <Loader2 className="h-3 w-3 animate-spin" />
                                           ) : (
-                                            <Trash2 className="h-3.5 w-3.5" />
+                                            <Trash2 className="h-3 w-3" />
                                           )}
                                           删除
                                         </button>
@@ -549,8 +539,8 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                               )}
 
                               {editFolderError && (
-                                <div className="flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-950/35 px-3 py-2 text-[12.5px] text-rose-200">
-                                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                                <div className="flex items-start gap-2 rounded-[8px] bg-[var(--danger-bg)] px-3 py-2 text-[12px] text-[var(--danger)]">
+                                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                                   <span className="min-w-0 break-words">{editFolderError}</span>
                                 </div>
                               )}
@@ -560,8 +550,8 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                                   required
                                   value={editAlias}
                                   onChange={(e) => setEditAlias(e.target.value)}
-                                  placeholder="目录别名（如 frontend / trainer）"
-                                  className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono-code text-[13px] text-zinc-100 outline-none focus:border-indigo-500"
+                                  placeholder="目录别名"
+                                  className="orca-input font-mono-code h-8 px-2.5 text-[12.5px]"
                                 />
                                 <select
                                   disabled={boundSessions.length > 0}
@@ -573,10 +563,10 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                                       setEditSshServerId(servers[0].id);
                                     }
                                   }}
-                                  className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13px] text-zinc-100 outline-none focus:border-indigo-500 disabled:cursor-not-allowed disabled:opacity-55"
+                                  className="orca-input h-8 px-2.5 text-[12.5px] disabled:cursor-not-allowed disabled:opacity-55"
                                 >
-                                  <option value="local">本地文件夹</option>
-                                  <option value="ssh">SSH 远端文件夹</option>
+                                  <option value="local">本地</option>
+                                  <option value="ssh">SSH</option>
                                 </select>
                               </div>
 
@@ -586,9 +576,9 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                                   disabled={boundSessions.length > 0}
                                   value={editSshServerId}
                                   onChange={(e) => setEditSshServerId(e.target.value)}
-                                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13px] text-zinc-100 outline-none focus:border-indigo-500 disabled:cursor-not-allowed disabled:opacity-55"
+                                  className="orca-input h-8 w-full px-2.5 text-[12.5px] disabled:cursor-not-allowed disabled:opacity-55"
                                 >
-                                  <option value="">选择已添加的 SSH 服务器...</option>
+                                  <option value="">选择 SSH 服务器</option>
                                   {servers.map((s) => (
                                     <option key={s.id} value={s.id}>
                                       {s.name} ({s.username}@{s.host})
@@ -614,16 +604,16 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                                   disabled={boundSessions.length > 0}
                                   value={editPath}
                                   onChange={(e) => setEditPath(e.target.value)}
-                                  placeholder="/Users/you/workspace/app"
-                                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono-code text-[13px] text-zinc-100 outline-none focus:border-indigo-500 disabled:cursor-not-allowed disabled:opacity-55"
+                                  placeholder="/path/to/folder"
+                                  className="orca-input font-mono-code h-8 w-full px-2.5 text-[12.5px] disabled:cursor-not-allowed disabled:opacity-55"
                                 />
                               )}
 
                               <input
                                 value={editDesc}
                                 onChange={(e) => setEditDesc(e.target.value)}
-                                placeholder="目录职责说明（供项目主协调 Agent 快速了解目录用途）"
-                                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13px] text-zinc-100 outline-none focus:border-indigo-500"
+                                placeholder="备注"
+                                className="orca-input h-8 w-full px-2.5 text-[12.5px]"
                               />
 
                               <div className="flex items-center justify-end gap-2">
@@ -631,21 +621,21 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                                   type="button"
                                   onClick={cancelEditFolder}
                                   disabled={savingFolderEdit}
-                                  className="rounded-lg border border-zinc-700 px-3 py-1.5 text-[12.5px] font-medium text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-50"
+                                  className="orca-btn-ghost h-7.5 px-3 text-[12px]"
                                 >
                                   取消
                                 </button>
                                 <button
                                   type="submit"
                                   disabled={savingFolderEdit}
-                                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                                  className="orca-btn-primary h-7.5 px-3 text-[12px]"
                                 >
                                   {savingFolderEdit ? (
-                                    <Loader2 className="h-4 w-4 animate-spin" />
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
                                   ) : (
-                                    <Check className="h-4 w-4" />
+                                    <Check className="h-3.5 w-3.5" />
                                   )}
-                                  保存修改
+                                  保存
                                 </button>
                               </div>
                             </form>
@@ -655,32 +645,32 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                         return (
                           <div
                             key={f.id}
-                            className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/55 px-3.5 py-2.5 text-[13px]"
+                            className="flex items-center justify-between gap-3 rounded-[10px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-[12.5px]"
                           >
                             <div className="min-w-0 flex-1 space-y-0.5">
                               <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-mono-code font-medium text-zinc-100">
+                                <span className="font-mono-code font-medium text-[var(--fg)]">
                                   {f.alias}
                                 </span>
-                                <span className="inline-flex items-center gap-1.5 rounded-md bg-zinc-800 px-2 py-0.5 text-[11.5px] font-medium text-zinc-300">
+                                <span className="inline-flex items-center gap-1 rounded-[5px] bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--fg-2)]">
                                   {f.locationType === "local" ? (
                                     <>
-                                      <Laptop className="h-3.5 w-3.5 text-emerald-400" />
-                                      本机
+                                      <Laptop className="h-3 w-3 text-[var(--success)]" />
+                                      local
                                     </>
                                   ) : (
                                     <>
-                                      <Server className="h-3.5 w-3.5 text-sky-400" />
+                                      <Server className="h-3 w-3 text-[var(--info)]" />
                                       {serverById.get(f.sshServerId ?? "")?.name ?? "SSH"}
                                     </>
                                   )}
                                 </span>
                               </div>
-                              <div className="truncate font-mono-code text-[12.5px] text-zinc-400">
+                              <div className="font-mono-code truncate text-[12px] text-[var(--fg-3)]">
                                 {f.path}
                               </div>
                               {f.description && (
-                                <div className="text-[12.5px] text-zinc-400/90">
+                                <div className="text-[12px] text-[var(--fg-3)]">
                                   {f.description}
                                 </div>
                               )}
@@ -689,22 +679,22 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                               <button
                                 type="button"
                                 onClick={() => startEditFolder(f)}
-                                title="修改文件夹"
-                                className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-indigo-300"
+                                title="编辑"
+                                className="orca-icon-btn h-7 w-7"
                               >
-                                <Pencil className="h-4 w-4" />
+                                <Pencil className="h-3.5 w-3.5" />
                               </button>
                               <button
                                 type="button"
                                 disabled={removingFolderId === f.id}
                                 onClick={() => void handleRemoveFolder(f.id)}
-                                title="移除文件夹"
-                                className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-rose-500/15 hover:text-rose-400 disabled:opacity-50"
+                                title="移除"
+                                className="orca-icon-btn h-7 w-7 hover:text-[var(--danger)]"
                               >
                                 {removingFolderId === f.id ? (
-                                  <Loader2 className="h-4 w-4 animate-spin" />
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
                                 ) : (
-                                  <Trash2 className="h-4 w-4" />
+                                  <Trash2 className="h-3.5 w-3.5" />
                                 )}
                               </button>
                             </div>
@@ -716,15 +706,15 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
 
                   <form
                     onSubmit={(e) => void handleAddFolder(e)}
-                    className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4"
+                    className="space-y-2.5 rounded-[10px] border border-[var(--border)] bg-[var(--surface)] p-3.5"
                   >
-                    <div className="text-[13.5px] font-semibold text-zinc-200">
-                      添加新文件夹
+                    <div className="text-[12.5px] font-semibold text-[var(--fg)]">
+                      添加文件夹
                     </div>
 
                     {addFolderError && (
-                      <div className="flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-950/35 px-3 py-2 text-[12.5px] text-rose-200">
-                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                      <div className="flex items-start gap-2 rounded-[8px] bg-[var(--danger-bg)] px-3 py-2 text-[12px] text-[var(--danger)]">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                         <span className="min-w-0 break-words">{addFolderError}</span>
                       </div>
                     )}
@@ -734,8 +724,8 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                         required
                         value={alias}
                         onChange={(e) => setAlias(e.target.value)}
-                        placeholder="目录别名（如 frontend / trainer）"
-                        className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono-code text-[13px] text-zinc-100 outline-none focus:border-indigo-500"
+                        placeholder="目录别名"
+                        className="orca-input font-mono-code h-8 px-2.5 text-[12.5px]"
                       />
                       <select
                         value={locationType}
@@ -747,12 +737,13 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                             setSshServerId(servers[0].id);
                           }
                         }}
-                        className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13px] text-zinc-100 outline-none focus:border-indigo-500"
+                        className="orca-input h-8 px-2.5 text-[12.5px]"
                       >
-                        <option value="local">本地文件夹</option>
-                        <option value="ssh">SSH 远端文件夹</option>
+                        <option value="local">本地</option>
+                        <option value="ssh">SSH</option>
                       </select>
                     </div>
+
                     {locationType === "ssh" && (
                       <select
                         required
@@ -761,9 +752,9 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                           setSshServerId(e.target.value);
                           setAddFolderError(null);
                         }}
-                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13px] text-zinc-100 outline-none focus:border-indigo-500"
+                        className="orca-input h-8 w-full px-2.5 text-[12.5px]"
                       >
-                        <option value="">选择已添加的 SSH 服务器...</option>
+                        <option value="">选择 SSH 服务器</option>
                         {servers.map((s) => (
                           <option key={s.id} value={s.id}>
                             {s.name} ({s.username}@{s.host})
@@ -787,25 +778,25 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                         required
                         value={path}
                         onChange={(e) => setPath(e.target.value)}
-                        placeholder="/Users/you/workspace/app"
-                        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono-code text-[13px] text-zinc-100 outline-none focus:border-indigo-500"
+                        placeholder="/path/to/folder"
+                        className="orca-input font-mono-code h-8 w-full px-2.5 text-[12.5px]"
                       />
                     )}
 
                     <input
                       value={folderDesc}
                       onChange={(e) => setFolderDesc(e.target.value)}
-                      placeholder="目录职责说明（供项目主协调 Agent 快速了解目录用途）"
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13px] text-zinc-100 outline-none focus:border-indigo-500"
+                      placeholder="备注"
+                      className="orca-input h-8 w-full px-2.5 text-[12.5px]"
                     />
                     <div className="flex justify-end">
                       <button
                         type="submit"
                         disabled={addingFolder}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 px-3.5 py-1.5 text-[13px] font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:opacity-50"
+                        className="orca-btn-primary h-8 px-3.5 text-[12px]"
                       >
-                        {addingFolder && <Loader2 className="h-4 w-4 animate-spin" />}
-                        添加到项目
+                        {addingFolder && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        添加
                       </button>
                     </div>
                   </form>

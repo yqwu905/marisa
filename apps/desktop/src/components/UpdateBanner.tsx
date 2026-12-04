@@ -79,55 +79,49 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
       : null;
 
   const isReady = status === "ready";
-  const bannerTone = isReady
-    ? "border-emerald-500/35 bg-emerald-950/35 text-emerald-100"
-    : "border-indigo-500/35 bg-indigo-950/40 text-indigo-100";
 
   return (
-    <div
-      className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-[13px] ${bannerTone}`}
-    >
-      <div className="flex min-w-0 flex-1 items-center gap-2.5">
-        {status === "downloading" || status === "verifying" || status === "installing" ? (
-          <Loader2 className="h-[18px] w-[18px] shrink-0 animate-spin text-indigo-300" />
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-[12.5px] text-[var(--fg)]">
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        {status === "downloading" ||
+        status === "verifying" ||
+        status === "installing" ? (
+          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--info)]" />
         ) : isReady ? (
-          <CheckCircle2 className="h-[18px] w-[18px] shrink-0 text-emerald-400" />
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--success)]" />
         ) : (
-          <ArrowUpCircle className="h-[18px] w-[18px] shrink-0 text-indigo-400" />
+          <ArrowUpCircle className="h-4 w-4 shrink-0 text-[var(--info)]" />
         )}
 
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
           {status === "available" && (
             <>
               <span className="font-medium">
-                发现新版本 <span className="font-mono-code">{release.tagName}</span>
+                新版本 <span className="font-mono-code">{release.tagName}</span>
               </span>
               {release.prerelease && (
-                <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-medium text-amber-300">
+                <span className="rounded bg-[var(--warning-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--warning-text)]">
                   Pre-release
                 </span>
               )}
-              <span className="text-zinc-300/85">
-                （当前 v{updateState.currentVersion}）
-              </span>
             </>
           )}
 
           {status === "downloading" && (
             <>
               <span className="font-medium">
-                正在下载 <span className="font-mono-code">{release.tagName}</span>
+                下载 <span className="font-mono-code">{release.tagName}</span>
               </span>
-              <span className="font-mono-code text-[12px] text-indigo-200/85">
+              <span className="font-mono-code text-[11.5px] text-[var(--fg-3)]">
                 {progress
                   ? progress.totalBytes
                     ? `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}${percent !== null ? ` (${percent}%)` : ""}`
                     : formatBytes(progress.downloadedBytes)
-                  : "准备中..."}
+                  : "…"}
               </span>
-              <div className="h-1.5 w-28 overflow-hidden rounded-full bg-indigo-950/90">
+              <div className="h-1.5 w-24 overflow-hidden rounded-full bg-[var(--surface-2)]">
                 <div
-                  className={`h-full rounded-full bg-indigo-400 transition-all duration-150 ${
+                  className={`h-full rounded-full bg-[var(--primary)] transition-all duration-150 ${
                     percent === null ? "w-1/2 animate-pulse" : ""
                   }`}
                   style={percent !== null ? { width: `${percent}%` } : undefined}
@@ -138,32 +132,30 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
 
           {status === "verifying" && (
             <span className="inline-flex items-center gap-1.5 font-medium">
-              <ShieldCheck className="h-4 w-4 text-indigo-300" />
-              正在校验 <span className="font-mono-code">{release.tagName}</span> SHA-256 完整性...
+              <ShieldCheck className="h-3.5 w-3.5 text-[var(--info)]" />
+              校验 <span className="font-mono-code">{release.tagName}</span>
             </span>
           )}
 
           {status === "ready" && (
-            <span className="font-medium">
-              <span className="font-mono-code">{release.tagName}</span> 已下载并通过 SHA-256 校验，可立即更新
+            <span className="font-medium text-[var(--success-text)]">
+              <span className="font-mono-code">{release.tagName}</span> 已就绪
             </span>
           )}
 
           {status === "installing" && (
-            <span className="font-medium">
-              正在安全关闭会话并启动安装程序，请稍候...
-            </span>
+            <span className="font-medium">正在启动安装…</span>
           )}
         </div>
       </div>
 
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex shrink-0 items-center gap-1.5">
         <button
           type="button"
           onClick={onOpenModal}
-          className="rounded-md border border-white/15 px-2.5 py-1 text-[12.5px] text-zinc-100 transition hover:bg-white/10"
+          className="orca-btn-ghost h-7 px-2.5 text-[12px]"
         >
-          查看详情
+          详情
         </button>
 
         {status === "available" &&
@@ -171,19 +163,19 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
             <button
               type="button"
               onClick={onDownloadAndInstall}
-              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1 text-[12.5px] font-medium text-white transition hover:bg-indigo-500"
+              className="orca-btn-primary h-7 px-3 text-[12px]"
             >
-              <Download className="h-4 w-4" />
-              立即更新
+              <Download className="h-3.5 w-3.5" />
+              更新
             </button>
           ) : (
             <button
               type="button"
               onClick={onOpenReleasePage}
-              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1 text-[12.5px] font-medium text-white transition hover:bg-indigo-500"
+              className="orca-btn-primary h-7 px-3 text-[12px]"
             >
-              <ExternalLink className="h-4 w-4" />
-              前往 GitHub
+              <ExternalLink className="h-3.5 w-3.5" />
+              GitHub
             </button>
           ))}
 
@@ -191,7 +183,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
           <button
             type="button"
             onClick={onCancelDownload}
-            className="rounded-md border border-rose-400/40 bg-rose-500/15 px-3 py-1 text-[12.5px] text-rose-200 transition hover:bg-rose-500/25"
+            className="orca-btn-ghost h-7 px-2.5 text-[12px] text-[var(--danger)]"
           >
             取消
           </button>
@@ -201,7 +193,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
           <button
             type="button"
             onClick={onInstall}
-            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1 text-[12.5px] font-medium text-white transition hover:bg-emerald-500"
+            className="orca-btn-primary h-7 px-3 text-[12px]"
           >
             {installActionLabel(release.asset?.installKind)}
           </button>
@@ -211,10 +203,9 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
           <button
             type="button"
             onClick={() => onDismiss(release.tagName)}
-            title="暂时隐藏此版本提示"
-            className="rounded p-1 text-indigo-200/75 transition hover:bg-white/10 hover:text-white"
+            className="orca-icon-btn h-7 w-7"
           >
-            <X className="h-4 w-4" />
+            <X className="h-3.5 w-3.5" />
           </button>
         )}
       </div>

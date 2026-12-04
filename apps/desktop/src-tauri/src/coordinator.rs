@@ -103,6 +103,8 @@ pub fn defaults() -> AppSettings {
         sidecar_idle_timeout_sec: 300,
         auto_check_updates: default_auto_check_updates(),
         include_prerelease_updates: false,
+        theme_mode: default_theme_mode(),
+        sidebar_project_mode: default_sidebar_project_mode(),
     }
 }
 enum ImportCheck<'a> {
@@ -293,6 +295,8 @@ impl Core {
                 "sidecarIdleTimeoutSec",
                 "autoCheckUpdates",
                 "includePrereleaseUpdates",
+                "themeMode",
+                "sidebarProjectMode",
             ],
         )?;
         let next: AppSettings = serde_json::from_value(v)?;

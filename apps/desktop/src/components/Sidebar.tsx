@@ -1,27 +1,33 @@
-import React from "react";
+import React, { useMemo, useState } from "react";
 import {
   ArrowUpCircle,
   BarChart3,
+  Columns3,
+  Edit3,
+  Eye,
   Folder,
   FolderPlus,
-  Laptop,
+  Globe,
+  LayoutList,
+  Loader2,
   MessageSquarePlus,
+  Moon,
   Plus,
+  Search,
   Server,
   Settings,
+  ShieldAlert,
   Sparkles,
+  Sun,
   Terminal,
   Trash2,
-  Eye,
-  Edit3,
-  Loader2,
-  ShieldAlert,
 } from "lucide-react";
 import type {
   AgentSessionRecord,
   ApprovalRequest,
   Project,
   ProjectFolder,
+  SidebarProjectMode,
   SshServer,
   UpdateState,
 } from "@marisa/shared";
@@ -29,57 +35,83 @@ import type {
 interface SidebarProps {
   projects: Project[];
   activeProjectId: string | null;
+  sidebarProjectMode: SidebarProjectMode;
+  resolvedTheme: "dark" | "light";
+  onToggleSidebarProjectMode: () => void;
+  onToggleTheme: () => void;
   onSelectProject: (id: string) => void;
+  onOpenHome: () => void;
   onOpenNewProject: () => void;
-  onOpenEditProject: () => void;
-  onOpenServers: () => void;
+  onOpenEditProject: (projectId?: string) => void;
+  onOpenTasksBoard: () => void;
+  tasksBoardActive: boolean;
+  activeProjectTaskCount: number;
   onOpenTokenStats: () => void;
-  tokenStatsActive?: boolean;
-  onOpenSettings: () => void;
+  tokenStatsActive: boolean;
+  onOpenSettings: (tab?: "general" | "models" | "ssh") => void;
+  settingsActive: boolean;
   updateState: UpdateState | null;
   onOpenUpdates: () => void;
   servers: SshServer[];
   folders: ProjectFolder[];
+  foldersByProject: Record<string, ProjectFolder[]>;
   sessions: AgentSessionRecord[];
+  sessionsByProject: Record<string, AgentSessionRecord[]>;
   activeSessionId: string | null;
   pendingApprovals: ApprovalRequest[];
-  onSelectSession: (id: string) => void;
-  onCreateProjectSession: () => void;
-  onCreateFolderSession: (folder: ProjectFolder) => void;
+  onSelectSession: (projectId: string, sessionId: string) => void;
+  onCreateProjectSession: (projectId: string) => void;
+  onCreateFolderSession: (projectId: string, folder: ProjectFolder) => void;
   onDeleteSession: (sessionId: string) => void;
   onOpenFilePreview: (folder: ProjectFolder) => void;
   onOpenTerminal: (folder: ProjectFolder) => void;
 }
 
-function statusDotClass(status: SshServer["status"]): string {
+function serverDotColor(status: SshServer["status"]): string {
   switch (status) {
     case "connected":
-      return "bg-emerald-400";
+      return "bg-[var(--success)]";
     case "connecting":
     case "deploying":
-      return "bg-amber-400 animate-pulse";
+      return "bg-[var(--working)] animate-pulse";
     case "error":
-      return "bg-rose-500";
+      return "bg-[var(--danger)]";
     default:
-      return "bg-zinc-600";
+      return "bg-[var(--fg-4)]";
   }
+}
+
+function shortModelLabel(model: string | null): string | null {
+  if (!model) return null;
+  const parts = model.split("/");
+  return parts[parts.length - 1] || model;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
   projects,
   activeProjectId,
+  sidebarProjectMode,
+  resolvedTheme,
+  onToggleSidebarProjectMode,
+  onToggleTheme,
   onSelectProject,
+  onOpenHome,
   onOpenNewProject,
   onOpenEditProject,
-  onOpenServers,
+  onOpenTasksBoard,
+  tasksBoardActive,
+  activeProjectTaskCount,
   onOpenTokenStats,
-  tokenStatsActive = false,
+  tokenStatsActive,
   onOpenSettings,
+  settingsActive,
   updateState,
   onOpenUpdates,
   servers,
   folders,
+  foldersByProject,
   sessions,
+  sessionsByProject,
   activeSessionId,
   pendingApprovals,
   onSelectSession,
@@ -89,29 +121,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenFilePreview,
   onOpenTerminal,
 }) => {
-  const serverById = React.useMemo(
+  const [query, setQuery] = useState("");
+  const normalizedQuery = query.trim().toLowerCase();
+
+  const serverById = useMemo(
     () => new Map(servers.map((s) => [s.id, s])),
     [servers]
   );
 
-  const projectSessions = React.useMemo(
-    () => sessions.filter((s) => s.scope === "project"),
-    [sessions]
-  );
-
-  const folderSessionsMap = React.useMemo(() => {
-    const map = new Map<string, AgentSessionRecord[]>();
-    for (const s of sessions) {
-      if (s.scope === "folder" && s.folderId) {
-        const list = map.get(s.folderId) ?? [];
-        list.push(s);
-        map.set(s.folderId, list);
-      }
-    }
-    return map;
-  }, [sessions]);
-
-  const approvalCountByRoot = React.useMemo(() => {
+  const approvalCountByRoot = useMemo(() => {
     const map = new Map<string, number>();
     for (const a of pendingApprovals) {
       map.set(a.rootSessionId, (map.get(a.rootSessionId) ?? 0) + 1);
@@ -119,384 +137,538 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return map;
   }, [pendingApprovals]);
 
-  const connectedServersCount = servers.filter((s) => s.status === "connected").length;
+  const connectedServersCount = servers.filter(
+    (s) => s.status === "connected"
+  ).length;
+
+  const hasActionableUpdate =
+    updateState &&
+    (updateState.status === "available" ||
+      updateState.status === "downloading" ||
+      updateState.status === "verifying" ||
+      updateState.status === "ready" ||
+      updateState.status === "installing");
+
+  const getProjectFolders = (projectId: string): ProjectFolder[] => {
+    if (projectId === activeProjectId && folders.length > 0) return folders;
+    return foldersByProject[projectId] ?? (projectId === activeProjectId ? folders : []);
+  };
+
+  const getProjectSessions = (projectId: string): AgentSessionRecord[] => {
+    const list =
+      projectId === activeProjectId && sessions.length > 0
+        ? sessions
+        : sessionsByProject[projectId] ?? (projectId === activeProjectId ? sessions : []);
+    return list.filter((s) => s.scope !== "subagent");
+  };
+
+  const matchesText = (text: string) =>
+    !normalizedQuery || text.toLowerCase().includes(normalizedQuery);
+
+  const renderSessionRow = (projectId: string, s: AgentSessionRecord) => {
+    const active = s.id === activeSessionId;
+    const pendingCount = approvalCountByRoot.get(s.id) ?? 0;
+    const running = s.status === "running" || s.status === "starting";
+    const modelTag = shortModelLabel(s.model);
+
+    return (
+      <div
+        key={s.id}
+        onClick={() => onSelectSession(projectId, s.id)}
+        className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded-[6px] px-2 py-1.5 text-[12.5px] transition ${
+          active
+            ? "bg-[var(--sidebar-active)] font-medium text-[var(--fg)]"
+            : "text-[var(--fg-2)] hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          {running ? (
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--working)]" />
+          ) : s.scope === "project" ? (
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--violet)]" />
+          ) : (
+            <span
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                s.status === "error"
+                  ? "bg-[var(--danger)]"
+                  : s.status === "waiting_approval"
+                  ? "bg-[var(--working)]"
+                  : "bg-[var(--success)]"
+              }`}
+            />
+          )}
+          <span className="truncate">{s.title}</span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {pendingCount > 0 && (
+            <span
+              title="待审批"
+              className="inline-flex items-center gap-0.5 rounded bg-[var(--warning-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--warning-text)]"
+            >
+              <ShieldAlert className="h-3 w-3" />
+              {pendingCount}
+            </span>
+          )}
+          {modelTag && (
+            <span className="font-mono-code max-w-[68px] truncate text-[10.5px] text-[var(--fg-3)] group-hover:hidden">
+              {modelTag}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDeleteSession(s.id);
+            }}
+            title="删除会话"
+            className="hidden rounded p-0.5 text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--danger)] group-hover:inline-flex"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderFolderCard = (
+    projectId: string,
+    folder: ProjectFolder,
+    folderSessions: AgentSessionRecord[]
+  ) => {
+    const srv =
+      folder.locationType === "ssh" && folder.sshServerId
+        ? serverById.get(folder.sshServerId)
+        : undefined;
+    const hasActiveSession = folderSessions.some((s) => s.id === activeSessionId);
+    const hasRunning = folderSessions.some(
+      (s) => s.status === "running" || s.status === "starting"
+    );
+
+    return (
+      <div
+        key={folder.id}
+        className={`rounded-[10px] border px-2 py-1.5 transition ${
+          hasActiveSession
+            ? "border-[var(--border-strong)] bg-[var(--sidebar-card)] shadow-[var(--shadow-card)]"
+            : "border-transparent hover:bg-[var(--sidebar-hover)]"
+        }`}
+      >
+        <div className="group flex items-center justify-between gap-1.5 px-1 py-0.5">
+          <div className="flex min-w-0 items-center gap-1.5" title={folder.path}>
+            {hasRunning ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--working)]" />
+            ) : folder.locationType === "local" ? (
+              <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--success)]" />
+            ) : (
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  srv ? serverDotColor(srv.status) : "bg-[var(--fg-4)]"
+                }`}
+              />
+            )}
+            <span className="font-mono-code truncate text-[12.5px] font-medium text-[var(--fg)]">
+              {folder.alias}
+            </span>
+            <span className="shrink-0 rounded bg-[var(--sidebar-hover)] px-1.5 py-0.5 text-[10px] text-[var(--fg-3)]">
+              {folder.locationType === "local" ? "local" : srv?.name ?? "ssh"}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5 opacity-75 transition group-hover:opacity-100">
+            <button
+              type="button"
+              onClick={() => onOpenFilePreview(folder)}
+              title="文件浏览"
+              className="orca-icon-btn h-6 w-6"
+            >
+              <Eye className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenTerminal(folder)}
+              title="终端"
+              className="orca-icon-btn h-6 w-6"
+            >
+              <Terminal className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onCreateFolderSession(projectId, folder)}
+              title="新建会话"
+              className="orca-icon-btn h-6 w-6"
+            >
+              <MessageSquarePlus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {folderSessions.length > 0 && (
+          <div className="mt-1 space-y-0.5 pl-1.5">
+            {folderSessions.map((s) => renderSessionRow(projectId, s))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderProjectTree = (project: Project, showHeader: boolean) => {
+    const pFolders = getProjectFolders(project.id);
+    const pSessions = getProjectSessions(project.id);
+    const coordinatorSessions = pSessions.filter((s) => s.scope === "project");
+    const folderSessionsMap = new Map<string, AgentSessionRecord[]>();
+    for (const s of pSessions) {
+      if (s.scope === "folder" && s.folderId) {
+        const list = folderSessionsMap.get(s.folderId) ?? [];
+        list.push(s);
+        folderSessionsMap.set(s.folderId, list);
+      }
+    }
+
+    const projectMatches = matchesText(project.name);
+    const filteredCoord = projectMatches
+      ? coordinatorSessions
+      : coordinatorSessions.filter((s) => matchesText(s.title));
+    const filteredFolders = pFolders
+      .map((f) => {
+        const fSessions = folderSessionsMap.get(f.id) ?? [];
+        const folderMatch =
+          projectMatches || matchesText(f.alias) || matchesText(f.path);
+        const visibleSessions = folderMatch
+          ? fSessions
+          : fSessions.filter((s) => matchesText(s.title));
+        return { folder: f, sessions: visibleSessions, keep: folderMatch || visibleSessions.length > 0 };
+      })
+      .filter((item) => item.keep);
+
+    if (
+      normalizedQuery &&
+      !projectMatches &&
+      filteredCoord.length === 0 &&
+      filteredFolders.length === 0
+    ) {
+      return null;
+    }
+
+    const isSelectedProject = project.id === activeProjectId;
+
+    return (
+      <div key={project.id} className="space-y-1.5">
+        {showHeader && (
+          <div className="group flex items-center justify-between gap-1 px-1.5 py-0.5">
+            <button
+              type="button"
+              onClick={() => onSelectProject(project.id)}
+              className={`flex min-w-0 items-center gap-1.5 text-left text-[12.5px] font-semibold transition ${
+                isSelectedProject
+                  ? "text-[var(--fg)]"
+                  : "text-[var(--fg-2)] hover:text-[var(--fg)]"
+              }`}
+            >
+              {isSelectedProject ? (
+                <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--info)]" />
+              ) : (
+                <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+              )}
+              <span className="truncate">{project.name}</span>
+            </button>
+            <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+              <button
+                type="button"
+                onClick={() => onOpenEditProject(project.id)}
+                title="编辑项目"
+                className="orca-icon-btn h-5 w-5"
+              >
+                <Edit3 className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onCreateProjectSession(project.id)}
+                title="新建协调会话"
+                className="orca-icon-btn h-5 w-5"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {filteredCoord.length > 0 && (
+          <div className="space-y-0.5 px-0.5">
+            {!showHeader && (
+              <div className="flex items-center justify-between rounded-[7px] border border-[var(--border)] bg-[var(--surface-hover)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--fg-2)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 text-[var(--violet)]" />
+                  项目协调
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onCreateProjectSession(project.id)}
+                  title="新建协调会话"
+                  className="orca-icon-btn h-5 w-5"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+            <div className="space-y-0.5">
+              {filteredCoord.map((s) => renderSessionRow(project.id, s))}
+            </div>
+          </div>
+        )}
+
+        {!showHeader && filteredCoord.length === 0 && (
+          <div className="flex items-center justify-between rounded-[7px] border border-[var(--border)] bg-[var(--surface-hover)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--fg-2)]">
+            <span className="inline-flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-[var(--violet)]" />
+              项目协调
+            </span>
+            <button
+              type="button"
+              onClick={() => onCreateProjectSession(project.id)}
+              title="新建协调会话"
+              className="orca-icon-btn h-5 w-5"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {filteredFolders.length === 0 && !showHeader ? (
+          <button
+            type="button"
+            onClick={() => onOpenEditProject(project.id)}
+            className="flex w-full items-center justify-center gap-1.5 rounded-[8px] border border-dashed border-[var(--border-strong)] py-2 text-[12px] text-[var(--fg-3)] transition hover:text-[var(--fg)]"
+          >
+            <FolderPlus className="h-4 w-4" />
+            添加文件夹
+          </button>
+        ) : (
+          <div className="space-y-1">
+            {filteredFolders.map(({ folder, sessions: fSessions }) =>
+              renderFolderCard(project.id, folder, fSessions)
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const activeProject =
+    projects.find((p) => p.id === activeProjectId) ?? null;
 
   return (
-    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-zinc-800/80 bg-[#0d0d10] select-none xl:w-72">
-      {/* Top Header */}
-      <div className="flex items-center justify-between border-b border-zinc-800/80 px-3.5 py-3">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 text-[13.5px] font-bold text-white shadow-sm">
+    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--sidebar)] select-none xl:w-[272px]">
+      {/* Top Bar */}
+      <div className="flex h-10 shrink-0 items-center justify-between px-3">
+        <button
+          type="button"
+          onClick={onOpenHome}
+          className="flex min-w-0 items-center gap-2 text-left transition hover:opacity-85"
+        >
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] border border-[var(--border-strong)] bg-[var(--sidebar-card)] text-[12px] font-bold text-[var(--fg)] shadow-[var(--shadow-card)]">
             M
-          </div>
-          <span className="text-[15.5px] font-semibold tracking-tight text-zinc-100">
+          </span>
+          <span className="text-[13.5px] font-semibold tracking-tight text-[var(--fg)]">
             Marisa
           </span>
-          <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[11px] font-medium text-zinc-300">
-            Pi
-          </span>
-        </div>
+        </button>
+
         <div className="flex shrink-0 items-center gap-1">
-          {updateState &&
-          (updateState.status === "available" ||
-            updateState.status === "downloading" ||
-            updateState.status === "verifying" ||
-            updateState.status === "ready" ||
-            updateState.status === "installing") ? (
+          {hasActionableUpdate && (
             <button
               type="button"
               onClick={onOpenUpdates}
-              title={
-                updateState.release
-                  ? `查看新版本 ${updateState.release.tagName}`
-                  : "查看软件更新"
-              }
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition ${
+              title={updateState.release?.tagName ?? "软件更新"}
+              className={`inline-flex items-center gap-1 rounded-[6px] px-2 py-0.5 text-[11px] font-medium transition ${
                 updateState.status === "ready"
-                  ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
-                  : "bg-indigo-500/20 text-indigo-300 hover:bg-indigo-500/30"
+                  ? "bg-[var(--success-bg)] text-[var(--success-text)]"
+                  : "bg-[var(--info-bg)] text-[var(--info)]"
               }`}
             >
               {updateState.status === "downloading" ||
               updateState.status === "verifying" ||
               updateState.status === "installing" ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <ArrowUpCircle className="h-4 w-4" />
+                <ArrowUpCircle className="h-3.5 w-3.5" />
               )}
               <span>{updateState.status === "ready" ? "就绪" : "更新"}</span>
             </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onOpenUpdates}
-              title="软件更新与版本信息"
-              className="rounded-md px-2 py-1 font-mono-code text-[11.5px] text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
-            >
-              v{updateState?.currentVersion ?? "0.1.2"}
-            </button>
           )}
+        </div>
+      </div>
+
+      {/* Compact Search */}
+      <div className="px-2.5 pb-2">
+        <div className="flex h-8 items-center gap-2 rounded-[7px] bg-[var(--sidebar-input)] px-2.5 text-[12px] text-[var(--fg-3)]">
+          <Search className="h-3.5 w-3.5 shrink-0" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索"
+            aria-label="搜索项目与会话"
+            className="w-full min-w-0 bg-transparent text-[12px] text-[var(--fg)] placeholder-[var(--fg-3)] outline-none"
+          />
+        </div>
+      </div>
+
+      {/* Primary Nav */}
+      <div className="space-y-0.5 px-2.5 pb-2">
+        <button
+          type="button"
+          onClick={onOpenTasksBoard}
+          className={`flex h-8 w-full items-center justify-between rounded-[7px] px-2 text-[12.5px] transition ${
+            tasksBoardActive
+              ? "bg-[var(--sidebar-active)] font-medium text-[var(--fg)]"
+              : "text-[var(--fg-2)] hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
+          }`}
+        >
+          <span className="inline-flex items-center gap-2">
+            <Columns3 className="h-4 w-4 text-[var(--fg-3)]" />
+            <span>任务</span>
+          </span>
+          {activeProjectTaskCount > 0 && (
+            <span className="font-mono-code text-[11px] text-[var(--fg-3)]">
+              {activeProjectTaskCount}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenTokenStats}
+          className={`flex h-8 w-full items-center justify-between rounded-[7px] px-2 text-[12.5px] transition ${
+            tokenStatsActive
+              ? "bg-[var(--sidebar-active)] font-medium text-[var(--fg)]"
+              : "text-[var(--fg-2)] hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
+          }`}
+        >
+          <span className="inline-flex items-center gap-2">
+            <BarChart3 className="h-4 w-4 text-[var(--fg-3)]" />
+            <span>Token 统计</span>
+          </span>
+        </button>
+      </div>
+
+      <div className="mx-2.5 border-t border-[var(--border)]" />
+
+      {/* Projects Section Header */}
+      <div className="flex items-center justify-between px-3 pt-2.5 pb-1.5">
+        <span className="text-[11px] font-medium text-[var(--fg-3)]">项目</span>
+        <div className="flex items-center gap-0.5">
           <button
             type="button"
-            onClick={onOpenSettings}
-            title="全局设置"
-            className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+            onClick={onToggleSidebarProjectMode}
+            title={sidebarProjectMode === "all" ? "全部项目" : "单项目切换"}
+            className="orca-icon-btn h-6 gap-1 px-1.5 text-[11px]"
           >
-            <Settings className="h-[18px] w-[18px]" />
+            <LayoutList className="h-3.5 w-3.5" />
+            <span>{sidebarProjectMode === "all" ? "全部" : "单项"}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenNewProject}
+            title="新建项目"
+            className="orca-icon-btn h-6 w-6"
+          >
+            <Plus className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
 
-      {/* Project Switcher */}
-      <div className="border-b border-zinc-800/80 p-3">
-        <div className="mb-2 flex items-center justify-between px-1">
-          <span className="text-[11.5px] font-semibold uppercase tracking-wider text-zinc-400">
-            当前项目
-          </span>
-          <div className="flex items-center gap-1">
-            {activeProjectId && (
-              <button
-                type="button"
-                onClick={onOpenEditProject}
-                title="编辑项目与目录"
-                className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
-              >
-                <Edit3 className="h-4 w-4" />
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={onOpenNewProject}
-              title="新建项目"
-              className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
-            >
-              <Plus className="h-[18px] w-[18px]" />
-            </button>
-          </div>
-        </div>
-
+      {/* Scrollable Projects & Sessions Tree */}
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-2.5 pb-3">
         {projects.length === 0 ? (
           <button
             type="button"
             onClick={onOpenNewProject}
-            className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-700 py-2.5 text-[13px] font-medium text-zinc-300 transition hover:border-indigo-500/60 hover:text-indigo-300"
+            className="flex w-full items-center justify-center gap-2 rounded-[8px] border border-dashed border-[var(--border-strong)] py-2.5 text-[12.5px] font-medium text-[var(--fg-2)] transition hover:text-[var(--fg)]"
           >
-            <FolderPlus className="h-[18px] w-[18px]" />
-            创建第一个项目
+            <FolderPlus className="h-4 w-4" />
+            新建项目
           </button>
-        ) : (
-          <select
-            value={activeProjectId ?? ""}
-            onChange={(e) => onSelectProject(e.target.value)}
-            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-[13.5px] font-medium text-zinc-100 outline-none focus:border-indigo-500/60"
-          >
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
+        ) : sidebarProjectMode === "all" ? (
+          <div className="space-y-3">
+            {projects.map((project, idx) => (
+              <React.Fragment key={project.id}>
+                {idx > 0 && <div className="border-t border-[var(--border)]" />}
+                {renderProjectTree(project, true)}
+              </React.Fragment>
             ))}
-          </select>
-        )}
-      </div>
-
-      {/* Scrollable Sessions & Folders Tree */}
-      <div className="flex-1 space-y-4 overflow-y-auto p-3">
-        {activeProjectId && (
-          <>
-            {/* Project-Level Coordinator Sessions */}
-            <div>
-              <div className="mb-2 flex items-center justify-between px-1">
-                <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold uppercase tracking-wider text-zinc-400">
-                  <Sparkles className="h-4 w-4 text-indigo-400" />
-                  项目协调会话
-                </span>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-1.5">
+              <select
+                value={activeProjectId ?? ""}
+                onChange={(e) => onSelectProject(e.target.value)}
+                aria-label="选择项目"
+                className="orca-input h-8 min-w-0 flex-1 bg-[var(--sidebar-card)] px-2.5 text-[12.5px] font-medium"
+              >
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              {activeProject && (
                 <button
                   type="button"
-                  onClick={onCreateProjectSession}
-                  title="新建项目级会话（可协调所有文件夹）"
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-indigo-300 transition hover:bg-indigo-500/20"
+                  onClick={() => onOpenEditProject(activeProject.id)}
+                  title="编辑项目"
+                  className="orca-icon-btn h-8 w-8 shrink-0 border border-[var(--border)] bg-[var(--sidebar-card)]"
                 >
-                  <Plus className="h-4 w-4" />
-                  新建
+                  <Edit3 className="h-3.5 w-3.5" />
                 </button>
-              </div>
-
-              {projectSessions.length === 0 ? (
-                <div className="px-2 py-1.5 text-[12.5px] text-zinc-400">
-                  可跨本地与 SSH 目录编排子 Agent
-                </div>
-              ) : (
-                <div className="space-y-1">
-                  {projectSessions.map((s) => {
-                    const active = s.id === activeSessionId;
-                    const pendingCount = approvalCountByRoot.get(s.id) ?? 0;
-                    return (
-                      <div
-                        key={s.id}
-                        onClick={() => onSelectSession(s.id)}
-                        className={`group flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-[13px] transition ${
-                          active
-                            ? "bg-indigo-500/20 font-medium text-indigo-100"
-                            : "text-zinc-300 hover:bg-zinc-800/60"
-                        }`}
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          {s.status === "running" || s.status === "starting" ? (
-                            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-indigo-400" />
-                          ) : (
-                            <span className="h-2 w-2 shrink-0 rounded-full bg-indigo-400" />
-                          )}
-                          <span className="truncate">{s.title}</span>
-                        </div>
-                        <div className="flex items-center gap-1">
-                          {pendingCount > 0 && (
-                            <span
-                              title="待确认审批"
-                              className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-medium text-amber-300"
-                            >
-                              <ShieldAlert className="h-3.5 w-3.5" />
-                              {pendingCount}
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onDeleteSession(s.id);
-                            }}
-                            title="删除会话"
-                            className="hidden rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-rose-300 group-hover:inline-flex"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
               )}
             </div>
 
-            {/* Project Folders & Folder Sessions */}
-            <div>
-              <div className="mb-2 flex items-center justify-between px-1">
-                <span className="text-[11.5px] font-semibold uppercase tracking-wider text-zinc-400">
-                  项目文件夹 ({folders.length})
-                </span>
-                <button
-                  type="button"
-                  onClick={onOpenEditProject}
-                  title="管理项目文件夹"
-                  className="rounded-md px-2 py-0.5 text-[12px] font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-zinc-100"
-                >
-                  管理
-                </button>
-              </div>
-
-              {folders.length === 0 ? (
-                <button
-                  type="button"
-                  onClick={onOpenEditProject}
-                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-800 py-2.5 text-[12.5px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-                >
-                  <FolderPlus className="h-[18px] w-[18px]" />
-                  添加本地或 SSH 文件夹
-                </button>
-              ) : (
-                <div className="space-y-2.5">
-                  {folders.map((folder) => {
-                    const srv =
-                      folder.locationType === "ssh" && folder.sshServerId
-                        ? serverById.get(folder.sshServerId)
-                        : undefined;
-                    const fSessions = folderSessionsMap.get(folder.id) ?? [];
-
-                    return (
-                      <div
-                        key={folder.id}
-                        className="rounded-xl border border-zinc-800/75 bg-zinc-900/45 p-2"
-                      >
-                        <div className="group flex items-center justify-between gap-1.5 px-1 py-0.5">
-                          <div className="flex min-w-0 items-center gap-2" title={folder.path}>
-                            <Folder className="h-4 w-4 shrink-0 text-zinc-400" />
-                            <span className="truncate font-mono-code text-[13px] font-medium text-zinc-100">
-                              {folder.alias}
-                            </span>
-                            {folder.locationType === "local" ? (
-                              <Laptop
-                                className="h-4 w-4 shrink-0 text-emerald-400/90"
-                                aria-label="本地目录"
-                              />
-                            ) : (
-                              <span
-                                className="inline-flex shrink-0 items-center gap-1 rounded bg-zinc-800/90 px-1.5 py-0.5 text-[11px] font-medium text-sky-300"
-                                title={srv ? `${srv.name} (${srv.status})` : "SSH"}
-                              >
-                                <span
-                                  className={`h-2 w-2 rounded-full ${
-                                    srv ? statusDotClass(srv.status) : "bg-zinc-500"
-                                  }`}
-                                />
-                                {srv?.name ?? "SSH"}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-0.5">
-                            <button
-                              type="button"
-                              onClick={() => onOpenFilePreview(folder)}
-                              title="只读文件预览"
-                              className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
-                            >
-                              <Eye className="h-4 w-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onOpenTerminal(folder)}
-                              title="打开终端 Tab"
-                              className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
-                            >
-                              <Terminal className="h-4 w-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onCreateFolderSession(folder)}
-                              title="在此目录新建会话"
-                              className="rounded-md p-1.5 text-zinc-300 transition hover:bg-indigo-500/20 hover:text-indigo-300"
-                            >
-                              <MessageSquarePlus className="h-4 w-4" />
-                            </button>
-                          </div>
-                        </div>
-
-                        {fSessions.length > 0 && (
-                          <div className="mt-1.5 space-y-0.5 border-t border-zinc-800/60 pt-1.5">
-                            {fSessions.map((s) => {
-                              const active = s.id === activeSessionId;
-                              const pendingCount = approvalCountByRoot.get(s.id) ?? 0;
-                              return (
-                                <div
-                                  key={s.id}
-                                  onClick={() => onSelectSession(s.id)}
-                                  className={`group flex cursor-pointer items-center justify-between rounded-md px-2 py-1.5 text-[12.5px] transition ${
-                                    active
-                                      ? "bg-zinc-800 font-medium text-white"
-                                      : "text-zinc-300 hover:bg-zinc-800/50 hover:text-zinc-100"
-                                  }`}
-                                >
-                                  <div className="flex min-w-0 items-center gap-2">
-                                    {s.status === "running" || s.status === "starting" ? (
-                                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-400" />
-                                    ) : (
-                                      <span className="h-2 w-2 shrink-0 rounded-full bg-zinc-500" />
-                                    )}
-                                    <span className="truncate">{s.title}</span>
-                                  </div>
-                                  <div className="flex items-center gap-1">
-                                    {pendingCount > 0 && (
-                                      <span className="rounded bg-amber-500/20 px-1.5 text-[11px] font-medium text-amber-300">
-                                        {pendingCount}
-                                      </span>
-                                    )}
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        onDeleteSession(s.id);
-                                      }}
-                                      className="hidden rounded p-0.5 text-zinc-400 hover:text-rose-300 group-hover:inline-flex"
-                                    >
-                                      <Trash2 className="h-3.5 w-3.5" />
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </>
+            {activeProject && renderProjectTree(activeProject, false)}
+          </div>
         )}
       </div>
 
-      {/* Footer Actions: Token Stats & SSH Server Manager */}
-      <div className="space-y-2 border-t border-zinc-800/80 p-3">
+      {/* Sidebar Footer */}
+      <div className="flex h-10 shrink-0 items-center justify-between border-t border-[var(--border)] px-2.5">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => onOpenSettings("general")}
+            data-active={settingsActive ? "true" : undefined}
+            title="设置"
+            className="orca-icon-btn h-7 w-7"
+          >
+            <Settings className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            title={resolvedTheme === "dark" ? "浅色模式" : "深色模式"}
+            className="orca-icon-btn h-7 w-7"
+          >
+            {resolvedTheme === "dark" ? (
+              <Sun className="h-4 w-4" />
+            ) : (
+              <Moon className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+
         <button
           type="button"
-          onClick={onOpenTokenStats}
-          className={`flex w-full items-center justify-between rounded-lg border px-3.5 py-2.5 text-[13px] font-medium transition ${
-            tokenStatsActive
-              ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-100"
-              : "border-zinc-800 bg-zinc-900/75 text-zinc-100 hover:border-zinc-700 hover:bg-zinc-800/80"
-          }`}
+          onClick={() => onOpenSettings("ssh")}
+          title="SSH 服务器"
+          className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[11.5px] text-[var(--fg-3)] transition hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
         >
-          <span className="inline-flex items-center gap-2.5">
-            <BarChart3 className="h-[18px] w-[18px] text-indigo-400" />
-            <span>Token 统计</span>
-          </span>
-          <span className="text-[11px] font-normal text-zinc-400">全局分析</span>
-        </button>
-        <button
-          type="button"
-          onClick={onOpenServers}
-          className="flex w-full items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/75 px-3.5 py-2.5 text-[13px] font-medium text-zinc-100 transition hover:border-zinc-700 hover:bg-zinc-800/80"
-        >
-          <span className="inline-flex items-center gap-2.5">
-            <Server className="h-[18px] w-[18px] text-sky-400" />
-            <span>SSH 服务器管理</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5 text-[12px] text-zinc-300">
-            <span
-              className={`h-2.5 w-2.5 rounded-full ${
-                connectedServersCount > 0 ? "bg-emerald-400" : "bg-zinc-600"
-              }`}
-            />
+          <Server className="h-3.5 w-3.5" />
+          <span
+            className={`h-2 w-2 rounded-full ${
+              connectedServersCount > 0 ? "bg-[var(--success)]" : "bg-[var(--fg-4)]"
+            }`}
+          />
+          <span className="font-mono-code">
             {connectedServersCount}/{servers.length}
           </span>
         </button>

@@ -41,6 +41,6 @@ export function ProviderIcon({ provider }: { provider: string }) {
   const colorIcon = Object.hasOwn(color, provider) ? color[provider] : undefined;
   const svg = colorIcon ?? (Object.hasOwn(monochrome, provider) ? monochrome[provider] : undefined);
   return svg
-    ? <img src={svg} alt="" className={`h-4 w-4 shrink-0 object-contain ${colorIcon ? "" : "invert"}`} />
-    : <PlugZap aria-hidden className="h-4 w-4 shrink-0 text-indigo-300" />;
+    ? <img src={svg} alt="" className={`h-4 w-4 shrink-0 object-contain ${colorIcon ? "" : "dark:invert"}`} />
+    : <PlugZap aria-hidden className="h-4 w-4 shrink-0 text-[var(--fg-2)]" />;
 }

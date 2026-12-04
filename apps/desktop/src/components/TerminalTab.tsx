@@ -9,45 +9,67 @@ interface TerminalTabProps {
   folder: ProjectFolder;
 }
 
+function getTerminalTheme() {
+  const isDark =
+    typeof document === "undefined" ||
+    document.documentElement.classList.contains("dark");
+  return isDark
+    ? {
+        background: "#0f0f10",
+        foreground: "#f0f0f0",
+        cursor: "#e5e5e5",
+        selectionBackground: "rgba(255, 255, 255, 0.2)",
+      }
+    : {
+        background: "#ffffff",
+        foreground: "#0a0a0a",
+        cursor: "#171717",
+        selectionBackground: "rgba(0, 0, 0, 0.14)",
+      };
+}
+
 const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [statusText, setStatusText] = useState("正在建立终端会话...");
+  const [statusText, setStatusText] = useState("连接中…");
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
-    setStatusText("正在建立终端会话...");
+    setStatusText("连接中…");
 
     let terminalId: string | null = null;
     let disposed = false;
     const unlisteners: Array<() => void> = [];
-    // Buffer any output/close events arriving during the open_terminal handshake
     const pendingOutputById = new Map<string, string[]>();
     const pendingCloseById = new Map<string, number | null>();
 
     const term = new Terminal({
       fontFamily:
         '"JetBrains Mono Variable", "JetBrains Mono", "SF Mono", "Cascadia Code", Menlo, monospace',
-      fontSize: 13.5,
+      fontSize: 13,
       fontWeight: "500",
       cursorBlink: true,
       scrollback: 2000,
-      theme: {
-        background: "#09090b",
-        foreground: "#e4e4e7",
-        cursor: "#818cf8",
-        selectionBackground: "rgba(99, 102, 241, 0.35)",
-      },
+      theme: getTerminalTheme(),
     });
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(el);
     fitAddon.fit();
 
+    const themeObserver = new MutationObserver(() => {
+      if (!disposed) {
+        term.options.theme = getTerminalTheme();
+      }
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "data-theme"],
+    });
+
     const resizeObserver = new ResizeObserver(() => {
       if (disposed) return;
-      // Only resize when visible (non-zero bounding box)
       if (el.clientWidth === 0 || el.clientHeight === 0) return;
       fitAddon.fit();
       if (terminalId) {
@@ -66,7 +88,7 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
       }
     });
 
-    const registerListener = async <T,>(
+    const registerListener = async (
       promise: Promise<() => void>
     ): Promise<void> => {
       const fn = await promise;
@@ -79,7 +101,6 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
 
     (async () => {
       try {
-        // Subscribe BEFORE opening PTY so initial shell banners/exits are never lost
         await registerListener(
           listenEvent(TAURI_EVENTS.TERMINAL_OUTPUT, (evt) => {
             if (disposed) return;
@@ -98,9 +119,9 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
             if (terminalId === null) {
               pendingCloseById.set(evt.terminalId, evt.exitCode);
             } else if (evt.terminalId === terminalId) {
-              setStatusText(`终端已退出 (code: ${evt.exitCode ?? "-"})`);
+              setStatusText(`已退出 (${evt.exitCode ?? "-"})`);
               term.writeln(
-                `\r\n\x1b[90m[进程已退出: ${evt.exitCode ?? "unknown"}]\x1b[0m`
+                `\r\n\x1b[90m[exit: ${evt.exitCode ?? "unknown"}]\x1b[0m`
               );
             }
           })
@@ -119,10 +140,9 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
         }
         terminalId = info.id;
         setStatusText(
-          `${folder.locationType === "ssh" ? "SSH PTY" : "本地 PTY"} · ${info.cwd}`
+          `${folder.locationType === "ssh" ? "SSH" : "local"} · ${info.cwd}`
         );
 
-        // Flush any buffered early chunks for this terminalId and drop unrelated entries
         const earlyOut = pendingOutputById.get(info.id);
         if (earlyOut) {
           for (const chunk of earlyOut) term.write(chunk);
@@ -131,20 +151,21 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
 
         if (pendingCloseById.has(info.id)) {
           const exitCode = pendingCloseById.get(info.id) ?? null;
-          setStatusText(`终端已退出 (code: ${exitCode ?? "-"})`);
-          term.writeln(`\r\n\x1b[90m[进程已退出: ${exitCode ?? "unknown"}]\x1b[0m`);
+          setStatusText(`已退出 (${exitCode ?? "-"})`);
+          term.writeln(`\r\n\x1b[90m[exit: ${exitCode ?? "unknown"}]\x1b[0m`);
         }
         pendingCloseById.clear();
       } catch (e) {
         if (disposed) return;
         const msg = e instanceof Error ? e.message : String(e);
-        setStatusText(`连接失败: ${msg}`);
-        term.writeln(`\x1b[31m终端打开失败: ${msg}\x1b[0m`);
+        setStatusText(`失败: ${msg}`);
+        term.writeln(`\x1b[31m${msg}\x1b[0m`);
       }
     })();
 
     return () => {
       disposed = true;
+      themeObserver.disconnect();
       resizeObserver.disconnect();
       dataDisposable.dispose();
       while (unlisteners.length > 0) {
@@ -159,12 +180,11 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder }) => {
   }, [folder.id, folder.locationType, folder.sshServerId, folder.path]);
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col bg-zinc-950">
-      <div className="flex items-center justify-between border-b border-zinc-800/80 bg-[#0d0d10] px-3.5 py-2 text-[12.5px] text-zinc-300">
-        <span className="font-mono-code">
+    <div className="flex h-full min-h-0 flex-1 flex-col bg-[var(--bg)]">
+      <div className="flex h-9 shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--bg)] px-3.5 text-[12px] text-[var(--fg-2)]">
+        <span className="font-mono-code truncate">
           {folder.alias} · {statusText}
         </span>
-        <span className="text-[11.5px] text-zinc-400">关闭标签页将立即释放 PTY 与内存</span>
       </div>
       <div ref={containerRef} className="min-h-0 flex-1 p-2" />
     </div>

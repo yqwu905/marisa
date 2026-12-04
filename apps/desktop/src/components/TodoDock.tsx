@@ -199,9 +199,9 @@ export const TodoDock: React.FC<TodoDockProps> = ({
         </div>
       </div>
 
-      {/* Rows */}
+      {/* Rows (bounded scroll area so expanding long lists never pushes composer off-screen) */}
       {!collapsed && (
-        <div className="space-y-0.5 border-t border-[var(--border)] bg-[var(--code-bg)] px-2 py-1.5">
+        <div className="max-h-64 space-y-0.5 overflow-y-auto border-t border-[var(--border)] bg-[var(--code-bg)] px-2 py-1.5">
           {displayTasks.map((task, idx) => {
             const isLast = idx === displayTasks.length - 1 && overflowTotal === 0;
             const isDone = task.status === "completed";

@@ -59,7 +59,13 @@ function statusMeta(
   status: AgentSessionRecord["status"],
   isError?: boolean
 ): { label: string; badgeClass: string } {
-  if (status === "running" || status === "starting") {
+  if (status === "starting") {
+    return {
+      label: "启动中",
+      badgeClass: "bg-[var(--warning-bg)] text-[var(--warning-text)]",
+    };
+  }
+  if (status === "running") {
     return {
       label: "运行中",
       badgeClass: "bg-[var(--warning-bg)] text-[var(--warning-text)]",
@@ -135,6 +141,10 @@ export const SubagentCard: React.FC<SubagentCardProps> = ({
   const isActive =
     status === "running" ||
     status === "starting" ||
+    status === "waiting_approval" ||
+    status === "waiting_input";
+  const canSteer =
+    status === "running" ||
     status === "waiting_approval" ||
     status === "waiting_input";
   const isPaused = status === "paused";
@@ -468,25 +478,28 @@ export const SubagentCard: React.FC<SubagentCardProps> = ({
             <input
               type="text"
               value={inputText}
+              disabled={busyAction || (isActive && !canSteer)}
               onChange={(e) => setInputText(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   if (isActive) {
-                    void handleSteer();
+                    if (canSteer) void handleSteer();
                   } else {
                     void handleResume(undefined, inputText);
                   }
                 }
               }}
-              placeholder={isActive ? "插话引导…" : "继续指令…"}
-              className="orca-input h-8 min-w-[180px] flex-1 bg-[var(--surface)] px-2.5 text-[12px]"
+              placeholder={
+                isActive ? (canSteer ? "插话引导…" : "启动中…") : "继续指令…"
+              }
+              className="orca-input h-8 min-w-[180px] flex-1 bg-[var(--surface)] px-2.5 text-[12px] disabled:opacity-50"
             />
             {isActive ? (
               <>
                 <button
                   type="button"
-                  disabled={busyAction || !inputText.trim()}
+                  disabled={busyAction || !canSteer || !inputText.trim()}
                   onClick={() => void handleSteer()}
                   className="orca-btn-primary h-8 px-3 text-[12px]"
                 >

@@ -239,13 +239,18 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
 
     if (isEditingText) return;
 
-    if (event.key === "Tab") {
-      event.preventDefault();
-      const totalTabs = questionCount + 1;
-      setActiveTab((curr) =>
-        event.shiftKey ? (curr - 1 + totalTabs) % totalTabs : (curr + 1) % totalTabs
-      );
-      return;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const inTabList = Boolean(target?.closest('[role="tablist"]'));
+      if (inTabList) {
+        event.preventDefault();
+        const totalTabs = questionCount + 1;
+        setActiveTab((curr) =>
+          event.key === "ArrowLeft"
+            ? (curr - 1 + totalTabs) % totalTabs
+            : (curr + 1) % totalTabs
+        );
+        return;
+      }
     }
 
     if (activeTab < questionCount && /^[1-4]$/.test(event.key)) {
@@ -355,7 +360,10 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
       </div>
 
       {/* Tab Strip */}
-      <div className="mt-2.5 flex flex-wrap items-center gap-1 border-b border-[var(--border)] pb-2">
+      <div
+        role="tablist"
+        className="mt-2.5 flex flex-wrap items-center gap-1 border-b border-[var(--border)] pb-2"
+      >
         {request.questions.map((q, idx) => {
           const answered = Boolean(drafts[idx] && isQuestionAnswered(q, drafts[idx]));
           const active = activeTab === idx;
@@ -604,60 +612,46 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
       )}
 
       {/* Footer */}
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-2.5">
-        <div className="flex items-center gap-2 text-[11px] text-[var(--fg-3)]">
-          <kbd className="font-mono-code rounded-[4px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-1 py-0.5 text-[10px]">
-            1-4
-          </kbd>
-          <kbd className="font-mono-code rounded-[4px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-1 py-0.5 text-[10px]">
-            Tab
-          </kbd>
-          <kbd className="font-mono-code rounded-[4px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-1 py-0.5 text-[10px]">
-            Esc
-          </kbd>
-        </div>
-
-        <div className="flex items-center gap-2">
+      <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border)] pt-2.5">
+        <button
+          type="button"
+          disabled={submitting}
+          onClick={() => void handleCancel()}
+          className="orca-btn-ghost h-8 px-3 text-[12.5px]"
+        >
+          <X className="h-3.5 w-3.5" />
+          跳过
+        </button>
+        {activeTab < questionCount ? (
           <button
             type="button"
             disabled={submitting}
-            onClick={() => void handleCancel()}
-            className="orca-btn-ghost h-8 px-3 text-[12.5px]"
+            onClick={() => {
+              if (questionCount === 1 && answeredCount === 1) {
+                void handleSubmit();
+              } else {
+                setActiveTab((curr) => Math.min(submitTabIndex, curr + 1));
+              }
+            }}
+            className="orca-btn-primary h-8 px-3.5 text-[12.5px]"
           >
-            <X className="h-3.5 w-3.5" />
-            跳过
+            {questionCount === 1 && answeredCount === 1
+              ? "提交"
+              : activeTab === questionCount - 1
+              ? "核对提交"
+              : "下一题"}
           </button>
-          {activeTab < questionCount ? (
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => {
-                if (questionCount === 1 && answeredCount === 1) {
-                  void handleSubmit();
-                } else {
-                  setActiveTab((curr) => Math.min(submitTabIndex, curr + 1));
-                }
-              }}
-              className="orca-btn-primary h-8 px-3.5 text-[12.5px]"
-            >
-              {questionCount === 1 && answeredCount === 1
-                ? "提交"
-                : activeTab === questionCount - 1
-                ? "核对提交"
-                : "下一题"}
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => void handleSubmit()}
-              className="orca-btn-primary h-8 px-3.5 text-[12.5px]"
-            >
-              <Check className="h-3.5 w-3.5" />
-              提交
-            </button>
-          )}
-        </div>
+        ) : (
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={() => void handleSubmit()}
+            className="orca-btn-primary h-8 px-3.5 text-[12.5px]"
+          >
+            <Check className="h-3.5 w-3.5" />
+            提交
+          </button>
+        )}
       </div>
     </div>
   );

@@ -38,6 +38,25 @@ import {
 import { invokeCmd, isTauriRuntime, listenEvent } from "../lib/tauri";
 import { buildModelOptions, EMPTY_MODEL_SETTINGS, type ModelOption } from "../lib/modelOptions";
 import { estimateTokensFromText } from "../lib/tokenFormat";
+import {
+  beginPendingSnapshot,
+  captureStatusSeq,
+  collectCascadeSessionIds,
+  collectFolderSeedSessionIds,
+  collectProjectSeedSessionIds,
+  createPendingReconcileTracker,
+  createSessionStatusTracker,
+  pruneSessionList,
+  pruneSubagentsByParent,
+  reconcilePendingSnapshot,
+  reconcileSessionSnapshot,
+  recordPendingArrived,
+  recordPendingResolved,
+  recordPendingSessionsEvicted,
+  recordSessionsDeleted,
+  recordSessionStatusEvent,
+  shouldApplySessionCommandResult,
+} from "./storeReconcile";
 
 export interface LiveStreamingSpeed {
   messageId: string;
@@ -257,10 +276,16 @@ export function useMarisaStore(): MarisaStore {
   activeSessionRef.current = activeSessionId;
   const sessionsRef = useRef<AgentSessionRecord[]>(sessions);
   sessionsRef.current = sessions;
+  const subagentsByParentRef = useRef<Record<string, SubagentRunSummary[]>>(subagentsByParent);
+  subagentsByParentRef.current = subagentsByParent;
   const todosBySessionRef = useRef<Record<string, SessionTodoState>>(todosBySession);
   todosBySessionRef.current = todosBySession;
   const streamEpochRef = useRef<Record<string, number>>({});
   const todoEpochRef = useRef<Record<string, number>>({});
+  const refreshAllSeqRef = useRef(0);
+  const questionTrackerRef = useRef(createPendingReconcileTracker());
+  const approvalTrackerRef = useRef(createPendingReconcileTracker());
+  const statusTrackerRef = useRef(createSessionStatusTracker());
   const speedTrackersRef = useRef<Record<string, StreamSpeedTracker>>({});
   const sessionStatsLoadedRef = useRef<Set<string>>(new Set());
   const sessionStatsSeqRef = useRef<Record<string, number>>({});
@@ -292,6 +317,7 @@ export function useMarisaStore(): MarisaStore {
 
   const refreshProjectData = useCallback(async (projectId: string) => {
     const seq = ++projectRefreshSeqRef.current;
+    const statusStartSeq = captureStatusSeq(statusTrackerRef.current);
     setProjectDataError(null);
     const [fldsRes, tksRes, memsRes, sessRes] = await Promise.allSettled([
       invokeCmd("list_folders", { projectId }),
@@ -339,8 +365,25 @@ export function useMarisaStore(): MarisaStore {
 
     const sess = sessRes.status === "fulfilled" ? sessRes.value : [];
     if (sessRes.status === "fulfilled") {
-      setSessions(sess);
-      setSessionsByProject((prev) => ({ ...prev, [projectId]: sess }));
+      setSessions((prev) =>
+        reconcileSessionSnapshot(
+          statusTrackerRef.current,
+          prev,
+          sess,
+          projectId,
+          statusStartSeq
+        )
+      );
+      setSessionsByProject((prev) => ({
+        ...prev,
+        [projectId]: reconcileSessionSnapshot(
+          statusTrackerRef.current,
+          prev[projectId] ?? [],
+          sess,
+          projectId,
+          statusStartSeq
+        ),
+      }));
     } else {
       errors.push(
         sessRes.reason instanceof Error
@@ -361,37 +404,62 @@ export function useMarisaStore(): MarisaStore {
 
     // Reconstruct subagent index from persisted child sessions (supports arbitrary nesting depth)
     const folderAliasById = new Map(flds.map((f) => [f.id, f.alias]));
-    const grouped: Record<string, SubagentRunSummary[]> = {};
-    for (const s of sess) {
-      if (s.scope === "subagent" && s.parentSessionId) {
-        grouped[s.parentSessionId] = grouped[s.parentSessionId] ?? [];
-        grouped[s.parentSessionId].push({
-          subSession: s,
-          folderAlias: (s.folderId && folderAliasById.get(s.folderId)) || "folder",
-          prompt: s.title,
-          completed: !isSessionActiveStatus(s.status),
-        });
-      }
-    }
+    const statusTracker = statusTrackerRef.current;
     setSubagentsByParent((prev) => {
-      const merged: Record<string, SubagentRunSummary[]> = { ...grouped };
+      const merged: Record<string, SubagentRunSummary[]> = {};
+      for (const s of sess) {
+        if (
+          s.scope === "subagent" &&
+          s.parentSessionId &&
+          !statusTracker.deletedSessions.has(s.id) &&
+          !statusTracker.deletedSessions.has(s.parentSessionId)
+        ) {
+          merged[s.parentSessionId] = merged[s.parentSessionId] ?? [];
+          merged[s.parentSessionId].push({
+            subSession: s,
+            folderAlias: (s.folderId && folderAliasById.get(s.folderId)) || "folder",
+            prompt: s.title,
+            completed: !isSessionActiveStatus(s.status),
+          });
+        }
+      }
       for (const [parentId, existingList] of Object.entries(prev)) {
+        if (statusTracker.deletedSessions.has(parentId)) continue;
         const current = merged[parentId] ?? [];
         for (const item of existingList) {
+          if (statusTracker.deletedSessions.has(item.subSession.id)) continue;
+          const liveSeq =
+            statusTracker.lastEventSeqBySession.get(item.subSession.id) ?? 0;
           const matchIdx = current.findIndex(
             (x) => x.subSession.id === item.subSession.id
           );
           if (matchIdx >= 0) {
+            const subSession =
+              liveSeq > statusStartSeq
+                ? item.subSession
+                : current[matchIdx].subSession;
             current[matchIdx] = {
               ...current[matchIdx],
+              subSession,
+              completed:
+                liveSeq > statusStartSeq
+                  ? item.completed
+                  : current[matchIdx].completed,
               prompt: item.prompt || current[matchIdx].prompt,
               summary: item.summary ?? current[matchIdx].summary,
               isError: item.isError ?? current[matchIdx].isError,
               steers: item.steers ?? current[matchIdx].steers,
             };
+          } else if (
+            liveSeq > statusStartSeq &&
+            item.subSession.projectId === projectId
+          ) {
+            current.push(item);
           }
         }
-        merged[parentId] = current;
+        if (current.length > 0) {
+          merged[parentId] = current;
+        }
       }
       return merged;
     });
@@ -403,6 +471,7 @@ export function useMarisaStore(): MarisaStore {
       setSessionsByProject({});
       return;
     }
+    const statusStartSeq = captureStatusSeq(statusTrackerRef.current);
     const entries = await Promise.all(
       projs.map(async (p) => {
         const [fRes, sRes] = await Promise.allSettled([
@@ -426,7 +495,15 @@ export function useMarisaStore(): MarisaStore {
     setSessionsByProject((prev) => {
       const next: Record<string, AgentSessionRecord[]> = {};
       for (const e of entries) {
-        next[e.projectId] = e.sessions ?? prev[e.projectId] ?? [];
+        next[e.projectId] = e.sessions
+          ? reconcileSessionSnapshot(
+              statusTrackerRef.current,
+              prev[e.projectId] ?? [],
+              e.sessions,
+              e.projectId,
+              statusStartSeq
+            )
+          : prev[e.projectId] ?? [];
       }
       return next;
     });
@@ -446,6 +523,9 @@ export function useMarisaStore(): MarisaStore {
   );
 
   const refreshAll = useCallback(async () => {
+    const refreshSeq = ++refreshAllSeqRef.current;
+    const approvalStartSeq = beginPendingSnapshot(approvalTrackerRef.current);
+    const questionStartSeq = beginPendingSnapshot(questionTrackerRef.current);
     setLoading(true);
     try {
       const [cfg, mdls, modelCfg, srvs, projs, approvals, questions, upd] = await Promise.all([
@@ -458,13 +538,30 @@ export function useMarisaStore(): MarisaStore {
         invokeCmd("list_pending_questions", {}).catch(() => [] as AskUserQuestionRequest[]),
         invokeCmd("get_update_state", {}).catch(() => null),
       ]);
+      if (refreshSeq !== refreshAllSeqRef.current) {
+        return;
+      }
       setSettings(cfg);
       setBuiltinModels(mdls);
       setModelSettings(modelCfg);
       setServers(srvs);
       setProjects(projs);
-      setPendingApprovals(approvals);
-      setPendingQuestions(questions);
+      setPendingApprovals((prev) =>
+        reconcilePendingSnapshot(
+          approvalTrackerRef.current,
+          prev,
+          approvals,
+          approvalStartSeq
+        )
+      );
+      setPendingQuestions((prev) =>
+        reconcilePendingSnapshot(
+          questionTrackerRef.current,
+          prev,
+          questions,
+          questionStartSeq
+        )
+      );
       applyUpdateState(upd);
 
       const nextProjId =
@@ -489,9 +586,13 @@ export function useMarisaStore(): MarisaStore {
         setSessionsByProject({});
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (refreshSeq === refreshAllSeqRef.current) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setLoading(false);
+      if (refreshSeq === refreshAllSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [applyUpdateState, refreshAllProjectsTree, refreshProjectData]);
 
@@ -595,6 +696,80 @@ export function useMarisaStore(): MarisaStore {
       return changed ? next : prev;
     });
   }, []);
+
+  const evictSessionsCascade = useCallback(
+    (seedIds: Iterable<string>) => {
+      const deletedIds = collectCascadeSessionIds(seedIds, {
+        sessions: sessionsRef.current,
+        sessionsByProject: sessionsByProjectRef.current,
+        subagentsByParent: subagentsByParentRef.current,
+      });
+      if (deletedIds.size === 0) return;
+
+      for (const id of deletedIds) {
+        streamEpochRef.current[id] = (streamEpochRef.current[id] ?? 0) + 1;
+        todoEpochRef.current[id] = (todoEpochRef.current[id] ?? 0) + 1;
+      }
+      recordSessionsDeleted(statusTrackerRef.current, deletedIds);
+      recordPendingSessionsEvicted(questionTrackerRef.current, deletedIds);
+      recordPendingSessionsEvicted(approvalTrackerRef.current, deletedIds);
+
+      setSessions((prev) => pruneSessionList(prev, deletedIds));
+      setSessionsByProject((prev) => {
+        let changed = false;
+        const next: Record<string, AgentSessionRecord[]> = {};
+        for (const [pid, list] of Object.entries(prev)) {
+          const pruned = pruneSessionList(list, deletedIds);
+          if (pruned !== list) changed = true;
+          next[pid] = pruned;
+        }
+        return changed ? next : prev;
+      });
+      setSubagentsByParent((prev) => pruneSubagentsByParent(prev, deletedIds));
+      setMessagesBySession((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of deletedIds) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setTodosBySession((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of deletedIds) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setTodoCompletedHiddenBySession((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of deletedIds) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setPendingApprovals((prev) =>
+        prev.filter((a) => !deletedIds.has(a.sessionId) && !deletedIds.has(a.rootSessionId))
+      );
+      setPendingQuestions((prev) =>
+        prev.filter((q) => !deletedIds.has(q.sessionId) && !deletedIds.has(q.rootSessionId))
+      );
+      evictSessionStats(deletedIds);
+      setActiveSessionId((curr) => (curr && deletedIds.has(curr) ? null : curr));
+    },
+    [evictSessionStats]
+  );
 
   const loadSessionTokenStats = useCallback(async (sessionId: string) => {
     const seq = (sessionStatsSeqRef.current[sessionId] ?? 0) + 1;
@@ -701,10 +876,15 @@ export function useMarisaStore(): MarisaStore {
 
     const applyStreamEvent = (evt: SessionStreamEvent) => {
       const { sessionId, rootSessionId, timestamp, payload } = evt;
+      const statusTracker = statusTrackerRef.current;
+      if (statusTracker.deletedSessions.has(sessionId)) {
+        return;
+      }
       streamEpochRef.current[sessionId] = (streamEpochRef.current[sessionId] ?? 0) + 1;
 
       switch (payload.kind) {
         case "status_changed": {
+          recordSessionStatusEvent(statusTracker, sessionId);
           setSessions((prev) =>
             prev.map((s) =>
               s.id === sessionId ? { ...s, status: payload.status } : s
@@ -969,6 +1149,17 @@ export function useMarisaStore(): MarisaStore {
         }
         case "subagent_spawned": {
           const parentKey = payload.subSession.parentSessionId ?? rootSessionId;
+          if (
+            statusTracker.deletedSessions.has(payload.subSession.id) ||
+            statusTracker.deletedSessions.has(parentKey)
+          ) {
+            break;
+          }
+          if (payload.subSession.id !== sessionId) {
+            streamEpochRef.current[payload.subSession.id] =
+              (streamEpochRef.current[payload.subSession.id] ?? 0) + 1;
+          }
+          recordSessionStatusEvent(statusTracker, payload.subSession.id);
           setSessions((prev) => {
             if (prev.some((s) => s.id === payload.subSession.id)) {
               return prev.map((s) =>
@@ -1010,6 +1201,17 @@ export function useMarisaStore(): MarisaStore {
         }
         case "subagent_updated": {
           const parentKey = payload.subSession.parentSessionId ?? rootSessionId;
+          if (
+            statusTracker.deletedSessions.has(payload.subSession.id) ||
+            statusTracker.deletedSessions.has(parentKey)
+          ) {
+            break;
+          }
+          if (payload.subSession.id !== sessionId) {
+            streamEpochRef.current[payload.subSession.id] =
+              (streamEpochRef.current[payload.subSession.id] ?? 0) + 1;
+          }
+          recordSessionStatusEvent(statusTracker, payload.subSession.id);
           setSessions((prev) => {
             if (prev.some((s) => s.id === payload.subSession.id)) {
               return prev.map((s) =>
@@ -1063,6 +1265,14 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "subagent_completed": {
+          if (statusTracker.deletedSessions.has(payload.subSessionId)) {
+            break;
+          }
+          if (payload.subSessionId !== sessionId) {
+            streamEpochRef.current[payload.subSessionId] =
+              (streamEpochRef.current[payload.subSessionId] ?? 0) + 1;
+          }
+          recordSessionStatusEvent(statusTracker, payload.subSessionId);
           const nextStatus: AgentSessionRecord["status"] = payload.paused
             ? "paused"
             : payload.isError
@@ -1135,28 +1345,34 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "question_required": {
-          setPendingQuestions((prev) =>
-            prev.some((q) => q.id === payload.request.id)
-              ? prev
-              : [...prev, payload.request]
-          );
+          if (recordPendingArrived(questionTrackerRef.current, payload.request)) {
+            setPendingQuestions((prev) =>
+              prev.some((q) => q.id === payload.request.id)
+                ? prev
+                : [...prev, payload.request]
+            );
+          }
           break;
         }
         case "question_resolved": {
+          recordPendingResolved(questionTrackerRef.current, payload.requestId);
           setPendingQuestions((prev) =>
             prev.filter((q) => q.id !== payload.requestId)
           );
           break;
         }
         case "approval_required": {
-          setPendingApprovals((prev) =>
-            prev.some((a) => a.id === payload.request.id)
-              ? prev
-              : [...prev, payload.request]
-          );
+          if (recordPendingArrived(approvalTrackerRef.current, payload.request)) {
+            setPendingApprovals((prev) =>
+              prev.some((a) => a.id === payload.request.id)
+                ? prev
+                : [...prev, payload.request]
+            );
+          }
           break;
         }
         case "approval_resolved": {
+          recordPendingResolved(approvalTrackerRef.current, payload.requestId);
           setPendingApprovals((prev) =>
             prev.filter((a) => a.id !== payload.requestId)
           );
@@ -1245,16 +1461,20 @@ export function useMarisaStore(): MarisaStore {
       ),
       register(
         listenEvent(TAURI_EVENTS.QUESTION_REQUIRED, (req) => {
-          setPendingQuestions((prev) =>
-            prev.some((q) => q.id === req.id) ? prev : [...prev, req]
-          );
+          if (recordPendingArrived(questionTrackerRef.current, req)) {
+            setPendingQuestions((prev) =>
+              prev.some((q) => q.id === req.id) ? prev : [...prev, req]
+            );
+          }
         })
       ),
       register(
         listenEvent(TAURI_EVENTS.APPROVAL_REQUIRED, (req) => {
-          setPendingApprovals((prev) =>
-            prev.some((a) => a.id === req.id) ? prev : [...prev, req]
-          );
+          if (recordPendingArrived(approvalTrackerRef.current, req)) {
+            setPendingApprovals((prev) =>
+              prev.some((a) => a.id === req.id) ? prev : [...prev, req]
+            );
+          }
         })
       ),
       register(
@@ -1520,15 +1740,12 @@ export function useMarisaStore(): MarisaStore {
     (id: string) =>
       wrapErr(async () => {
         await invokeCmd("delete_project", { id });
-        const affectedSessions = (sessionsByProjectRef.current[id] ?? sessionsRef.current.filter((s) => s.projectId === id))
-          .map((s) => s.id);
-        evictSessionStats(affectedSessions);
-        if (
-          activeSessionRef.current &&
-          affectedSessions.includes(activeSessionRef.current)
-        ) {
-          setActiveSessionId(null);
-        }
+        const seedIds = collectProjectSeedSessionIds(id, {
+          sessions: sessionsRef.current,
+          sessionsByProject: sessionsByProjectRef.current,
+          subagentsByParent: subagentsByParentRef.current,
+        });
+        evictSessionsCascade(seedIds);
         setFoldersByProject((prev) => {
           const next = { ...prev };
           delete next[id];
@@ -1547,7 +1764,7 @@ export function useMarisaStore(): MarisaStore {
           return next;
         });
       }),
-    [evictSessionStats, wrapErr]
+    [evictSessionsCascade, wrapErr]
   );
 
   const addFolder = useCallback(
@@ -1589,25 +1806,12 @@ export function useMarisaStore(): MarisaStore {
     (id: string) =>
       wrapErr(async () => {
         await invokeCmd("remove_folder", { id });
-        const allSess = Object.values(sessionsByProjectRef.current).flat();
-        const affectedSessions = (allSess.length > 0 ? allSess : sessionsRef.current)
-          .filter((s) => s.folderId === id)
-          .map((s) => s.id);
-        evictSessionStats(affectedSessions);
-        setSessions((prev) => prev.filter((s) => s.folderId !== id));
-        setSessionsByProject((prev) => {
-          const next: Record<string, AgentSessionRecord[]> = {};
-          for (const [pid, list] of Object.entries(prev)) {
-            next[pid] = list.filter((s) => s.folderId !== id);
-          }
-          return next;
+        const seedIds = collectFolderSeedSessionIds(id, {
+          sessions: sessionsRef.current,
+          sessionsByProject: sessionsByProjectRef.current,
+          subagentsByParent: subagentsByParentRef.current,
         });
-        if (
-          activeSessionRef.current &&
-          affectedSessions.includes(activeSessionRef.current)
-        ) {
-          setActiveSessionId(null);
-        }
+        evictSessionsCascade(seedIds);
         setFolders((prev) => prev.filter((f) => f.id !== id));
         setFoldersByProject((prev) => {
           const next: Record<string, ProjectFolder[]> = {};
@@ -1617,7 +1821,7 @@ export function useMarisaStore(): MarisaStore {
           return next;
         });
       }),
-    [evictSessionStats, wrapErr]
+    [evictSessionsCascade, wrapErr]
   );
 
   const createTask = useCallback(
@@ -1690,6 +1894,7 @@ export function useMarisaStore(): MarisaStore {
     (input: CreateSessionInput) =>
       wrapErr(async () => {
         const rec = await invokeCmd("create_session", { input });
+        recordSessionStatusEvent(statusTrackerRef.current, rec.id);
         setSessionsByProject((prev) => {
           const existing = prev[rec.projectId] ?? [];
           return {
@@ -1715,113 +1920,9 @@ export function useMarisaStore(): MarisaStore {
     (sessionId: string) =>
       wrapErr(async () => {
         await invokeCmd("delete_session", { sessionId });
-        const allKnown: AgentSessionRecord[] = [
-          ...sessionsRef.current,
-          ...Object.values(sessionsByProjectRef.current).flat(),
-        ];
-        const deletedIds = new Set<string>([sessionId]);
-        let expanded = true;
-        while (expanded) {
-          expanded = false;
-          for (const s of allKnown) {
-            if (s.parentSessionId && deletedIds.has(s.parentSessionId) && !deletedIds.has(s.id)) {
-              deletedIds.add(s.id);
-              expanded = true;
-            }
-          }
-        }
-        setSessions((prev) => {
-          let grow = true;
-          while (grow) {
-            grow = false;
-            for (const s of prev) {
-              if (s.parentSessionId && deletedIds.has(s.parentSessionId) && !deletedIds.has(s.id)) {
-                deletedIds.add(s.id);
-                grow = true;
-              }
-            }
-          }
-          for (const id of deletedIds) {
-            streamEpochRef.current[id] = (streamEpochRef.current[id] ?? 0) + 1;
-            todoEpochRef.current[id] = (todoEpochRef.current[id] ?? 0) + 1;
-          }
-          return prev.filter((s) => !deletedIds.has(s.id));
-        });
-        setSessionsByProject((prev) => {
-          const next: Record<string, AgentSessionRecord[]> = {};
-          for (const [pid, list] of Object.entries(prev)) {
-            next[pid] = list.filter((s) => !deletedIds.has(s.id));
-          }
-          return next;
-        });
-        setSubagentsByParent((prev) => {
-          const next: Record<string, SubagentRunSummary[]> = {};
-          for (const [parentId, list] of Object.entries(prev)) {
-            if (deletedIds.has(parentId)) {
-              for (const item of list) {
-                deletedIds.add(item.subSession.id);
-                streamEpochRef.current[item.subSession.id] =
-                  (streamEpochRef.current[item.subSession.id] ?? 0) + 1;
-                todoEpochRef.current[item.subSession.id] =
-                  (todoEpochRef.current[item.subSession.id] ?? 0) + 1;
-              }
-              continue;
-            }
-            const filtered = list.filter(
-              (item) =>
-                !deletedIds.has(item.subSession.id) &&
-                (!item.subSession.parentSessionId ||
-                  !deletedIds.has(item.subSession.parentSessionId))
-            );
-            if (filtered.length > 0) {
-              next[parentId] = filtered;
-            }
-          }
-          return next;
-        });
-        setMessagesBySession((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          for (const id of deletedIds) {
-            if (id in next) {
-              delete next[id];
-              changed = true;
-            }
-          }
-          return changed ? next : prev;
-        });
-        setTodosBySession((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          for (const id of deletedIds) {
-            if (id in next) {
-              delete next[id];
-              changed = true;
-            }
-          }
-          return changed ? next : prev;
-        });
-        setTodoCompletedHiddenBySession((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          for (const id of deletedIds) {
-            if (id in next) {
-              delete next[id];
-              changed = true;
-            }
-          }
-          return changed ? next : prev;
-        });
-        setPendingApprovals((prev) =>
-          prev.filter((a) => !deletedIds.has(a.sessionId) && !deletedIds.has(a.rootSessionId))
-        );
-        setPendingQuestions((prev) =>
-          prev.filter((q) => !deletedIds.has(q.sessionId) && !deletedIds.has(q.rootSessionId))
-        );
-        evictSessionStats(deletedIds);
-        setActiveSessionId((curr) => (curr && deletedIds.has(curr) ? null : curr));
+        evictSessionsCascade([sessionId]);
       }),
-    [evictSessionStats, wrapErr]
+    [evictSessionsCascade, wrapErr]
   );
 
   const sendPrompt = useCallback(
@@ -1881,15 +1982,28 @@ export function useMarisaStore(): MarisaStore {
       }
     ) =>
       wrapErr(async () => {
+        const startSeq = captureStatusSeq(statusTrackerRef.current);
         const updated = await invokeCmd("update_session_config", {
           sessionId,
           ...patch,
         });
-        setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+        if (statusTrackerRef.current.deletedSessions.has(sessionId)) {
+          return;
+        }
+        const keepLiveStatus = !shouldApplySessionCommandResult(
+          statusTrackerRef.current,
+          sessionId,
+          startSeq
+        );
+        const mergeRecord = (curr: AgentSessionRecord) =>
+          keepLiveStatus ? { ...updated, status: curr.status } : updated;
+        setSessions((prev) =>
+          prev.map((s) => (s.id === sessionId ? mergeRecord(s) : s))
+        );
         setSessionsByProject((prev) => ({
           ...prev,
           [updated.projectId]: (prev[updated.projectId] ?? []).map((s) =>
-            s.id === sessionId ? updated : s
+            s.id === sessionId ? mergeRecord(s) : s
           ),
         }));
       }),
@@ -1899,10 +2013,9 @@ export function useMarisaStore(): MarisaStore {
   const respondQuestion = useCallback(
     (response: AskUserQuestionResponse) =>
       wrapErr(async () => {
-        const resolved = await invokeCmd("respond_question", { response });
-        if (resolved) {
-          setPendingQuestions((prev) => prev.filter((q) => q.id !== response.requestId));
-        }
+        await invokeCmd("respond_question", { response });
+        recordPendingResolved(questionTrackerRef.current, response.requestId);
+        setPendingQuestions((prev) => prev.filter((q) => q.id !== response.requestId));
       }),
     [wrapErr]
   );
@@ -1910,15 +2023,17 @@ export function useMarisaStore(): MarisaStore {
   const respondApproval = useCallback(
     (decision: ApprovalDecision) =>
       wrapErr(async () => {
-        const resolved = await invokeCmd("respond_approval", { decision });
-        if (resolved) {
-          setPendingApprovals((prev) => prev.filter((a) => a.id !== decision.requestId));
-        }
+        await invokeCmd("respond_approval", { decision });
+        recordPendingResolved(approvalTrackerRef.current, decision.requestId);
+        setPendingApprovals((prev) => prev.filter((a) => a.id !== decision.requestId));
       }),
     [wrapErr]
   );
 
   const syncSubagentRecord = useCallback((updated: AgentSessionRecord) => {
+    if (statusTrackerRef.current.deletedSessions.has(updated.id)) {
+      return;
+    }
     setSessions((prev) =>
       prev.some((s) => s.id === updated.id)
         ? prev.map((s) => (s.id === updated.id ? updated : s))
@@ -1954,8 +2069,11 @@ export function useMarisaStore(): MarisaStore {
   const pauseSubagent = useCallback(
     (sessionId: string) =>
       wrapErr(async () => {
+        const startSeq = captureStatusSeq(statusTrackerRef.current);
         const updated = await invokeCmd("pause_subagent", { sessionId });
-        syncSubagentRecord(updated);
+        if (shouldApplySessionCommandResult(statusTrackerRef.current, sessionId, startSeq)) {
+          syncSubagentRecord(updated);
+        }
         return updated;
       }),
     [syncSubagentRecord, wrapErr]
@@ -1971,13 +2089,16 @@ export function useMarisaStore(): MarisaStore {
       }
     ) =>
       wrapErr(async () => {
+        const startSeq = captureStatusSeq(statusTrackerRef.current);
         const updated = await invokeCmd("resume_subagent", {
           sessionId,
           prompt: opts?.prompt,
           model: opts?.model,
           thinkingLevel: opts?.thinkingLevel,
         });
-        syncSubagentRecord(updated);
+        if (shouldApplySessionCommandResult(statusTrackerRef.current, sessionId, startSeq)) {
+          syncSubagentRecord(updated);
+        }
         return updated;
       }),
     [syncSubagentRecord, wrapErr]

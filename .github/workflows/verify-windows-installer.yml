@@ -1,0 +1,62 @@
+name: Verify Windows Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+jobs:
+  verify-nsis-and-msi:
+    runs-on: windows-latest
+    steps:
+      - name: Download and verify SHA256
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          $base = "https://github.com/${{ github.repository }}/releases/download/$tag"
+          New-Item -ItemType Directory -Force -Path verify | Out-Null
+          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile "verify/SHA256SUMS.txt"
+          Get-Content verify/SHA256SUMS.txt
+          $lines = Get-Content verify/SHA256SUMS.txt
+          foreach ($line in $lines) {
+            if ($line -match '^([0-9a-f]{64})\s+(.+)$') {
+              $expected = $Matches[1]
+              $file = $Matches[2].Trim()
+              Write-Host "Downloading $file..."
+              Invoke-WebRequest -Uri "$base/$file" -OutFile "verify/$file"
+              $actual = (Get-FileHash -Algorithm SHA256 "verify/$file").Hash.ToLower()
+              Write-Host "$file sha256=$actual (match=$($actual -eq $expected))"
+              if ($actual -ne $expected) { throw "SHA256 mismatch for $file" }
+            }
+          }
+
+      - name: Test NSIS silent install
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem verify -Filter "*-setup.exe" | Select-Object -First 1).FullName
+          $dest = "$env:RUNNER_TEMP\marisa-nsis-test"
+          Write-Host "Running $exe /S /D=$dest"
+          $p = Start-Process -FilePath $exe -ArgumentList "/S", "/D=$dest" -Wait -PassThru
+          Write-Host "NSIS exit code: $($p.ExitCode)"
+          if (Test-Path $dest) {
+            Get-ChildItem -Recurse $dest | Select-Object FullName, Length | Format-Table -AutoSize
+          } else {
+            Write-Host "Destination directory was NOT created!"
+          }
+          if ($p.ExitCode -ne 0) { throw "NSIS installer failed with exit code $($p.ExitCode)" }
+          if (-not (Test-Path "$dest\marisa-desktop.exe")) { throw "marisa-desktop.exe missing after NSIS install!" }
+          if (-not (Test-Path "$dest\agents\marisa-agent-windows-x64.exe")) { throw "marisa-agent-windows-x64.exe missing!" }
+          & "$dest\agents\marisa-agent-windows-x64.exe" --version
+
+      - name: Test MSI administrative extract
+        shell: pwsh
+        run: |
+          $msi = (Get-ChildItem verify -Filter "*.msi" | Select-Object -First 1).FullName
+          $dest = "$env:RUNNER_TEMP\marisa-msi-test"
+          $p = Start-Process -FilePath "msiexec.exe" -ArgumentList "/a", "`"$msi`"", "/qn", "TARGETDIR=`"$dest`"" -Wait -PassThru
+          Write-Host "MSI exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "MSI extract failed with exit code $($p.ExitCode)" }
+          Get-ChildItem -Recurse $dest | Select-Object FullName, Length | Format-Table -AutoSize

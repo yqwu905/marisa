@@ -433,8 +433,7 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
                         async move {
                             let (parts, body) = req.into_parts();
                             let body = body.collect().await?.to_bytes();
-                            let auth = parts.headers.get("authorization").cloned();
-                            let _ = sent.send((parts.method.clone(), parts.uri.path().to_owned(), auth, body));
+                            let _ = sent.send((parts.method.clone(), parts.uri.path().to_owned(), parts.headers, body));
                             let mut response = Response::builder();
                             let data = match (parts.method, parts.uri.path()) {
                                 (Method::GET, "/api/v1/models") => {
@@ -476,17 +475,25 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
     core.update_settings(&json!({"defaultUpstreamProxyMode":"direct"}))?;
     let provider = format!("marisa-custom-{}", uuid::Uuid::new_v4());
     let model = format!("{provider}/team/reasoner");
+    let request_headers = json!([
+        {"name": "X-Codehub-Token", "value": "fixture-codehub-token"},
+        {"name": "X-Client", "value": "fixture-client"}
+    ]);
     let discovery = core.model_settings.discover(
-        serde_json::from_value(json!({"id":provider,"baseUrl":base_url,"apiKey":"fixture-key"}))?,
+        serde_json::from_value(json!({
+            "id":provider,"baseUrl":base_url,"apiKey":"fixture-key","requestHeaders":request_headers
+        }))?,
         core.settings.lock().clone(),
     );
     let detected = serde_json::to_value(discovery.await?)?;
     assert_eq!(detected.as_array().unwrap().len(), 1);
     assert_eq!(detected[0]["modalities"], json!(["text", "image"]));
     assert_eq!(detected[0]["contextWindow"], 32000);
-    let (method, path, auth, _) = received.recv().await.unwrap();
+    let (method, path, headers, _) = received.recv().await.unwrap();
     assert_eq!((method, path.as_str()), (Method::GET, "/api/v1/models"));
-    assert_eq!(auth.unwrap(), "Bearer fixture-key");
+    assert_eq!(headers["authorization"], "Bearer fixture-key");
+    assert_eq!(headers["x-codehub-token"], "fixture-codehub-token");
+    assert_eq!(headers["x-client"], "fixture-client");
 
     let mut configured = detected[0].clone();
     configured["enabled"] = json!(true);
@@ -496,7 +503,8 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
         "builtinProviders": {},
         "customProviders": [{
             "id":provider, "name":"Local Fixture", "baseUrl":base_url, "enabled":true,
-            "maxTokensField":"max_completion_tokens","apiKey":"fixture-key","models":[configured]
+            "maxTokensField":"max_completion_tokens","apiKey":"fixture-key","models":[configured],
+            "requestHeaders": request_headers
         }]
     });
     let saved = core
@@ -507,6 +515,16 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
     assert!(
         !std::fs::read_to_string(core.root.join("model-settings.json"))?.contains("fixture-key")
     );
+    let settings = core.settings.lock().clone();
+    core.model_settings.discover(serde_json::from_value(json!({
+        "id":provider,"baseUrl":base_url,
+        "requestHeaders":[{"name":"x-codehub-token"},{"name":"X-Client","value":"draft-client"}]
+    }))?, settings).await?;
+    let (method, path, headers, _) = received.recv().await.unwrap();
+    assert_eq!((method, path.as_str()), (Method::GET, "/api/v1/models"));
+    assert_eq!(headers["authorization"], "Bearer fixture-key");
+    assert_eq!(headers["x-codehub-token"], "fixture-codehub-token");
+    assert_eq!(headers["x-client"], "draft-client");
 
     let project = core.db.project(
         None,
@@ -549,12 +567,14 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
             anyhow::bail!("runtime event pipe closed");
         })
         .await??;
-        let (method, path, auth, body) = received.recv().await.unwrap();
+        let (method, path, headers, body) = received.recv().await.unwrap();
         assert_eq!(
             (method, path.as_str()),
             (Method::POST, "/api/v1/chat/completions")
         );
-        assert_eq!(auth.unwrap(), "Bearer fixture-key");
+        assert_eq!(headers["authorization"], "Bearer fixture-key");
+        assert_eq!(headers["x-codehub-token"], "fixture-codehub-token");
+        assert_eq!(headers["x-client"], "fixture-client");
         let body: Value = serde_json::from_slice(&body)?;
         assert_eq!(body["model"], "team/reasoner");
         assert_eq!(body["max_completion_tokens"], max_tokens);
@@ -564,6 +584,10 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
             .as_object_mut()
             .unwrap()
             .remove("apiKey");
+        input["customProviders"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("requestHeaders");
         input["customProviders"][0]["models"][0]["maxTokens"] = json!(512);
         input["customProviders"][0]["models"][0]["defaultThinkingLevel"] = json!("low");
         core.model_settings

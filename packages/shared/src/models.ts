@@ -554,6 +554,13 @@ export interface CustomProvider {
 
 export interface CustomProviderSettings extends CustomProvider {
   hasApiKey: boolean;
+  requestHeaderNames: string[];
+}
+
+export interface RequestHeaderInput {
+  name: string;
+  /** Omit to keep the saved value for this header at the same base URL. */
+  value?: string;
 }
 
 export interface ModelSettings {
@@ -563,13 +570,14 @@ export interface ModelSettings {
 
 export interface SaveModelSettingsInput {
   builtinProviders: ModelSettings["builtinProviders"];
-  customProviders: (CustomProvider & { apiKey?: string })[];
+  customProviders: (CustomProvider & { apiKey?: string; requestHeaders?: RequestHeaderInput[] })[];
 }
 
 export interface DiscoverModelsInput {
   id: string;
   baseUrl: string;
   apiKey?: string;
+  requestHeaders?: RequestHeaderInput[];
 }
 
 export interface AppSettings {

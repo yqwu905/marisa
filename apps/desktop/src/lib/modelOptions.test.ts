@@ -33,10 +33,10 @@ describe("model visibility", () => {
       },
       customProviders: [{
         id: "local", name: "Lab", baseUrl: "http://localhost/v1", enabled: true, maxTokensField: "max_tokens",
-        hasApiKey: false, models: [custom("team/model", true), custom("another", false)],
+        hasApiKey: false, requestHeaderNames: [], models: [custom("team/model", true), custom("another", false)],
       }, {
         id: "hidden", name: "Hidden", baseUrl: "http://localhost/v1", enabled: false, maxTokensField: "max_tokens",
-        hasApiKey: false, models: [custom("model", true)],
+        hasApiKey: false, requestHeaderNames: [], models: [custom("model", true)],
       }],
     };
     const { catalog, enabled } = buildModelOptions(

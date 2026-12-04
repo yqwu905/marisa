@@ -5,6 +5,9 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
+import { SessionHub } from "../session-hub.js";
+import { RpcTransport } from "../rpc-transport.js";
 import type { AddressInfo } from "node:net";
 import { it, expect, vi } from "vitest";
 import { openParams } from "./fixtures.js";
@@ -247,6 +250,60 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
   }
 }, 20000);
 
+it("rejects a steer received during Pi's agent_end notification without launching another turn", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-late-steer-"));
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const transport = new RpcTransport(input, output);
+  const host = new RpcTransport(output, input);
+  const hub = new SessionHub("remote-agent", transport, home);
+  let settled!: () => void;
+  const idle = new Promise<void>(resolve => { settled = resolve; });
+  let steerResult!: (result: Promise<unknown>) => void;
+  const late = new Promise<unknown>(resolve => { steerResult = resolve; });
+  let starts = 0;
+  let modelCalls = 0;
+  let ended = false;
+  host.on("event.jsonlAppend", () => {});
+  host.on("event.session", params => {
+    const { payload } = params as SessionStreamEvent;
+    if (payload.kind === "status_changed" && payload.status === "running") starts++;
+    if (payload.kind === "status_changed" && payload.status === "idle" && ended) settled();
+    if (payload.kind === "agent_end" && !ended) {
+      ended = true;
+      // PassThrough delivers this RPC while Pi is still notifying listeners.
+      steerResult(host.request("session.steer", { sessionId: "s", text: "too late" }));
+    }
+  });
+  const gateway = createServer((_req, res) => {
+    modelCalls++;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(anthropicStream());
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  try {
+    const p = openParams("subagent");
+    p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (gateway.address() as AddressInfo).port,
+      llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+    await host.request("session.open", p);
+    const rejected = expect(late).rejects.toThrow("use resume");
+    await host.request("session.prompt", { sessionId: "s", text: "finish" });
+    await Promise.all([rejected, idle]);
+    expect(starts).toBe(1);
+    expect(modelCalls).toBe(1);
+  } finally {
+    await hub.shutdown();
+    transport.close();
+    host.close();
+    gateway.closeAllConnections();
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 it.each(["abort", "SIGINT", "SIGTERM", "EOF"] as const)("cancels an in-flight approval on %s", async action => {
   const home = await mkdtemp(join(tmpdir(), "marisa-cancel-"));
   const bodies: string[] = [];
@@ -261,7 +318,7 @@ it.each(["abort", "SIGINT", "SIGTERM", "EOF"] as const)("cancels an in-flight ap
   await once(server, "listening");
   const rt = start("remote-agent", home, {}, false);
   try {
-    const p = openParams("folder");
+    const p = openParams(action === "abort" ? "subagent" : "folder");
     p.cwd = home;
     p.session.model = "anthropic/" + model;
     p.session.approvalMode = "ask";
@@ -275,12 +332,20 @@ it.each(["abort", "SIGINT", "SIGTERM", "EOF"] as const)("cancels an in-flight ap
       for (const streamingBehavior of ["followUp", "steer"] as const) {
         await rt.call("session.prompt", { sessionId: "s", text: "queued-" + streamingBehavior, streamingBehavior });
       }
-      expect(await rt.call("session.abort", { sessionId: "s" })).toEqual({ aborted: true });
+      // Both RPCs arrive while Pi is waiting for approval. Steer reaches its
+      // insertion point only after the preceding abort has settled that turn.
+      const abort = rt.call("session.abort", { sessionId: "s" });
+      const lateSteer = rt.call("session.steer", { sessionId: "s", text: "late steer" });
+      await expect(lateSteer).rejects.toThrow("use resume");
+      expect(await abort).toEqual({ aborted: true });
+      expect(rt.events.filter(e => e.payload.kind === "status_changed" && e.payload.status === "running")).toHaveLength(1);
+      expect(bodies).toHaveLength(1);
       await rt.call("session.prompt", { sessionId: "s", text: "fresh prompt" });
       await vi.waitFor(() => expect(rt.events.filter(e => e.payload.kind === "agent_end")).toHaveLength(2));
       expect(bodies).toHaveLength(2);
       expect(bodies[1]).toContain("fresh prompt");
       expect(bodies.join("")).not.toContain("queued-");
+      expect(bodies.join("")).not.toContain("late steer");
       await rt.end();
     } else if (action === "EOF") rt.child.stdin.end();
     else rt.child.kill(action);
@@ -485,7 +550,7 @@ it("runs a custom OpenAI-compatible model through the SSH agent gateway", async 
         thinkingLevels: ["off", "low"], defaultThinkingLevel: "low",
       }],
     }] };
-    expect((await rt.call("runtime.ping", {})).customModels).toBe(true);
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ customModels: true, agentTools: true });
     expect(await rt.call("session.open", p)).toEqual({ sessionId: "s", model: p.session.model });
     await rt.call("session.prompt", { sessionId: "s", text: "Test the custom model" });
     await rt.settled;

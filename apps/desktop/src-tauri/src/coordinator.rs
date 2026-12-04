@@ -22,12 +22,12 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Weak,
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, OnceCell, RwLock, RwLockReadGuard};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, OnceCell, OwnedRwLockReadGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
 pub struct Node {
@@ -41,13 +41,16 @@ struct Binding {
     generation: String,
     project: String,
     busy: bool,
+    active_turn: Option<u64>,
     closing: bool,
 }
 struct PendingQuestion {
+    turn_id: u64,
     request: AskUserQuestionRequest,
     reply: oneshot::Sender<AskUserQuestionResponse>,
 }
 struct PendingApproval {
+    turn_id: u64,
     request: ApprovalRequest,
     reply: oneshot::Sender<ApprovalDecision>,
 }
@@ -80,7 +83,8 @@ pub struct Core {
     pub settings: Mutex<AppSettings>,
     pub model_settings: Arc<ModelSettings>,
     pub updater: crate::updater::Updater,
-    work_admission: RwLock<()>,
+    work_admission: Arc<RwLock<()>>,
+    next_turn: AtomicU64,
     shutting_down_for_update: AtomicBool,
     exiting: AtomicBool,
     instance_lock: Mutex<std::fs::File>,
@@ -97,7 +101,7 @@ pub struct Core {
     locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     input_gate: Mutex<()>,
     questions: Mutex<HashMap<String, PendingQuestion>>,
-    pausing: Mutex<HashSet<String>>,
+    pausing: Mutex<HashMap<String, Option<SessionStreamEvent>>>,
     approvals: Mutex<HashMap<String, PendingApproval>>,
     aborting: Mutex<HashMap<String, usize>>,
     turns: Mutex<HashMap<String, Turn>>,
@@ -269,6 +273,7 @@ impl Core {
             model_settings: Arc::new(ModelSettings::new(&root)?),
             updater: crate::updater::Updater::new(&root, version, events.clone()),
             work_admission: Default::default(),
+            next_turn: AtomicU64::new(1),
             shutting_down_for_update: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
             instance_lock: Mutex::new(instance_lock),
@@ -347,20 +352,45 @@ impl Core {
     fn handler(self: &Arc<Self>, gen: String) -> Handler {
         let weak = Arc::downgrade(self);
         Arc::new(move |method, p| {
-            let c = weak.clone();
+            let c = weak.upgrade();
+            // Snapshot the turn in wire order before the RPC reader spawns the request.
+            let input_turn = if matches!(
+                method.as_str(),
+                "host.question.request" | "host.approval.request"
+            ) {
+                c.as_ref().and_then(|core| {
+                    core.bindings
+                        .lock()
+                        .get(p["request"]["sessionId"].as_str()?)?
+                        .active_turn
+                })
+            } else {
+                None
+            };
             let g = gen.clone();
             async move {
-                c.upgrade()
-                    .context("desktop closed")?
-                    .callback(&g, &method, p)
+                c.context("desktop closed")?
+                    .callback(&g, &method, p, input_turn)
                     .await
             }
             .boxed()
         })
     }
     pub async fn node(self: &Arc<Self>, host: &str, force: bool) -> Result<Arc<Node>> {
+        self.node_unless_cancelled(host, force, &CancellationToken::new())
+            .await
+    }
+    async fn node_unless_cancelled(
+        self: &Arc<Self>,
+        host: &str,
+        force: bool,
+        stop: &CancellationToken,
+    ) -> Result<Arc<Node>> {
         let lock = self.lock(format!("node/{host}"));
-        let _g = lock.lock().await;
+        let _g = tokio::select! { biased;
+            _ = stop.cancelled() => bail!("Delegation aborted"),
+            guard = lock.lock() => guard,
+        };
         self.ensure_accepting_work()?;
         if host == "local" {
             *self.last_local.lock() = Instant::now()
@@ -400,6 +430,7 @@ impl Core {
                 &self.resources,
                 handler,
                 force,
+                stop,
                 || {
                     let _ = self.server_state(host, json!({"status":"deploying"}));
                 },
@@ -408,7 +439,12 @@ impl Core {
             let r = match r {
                 Ok(v) => v,
                 Err(e) => {
-                    self.server_state(host, json!({"status":"error","lastError":e.to_string()}))?;
+                    let state = if stop.is_cancelled() {
+                        json!({"status":"disconnected"})
+                    } else {
+                        json!({"status":"error","lastError":e.to_string()})
+                    };
+                    self.server_state(host, state)?;
                     return Err(e);
                 }
             };
@@ -913,9 +949,9 @@ impl Core {
         Ok(())
     }
 
-    async fn admit_work(&self) -> Result<RwLockReadGuard<'_, ()>> {
+    async fn admit_work(&self) -> Result<OwnedRwLockReadGuard<()>> {
         self.ensure_accepting_work()?;
-        let permit = self.work_admission.read().await;
+        let permit = self.work_admission.clone().read_owned().await;
         self.ensure_accepting_work()?;
         Ok(permit)
     }
@@ -1018,15 +1054,19 @@ impl Core {
         Ok(())
     }
     fn release(&self, id: &str) {
+        let _gate = self.input_gate.lock();
         self.bindings.lock().remove(id);
         self.pending_timings.lock().remove(id);
-        self.cancel_pending(id, "Session closed or disconnected");
+        self.cancel_pending_locked(id, "Session closed or disconnected");
         if let Some(t) = self.turns.lock().remove(id) {
             let _ = t.reply.send(("Session closed".into(), true));
         }
     }
     fn cancel_pending(&self, id: &str, reason: &str) {
         let _gate = self.input_gate.lock();
+        self.cancel_pending_locked(id, reason);
+    }
+    fn cancel_pending_locked(&self, id: &str, reason: &str) {
         for (rid, question) in self
             .questions
             .lock()
@@ -1162,7 +1202,7 @@ impl Core {
         let _permit = self.admit_work().await?;
         let session = self.db.session(&json!(input), None)?;
         let id = field(&session, "id")?;
-        if let Err(error) = self.open_admitted(id).await {
+        if let Err(error) = self.open_admitted(id, &CancellationToken::new()).await {
             self.delete_session(id).await?;
             return Err(error);
         }
@@ -1195,19 +1235,30 @@ impl Core {
         self.terminals.close(id).await
     }
 
+    #[cfg(test)]
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Arc<Node>> {
         let _permit = self.admit_work().await?;
-        self.open_admitted(id).await
+        self.open_admitted(id, &CancellationToken::new()).await
     }
 
-    async fn open_admitted(self: &Arc<Self>, id: &str) -> Result<Arc<Node>> {
+    async fn open_admitted(
+        self: &Arc<Self>,
+        id: &str,
+        stop: &CancellationToken,
+    ) -> Result<Arc<Node>> {
         let lock = self.lock(format!("session/{id}"));
-        let _g = lock.lock().await;
+        let _g = tokio::select! { biased;
+            _ = stop.cancelled() => bail!("Delegation aborted"),
+            guard = lock.lock() => guard,
+        };
         let mut s = self.db.get(Sessions, id)?;
         let host = field(&s, "nodeHost")?.to_owned();
-        let node = self.node(&host, false).await?;
+        let node = self.node_unless_cancelled(&host, false, stop).await?;
         let lifecycle = self.lock(format!("node/{host}"));
-        let _connected = lifecycle.lock().await;
+        let _connected = tokio::select! { biased;
+            _ = stop.cancelled() => bail!("Delegation aborted"),
+            guard = lifecycle.lock() => guard,
+        };
         ensure!(
             self.nodes
                 .lock()
@@ -1267,12 +1318,14 @@ impl Core {
             "customModelGateway": custom_gateway,
             "smartApprovalModel": self.settings.lock().smart_approval_model,
         });
+        ensure!(!stop.is_cancelled(), "Delegation aborted");
         self.bindings.lock().insert(
             id.into(),
             Binding {
                 generation: node.generation.clone(),
                 project: project.into(),
                 busy: false,
+                active_turn: None,
                 closing: false,
             },
         );
@@ -1295,6 +1348,10 @@ impl Core {
         Ok(node)
     }
     fn set_status(&self, id: &str, status: &str) -> Result<()> {
+        let _gate = self.input_gate.lock();
+        self.set_status_locked(id, status)
+    }
+    fn set_status_locked(&self, id: &str, status: &str) -> Result<()> {
         let s = self.db.update::<AgentSessionRecord>(
             Sessions,
             id,
@@ -1304,7 +1361,10 @@ impl Core {
         if let Some(b) = self.bindings.lock().get_mut(id) {
             match status {
                 "waiting_input" | "waiting_approval" | "running" => b.busy = true,
-                "idle" | "paused" | "closed" | "error" => b.busy = false,
+                "idle" | "paused" | "closed" | "error" => {
+                    b.busy = false;
+                    b.active_turn = None;
+                }
                 _ => {}
             }
         }
@@ -1322,26 +1382,29 @@ impl Core {
         self.ensure_accepting_work()?;
         let session = self.db.get(Sessions, id)?;
         if session["scope"] == "subagent" {
+            if behavior == Some("steer") {
+                return self.steer_subagent(id, text).await;
+            }
             match session["status"].as_str() {
                 Some("paused" | "idle" | "error") => {
                     let child = self.resume_subagent(id, &json!({"prompt":text})).await?;
                     return Ok(child["status"] != "error");
                 }
-                _ if behavior == Some("steer") => return self.steer_subagent(id, text).await,
                 _ => {}
             }
         }
-        self.prompt_unless_cancelled(id, text, behavior, &Default::default())
+        let permit = self.admit_work().await?;
+        self.prompt_admitted(id, text, behavior, &Default::default(), permit)
             .await
     }
-    async fn prompt_unless_cancelled(
+    async fn prompt_admitted(
         self: &Arc<Self>,
         id: &str,
         text: &str,
         behavior: Option<&str>,
         stop: &CancellationToken,
+        _permit: OwnedRwLockReadGuard<()>,
     ) -> Result<bool> {
-        self.ensure_accepting_work()?;
         ensure!(
             behavior.is_none_or(|b| matches!(b, "steer" | "followUp")),
             "invalid streaming behavior"
@@ -1351,23 +1414,28 @@ impl Core {
             _ = stop.cancelled() => bail!("Delegation aborted"),
             guard = serial.lock() => guard
         };
-        let n = self.open(id).await?;
-        let _permit = self.admit_work().await?;
+        let n = self.open_admitted(id, stop).await?;
         ensure!(!stop.is_cancelled(), "Delegation aborted");
         let session = self.db.get(Sessions, id)?;
         let custom_gateway = self.custom_model_gateway(&n, &session["model"]).await?;
         let smart_model = self.settings.lock().smart_approval_model.clone();
         let already_running = {
+            let _pausing = self.pausing.lock();
+            let _gate = self.input_gate.lock();
+            ensure!(!stop.is_cancelled(), "Delegation aborted");
             let mut bindings = self.bindings.lock();
             let binding = bindings
                 .get_mut(id)
                 .filter(|b| b.generation == n.generation)
                 .context("session disconnected")?;
-            std::mem::replace(&mut binding.busy, true)
+            let already_running = binding.active_turn.is_some();
+            if !already_running {
+                binding.active_turn = Some(self.next_turn.fetch_add(1, Ordering::Relaxed));
+                drop(bindings);
+                self.set_status_locked(id, "running")?;
+            }
+            already_running
         };
-        if !already_running {
-            self.set_status(id, "running")?;
-        }
         let mut p = json!({"sessionId":id,"text":text,"customModelGateway":custom_gateway,
             "smartApprovalModel":smart_model});
         if let Some(v) = behavior {
@@ -1376,9 +1444,6 @@ impl Core {
         let r = n.peer.request("session.prompt", p).await;
         let accepted = r.as_ref().is_ok_and(|r| r["accepted"] == true);
         if !accepted && !already_running {
-            if let Some(b) = self.bindings.lock().get_mut(id) {
-                b.busy = false;
-            }
             self.set_status(id, "error")?;
         }
         r?;
@@ -1401,9 +1466,11 @@ impl Core {
             .filter(|sid| sid.as_str() != id)
             .map(|sid| AbortGuard::enter(self, sid))
             .collect();
+        let mut aborted = false;
         for sid in &ids {
             if let Some(t) = self.turns.lock().get(sid) {
                 t.stop.cancel();
+                aborted = true;
             }
             self.cancel_pending(sid, "Session aborted");
         }
@@ -1416,13 +1483,25 @@ impl Core {
                     .peer
                     .request("session.abort", json!({"sessionId":sid}))
                     .await
-                    .map(|v| v["aborted"] == true)
+                    .and_then(|v| {
+                        let aborted = v["aborted"] == true;
+                        let _gate = self.input_gate.lock();
+                        if aborted
+                            && self
+                                .bindings
+                                .lock()
+                                .get(sid)
+                                .is_some_and(|b| b.active_turn.is_some())
+                        {
+                            self.set_status_locked(sid, "idle")?;
+                        }
+                        Ok(aborted)
+                    })
                     .with_context(|| format!("abort {sid}"));
             }
             Ok(false)
         }))
         .await;
-        let mut aborted = false;
         let mut errors = Vec::new();
         for result in results {
             match result {
@@ -1430,16 +1509,35 @@ impl Core {
                 Err(e) => errors.push(format!("{e:#}")),
             }
         }
+        for sid in &ids {
+            let turn = self.lock(format!("turn/{sid}"));
+            drop(turn.lock().await);
+        }
         ensure!(errors.is_empty(), "{}", errors.join(", "));
         Ok(aborted)
     }
-    pub async fn config(&self, id: &str, mut p: Value) -> Result<Value> {
+    pub async fn config(&self, id: &str, p: Value) -> Result<Value> {
+        self.config_unless_cancelled(id, p, &CancellationToken::new())
+            .await
+    }
+    async fn config_unless_cancelled(
+        &self,
+        id: &str,
+        mut p: Value,
+        stop: &CancellationToken,
+    ) -> Result<Value> {
         let lock = self.lock(format!("session/{id}"));
-        let _g = lock.lock().await;
+        let _g = tokio::select! { biased;
+            _ = stop.cancelled() => bail!("Delegation aborted"),
+            guard = lock.lock() => guard,
+        };
         let s = self.db.get(Sessions, id)?;
         let host = field(&s, "nodeHost")?;
         let lifecycle = self.lock(format!("node/{host}"));
-        let _connected = lifecycle.lock().await;
+        let _connected = tokio::select! { biased;
+            _ = stop.cancelled() => bail!("Delegation aborted"),
+            guard = lifecycle.lock() => guard,
+        };
         if let Some(mode) = p.get_mut("approvalMode") {
             let mut floor = self.db.effective_mode(host, mode)?;
             if let Some(parent) = s["parentSessionId"].as_str() {
@@ -1481,6 +1579,8 @@ impl Core {
             if let Some(turn) = self.turns.lock().get(child) {
                 turn.stop.cancel();
             }
+            let turn_lock = self.lock(format!("turn/{child}"));
+            let _settled = turn_lock.lock().await;
             let prompt_lock = self.lock(format!("prompt/{child}"));
             let _prompt = prompt_lock.lock().await;
             let lock = self.lock(format!("session/{child}"));
@@ -1514,7 +1614,16 @@ impl Core {
             .map(|p| p.request.clone())
             .collect()
     }
-    fn restore_input_status(&self, id: &str) -> Result<()> {
+    // The caller holds input_gate and has excluded an in-progress abort or pause.
+    fn restore_input_status(&self, id: &str, turn_id: u64) -> Result<()> {
+        if !self
+            .bindings
+            .lock()
+            .get(id)
+            .is_some_and(|b| b.busy && !b.closing && b.active_turn == Some(turn_id))
+        {
+            return Ok(());
+        }
         let status = if self
             .questions
             .lock()
@@ -1532,7 +1641,7 @@ impl Core {
         } else {
             "running"
         };
-        self.set_status(id, status)
+        self.set_status_locked(id, status)
     }
     pub fn question_list(&self) -> Vec<AskUserQuestionRequest> {
         self.questions
@@ -1542,6 +1651,7 @@ impl Core {
             .collect()
     }
     pub fn respond_question(&self, response: AskUserQuestionResponse) -> Result<bool> {
+        let aborting = self.aborting.lock();
         let _gate = self.input_gate.lock();
         let Some(p) = self.questions.lock().remove(&response.request_id) else {
             return Ok(false);
@@ -1550,10 +1660,13 @@ impl Core {
         let mut payload = json!(response);
         payload["kind"] = json!("question_resolved");
         self.stream(&self.db.get(Sessions, id)?, payload)?;
-        self.restore_input_status(id)?;
+        if !aborting.contains_key(id) {
+            self.restore_input_status(id, p.turn_id)?;
+        }
         Ok(p.reply.send(response).is_ok())
     }
     pub fn approve(&self, d: ApprovalDecision) -> Result<bool> {
+        let aborting = self.aborting.lock();
         let _gate = self.input_gate.lock();
         let Some(p) = self.approvals.lock().remove(&d.request_id) else {
             return Ok(false);
@@ -1561,7 +1674,9 @@ impl Core {
         let s = self.db.get(Sessions, &p.request.session_id)?;
         let sent = p.reply.send(d.clone()).is_ok();
         self.stream(&s,json!({"kind":"approval_resolved","requestId":d.request_id,"approved":d.approved,"reason":d.reason}))?;
-        self.restore_input_status(&p.request.session_id)?;
+        if !aborting.contains_key(&p.request.session_id) {
+            self.restore_input_status(&p.request.session_id, p.turn_id)?;
+        }
         Ok(sent)
     }
     pub fn task(&self, id: Option<&str>, p: &Value, session: Option<&str>) -> Result<Value> {
@@ -1577,6 +1692,14 @@ impl Core {
             "marisa://memory-updated",
             json!({"projectId":project,"path":path}),
         )
+    }
+    fn input_turn(&self, gen: &str, id: &str, received: Option<u64>) -> Result<u64> {
+        self.bindings
+            .lock()
+            .get(id)
+            .filter(|b| b.generation == gen && b.busy && !b.closing && b.active_turn == received)
+            .and_then(|b| b.active_turn)
+            .context("Session turn has settled")
     }
     fn owned(&self, gen: &str, id: &str) -> Result<Value> {
         ensure!(
@@ -1660,12 +1783,9 @@ impl Core {
         ) {
             bail!("host-owned event")
         }
-        if kind == "status_changed" {
-            let pausing = self.pausing.lock();
-            if pausing.contains(id) || self.db.get(Sessions, id)?["status"] == "paused" {
-                return Ok(Value::Null);
-            }
-            // Opening the runtime reports idle before the reserved prompt has started.
+        if let SessionEventPayload::StatusChanged { .. } = &event.payload {
+            let mut pausing = self.pausing.lock();
+            // Opening reports idle before the first prompt is accepted.
             if payload["status"] == "idle"
                 && self
                     .turns
@@ -1675,28 +1795,19 @@ impl Core {
             {
                 return Ok(Value::Null);
             }
-            self.db.update::<AgentSessionRecord>(
-                Sessions,
-                id,
-                json!({"status":payload["status"]}),
-                &["status"],
-            )?;
-        }
-        if kind == "status_changed" {
-            let settled = matches!(
-                payload["status"].as_str(),
-                Some("idle" | "error" | "closed" | "paused")
-            );
-            if let Some(b) = self.bindings.lock().get_mut(id) {
-                b.busy = !settled;
-                b.closing |= payload["status"] == "closed";
+            if let Some(deferred) = pausing.get_mut(id) {
+                if matches!(
+                    payload["status"].as_str(),
+                    Some("idle" | "error" | "closed" | "paused")
+                ) {
+                    *deferred = Some(event);
+                }
+                return Ok(Value::Null);
             }
-            if payload["status"] == "closed" {
-                self.pending_timings.lock().remove(id);
+            if self.db.get(Sessions, id)?["status"] != "paused" {
+                self.apply_runtime_status(&event)?;
             }
-            if settled {
-                self.cancel_pending(id, "Session settled");
-            }
+            return Ok(Value::Null);
         }
         self.emit("marisa://session-stream", serde_json::to_value(&event)?)?;
         let mut turns = self.turns.lock();
@@ -1710,27 +1821,64 @@ impl Core {
                 }
                 "agent_end" => t.ended = true,
                 "error" => t.error = Some(field(&payload, "message")?.into()),
-                "status_changed"
-                    if matches!(payload["status"].as_str(), Some("closed" | "error")) =>
-                {
-                    t.error
-                        .get_or_insert_with(|| format!("Subagent {}", payload["status"]));
-                }
                 _ => {}
-            }
-            if kind == "status_changed"
-                && (matches!(payload["status"].as_str(), Some("closed" | "error"))
-                    || ((t.ended || t.error.is_some()) && payload["status"] == "idle"))
-            {
-                let t = turns.remove(id).unwrap();
-                let failed = t.error.is_some();
-                let _ = t.reply.send((t.error.unwrap_or(t.last), failed));
             }
         }
 
         Ok(Value::Null)
     }
-    async fn callback(self: &Arc<Self>, gen: &str, m: &str, mut p: Value) -> Result<Value> {
+    // Serialize both normal settlement and replay after a failed pause with input cards.
+    fn apply_runtime_status(&self, event: &SessionStreamEvent) -> Result<()> {
+        let SessionEventPayload::StatusChanged { status, .. } = &event.payload else {
+            unreachable!()
+        };
+        let id = &event.session_id;
+        let _gate = self.input_gate.lock();
+        self.db.update::<AgentSessionRecord>(
+            Sessions,
+            id,
+            json!({"status":status}),
+            &["status"],
+        )?;
+        let settled = matches!(
+            status,
+            SessionStatus::Idle
+                | SessionStatus::Error
+                | SessionStatus::Closed
+                | SessionStatus::Paused
+        );
+        if let Some(b) = self.bindings.lock().get_mut(id) {
+            b.busy = !settled;
+            if settled {
+                b.active_turn = None;
+            }
+            b.closing |= *status == SessionStatus::Closed;
+        }
+        if *status == SessionStatus::Closed {
+            self.pending_timings.lock().remove(id);
+        }
+        if settled {
+            self.cancel_pending_locked(id, "Session settled");
+            let mut turns = self.turns.lock();
+            if let Some(t) = turns.remove(id) {
+                let error = t.error.or_else(|| {
+                    matches!(status, SessionStatus::Closed | SessionStatus::Error)
+                        .then(|| format!("Subagent {status:?}"))
+                });
+                let failed = error.is_some();
+                let _ = t.reply.send((error.unwrap_or(t.last), failed));
+            }
+        }
+        self.emit("marisa://session-stream", serde_json::to_value(event)?)
+    }
+
+    async fn callback(
+        self: &Arc<Self>,
+        gen: &str,
+        m: &str,
+        mut p: Value,
+        input_turn: Option<u64>,
+    ) -> Result<Value> {
         if matches!(
             m,
             "host.subagent.create" | "host.subagent.resume" | "host.subagent.steer"
@@ -1755,13 +1903,7 @@ impl Core {
                 let aborting = self.aborting.lock();
                 let _gate = self.input_gate.lock();
                 ensure!(!aborting.contains_key(&q.session_id), "Session aborting");
-                ensure!(
-                    self.bindings
-                        .lock()
-                        .get(&q.session_id)
-                        .is_some_and(|b| b.generation == gen && !b.closing),
-                    "Session closed"
-                );
+                let turn_id = self.input_turn(gen, &q.session_id, input_turn)?;
                 ensure!(
                     self.db.get(Sessions, &q.session_id)?["status"] != "paused",
                     "Session paused"
@@ -1771,18 +1913,19 @@ impl Core {
                 pending.insert(
                     q.id.clone(),
                     PendingQuestion {
+                        turn_id,
                         request: q.clone(),
                         reply,
                     },
                 );
                 if let Err(e) = self
-                    .set_status(&q.session_id, "waiting_input")
+                    .set_status_locked(&q.session_id, "waiting_input")
                     .and_then(|_| self.stream(&s, json!({"kind":"question_required","request":q})))
                     .and_then(|_| self.emit("marisa://question-required", json!(q)))
                 {
                     pending.remove(&q.id);
                     drop(pending);
-                    self.restore_input_status(&q.session_id)?;
+                    self.restore_input_status(&q.session_id, turn_id)?;
                     return Err(e);
                 }
             }
@@ -1803,24 +1946,26 @@ impl Core {
                 );
                 ensure!(!aborting.contains_key(&a.session_id), "Session aborting");
                 let mut pending = self.approvals.lock();
-                ensure!(
-                    self.bindings
-                        .lock()
-                        .get(&a.session_id)
-                        .is_some_and(|b| b.generation == gen && !b.closing),
-                    "Session closed"
-                );
+                let turn_id = self.input_turn(gen, &a.session_id, input_turn)?;
                 ensure!(!pending.contains_key(&a.id), "duplicate approval");
                 pending.insert(
                     a.id.clone(),
                     PendingApproval {
+                        turn_id,
                         request: a.clone(),
                         reply: tx,
                     },
                 );
-                self.set_status(&a.session_id, "waiting_approval")?;
-                self.stream(&s, json!({"kind":"approval_required","request":a}))?;
-                self.emit("marisa://approval-required", json!(a))?;
+                if let Err(error) = self
+                    .set_status_locked(&a.session_id, "waiting_approval")
+                    .and_then(|_| self.stream(&s, json!({"kind":"approval_required","request":a})))
+                    .and_then(|_| self.emit("marisa://approval-required", json!(a)))
+                {
+                    pending.remove(&a.id);
+                    drop(pending);
+                    self.restore_input_status(&a.session_id, turn_id)?;
+                    return Err(error);
+                }
             }
             return Ok(serde_json::to_value(
                 rx.await.context("approval cancelled")?,
@@ -2059,7 +2204,7 @@ mod tests {
                     tx.send((m.clone(), p.clone()))?;
                     Ok(match m.as_str() {
                         "session.open" => json!({"sessionId":p["session"]["id"],"model":null}),
-                        "session.prompt" => json!({"accepted":true}),
+                        "session.prompt" | "session.steer" => json!({"accepted":true}),
                         "session.close" => json!({"closed":true}),
                         "session.abort" => json!({"aborted":true}),
                         "session.updateConfig" => json!({"ok":true}),
@@ -2701,6 +2846,230 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(12), nested_agent_lifecycle()).await?
     }
 
+    fn remote_child_fixture(core: &Core) -> Result<Value> {
+        let project = core
+            .db
+            .project(None, &json!({"name":"P"}), &ApprovalMode::Auto)?;
+        core.db.server(
+            "remote",
+            false,
+            &json!({"name":"R","host":"localhost","username":"fixture","authMethod":"key"}),
+            false,
+            &defaults(),
+        )?;
+        core.db.folder(None, &json!({"projectId":project["id"],"alias":"work","locationType":"ssh","sshServerId":"remote","path":"/work"}))?;
+        core.db
+            .session(&json!({"projectId":project["id"],"scope":"project"}), None)
+    }
+
+    #[tokio::test]
+    async fn starting_children_return_before_ssh_and_cancel_without_sending_prompts() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let parent = remote_child_fixture(&core)?;
+        let (_peer, mut calls) = attach(&core, "remote");
+        // Keep SSH startup blocked through create, pause, resume, abort and delete.
+        let node = core.lock("node/remote".into());
+        let _blocked = node.lock().await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let created = core
+                .subagent(
+                    &parent,
+                    "create",
+                    &json!({"prompt":"go","folderIdOrAlias":"work"}),
+                )
+                .await?;
+            let id = field(&created, "subSessionId")?;
+            assert_eq!(created["status"], "starting");
+            assert_eq!(created["subSession"]["status"], "starting");
+            assert_eq!(core.pause_subagent(id).await?["status"], "paused");
+            let resume = json!({"subSessionId":id,"model":"new/model"});
+            let resumed = core.subagent(&parent, "resume", &resume).await?;
+            assert_eq!(resumed["status"], "starting");
+            assert!(core.abort(id).await?);
+            assert_eq!(core.db.get(Sessions, id)?["status"], "error");
+            let resumed = core.subagent(&parent, "resume", &resume).await?;
+            assert_eq!(resumed["subSessionId"], id);
+            assert!(core.delete_session(id).await?);
+            assert!(core.db.get(Sessions, id).is_err());
+            assert!(core.turns.lock().is_empty());
+            assert_eq!(core.active_work_count(), 0);
+            assert!(calls.try_recv().is_err());
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn update_probe_waits_for_an_admitted_child_to_reach_prompt_acceptance() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let parent = remote_child_fixture(&core)?;
+        let entered = CancellationToken::new();
+        let accept = CancellationToken::new();
+        let _peer = attach_with(
+            &core,
+            "remote",
+            Arc::new({
+                let entered = entered.clone();
+                let accept = accept.clone();
+                move |m, p| {
+                    let entered = entered.clone();
+                    let accept = accept.clone();
+                    async move {
+                        match m.as_str() {
+                            "session.open" => Ok(json!({"sessionId":p["session"]["id"]})),
+                            "session.prompt" => {
+                                entered.cancel();
+                                accept.cancelled().await;
+                                Ok(json!({"accepted":true}))
+                            }
+                            "session.abort" => Ok(json!({"aborted":true})),
+                            _ => bail!("unexpected {m}"),
+                        }
+                    }
+                    .boxed()
+                }
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let node = core.lock("node/remote".into());
+            let blocked = node.lock().await;
+            let child = core
+                .subagent(
+                    &parent,
+                    "create",
+                    &json!({"prompt":"go","folderIdOrAlias":"work"}),
+                )
+                .await?;
+            let id = field(&child, "subSessionId")?;
+            let probe = core.pause_work_for_update();
+            tokio::pin!(probe);
+            assert!(futures_util::poll!(&mut probe).is_pending());
+            drop(blocked);
+            entered.cancelled().await;
+            assert!(futures_util::poll!(&mut probe).is_pending());
+            accept.cancel();
+            let update = probe.await;
+            assert_eq!(core.active_work_count(), 1);
+            assert_eq!(core.db.get(Sessions, id)?["status"], "running");
+            drop(update); // The installer declined while work was active.
+            assert!(core.abort(id).await?);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn failed_pause_replays_settlement_and_wakes_waiting_parent() -> Result<()> {
+        for terminal in ["idle", "closed", "error"] {
+            failed_pause_with_status(terminal).await?;
+        }
+        Ok(())
+    }
+
+    async fn failed_pause_with_status(terminal: &str) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let parent = remote_child_fixture(&core)?;
+        let (prompts, mut prompted) = mpsc::unbounded_channel();
+        let aborting = CancellationToken::new();
+        let fail = CancellationToken::new();
+        let _peer = attach_with(
+            &core,
+            "remote",
+            Arc::new({
+                let aborting = aborting.clone();
+                let fail = fail.clone();
+                move |m, p| {
+                    let prompts = prompts.clone();
+                    let aborting = aborting.clone();
+                    let fail = fail.clone();
+                    async move {
+                        match m.as_str() {
+                            "session.open" => Ok(json!({"sessionId":p["session"]["id"]})),
+                            "session.prompt" => {
+                                prompts.send(field(&p, "sessionId")?.to_owned())?;
+                                Ok(json!({"accepted":true}))
+                            }
+                            "session.abort" => {
+                                aborting.cancel();
+                                fail.cancelled().await;
+                                bail!("abort failed");
+                            }
+                            _ => bail!("unexpected {m}"),
+                        }
+                    }
+                    .boxed()
+                }
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let waiting = tokio::spawn({
+                let core = core.clone();
+                async move {
+                    core.subagent(
+                        &parent,
+                        "create",
+                        &json!({"prompt":"go","folderIdOrAlias":"work","wait":true}),
+                    )
+                    .await
+                }
+            });
+            let id = prompted.recv().await.context("no prompt")?;
+            let pause = tokio::spawn({
+                let core = core.clone();
+                let id = id.clone();
+                async move { core.pause_subagent(&id).await }
+            });
+            aborting.cancelled().await;
+            let gen = core.bindings.lock()[&id].generation.clone();
+            for payload in [
+                json!({"kind":"message_start","messageId":"m","role":"assistant"}),
+                json!({"kind":"message_end","messageId":"m","text":"done"}),
+                json!({"kind":"agent_end"}),
+                json!({"kind":"status_changed","status":terminal}),
+            ] {
+                core.incoming(
+                    &gen,
+                    "event.session",
+                    json!({"sessionId":id,"rootSessionId":id,"timestamp":"now","payload":payload}),
+                )?;
+            }
+            assert!(!waiting.is_finished());
+            fail.cancel();
+            assert!(pause
+                .await?
+                .unwrap_err()
+                .to_string()
+                .contains("abort failed"));
+            let result = waiting.await??;
+            if terminal == "idle" {
+                assert_eq!(result["summary"], "done");
+            }
+            assert_eq!(result["isError"], terminal != "idle");
+            assert_eq!(result["status"], terminal);
+            assert_eq!(result["paused"], false);
+            assert_eq!(core.db.get(Sessions, &id)?["status"], terminal);
+            assert_eq!(core.active_work_count(), 0);
+            Ok(())
+        })
+        .await?
+    }
+
     async fn nested_agent_lifecycle() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let (events, mut ui) = mpsc::unbounded_channel();
@@ -2734,7 +3103,9 @@ mod tests {
             }
             let r = peer.request("host.subagent.create", params).await?;
             let child = &r["subSession"];
-            assert_eq!(r["status"], "running");
+            assert_eq!(r["status"], "starting");
+            let mut ready = core.turns.lock()[field(child, "id")?].ready.clone();
+            ready.wait_for(|ready| *ready).await?;
             assert_eq!(child["parentSessionId"], parent);
             assert_eq!(child["model"], "chosen/model");
             assert_eq!(
@@ -2896,14 +3267,16 @@ mod tests {
                 resume["model"] = json!("other/model");
                 resume["thinkingLevel"] = json!("low");
                 let resumed = peer.request("host.subagent.resume", resume).await?;
-                assert_eq!(resumed["subSession"]["model"], "other/model");
-                assert_eq!(resumed["subSession"]["thinkingLevel"], "low");
+                assert_eq!(resumed["status"], "starting");
                 let mut steer = target.clone();
                 steer["prompt"] = json!("Adjust");
                 assert_eq!(
                     peer.request("host.subagent.steer", steer).await?["accepted"],
                     true
                 );
+                let configured = core.db.get(Sessions, leaf)?;
+                assert_eq!(configured["model"], "other/model");
+                assert_eq!(configured["thinkingLevel"], "low");
             } else {
                 assert!(core.abort(root).await?);
                 assert_eq!(waiter.await??["cancelled"], true);
@@ -2923,8 +3296,7 @@ mod tests {
             if method == "session.prompt" && p["text"] == "Continue from where you paused." {
                 default_resume = true;
             }
-            if method == "session.prompt" && p["text"] == "Adjust" {
-                assert_eq!(p["streamingBehavior"], "steer");
+            if method == "session.steer" && p["text"] == "Adjust" {
                 steered = true;
             }
         }
@@ -3027,12 +3399,6 @@ mod tests {
             assert_eq!(p["rootSessionId"], pid);
             let sid = p["session"]["id"].as_str().unwrap();
             let e = |p: Value| json!({"sessionId":sid,"rootSessionId":"untrusted","timestamp":"now","payload":p});
-            remote
-                .notify(
-                    "event.session",
-                    e(json!({"kind":"status_changed","status":"idle"})),
-                )
-                .await?;
             let (m, _) = remote_calls.recv().await.unwrap();
             assert_eq!(m, "session.prompt");
             let a = json!({
@@ -3273,6 +3639,7 @@ mod tests {
                     async move {
                         match method.as_str() {
                             "session.open" => Ok(json!({"sessionId":p["session"]["id"]})),
+                            "session.prompt" => Ok(json!({"accepted":true})),
                             "session.abort" | "session.close" => {
                                 started.cancel();
                                 finish.cancelled().await;
@@ -3285,7 +3652,7 @@ mod tests {
                 }
             }),
         );
-        core.open(id).await?;
+        core.prompt(id, "work", None).await?;
         let request = |rid: &str| {
             json!({"request":{"id":rid,"sessionId":id,"rootSessionId":id,
             "toolCallId":"call","toolName":"edit","args":{},"cwd":"/f","nodeHost":"remote","source":"ask_mode","createdAt":"now"}})
@@ -3311,6 +3678,10 @@ mod tests {
             async move { peer.request("host.question.request", params).await }
         });
         while ui.recv().await.context("events closed")?["payload"]["kind"] != "question_required" {}
+        let generation = core.bindings.lock()[id].generation.clone();
+        let handler = core.handler(generation);
+        let delayed_question = handler("host.question.request".into(), question());
+        let delayed_approval = handler("host.approval.request".into(), request("delayed"));
         let closing = async {
             match action {
                 "close" => {
@@ -3376,6 +3747,33 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         };
         tokio::try_join!(closing, verify)?;
+        if matches!(action, "abort" | "settle") {
+            assert!(agent
+                .request("host.question.request", question())
+                .await
+                .is_err());
+            assert!(agent
+                .request("host.approval.request", request("after"))
+                .await
+                .is_err());
+            assert!(!core.respond_question(serde_json::from_value(
+                json!({"requestId":"question","cancelled":true,"answers":[]})
+            )?)?);
+            assert_eq!(core.db.get(Sessions, id)?["status"], "idle");
+            core.prompt(id, "next turn", None).await?;
+            assert!(delayed_question
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("settled"));
+            assert!(delayed_approval
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("settled"));
+            assert_eq!(core.db.get(Sessions, id)?["status"], "running");
+            assert!(core.question_list().is_empty() && core.approval_list().is_empty());
+        }
         Ok(())
     }
     #[tokio::test]

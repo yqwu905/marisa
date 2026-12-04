@@ -36,6 +36,8 @@ When Rust Core connects to an SSH server with `proxyEnabled: true`:
 
 ## 3. Sessions and agent tools
 
+The desktop requires `runtime.ping` to advertise `agentTools: true` for local and SSH agents. It redeploys an available agent binary and repeats the handshake when the installed binary lacks this capability.
+
 Project sessions run on the local sidecar. Folder and subagent sessions run in the selected folder on its local or SSH host, with Pi file and shell tools. All three scopes have access to project, folder, server, task and memory tools, plus the following session tools.
 
 | Tool | Protocol and persistence |
@@ -44,9 +46,9 @@ Project sessions run on the local sidecar. Folder and subagent sessions run in t
 | `todo` | Manages a session-local list using `create`, `update`, `list`, `get`, `delete` and `clear`. Mutations append a `rpiv-todo-state` custom JSONL entry and emit `todo_updated` with `tasks`, `nextId` and `action`. Replay and `get_session_todos({ sessionId })` prefer the latest valid custom snapshot, falling back to the latest valid todo result. |
 | `subagent` | Calls `host.subagent.{create,read,pause,resume,steer,list}`. The host binds the caller to its peer and restricts targets to descendants in the same project. Create accepts a folder ID or alias. Folder and subagent callers default to their own folder, and project callers supply a folder. The maximum depth is three below a root. |
 
-Create and resume accept optional `model` and `thinkingLevel`. Both return a session record and ID after scheduling by default. With `wait: true` they also return the final status, summary, error flag and pause flag. Read returns recent messages (default 20, maximum 1000) and the child's todos. List returns descendant records with absolute depth and the latest assistant summary when available.
+Create and resume accept optional `model` and `thinkingLevel`. By default both return the reserved session, its ID, folder alias and `starting` status before runtime startup. The parent receives subsequent updates and completion on its stream. With `wait: true` they also return the final status, summary, error flag and pause flag. Read returns recent messages (default 20, maximum 1000) and the child's todos. List returns descendant records with absolute depth and the latest assistant summary when available.
 
-The host emits `subagent_spawned`, `subagent_updated` and `subagent_completed` on the direct parent's stream. Every stream event carries its originating `sessionId` and top-level `rootSessionId`. Approvals, questions and token usage also use this root. Desktop can call `pause_subagent`, `resume_subagent` and `steer_subagent` with `sessionId`. Pause retains JSONL history, resume starts a new turn, and steering queues input on an active turn. Aborting or deleting a parent covers its full subtree.
+The host emits `subagent_spawned`, `subagent_updated` and `subagent_completed` on the direct parent's stream. Every stream event carries its originating `sessionId` and top-level `rootSessionId`. Approvals, questions and token usage also use this root. Desktop can call `pause_subagent`, `resume_subagent` and `steer_subagent` with `sessionId`. Pause retains JSONL history, resume starts a new turn, and `session.steer` synchronously queues literal input on the active Pi turn. A late steer returns an error directing the caller to resume. Aborting or deleting a parent covers its full subtree.
 
 Session statuses are `idle`, `starting`, `running`, `waiting_approval`, `waiting_input`, `paused`, `error` and `closed`. Both waiting states count as active work. Paused sessions are settled. Object-valued tool `details` are available on live `tool_end` events and replayed `ChatToolCallView` records.
 

@@ -49,6 +49,7 @@ fn session(
         Binding {
             generation: "peer".into(),
             project: id(project).into(),
+            active_turn: None,
             busy: false,
             closing: false,
         },

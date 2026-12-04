@@ -106,13 +106,18 @@ pub async fn spawn(
         guard.0.as_ref().unwrap().request("runtime.ping", json!({})),
     )
     .await;
-    if !matches!(health,Ok(Ok(ref r)) if r["mode"]=="local-sidecar") {
+    let error = match health {
+        Ok(Ok(r)) if r["mode"] == "local-sidecar" && r["agentTools"] == true => None,
+        Ok(Ok(r)) if r["mode"] == "local-sidecar" => Some("Update the local marisa-agent binary to a version with agentTools support and reconnect"),
+        _ => Some("local sidecar failed runtime.ping"),
+    };
+    if let Some(error) = error {
         drop(guard);
         exited
             .wait_for(|done| *done)
             .await
             .context("Could not confirm failed sidecar exit")?;
-        anyhow::bail!("local sidecar failed runtime.ping")
+        anyhow::bail!(error)
     }
     Ok((guard.0.take().unwrap(), exited))
 }

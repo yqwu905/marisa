@@ -79,9 +79,9 @@ impl Peer {
                         }
                         let m = m.to_owned();
                         let stop = cancel.clone();
+                        let request = h(m, params);
                         tokio::spawn(async move {
-                            let result =
-                                tokio::select! {_=stop.cancelled()=>return,r=h(m,params)=>r};
+                            let result = tokio::select! {_=stop.cancelled()=>return,r=request=>r};
                             let resp = match result {
                                 Ok(r) => json!({"jsonrpc":"2.0","id":id,"result":r}),
                                 Err(e) => {

@@ -95,7 +95,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean };
   };
   "runtime.listModels": {
     params: Record<string, never>;
@@ -123,6 +123,10 @@ export interface RuntimeRpcMethods {
       customModelGateway?: CustomModelGateway | null;
       smartApprovalModel?: string | null;
     };
+    result: { accepted: boolean };
+  };
+  "session.steer": {
+    params: { sessionId: string; text: string };
     result: { accepted: boolean };
   };
   "session.abort": {

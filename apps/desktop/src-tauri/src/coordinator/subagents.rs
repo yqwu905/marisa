@@ -125,8 +125,8 @@ impl Core {
                 config["approvalMode"] = json!(floor);
             }
         }
+        let permit = self.admit_work().await?;
         let (child, alias, turn_lock, stop, ready, rx, cleanup) = {
-            let _permit = self.admit_work().await?;
             let aborting = self.aborting.lock();
             let chain = self.db.lineage(existing.unwrap_or(pid))?;
             ensure!(
@@ -199,7 +199,8 @@ impl Core {
             (child, alias, lock, stop, ready, rx, cleanup)
         };
         let id = field(&child, "id")?.to_owned();
-        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let scheduled =
+            json!({"subSession":child,"subSessionId":id,"folderAlias":alias,"status":"starting"});
         let prompt = prompt.to_owned();
         let parent = parent.clone();
         let core = self.clone();
@@ -208,12 +209,11 @@ impl Core {
             let _cleanup = cleanup;
             let run = async {
                 if config != json!({}) {
-                    let _permit = core.admit_work().await?;
                     ensure!(!stop.is_cancelled(), "Subagent aborted");
-                    core.config(&id, config).await?;
+                    core.config_unless_cancelled(&id, config, &stop).await?;
                 }
                 ensure!(
-                    core.prompt_unless_cancelled(&id, &prompt, None, &stop)
+                    core.prompt_admitted(&id, &prompt, None, &stop, permit)
                         .await?,
                     "Prompt rejected"
                 );
@@ -225,7 +225,6 @@ impl Core {
                 ) {
                     log::warn!("Could not emit accepted subagent turn {id}: {e}");
                 }
-                let _ = accepted_tx.send(json!({"subSession":accepted,"subSessionId":id,"folderAlias":alias,"status":accepted["status"]}));
                 tokio::select! { biased;
                     _ = stop.cancelled() => bail!("Subagent aborted"),
                     reply = rx => Ok(reply.context("Subagent disconnected")?),
@@ -236,11 +235,14 @@ impl Core {
                 .unwrap_or_else(|e: anyhow::Error| (e.to_string(), true));
             let pausing = core.pausing.lock();
             let child = core.db.get(Sessions, &id)?;
-            let paused = pausing.contains(&id) || child["status"] == "paused";
+            let paused =
+                (pausing.contains_key(&id) && stop.is_cancelled()) || child["status"] == "paused";
             let status = if paused {
                 summary = "Subagent paused".into();
                 is_error = false;
                 "paused"
+            } else if child["status"] == "closed" {
+                "closed"
             } else if is_error {
                 "error"
             } else {
@@ -257,9 +259,7 @@ impl Core {
             )
         });
         if p["wait"] != true {
-            if let Ok(accepted) = accepted_rx.await {
-                return Ok(accepted);
-            }
+            return Ok(scheduled);
         }
         handle.await?
     }
@@ -279,19 +279,24 @@ impl Core {
         if child["status"] == "paused" {
             return Ok(child);
         }
-        {
+        let starting = {
             let mut pausing = self.pausing.lock();
-            ensure!(
-                active(&self.db.get(Sessions, id)?),
-                "subagent is not active"
-            );
-            pausing.insert(id.into());
-        }
+            let child = self.db.get(Sessions, id)?;
+            ensure!(active(&child), "subagent is not active");
+            pausing.insert(id.into(), None);
+            let starting = child["status"] == "starting";
+            if starting {
+                if let Some(turn) = self.turns.lock().get(id) {
+                    turn.stop.cancel();
+                }
+            }
+            starting
+        };
         let result = async {
             self.cancel_pending(id, "Subagent paused");
             let prompt_lock = self.lock(format!("prompt/{id}"));
             let _admission = prompt_lock.lock().await;
-            if let Some(node) = self.live_node(id) {
+            if let Some(node) = self.live_node(id).filter(|_| !starting) {
                 ensure!(
                     node.peer
                         .request("session.abort", json!({"sessionId":id}))
@@ -321,7 +326,12 @@ impl Core {
             Ok(child)
         }
         .await;
-        self.pausing.lock().remove(id);
+        let mut pausing = self.pausing.lock();
+        if let Some(Some(event)) = pausing.remove(id) {
+            if result.is_err() {
+                self.apply_runtime_status(&event)?;
+            }
+        }
         result
     }
 
@@ -329,22 +339,26 @@ impl Core {
         ensure!(!text.trim().is_empty(), "steer requires prompt");
         let (child, parent, alias) = self.child_context(id)?;
         ensure!(active(&child), "subagent is not active; use resume");
-        let waiting = self
+        let (mut ready, stop) = self
             .turns
             .lock()
             .get(id)
-            .map(|t| (t.ready.clone(), t.stop.clone()));
-        if let Some((mut ready, stop)) = waiting {
-            tokio::select! { biased;
-                _ = stop.cancelled() => bail!("subagent stopped; use resume"),
-                r = ready.wait_for(|v| *v) => { r.context("subagent stopped; use resume")?; }
-            }
+            .map(|t| (t.ready.clone(), t.stop.clone()))
+            .context("subagent stopped; use resume")?;
+        tokio::select! { biased;
+            _ = stop.cancelled() => bail!("subagent stopped; use resume"),
+            r = ready.wait_for(|v| *v) => { r.context("subagent stopped; use resume")?; }
         }
+        let _permit = self.admit_work().await?;
         let lock = self.lock(format!("prompt/{id}"));
         let _serial = lock.lock().await;
-        let _permit = self.admit_work().await?;
+        let same_turn = self
+            .turns
+            .lock()
+            .get(id)
+            .is_some_and(|t| t.ready.same_channel(&ready));
         ensure!(
-            active(&self.db.get(Sessions, id)?) && !self.aborting.lock().contains_key(id),
+            same_turn && !self.aborting.lock().contains_key(id),
             "subagent stopped; use resume"
         );
         let node = self
@@ -352,10 +366,7 @@ impl Core {
             .context("subagent disconnected; use resume")?;
         let accepted = node
             .peer
-            .request(
-                "session.prompt",
-                json!({"sessionId":id,"text":text,"streamingBehavior":"steer"}),
-            )
+            .request("session.steer", json!({"sessionId":id,"text":text}))
             .await?["accepted"]
             == true;
         if accepted {

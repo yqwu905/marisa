@@ -1263,7 +1263,7 @@ fn main() -> io::Result<()> {
             held.lock()?;
             let mut request = String::new();
             io::stdin().read_line(&mut request)?;
-            println!(r#"{{"jsonrpc":"2.0","id":"host-1","result":{{"mode":"local-sidecar"}}}}"#);
+            println!(r#"{{"jsonrpc":"2.0","id":"host-1","result":{{"mode":"local-sidecar","agentTools":true}}}}"#);
             io::copy(&mut io::stdin(), &mut io::sink())?;
             if Path::new("unresponsive").exists() {
                 thread::sleep(Duration::from_secs(30));

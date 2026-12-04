@@ -50,6 +50,7 @@ function thinkingLevel(level?: string | null): ThinkingLevel | undefined {
 
 interface Live {
   pi: AgentSession;
+  acceptingSteer: boolean;
   params: Open;
   approval: ApprovalPolicy;
   questions: Questions;
@@ -76,10 +77,11 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true }),
       "runtime.listModels": async () => ({ models: await this.models() }),
       "session.open": p => this.open(p),
       "session.prompt": p => this.withSession(p.sessionId, live => this.prompt(live, p)),
+      "session.steer": p => this.withSession(p.sessionId, async live => this.steer(live, p.text)),
       "session.abort": p => this.withSession(p.sessionId, async ({ pi }) => {
         pi.clearQueue();
         await pi.abort();
@@ -261,7 +263,12 @@ export class SessionHub {
       if (names.some(name => !active.has(name)) || active.size !== names.length) throw new Error("Pi tool registration mismatch");
       const translate = eventTranslator(emit, message => assistantEntryIds.get(message),
         (message, messageId, usage) => pendingTimings.set(message, { messageId, usage }));
+      const live = { pi, params, approval, questions, flush, emit, acceptingSteer: false };
       pi.subscribe(event => {
+        // Pi drains its queues before agent_end and may run post-turn handlers
+        // before isIdle changes. Input arriving in that interval needs a resume.
+        if (event.type === "agent_start") live.acceptingSteer = true;
+        if (event.type === "agent_end") live.acceptingSteer = false;
         flush();
         if (event.type === "tool_execution_end" && event.isError && event.toolName === "ask_user_question") {
           const result = questions.validationResult(event.toolCallId);
@@ -272,14 +279,23 @@ export class SessionHub {
       flush();
       emit({ kind: "status_changed", status: "idle" });
       if (initialTodos.tasks.length) emit({ kind: "todo_updated", ...initialTodos });
-      return { pi, params, approval, questions, flush, emit };
+      return live;
     } catch (error) { pi?.dispose(); throw error; }
+  }
+
+  private steer({ pi, acceptingSteer }: Live, text: string) {
+    if (typeof text !== "string" || !text.trim()) throw new RpcError(-32602, "Expected steering text");
+    // AgentSession.steer awaits input handlers before inserting. Use the public
+    // synchronous Pi agent queue so settlement cannot interleave with insertion.
+    if (!acceptingSteer || pi.isIdle || !pi.agent.state.isStreaming) throw new RpcError(-32602, "Subagent is idle; use resume");
+    pi.agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+    return { accepted: true };
   }
 
   private async prompt(live: Live, p: Methods["session.prompt"]["params"]) {
     if (typeof p.text !== "string") throw new RpcError(-32602, "Expected prompt text");
-    if (p.streamingBehavior === "steer" && live.params.session.scope === "subagent" && live.pi.isIdle) {
-      throw new RpcError(-32602, "Subagent is idle; use resume");
+    if (p.streamingBehavior === "steer" && live.params.session.scope === "subagent") {
+      return this.steer(live, p.text);
     }
     if (live.pi.isIdle && p.customModelGateway !== undefined) {
       const { pi, params } = live;

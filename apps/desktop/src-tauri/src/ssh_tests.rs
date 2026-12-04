@@ -29,6 +29,8 @@ use tokio_util::sync::CancellationToken;
 struct Observed {
     upload: Vec<u8>,
     installed: bool,
+    legacy_agent: bool,
+    launches: usize,
     ports: Vec<u32>,
     agent: Option<ChannelId>,
     terminated: bool,
@@ -269,18 +271,30 @@ impl server::Handler for Host {
             "uname -m" => Some("aarch64\n"),
             c if c.starts_with("umask 077 && mkdir") => None,
             c if c.starts_with("chmod 700 ") && c.contains("mv -f") => {
-                self.observed.lock().installed = true;
+                let mut observed = self.observed.lock();
+                observed.installed = true;
+                observed.legacy_agent = false;
                 None
             }
             "exec \"$HOME/.marisa/bin/marisa-agent\" --mode remote-agent" => {
-                self.observed.lock().agent = Some(id);
+                let legacy = {
+                    let mut observed = self.observed.lock();
+                    observed.agent = Some(id);
+                    observed.launches += 1;
+                    observed.legacy_agent
+                };
                 let stream = self.channels.remove(&id).unwrap().into_stream();
                 let (r, w) = tokio::io::split(stream);
                 let p = rpc_peer::Peer::spawn(
                     r,
                     w,
-                    Arc::new(|m, _| {
-                        async move{ensure!(m=="runtime.ping","unknown mock method");Ok(json!({"mode":"remote-agent","version":"fixture","activeSessions":0}))}.boxed()
+                    Arc::new(move |m, _| {
+                        async move {
+                            ensure!(m == "runtime.ping", "unknown mock method");
+                            let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true});
+                            if !legacy { result["agentTools"] = json!(true); }
+                            Ok(result)
+                        }.boxed()
                     }),
                 );
                 tokio::spawn(async move {
@@ -353,7 +367,12 @@ async fn run(method: &str) -> Result<()> {
     std::fs::write(cache.join("marisa-agent-linux-arm64"), b"offline fixture")?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let state = Shared::default();
+    let reuse_legacy = method == "password";
+    let state = Arc::new(Mutex::new(Observed {
+        installed: reuse_legacy,
+        legacy_agent: reuse_legacy,
+        ..Default::default()
+    }));
     let key: PrivateKey =
         Ed25519Keypair::from(Ed25519PrivateKey::from_bytes(&rand::random())).into();
     let cfg = server::Config {
@@ -394,6 +413,7 @@ async fn run(method: &str) -> Result<()> {
     let node = core.node(id, false).await?;
     let remote = node.remote.as_deref().unwrap();
     assert_eq!(remote.version, "fixture");
+    assert_eq!(state.lock().launches, if reuse_legacy { 2 } else { 1 });
     let completion = core.complete_ssh_directory(id, "~/app", Some(2)).await?;
     assert_eq!(completion.resolved_home, "/home/test");
     assert_eq!(completion.entries[0].name, "apps");
@@ -469,7 +489,7 @@ async fn run(method: &str) -> Result<()> {
     Ok(())
 }
 #[tokio::test]
-async fn authenticated_ssh_upload_reverse_gateway_pty_and_disconnect() -> Result<()> {
+async fn legacy_ssh_agent_is_redeployed_before_gateway_and_pty_use() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(12), run("password")).await?
 }
 

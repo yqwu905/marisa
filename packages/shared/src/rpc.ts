@@ -5,6 +5,7 @@ import type {
   ApprovalRequest,
   CreateTaskInput,
   MemoryFileEntry,
+  MessageTokenUsage,
   ModelCatalogItem,
   CustomProvider,
   Project,
@@ -271,5 +272,13 @@ export interface RuntimeToHostNotifications {
   "event.jsonlAppend": {
     sessionId: string;
     lines: string[];
+    /** Optional stable batch identifier so replaying an ID-less batch deduplicates without colliding across distinct batches. */
+    batchId?: string;
+    /** Optional exact entry-level timing enrichments bound to newly appended JSONL entry IDs. */
+    entryTimings?: Array<{
+      entryId: string;
+      messageId: string;
+      usage: MessageTokenUsage;
+    }>;
   };
 }

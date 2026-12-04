@@ -38,6 +38,7 @@ import {
   type UpdateState,
 } from "@marisa/shared";
 import { EMPTY_MODEL_SETTINGS } from "./modelOptions";
+import { computeZonedTimeBucket, parseStrictRfc3339Ms } from "./tokenFormat";
 
 export function isTauriRuntime(): boolean {
   return (
@@ -1579,11 +1580,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const q = (a.query as GlobalTokenStatsQuery | undefined) ?? {};
       const parseIsoBound = (val: string | null | undefined, name: string): number | null => {
         if (val == null || val === "") return null;
-        const parsed = Date.parse(val);
-        if (!Number.isFinite(parsed)) {
-          throw new Error(`Invalid ${name} time (expected ISO-8601 with timezone): ${val}`);
-        }
-        return parsed;
+        return parseStrictRfc3339Ms(val, name);
       };
       const fromMs = parseIsoBound(q.from, "from");
       const toMs = parseIsoBound(q.to, "to");
@@ -1770,80 +1767,23 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       }
 
       const bucketMap = new Map<
-        string,
+        number,
         {
           bucketStart: string;
-          label: string;
+          baseLabel: string;
+          offsetLabel: string;
           counts: TokenUsageCounts;
           events: number;
           out: number;
           dur: number;
         }
       >();
-      const tzFormatter = timeZone
-        ? new Intl.DateTimeFormat("en-CA", {
-            timeZone,
-            year: "numeric",
-            month: "2-digit",
-            day: "2-digit",
-            hour: "2-digit",
-            hourCycle: "h23",
-            timeZoneName: "shortOffset",
-          })
-        : null;
       for (const e of filtered) {
-        let key: string;
-        let label: string;
-        let bucketStartMs: number;
-        if (tzFormatter) {
-          const parts = tzFormatter.formatToParts(new Date(e.createdAtMs));
-          const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
-          const y = get("year");
-          const m = get("month");
-          const d = get("day");
-          const h = get("hour") === "24" ? "00" : get("hour");
-          const tzName = get("timeZoneName");
-          if (granularity === "hour") {
-            label = `${y}-${m}-${d} ${h}:00`;
-            key = `${label} ${tzName}`;
-            bucketStartMs = Math.floor(e.createdAtMs / 3600_000) * 3600_000;
-          } else if (granularity === "month") {
-            label = `${y}-${m}`;
-            key = label;
-            bucketStartMs = Date.UTC(Number(y), Number(m) - 1, 1);
-          } else {
-            label = `${y}-${m}-${d}`;
-            key = label;
-            bucketStartMs = Date.UTC(Number(y), Number(m) - 1, Number(d));
-          }
-        } else {
-          const shifted = new Date(e.createdAtMs + offsetMin * 60_000);
-          const y = shifted.getUTCFullYear();
-          const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
-          const d = String(shifted.getUTCDate()).padStart(2, "0");
-          const h = String(shifted.getUTCHours()).padStart(2, "0");
-          label = `${y}-${m}-${d}`;
-          bucketStartMs =
-            Date.UTC(y, shifted.getUTCMonth(), shifted.getUTCDate()) - offsetMin * 60_000;
-          if (granularity === "hour") {
-            label = `${y}-${m}-${d} ${h}:00`;
-            bucketStartMs =
-              Date.UTC(
-                y,
-                shifted.getUTCMonth(),
-                shifted.getUTCDate(),
-                shifted.getUTCHours()
-              ) -
-              offsetMin * 60_000;
-          } else if (granularity === "month") {
-            label = `${y}-${m}`;
-            bucketStartMs = Date.UTC(y, shifted.getUTCMonth(), 1) - offsetMin * 60_000;
-          }
-          key = label;
-        }
-        const cur = bucketMap.get(key) ?? {
-          bucketStart: new Date(bucketStartMs).toISOString(),
-          label,
+        const b = computeZonedTimeBucket(e.createdAtMs, granularity, timeZone, offsetMin);
+        const cur = bucketMap.get(b.bucketStartMs) ?? {
+          bucketStart: b.bucketStartIso,
+          baseLabel: b.baseLabel,
+          offsetLabel: b.offsetLabel,
           counts: emptyCounts(),
           events: 0,
           out: 0,
@@ -1856,13 +1796,20 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
           cur.out += e.outputTokens;
           cur.dur += dur;
         }
-        bucketMap.set(key, cur);
+        bucketMap.set(b.bucketStartMs, cur);
       }
-      const timeline: TokenStatsTimeBucket[] = Array.from(bucketMap.values())
-        .sort((x, y) => x.bucketStart.localeCompare(y.bucketStart))
-        .map(({ bucketStart, label, counts, events, out, dur }) => ({
+      const labelCounts = new Map<string, number>();
+      for (const item of bucketMap.values()) {
+        labelCounts.set(item.baseLabel, (labelCounts.get(item.baseLabel) ?? 0) + 1);
+      }
+      const timeline: TokenStatsTimeBucket[] = Array.from(bucketMap.entries())
+        .sort(([aMs], [bMs]) => aMs - bMs)
+        .map(([, { bucketStart, baseLabel, offsetLabel, counts, events, out, dur }]) => ({
           bucketStart,
-          label,
+          label:
+            (labelCounts.get(baseLabel) ?? 0) > 1
+              ? `${baseLabel} (${offsetLabel})`
+              : baseLabel,
           ...counts,
           eventCount: events,
           avgOutputTokensPerSec:

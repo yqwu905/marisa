@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 import { invokeCmd } from "../tauri";
 import {
   buildGlobalStatsQuery,
+  computeZonedTimeBucket,
   estimateTokensFromText,
   formatCostUsd,
   formatDurationMs,
   formatTokenCount,
   formatTokenSpeed,
+  parseStrictRfc3339Ms,
 } from "../tokenFormat";
 
 describe("tokenFormat helpers", () => {
@@ -92,5 +94,81 @@ describe("tokenFormat helpers", () => {
         query: { from: "not-a-date" },
       })
     ).rejects.toThrow(/Invalid from time/);
+
+    await expect(
+      invokeCmd("get_global_token_stats", {
+        query: { from: "2026-07-01" },
+      })
+    ).rejects.toThrow(/Invalid from time/);
+
+    await expect(
+      invokeCmd("get_global_token_stats", {
+        query: { from: "2026-02-30T00:00:00Z" },
+      })
+    ).rejects.toThrow(/Invalid from time/);
+
+    expect(parseStrictRfc3339Ms("2026-07-01T00:30:00-07:00", "from")).toBe(
+      Date.parse("2026-07-01T07:30:00.000Z")
+    );
+  });
+
+  it("buckets IANA timezones accurately across DST, half-hour offsets, and sub-hour fall-back", () => {
+    // America/Los_Angeles summer midnight -> 07:00:00.000Z
+    const laSummerMs = Date.parse("2026-07-01T07:30:00.000Z"); // 2026-07-01 00:30 PDT
+    const laDay = computeZonedTimeBucket(laSummerMs, "day", "America/Los_Angeles");
+    expect(laDay.baseLabel).toBe("2026-07-01");
+    expect(laDay.bucketStartIso).toBe("2026-07-01T07:00:00.000Z");
+
+    const laMonth = computeZonedTimeBucket(laSummerMs, "month", "America/Los_Angeles");
+    expect(laMonth.baseLabel).toBe("2026-07");
+    expect(laMonth.bucketStartIso).toBe("2026-07-01T07:00:00.000Z");
+
+    // America/Los_Angeles fall-back repeated 01:00 hour (PDT -07:00 vs PST -08:00)
+    const laPdt = computeZonedTimeBucket(
+      Date.parse("2026-11-01T08:30:00.000Z"),
+      "hour",
+      "America/Los_Angeles"
+    );
+    const laPst = computeZonedTimeBucket(
+      Date.parse("2026-11-01T09:30:00.000Z"),
+      "hour",
+      "America/Los_Angeles"
+    );
+    expect(laPdt.bucketStartIso).toBe("2026-11-01T08:00:00.000Z");
+    expect(laPst.bucketStartIso).toBe("2026-11-01T09:00:00.000Z");
+    expect(laPdt.offsetLabel).toBe("-07:00");
+    expect(laPst.offsetLabel).toBe("-08:00");
+
+    // Asia/Kolkata (+05:30) distinct consecutive local hours have :30Z UTC starts
+    const kol1 = computeZonedTimeBucket(
+      Date.parse("2026-07-01T05:15:00.000Z"), // 10:45 IST
+      "hour",
+      "Asia/Kolkata"
+    );
+    const kol2 = computeZonedTimeBucket(
+      Date.parse("2026-07-01T05:45:00.000Z"), // 11:15 IST
+      "hour",
+      "Asia/Kolkata"
+    );
+    expect(kol1.baseLabel).toBe("2026-07-01 10:00");
+    expect(kol1.bucketStartIso).toBe("2026-07-01T04:30:00.000Z");
+    expect(kol2.baseLabel).toBe("2026-07-01 11:00");
+    expect(kol2.bucketStartIso).toBe("2026-07-01T05:30:00.000Z");
+
+    // Australia/Lord_Howe 30-min DST fall-back (2026-04-05 02:00+11:00 -> 01:30+10:30)
+    const lhBefore = computeZonedTimeBucket(
+      Date.parse("2026-04-04T14:15:00.000Z"), // 2026-04-05 01:15+11:00
+      "hour",
+      "Australia/Lord_Howe"
+    );
+    const lhAfter = computeZonedTimeBucket(
+      Date.parse("2026-04-04T15:15:00.000Z"), // 2026-04-05 01:45+10:30
+      "hour",
+      "Australia/Lord_Howe"
+    );
+    expect(lhBefore.bucketStartIso).toBe("2026-04-04T14:00:00.000Z");
+    expect(lhBefore.offsetLabel).toBe("+11:00");
+    expect(lhAfter.bucketStartIso).toBe("2026-04-04T15:00:00.000Z");
+    expect(lhAfter.offsetLabel).toBe("+10:30");
   });
 });

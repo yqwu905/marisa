@@ -159,3 +159,272 @@ export function buildGlobalStatsQuery(params: {
     utcOffsetMinutes: getLocalUtcOffsetMinutes(),
   };
 }
+
+const RFC3339_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?([Zz]|([+-])(\d{2}):(\d{2}))$/;
+
+function daysInMonth(year: number, month: number): number {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+/**
+ * Strict RFC 3339 parser matching Rust chrono::DateTime::parse_from_rfc3339:
+ * requires full date + time + timezone offset and rejects invalid calendar dates (e.g. Feb 30).
+ */
+export function parseStrictRfc3339Ms(value: string, fieldName: string): number {
+  const match = RFC3339_RE.exec(value);
+  if (!match) {
+    throw new Error(
+      `Invalid ${fieldName} time (expected ISO-8601 with timezone): ${value}`
+    );
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fracRaw = match[7] ?? "";
+  const tzRaw = match[8];
+  const tzSign = match[9];
+  const tzHour = match[10] ? Number(match[10]) : 0;
+  const tzMinute = match[11] ? Number(match[11]) : 0;
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > daysInMonth(year, month) ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59 ||
+    tzHour > 23 ||
+    tzMinute > 59
+  ) {
+    throw new Error(
+      `Invalid ${fieldName} time (expected ISO-8601 with timezone): ${value}`
+    );
+  }
+
+  const msPart = fracRaw ? Number(fracRaw.slice(0, 3).padEnd(3, "0")) : 0;
+  const wallMs = Date.UTC(year, month - 1, day, hour, minute, second, msPart);
+  const offsetMs =
+    tzRaw === "Z" || tzRaw === "z"
+      ? 0
+      : (tzSign === "-" ? -1 : 1) * (tzHour * 60 + tzMinute) * 60_000;
+  return wallMs - offsetMs;
+}
+
+interface ZonedWallParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  offsetMs: number;
+}
+
+function getZonedWallParts(
+  ms: number,
+  formatter: Intl.DateTimeFormat
+): ZonedWallParts {
+  const secMs = Math.floor(ms / 1000) * 1000;
+  const parts = formatter.formatToParts(new Date(secMs));
+  const num = (type: string) =>
+    Number(parts.find((p) => p.type === type)?.value ?? "0");
+  const year = num("year");
+  const month = num("month");
+  const day = num("day");
+  const rawHour = num("hour");
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const minute = num("minute");
+  const second = num("second");
+  const wallUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  return { year, month, day, hour, minute, second, offsetMs: wallUtcMs - secMs };
+}
+
+export function formatUtcOffsetLabel(offsetMs: number): string {
+  const totalMin = Math.round(offsetMs / 60_000);
+  const sign = totalMin >= 0 ? "+" : "-";
+  const abs = Math.abs(totalMin);
+  const h = String(Math.floor(abs / 60)).padStart(2, "0");
+  const m = String(abs % 60).padStart(2, "0");
+  return `${sign}${h}:${m}`;
+}
+
+function resolveZonedDayStartMs(
+  year: number,
+  month: number,
+  day: number,
+  hintOffsetMs: number,
+  formatter: Intl.DateTimeFormat
+): number {
+  const targetMidnightWall = Date.UTC(year, month - 1, day, 0, 0, 0);
+  let candidate = targetMidnightWall - hintOffsetMs;
+  for (let i = 0; i < 3; i++) {
+    const p = getZonedWallParts(candidate, formatter);
+    if (
+      p.year === year &&
+      p.month === month &&
+      p.day === day &&
+      p.hour === 0 &&
+      p.minute === 0 &&
+      p.second === 0
+    ) {
+      // Check if an earlier DST fallback repeated 00:00 on the same local day
+      const earlier = candidate - 3600_000;
+      const pe = getZonedWallParts(earlier, formatter);
+      if (
+        pe.year === year &&
+        pe.month === month &&
+        pe.day === day &&
+        pe.hour === 0 &&
+        pe.minute === 0
+      ) {
+        return earlier;
+      }
+      return candidate;
+    }
+    candidate = targetMidnightWall - p.offsetMs;
+  }
+  // Midnight spring-forward fallback: binary search for earliest minute on (year, month, day)
+  const targetOrd = year * 10_000 + month * 100 + day;
+  let lo = targetMidnightWall - hintOffsetMs - 3 * 3600_000;
+  let hi = targetMidnightWall - hintOffsetMs + 3 * 3600_000;
+  while (hi - lo > 60_000) {
+    const mid = Math.floor((lo + hi) / 2 / 60_000) * 60_000;
+    const p = getZonedWallParts(mid, formatter);
+    const ord = p.year * 10_000 + p.month * 100 + p.day;
+    if (ord < targetOrd) lo = mid + 60_000;
+    else hi = mid;
+  }
+  return hi;
+}
+
+export interface ComputedTimeBucketKey {
+  bucketStartMs: number;
+  bucketStartIso: string;
+  baseLabel: string;
+  offsetLabel: string;
+}
+
+export function computeZonedTimeBucket(
+  atMs: number,
+  granularity: TokenStatsTimeGranularity,
+  timeZone: string | null | undefined,
+  utcOffsetMinutes = 0
+): ComputedTimeBucketKey {
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  if (!timeZone) {
+    const clampedOffsetMin = Math.max(-720, Math.min(840, utcOffsetMinutes));
+    const offsetMs = clampedOffsetMin * 60_000;
+    const shifted = new Date(atMs + offsetMs);
+    const y = shifted.getUTCFullYear();
+    const m = shifted.getUTCMonth() + 1;
+    const d = shifted.getUTCDate();
+    const h = shifted.getUTCHours();
+    let bucketStartMs: number;
+    let baseLabel: string;
+    if (granularity === "hour") {
+      bucketStartMs = Date.UTC(y, m - 1, d, h, 0, 0) - offsetMs;
+      baseLabel = `${y}-${pad2(m)}-${pad2(d)} ${pad2(h)}:00`;
+    } else if (granularity === "month") {
+      bucketStartMs = Date.UTC(y, m - 1, 1, 0, 0, 0) - offsetMs;
+      baseLabel = `${y}-${pad2(m)}`;
+    } else {
+      bucketStartMs = Date.UTC(y, m - 1, d, 0, 0, 0) - offsetMs;
+      baseLabel = `${y}-${pad2(m)}-${pad2(d)}`;
+    }
+    return {
+      bucketStartMs,
+      bucketStartIso: new Date(bucketStartMs).toISOString(),
+      baseLabel,
+      offsetLabel: formatUtcOffsetLabel(offsetMs),
+    };
+  }
+
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+  const p = getZonedWallParts(atMs, formatter);
+  const offsetLabel = formatUtcOffsetLabel(p.offsetMs);
+
+  if (granularity === "hour") {
+    const baseLabel = `${p.year}-${pad2(p.month)}-${pad2(p.day)} ${pad2(p.hour)}:00`;
+    const secMs = Math.floor(atMs / 1000) * 1000;
+    const naiveStart = secMs - (p.minute * 60 + p.second) * 1000;
+    const ps = getZonedWallParts(naiveStart, formatter);
+    let bucketStartMs = naiveStart;
+    if (
+      ps.year !== p.year ||
+      ps.month !== p.month ||
+      ps.day !== p.day ||
+      ps.hour !== p.hour ||
+      ps.offsetMs !== p.offsetMs
+    ) {
+      // Sub-hour DST transition (e.g. Australia/Lord_Howe 01:45+10:30): find exact transition start
+      let lo = naiveStart;
+      let hi = secMs;
+      while (hi - lo > 60_000) {
+        const mid = Math.floor((lo + hi) / 2 / 60_000) * 60_000;
+        const pm = getZonedWallParts(mid, formatter);
+        if (
+          pm.year === p.year &&
+          pm.month === p.month &&
+          pm.day === p.day &&
+          pm.hour === p.hour &&
+          pm.offsetMs === p.offsetMs
+        ) {
+          hi = mid;
+        } else {
+          lo = mid + 60_000;
+        }
+      }
+      bucketStartMs = hi;
+    }
+    return {
+      bucketStartMs,
+      bucketStartIso: new Date(bucketStartMs).toISOString(),
+      baseLabel,
+      offsetLabel,
+    };
+  }
+
+  if (granularity === "month") {
+    const bucketStartMs = resolveZonedDayStartMs(
+      p.year,
+      p.month,
+      1,
+      p.offsetMs,
+      formatter
+    );
+    return {
+      bucketStartMs,
+      bucketStartIso: new Date(bucketStartMs).toISOString(),
+      baseLabel: `${p.year}-${pad2(p.month)}`,
+      offsetLabel,
+    };
+  }
+
+  const bucketStartMs = resolveZonedDayStartMs(
+    p.year,
+    p.month,
+    p.day,
+    p.offsetMs,
+    formatter
+  );
+  return {
+    bucketStartMs,
+    bucketStartIso: new Date(bucketStartMs).toISOString(),
+    baseLabel: `${p.year}-${pad2(p.month)}-${pad2(p.day)}`,
+    offsetLabel,
+  };
+}

@@ -176,7 +176,7 @@ const TimelineChart: React.FC<{
           </>
         ) : (
           <span className="text-zinc-500">
-            将鼠标移至柱状图上查看各时段 Token 分布、响应次数与平均输出速度
+            将鼠标移至柱状图上查看各时段 Token 分布、用量记录与平均输出速度
           </span>
         )}
       </div>

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
+import { AgentSession, DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 import { SessionHub } from "../session-hub.js";
 import { RpcTransport } from "../rpc-transport.js";
 import type { AddressInfo } from "node:net";
@@ -257,6 +258,54 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
     await rm(home, { recursive: true, force: true });
   }
 }, 20000);
+
+it("closes an in-flight open only after disposing its late Pi session", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-cancel-open-"));
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const transport = new RpcTransport(input, output);
+  const host = new RpcTransport(output, input);
+  const hub = new SessionHub("remote-agent", transport, home);
+  let resume!: () => void;
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  const original = DefaultResourceLoader.prototype.reload;
+  const reload = vi.spyOn(DefaultResourceLoader.prototype, "reload").mockImplementationOnce(async function(this: DefaultResourceLoader) {
+    await gate;
+    return original.call(this);
+  });
+  const disposed = vi.spyOn(AgentSession.prototype, "dispose");
+  host.on("event.session", () => {});
+  host.on("event.jsonlAppend", () => {});
+  try {
+    const p = openParams("subagent");
+    p.cwd = home;
+    const opened = expect(host.request("session.open", p)).rejects.toThrow("open cancelled");
+    await vi.waitFor(() => expect(reload).toHaveBeenCalled());
+    let closed = false;
+    const close = host.request("session.close", { sessionId: "s" }).then(result => {
+      closed = true;
+      expect(disposed).toHaveBeenCalledTimes(1);
+      return result;
+    });
+    await expect(host.request("session.open", p)).rejects.toThrow("closing");
+    expect(closed).toBe(false);
+    resume();
+    await opened;
+    expect(await close).toEqual({ closed: true });
+    expect(hub.activeSessions).toBe(0);
+    await expect(host.request("session.prompt", { sessionId: "s", text: "orphan" })).rejects.toThrow("missing");
+    await host.request("session.open", p);
+    expect(hub.activeSessions).toBe(1);
+  } finally {
+    resume();
+    await hub.shutdown();
+    disposed.mockRestore();
+    reload.mockRestore();
+    transport.close();
+    host.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
 
 it("rejects a steer received during Pi's agent_end notification without launching another turn", async () => {
   const home = await mkdtemp(join(tmpdir(), "marisa-late-steer-"));

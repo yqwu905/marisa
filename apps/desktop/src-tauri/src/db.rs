@@ -497,13 +497,24 @@ impl Db {
         Ok(self.lineage(id)?.pop().expect("lineage includes session"))
     }
 
-    pub fn container_sessions(&self, table: Table, id: &str) -> Result<Vec<String>> {
-        let sql = match table {
-            Projects => "SELECT id FROM sessions WHERE project=?1 ORDER BY rowid",
-            Folders => "SELECT id FROM sessions WHERE folder=?1 ORDER BY rowid",
-            _ => anyhow::bail!("expected project or folder"),
+    pub fn cascade_sessions(&self, table: Table, id: &str) -> Result<Vec<String>> {
+        let column = match table {
+            Projects => "project",
+            Folders => "folder",
+            Sessions => "id",
+            _ => anyhow::bail!("expected a session, project or folder"),
         };
-        strings(&self.0.lock(), sql, id)
+        // UNION deduplicates overlapping trees, including cross-folder descendants.
+        strings(
+            &self.0.lock(),
+            &format!(
+                "WITH RECURSIVE removed(id) AS (
+            SELECT id FROM sessions WHERE {column}=?1 UNION
+            SELECT s.id FROM sessions s JOIN removed r ON s.parent=r.id)
+            SELECT id FROM sessions WHERE id IN removed ORDER BY rowid DESC"
+            ),
+            id,
+        )
     }
 
     // Close descendants before SQLite cascades their rows. The path guard

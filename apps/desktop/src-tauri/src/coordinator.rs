@@ -1262,12 +1262,13 @@ impl Core {
             _ = stop.cancelled() => bail!("Delegation aborted"),
             guard = lock.lock() => guard,
         };
-        // A cancelled open can still be completing remotely. Order its close before a reopen.
+        // A previous open can still be completing remotely after cancellation or timeout.
         let cleanup_lock = self.lock(format!("open-cleanup/{id}"));
         let cleanup = tokio::select! { biased;
             _ = stop.cancelled() => bail!("Delegation aborted"),
             guard = cleanup_lock.lock_owned() => guard,
         };
+        ensure!(!self.aborting.lock().contains_key(id), "Session aborting");
         let mut s = self.db.get(Sessions, id)?;
         let host = field(&s, "nodeHost")?.to_owned();
         let node = self.node_unless_cancelled(&host, false, stop).await?;
@@ -1358,36 +1359,35 @@ impl Core {
             },
         );
         let result = tokio::select! { biased;
-            _ = stop.cancelled() => {
-                self.release(id);
-                let peer = node.peer.clone();
-                let id = id.to_owned();
-                tokio::spawn(async move {
-                    let _cleanup = cleanup;
-                    if let Err(error) = peer.request("session.close", json!({"sessionId":id})).await {
-                        log::warn!("Could not close cancelled session {id}: {error}");
-                    }
-                });
-                bail!("Delegation aborted");
-            }
-            result = node.peer.request("session.open", params) => result,
+            _ = stop.cancelled() => None,
+            result = node.peer.request("session.open", params) => Some(result),
         };
-        match result {
-            // A null configured model means the runtime selects its current default
-            // on every open. Pi can return a placeholder when no accounts are set up.
-            Ok(v) if v["sessionId"] == id => {}
-            r => {
-                self.release(id);
-                self.set_status(id, "error")?;
-                bail!(
-                    "could not open session: {}",
-                    r.err()
-                        .map(|e| e.to_string())
-                        .unwrap_or("invalid runtime response".into())
-                )
-            }
+        if matches!(&result, Some(Ok(v)) if v["sessionId"] == id) {
+            return Ok(node);
         }
-        Ok(node)
+        self.release(id);
+        // Even a malformed reply cannot establish whether the runtime published the session.
+        let peer = node.peer.clone();
+        let session_id = id.to_owned();
+        tokio::spawn(async move {
+            let _cleanup = cleanup;
+            let closed = peer
+                .request("session.close", json!({"sessionId":session_id}))
+                .await;
+            if !closed.as_ref().is_ok_and(|r| r["closed"].is_boolean()) {
+                log::warn!("Retiring runtime after unconfirmed close of {session_id}: {closed:?}");
+                peer.close();
+            }
+        });
+        let reply = result.context("Delegation aborted")?;
+        self.set_status(id, "error")?;
+        bail!(
+            "could not open session: {}",
+            reply
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "invalid runtime response".into())
+        )
     }
     fn set_status(&self, id: &str, status: &str) -> Result<()> {
         let _gate = self.input_gate.lock();
@@ -1597,59 +1597,44 @@ impl Core {
         )
     }
     pub async fn delete_project(&self, id: &str) -> Result<DeleteCascadeResult> {
-        self.delete_container(Projects, id).await
+        self.delete_cascade(Projects, id).await
     }
 
     pub async fn remove_folder(&self, id: &str) -> Result<DeleteCascadeResult> {
-        self.delete_container(Folders, id).await
-    }
-
-    async fn delete_container(&self, table: db::Table, id: &str) -> Result<DeleteCascadeResult> {
-        let _serial = self.deletion_lock.lock().await;
-        *self.deleting_container.lock() = Some((table, id.to_owned()));
-        let _guard = ContainerTeardown(self);
-        let mut removed = Vec::new();
-        for session in self.db.container_sessions(table, id)? {
-            removed.extend(
-                self.delete_session_tree(&session)
-                    .await?
-                    .deleted_session_ids,
-            );
-        }
-        let deleted = self.db.delete(table, id)?;
-        if deleted && matches!(table, Projects) {
-            self.memory.remove_project(id)?;
-        }
-        Ok(DeleteCascadeResult {
-            deleted,
-            deleted_session_ids: removed,
-        })
+        self.delete_cascade(Folders, id).await
     }
 
     pub async fn delete_session(&self, id: &str) -> Result<DeleteCascadeResult> {
-        let _serial = self.deletion_lock.lock().await;
-        self.delete_session_tree(id).await
+        self.delete_cascade(Sessions, id).await
     }
 
-    async fn delete_session_tree(&self, id: &str) -> Result<DeleteCascadeResult> {
-        let _gate = AbortGuard::enter(self, id);
-        let ids = self.db.subtree(id)?;
-        let mut removed = Vec::new();
-        let _child_gates: Vec<_> = ids
-            .iter()
-            .filter(|sid| sid.as_str() != id)
-            .map(|sid| AbortGuard::enter(self, sid))
-            .collect();
+    async fn delete_cascade(&self, table: db::Table, id: &str) -> Result<DeleteCascadeResult> {
+        let _serial = self.deletion_lock.lock().await;
+        *self.deleting_container.lock() = Some((table, id.to_owned()));
+        let _container = ContainerTeardown(self);
+        // start_child holds this same lock from its ancestry check through reservation.
+        let ids;
+        let gates = {
+            let mut aborting = self.aborting.lock();
+            ids = self.db.cascade_sessions(table, id)?;
+            ids.iter()
+                .map(|id| AbortGuard::enter_locked(self, id, &mut aborting))
+                .collect::<Vec<_>>()
+        };
         for child in &ids {
             if let Some(turn) = self.turns.lock().get(child) {
                 turn.stop.cancel();
             }
+        }
+        for child in &ids {
             let turn_lock = self.lock(format!("turn/{child}"));
             let _settled = turn_lock.lock().await;
             let prompt_lock = self.lock(format!("prompt/{child}"));
             let _prompt = prompt_lock.lock().await;
             let lock = self.lock(format!("session/{child}"));
             let _g = lock.lock().await;
+            let cleanup = self.lock(format!("open-cleanup/{child}"));
+            let _cleanup = cleanup.lock().await;
             if let Some(b) = self.bindings.lock().get_mut(child) {
                 b.closing = true;
             }
@@ -1659,6 +1644,10 @@ impl Core {
                     .peer
                     .request("session.close", json!({"sessionId":child}))
                     .await
+                    .and_then(|result| {
+                        ensure!(result["closed"].is_boolean(), "invalid session.close reply");
+                        Ok(())
+                    })
                 {
                     if let Some(b) = self.bindings.lock().get_mut(child) {
                         b.closing = false;
@@ -1667,14 +1656,23 @@ impl Core {
                 }
             }
             self.release(child);
-            if self.db.delete(Sessions, child)? {
-                removed.push(child.clone());
-            }
-            self.history.remove(child)?;
         }
+        // SQLite applies all foreign-key cascades atomically in this single DELETE.
+        let deleted = self.db.delete(table, id)?;
+        for child in &ids {
+            if let Err(error) = self.history.remove(child) {
+                log::warn!("Could not remove deleted session history {child}: {error}");
+            }
+        }
+        if deleted && matches!(table, Projects) {
+            if let Err(error) = self.memory.remove_project(id) {
+                log::warn!("Could not remove deleted project memory {id}: {error}");
+            }
+        }
+        drop(gates);
         Ok(DeleteCascadeResult {
-            deleted: !removed.is_empty(),
-            deleted_session_ids: removed,
+            deleted,
+            deleted_session_ids: ids,
         })
     }
     pub fn approval_list(&self) -> Vec<ApprovalRequest> {
@@ -1921,6 +1919,12 @@ impl Core {
                 }
                 b.latest_turn = new_turn;
                 b.active_turn = Some(new_turn);
+                if let Some(turn) = self.turns.lock().get_mut(id) {
+                    turn.ended = false;
+                    turn.assistant = None;
+                    turn.last.clear();
+                    turn.error = None;
+                }
             } else if turn_id.is_some() && *turn_id != b.active_turn {
                 return Ok(());
             }
@@ -2255,7 +2259,10 @@ struct AbortGuard<'a> {
 }
 impl<'a> AbortGuard<'a> {
     fn enter(core: &'a Core, id: &'a str) -> Self {
-        *core.aborting.lock().entry(id.to_owned()).or_default() += 1;
+        Self::enter_locked(core, id, &mut core.aborting.lock())
+    }
+    fn enter_locked(core: &'a Core, id: &'a str, aborting: &mut HashMap<String, usize>) -> Self {
+        *aborting.entry(id.to_owned()).or_default() += 1;
         Self { core, id }
     }
 }
@@ -2310,10 +2317,19 @@ mod tests {
         (peer, rx)
     }
     fn attach_with(core: &Arc<Core>, host: &str, handler: Handler) -> Peer {
+        attach_with_timeout(core, host, handler, Duration::from_secs(120))
+    }
+
+    fn attach_with_timeout(
+        core: &Arc<Core>,
+        host: &str,
+        handler: Handler,
+        timeout: Duration,
+    ) -> Peer {
         let (desktop, runtime) = tokio::io::duplex(131072);
         let (r, w) = tokio::io::split(desktop);
         let generation = db::id();
-        let peer = Peer::spawn(r, w, core.handler(generation.clone()));
+        let peer = Peer::spawn_with_timeout(r, w, core.handler(generation.clone()), timeout);
         core.nodes.lock().insert(
             host.into(),
             Arc::new(Node {
@@ -3730,6 +3746,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_attempts_report_only_the_final_reply_or_error() -> Result<()> {
+        for (retry, terminal, summary) in [
+            (false, "idle", "provider failed"),
+            (false, "error", "provider failed"),
+            (true, "idle", "recovered answer"),
+            (true, "idle", ""),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let core = Core::new(
+                tmp.path().into(),
+                tmp.path().into(),
+                Arc::new(|_, _| Ok(())),
+            )?;
+            let parent = remote_child_fixture(&core)?;
+            let (peer, mut calls) = attach(&core, "remote");
+            let params = json!({"prompt":"go","folderIdOrAlias":"work","wait":true});
+            let delegation = core.subagent(&parent, "create", &params);
+            let provider = async {
+                let (_, open) = calls.recv().await.context("missing open")?;
+                let id = field(&open["session"], "id")?;
+                let (method, _) = calls.recv().await.context("missing prompt")?;
+                assert_eq!(method, "session.prompt");
+                let mut events = vec![
+                    json!({"kind":"status_changed","status":"running","turnId":1}),
+                    json!({"kind":"message_start","messageId":"old","role":"assistant"}),
+                    json!({"kind":"message_end","messageId":"old","text":"failed attempt text"}),
+                    json!({"kind":"error","message":"provider failed"}),
+                    json!({"kind":"agent_end"}),
+                ];
+                if retry {
+                    events.push(json!({"kind":"status_changed","status":"running","turnId":2}));
+                    if !summary.is_empty() {
+                        events.push(
+                            json!({"kind":"message_start","messageId":"new","role":"assistant"}),
+                        );
+                        events.push(json!({"kind":"message_end","messageId":"new","text":summary}));
+                    }
+                }
+                events.push(json!({"kind":"status_changed","status":terminal,"turnId":if retry {2} else {1}}));
+                for payload in events {
+                    peer.notify("event.session", json!({"sessionId":id,"rootSessionId":id,"timestamp":"now","payload":payload})).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::try_join!(delegation, provider)
+            })
+            .await??;
+            assert_eq!(result["isError"], !retry);
+            assert_eq!(result["summary"], summary);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timed_out_open_orders_reopen_after_close_and_retires_unconfirmed_peer() -> Result<()> {
+        for confirm in [true, false] {
+            let tmp = tempfile::tempdir()?;
+            let core = Core::new(
+                tmp.path().into(),
+                tmp.path().into(),
+                Arc::new(|_, _| Ok(())),
+            )?;
+            let session = remote_child_fixture(&core)?;
+            let id = field(&session, "id")?;
+            let (tx, mut calls) = mpsc::unbounded_channel();
+            let runtime = attach_with_timeout(
+                &core,
+                "local",
+                Arc::new(move |method, params| {
+                    let (reply, rx) = oneshot::channel::<Result<Value>>();
+                    tx.send((method, params, reply)).unwrap();
+                    async move { rx.await? }.boxed()
+                }),
+                Duration::from_millis(300),
+            );
+            let open = core.open(id);
+            let observe = async {
+                let (method, _, reply) = calls.recv().await.unwrap();
+                assert_eq!(method, "session.open");
+                reply
+            };
+            let (error, stale_reply) = tokio::join!(open, observe);
+            assert!(error.err().unwrap().to_string().contains("timed out"));
+            let (method, params, close) = calls.recv().await.unwrap();
+            assert_eq!(method, "session.close");
+            assert_eq!(params["sessionId"], id);
+            stale_reply.send(Ok(json!({"sessionId":id}))).unwrap();
+            let reopen = core.open(id);
+            tokio::pin!(reopen);
+            assert!(futures_util::poll!(&mut reopen).is_pending());
+            assert!(calls.try_recv().is_err());
+            if confirm {
+                close.send(Ok(json!({"closed":true}))).unwrap();
+                let respond = async {
+                    let (method, _, reply) = calls.recv().await.unwrap();
+                    assert_eq!(method, "session.open");
+                    reply.send(Ok(json!({"sessionId":id}))).unwrap();
+                };
+                let (node, ()) = tokio::join!(reopen, respond);
+                assert!(node?.peer.alive());
+            } else {
+                close.send(Err(anyhow::anyhow!("close failed"))).unwrap();
+                tokio::time::timeout(Duration::from_secs(2), runtime.closed().cancelled()).await?;
+                assert!(!core.nodes.lock()["local"].peer.alive());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cancelling_an_inflight_open_closes_only_that_session() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let core = Core::new(
@@ -3797,6 +3924,86 @@ mod tests {
         finish.cancel();
         let lock = core.lock(format!("open-cleanup/{id}"));
         drop(lock.lock().await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_cascade_teardown_keeps_all_rows_and_retry_reports_committed_ids() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let first = remote_child_fixture(&core)?;
+        let project = field(&first, "projectId")?;
+        let second = core
+            .db
+            .session(&json!({"projectId":project,"scope":"project"}), None)?;
+        let mut expected = vec![
+            field(&first, "id")?.to_owned(),
+            field(&second, "id")?.to_owned(),
+        ];
+        let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _runtime = attach_with(
+            &core,
+            "local",
+            Arc::new({
+                let closes = closes.clone();
+                move |method, params| {
+                    let closes = closes.clone();
+                    async move {
+                        match method.as_str() {
+                            "session.open" => Ok(json!({"sessionId":params["session"]["id"]})),
+                            "session.close" if closes.fetch_add(1, Ordering::SeqCst) == 1 => {
+                                bail!("fixture close failed")
+                            }
+                            "session.close" => Ok(json!({"closed":true})),
+                            _ => bail!("unexpected {method}"),
+                        }
+                    }
+                    .boxed()
+                }
+            }),
+        );
+        for id in &expected {
+            core.open(id).await?;
+        }
+        assert!(core
+            .delete_project(project)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("fixture close failed"));
+        assert_eq!(closes.load(Ordering::SeqCst), 2);
+        core.db.get(Projects, project)?;
+        for id in &expected {
+            core.db.get(Sessions, id)?;
+        }
+
+        // A directory cannot be unlinked as a history file. A regular file cannot be
+        // recursively removed as a project directory. Both failures occur after commit.
+        let history = tmp
+            .path()
+            .join("sessions")
+            .join(format!("{}.jsonl", expected[0]));
+        std::fs::create_dir(&history)?;
+        let directory = tmp.path().join("projects").join(project);
+        std::fs::remove_dir_all(&directory)?;
+        std::fs::write(&directory, "fixture")?;
+        let mut result = core.delete_project(project).await?;
+        assert!(result.deleted);
+        expected.sort();
+        result.deleted_session_ids.sort();
+        assert_eq!(result.deleted_session_ids, expected);
+        assert!(core.db.get(Projects, project).is_err());
+        for id in &expected {
+            assert!(core.db.get(Sessions, id).is_err());
+        }
+        assert!(history.is_dir());
+        assert!(directory.is_file());
         Ok(())
     }
 

@@ -128,6 +128,11 @@ impl Core {
         let permit = self.admit_work().await?;
         let (child, alias, turn_lock, stop, ready, rx, cleanup) = {
             let aborting = self.aborting.lock();
+            Self::check_container(
+                &self.deleting_container.lock(),
+                field(parent, "projectId")?,
+                parent["folderId"].as_str(),
+            )?;
             let chain = self.db.lineage(existing.unwrap_or(pid))?;
             ensure!(
                 chain.iter().all(|id| !aborting.contains_key(id)),

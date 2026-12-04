@@ -31,6 +31,10 @@ struct Observed {
     installed: bool,
     legacy_agent: bool,
     fail_ping_once: bool,
+    stall_chmod_once: bool,
+    disconnect_chmod_once: bool,
+    stalled_chmod: Option<ChannelId>,
+    closed_chmod: bool,
     stall_upload: bool,
     upload_started: CancellationToken,
     temporary_upload: Option<String>,
@@ -273,6 +277,13 @@ impl server::Handler for Host {
         Ok(())
     }
     async fn channel_close(&mut self, id: ChannelId, _: &mut Session) -> Result<()> {
+        {
+            let mut observed = self.observed.lock();
+            if observed.stalled_chmod == Some(id) {
+                observed.closed_chmod = true;
+                observed.stalled_chmod = None;
+            }
+        }
         if let Some((session_id, cancelled)) = self.sftp_channels.remove(&id) {
             self.observed.lock().closed_sftp_sessions.insert(session_id);
             cancelled.cancel();
@@ -286,7 +297,13 @@ impl server::Handler for Host {
         let output = match raw {
             "uname -s" => Some("Linux\n"),
             "uname -m" => Some("aarch64\n"),
-            c if c.starts_with("umask 077 && mkdir") => None,
+            c if c.starts_with("umask 077 && mkdir") => {
+                ensure!(
+                    self.observed.lock().stalled_chmod.is_none(),
+                    "next candidate started before channel close"
+                );
+                None
+            }
             c if c.starts_with("rm -f ") => {
                 let mut observed = self.observed.lock();
                 let path = observed.temporary_upload.take().unwrap();
@@ -299,6 +316,13 @@ impl server::Handler for Host {
             }
             c if c.starts_with("chmod 700 ") && c.contains("mv -f") => {
                 let mut observed = self.observed.lock();
+                if std::mem::take(&mut observed.disconnect_chmod_once) {
+                    anyhow::bail!("fixture disconnect before channel close");
+                }
+                if std::mem::take(&mut observed.stall_chmod_once) {
+                    observed.stalled_chmod = Some(id);
+                    return Ok(());
+                }
                 observed.installed = true;
                 observed.legacy_agent = false;
                 None
@@ -391,12 +415,25 @@ impl server::Handler for Host {
         Ok(())
     }
 }
-async fn run(method: &str, fail_ping: bool, stall_upload: bool) -> Result<()> {
+#[derive(Clone, Copy, PartialEq)]
+enum SetupFault {
+    None,
+    Ping,
+    Upload,
+    Chmod,
+    Disconnect,
+}
+
+async fn run(method: &str, fault: SetupFault) -> Result<()> {
+    let fail_ping = fault == SetupFault::Ping;
+    let stall_upload = fault == SetupFault::Upload;
+    let stall_chmod = fault == SetupFault::Chmod;
+    let reconnect = fault == SetupFault::Disconnect;
     let root = tempfile::tempdir()?;
     let cache = root.path().join("cache/agents");
     std::fs::create_dir_all(&cache)?;
     std::fs::write(cache.join("marisa-agent-linux-arm64"), b"offline fixture")?;
-    if fail_ping {
+    if fail_ping || stall_chmod || reconnect {
         std::fs::create_dir_all(root.path().join("agents"))?;
         std::fs::write(
             root.path().join("agents/marisa-agent-linux-arm64"),
@@ -409,6 +446,8 @@ async fn run(method: &str, fail_ping: bool, stall_upload: bool) -> Result<()> {
     let state = Arc::new(Mutex::new(Observed {
         installed: reuse_legacy,
         fail_ping_once: fail_ping,
+        stall_chmod_once: stall_chmod,
+        disconnect_chmod_once: reconnect,
         stall_upload,
         legacy_agent: reuse_legacy,
         ..Default::default()
@@ -424,16 +463,25 @@ async fn run(method: &str, fail_ping: bool, stall_upload: bool) -> Result<()> {
     let pem = identity.to_openssh(russh::keys::ssh_key::LineEnding::LF)?;
     let identity_path = root.path().join("id_ed25519");
     std::fs::write(&identity_path, pem.as_bytes())?;
-    let host = Host {
-        identity: identity.public_key().clone(),
-        observed: state.clone(),
-        channels: HashMap::new(),
-        sftp_channels: HashMap::new(),
-        pty: None,
-    };
+    let server_state = state.clone();
     let server = tokio::spawn(async move {
-        let (s, _) = listener.accept().await?;
-        server::run_stream(Arc::new(cfg), s, host).await?.await
+        let cfg = Arc::new(cfg);
+        let accept = || async {
+            let (stream, _) = listener.accept().await?;
+            let host = Host {
+                identity: identity.public_key().clone(),
+                observed: server_state.clone(),
+                channels: HashMap::new(),
+                sftp_channels: HashMap::new(),
+                pty: None,
+            };
+            server::run_stream(cfg.clone(), stream, host).await?.await
+        };
+        if reconnect {
+            let error = accept().await.unwrap_err().to_string();
+            assert!(error.contains("fixture disconnect"), "{error}");
+        }
+        accept().await
     });
     let core = coordinator::Core::new(
         root.path().to_owned(),
@@ -486,6 +534,14 @@ async fn run(method: &str, fail_ping: bool, stall_upload: bool) -> Result<()> {
         state.lock().launches,
         if reuse_legacy || fail_ping { 2 } else { 1 }
     );
+    assert_eq!(state.lock().closed_chmod, stall_chmod);
+    if reconnect {
+        assert_eq!(state.lock().sftp_sessions, 2);
+        assert_eq!(state.lock().upload, b"packaged fixture");
+        core.disconnect(id).await?;
+        let _ = server.await?;
+        return Ok(());
+    }
     let completion = core.complete_ssh_directory(id, "~/app", Some(2)).await?;
     assert_eq!(completion.resolved_home, "/home/test");
     assert_eq!(completion.entries[0].name, "apps");
@@ -493,7 +549,7 @@ async fn run(method: &str, fail_ping: bool, stall_upload: bool) -> Result<()> {
     assert_eq!(state.lock().sftp_sessions, 2);
     assert_eq!(
         state.lock().upload,
-        if fail_ping {
+        if fail_ping || stall_chmod || reconnect {
             &b"packaged fixture"[..]
         } else {
             &b"offline fixture"[..]
@@ -569,22 +625,32 @@ async fn run(method: &str, fail_ping: bool, stall_upload: bool) -> Result<()> {
 }
 #[tokio::test]
 async fn legacy_ssh_agent_is_redeployed_before_gateway_and_pty_use() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(12), run("password", false, false)).await?
+    tokio::time::timeout(Duration::from_secs(12), run("password", SetupFault::None)).await?
 }
 
 #[tokio::test]
 async fn pause_during_active_ssh_upload_removes_temporary_file_and_disconnects() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(12), run("key", false, true)).await?
+    tokio::time::timeout(Duration::from_secs(12), run("key", SetupFault::Upload)).await?
+}
+
+#[tokio::test]
+async fn candidate_with_lost_channel_reconnects_and_installs_remaining_artifact() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(12), run("key", SetupFault::Disconnect)).await?
+}
+
+#[tokio::test]
+async fn timed_out_deployment_command_closes_channel_before_next_candidate() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(45), run("key", SetupFault::Chmod)).await?
 }
 
 #[tokio::test]
 async fn ssh_failed_cached_ping_retries_packaged_agent() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(12), run("key", true, false)).await?
+    tokio::time::timeout(Duration::from_secs(12), run("key", SetupFault::Ping)).await?
 }
 
 #[tokio::test]
 async fn ssh_key_authentication_and_offline_install() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(12), run("key", false, false)).await?
+    tokio::time::timeout(Duration::from_secs(12), run("key", SetupFault::None)).await?
 }
 
 #[tokio::test]

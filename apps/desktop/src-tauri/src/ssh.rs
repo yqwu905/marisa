@@ -234,16 +234,6 @@ async fn connect_ssh(
     Ok(client)
 }
 
-async fn sftp_stream(
-    client: &client::Handle<ClientHandler>,
-) -> Result<russh::ChannelStream<client::Msg>> {
-    let ch = client.channel_open_session().await?;
-    let request = ch.request_subsystem(true, "sftp").await;
-    let stream = ch.into_stream();
-    request?;
-    Ok(stream)
-}
-
 async fn sftp_stream_cancellable(
     client: Arc<client::Handle<ClientHandler>>,
 ) -> Result<russh::ChannelStream<client::Msg>> {
@@ -544,8 +534,8 @@ pub struct Remote {
     client: Arc<client::Handle<ClientHandler>>,
     pub sftp: SftpSession,
     pub peer: Peer,
-    process: russh::ChannelWriteHalf<client::Msg>,
-    agent_exited: CancellationToken,
+    process: SetupChannel,
+    sftp_channel: Arc<SetupChannel>,
     pub closing: CancellationToken,
     pub pty_tasks: TaskTracker,
     pub proxy: Option<RemoteProxyConfig>,
@@ -564,6 +554,103 @@ async fn during_setup<T, E: Into<anyhow::Error>>(
     }
 }
 
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const CHANNEL_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+struct UnconfirmedChannel;
+
+impl std::fmt::Display for UnconfirmedChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SSH channel cleanup unconfirmed")
+    }
+}
+
+async fn open_setup_channel(
+    client: &client::Handle<ClientHandler>,
+    stop: &CancellationToken,
+    timeout: Duration,
+) -> Result<Channel<client::Msg>> {
+    // A timeout before OPEN_CONFIRMATION leaves us with no channel handle to close.
+    during_setup(
+        stop,
+        tokio::time::timeout(timeout, client.channel_open_session()),
+    )
+    .await
+    .context(UnconfirmedChannel)?
+    .map_err(Into::into)
+}
+
+async fn close_setup_channel(
+    client: &client::Handle<ClientHandler>,
+    close: impl Future<Output = Result<(), russh::Error>>,
+) -> Result<()> {
+    tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
+        close.await?;
+        // Russh queues CHANNEL_CLOSE and forgets the local channel. A subsequent
+        // global request round trip confirms the remote processed preceding packets.
+        match client
+            .send_global_request("keepalive@openssh.com", &[], true)
+            .await
+        {
+            Ok(_) | Err(russh::Error::RequestDenied) => Ok(()),
+            Err(error) => Err(error),
+        }
+    })
+    .await
+    .context(UnconfirmedChannel)?
+    .context(UnconfirmedChannel)
+}
+
+// Keep the SSH control half after handing an IO stream to the RPC or SFTP client.
+struct SetupChannel {
+    writer: russh::ChannelWriteHalf<client::Msg>,
+    exited: CancellationToken,
+    _reader: AbortOnDropHandle<()>,
+}
+
+impl SetupChannel {
+    fn stream(
+        ch: Channel<client::Msg>,
+    ) -> (Self, impl AsyncRead + AsyncWrite + Unpin + Send + 'static) {
+        let (mut rx, writer) = ch.split();
+        let (reader, mut bridge) = io::duplex(65536);
+        let exited = CancellationToken::new();
+        let ended = exited.clone();
+        let pump = tokio::spawn(async move {
+            while let Some(msg) = rx.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        if bridge.write_all(&data).await.is_err() {
+                            break;
+                        }
+                    }
+                    ChannelMsg::Close
+                    | ChannelMsg::Eof
+                    | ChannelMsg::ExitStatus { .. }
+                    | ChannelMsg::ExitSignal { .. } => break,
+                    _ => {}
+                }
+            }
+            ended.cancel();
+        });
+        let output: Box<dyn AsyncWrite + Send + Unpin> = Box::new(writer.make_writer());
+        let stream = io::join(reader, output);
+        let channel = Self {
+            writer,
+            exited,
+            _reader: AbortOnDropHandle::new(pump),
+        };
+        (channel, stream)
+    }
+}
+
+#[derive(Default)]
+struct Candidates {
+    remaining: std::collections::VecDeque<Option<PathBuf>>,
+    failures: Vec<String>,
+}
+
 impl Remote {
     pub async fn connect(
         server: &SshServer,
@@ -575,27 +662,46 @@ impl Remote {
         stop: &CancellationToken,
         on_deploy: impl FnOnce(),
     ) -> Result<Self> {
-        let routes = Routes::default();
-        let client = tokio::select! { biased;
-            _ = stop.cancelled() => bail!("Delegation aborted"),
-            result = connect_ssh(server, secret, root, routes.clone()) => result?,
-        };
-        let client = Arc::new(client);
-        let closing = CancellationToken::new();
-        on_deploy();
-        let result = Self::setup(
-            server, &client, routes, root, resources, handler, force, stop, &closing,
-        )
-        .await;
-        if result.is_err() {
+        let mut candidates = Candidates::default();
+        let mut on_deploy = Some(on_deploy);
+        loop {
+            let routes = Routes::default();
+            let client = Arc::new(
+                during_setup(
+                    stop,
+                    connect_ssh(server, secret.clone(), root, routes.clone()),
+                )
+                .await?,
+            );
+            let closing = CancellationToken::new();
+            if let Some(deploy) = on_deploy.take() {
+                deploy();
+            }
+            let result = Self::setup(
+                server,
+                &client,
+                routes,
+                root,
+                resources,
+                handler.clone(),
+                force,
+                stop,
+                &closing,
+                &mut candidates,
+            )
+            .await;
+            if let Ok(Some(remote)) = result {
+                return Ok(remote);
+            }
             closing.cancel();
             let _ = tokio::time::timeout(
-                Duration::from_secs(1),
+                CHANNEL_CLOSE_TIMEOUT,
                 client.disconnect(Disconnect::ByApplication, "Agent setup ended", "en"),
             )
             .await;
+            result?;
+            // Continue with the remaining candidates using fresh forwarding and SFTP state.
         }
-        result
     }
 
     async fn setup(
@@ -608,11 +714,12 @@ impl Remote {
         force: bool,
         stop: &CancellationToken,
         closing: &CancellationToken,
-    ) -> Result<Self> {
-        let os = during_setup(stop, run(client, "uname -s"))
+        attempts: &mut Candidates,
+    ) -> Result<Option<Self>> {
+        let os = run(client, "uname -s", stop, COMMAND_TIMEOUT)
             .await?
             .to_ascii_lowercase();
-        let raw = during_setup(stop, run(client, "uname -m")).await?;
+        let raw = run(client, "uname -m", stop, COMMAND_TIMEOUT).await?;
         let arch = match raw.as_str() {
             "arm64" | "aarch64" => "arm64",
             "x86_64" | "amd64" => "x64",
@@ -623,105 +730,118 @@ impl Remote {
             matches!(os.as_str(), "linux" | "darwin"),
             "unsupported remote OS {os}"
         );
-        let (sftp, home) = during_setup(stop, async {
-            init_sftp(sftp_stream(client).await?, 30).await
-        })
-        .await?;
-        let bin = format!("{home}/.marisa/bin/marisa-agent");
-        let mut candidates = Vec::new();
-        for arch_name in [&arch, &raw] {
-            let name = format!("marisa-agent-{os}-{arch_name}");
-            for dir in [
-                root.join("cache/agents"),
-                resources.join("agents"),
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../../packages/agent-runtime/dist/bin"),
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../../packages/agent-runtime/bin"),
-            ] {
-                candidates.push(dir.join(&name));
+        let ch = open_setup_channel(client, stop, COMMAND_TIMEOUT).await?;
+        if let Err(error) = during_setup(stop, ch.request_subsystem(true, "sftp")).await {
+            close_setup_channel(client, ch.close()).await?;
+            return Err(error);
+        }
+        let (sftp_channel, stream) = SetupChannel::stream(ch);
+        let sftp_channel = Arc::new(sftp_channel);
+        let result = async {
+            let (sftp, home) = during_setup(stop, init_sftp(stream, 30)).await?;
+            let bin = format!("{home}/.marisa/bin/marisa-agent");
+            if attempts.remaining.is_empty() {
+                let mut candidates = Vec::new();
+                for arch_name in [&arch, &raw] {
+                    let name = format!("marisa-agent-{os}-{arch_name}");
+                    for dir in [
+                        root.join("cache/agents"),
+                        resources.join("agents"),
+                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../../packages/agent-runtime/dist/bin"),
+                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../../packages/agent-runtime/bin"),
+                    ] {
+                        candidates.push(dir.join(&name));
+                    }
+                }
+                if let Some(bin) = crate::binaries::dev_binary(&os, &arch) {
+                    candidates.push(bin);
+                }
+                let mut unique = std::collections::HashSet::new();
+                candidates.retain(|path| unique.insert(path.clone()));
+                let exists = during_setup(stop, sftp.try_exists(&bin)).await?;
+                attempts.remaining = (!force && exists).then_some(None).into_iter()
+                    .chain(candidates.into_iter().filter(|p| p.is_file()).map(Some)).collect();
             }
-        }
-        if let Some(bin) = crate::binaries::dev_binary(&os, &arch) {
-            candidates.push(bin);
-        }
-        let mut unique = std::collections::HashSet::new();
-        candidates.retain(|path| unique.insert(path.clone()));
-        let exists = during_setup(stop, sftp.try_exists(&bin)).await?;
-        let proxy = if server.proxy_enabled {
-            let proxy = Arc::new(
-                Proxy::new(
-                    &server.upstream_proxy_mode,
-                    server.upstream_proxy_url.as_deref(),
-                    &dirs::home_dir().context("missing home")?,
-                    closing.clone(),
-                )?
-                .with_custom_models(
-                    Arc::new(crate::model_settings::ModelSettings::new(root)?),
-                    &server.upstream_proxy_mode,
-                    server.upstream_proxy_url.as_deref(),
-                )?,
-            );
-            let http_proxy_url = if server.proxy_bash_enabled {
-                let port = during_setup(stop, client.tcpip_forward("127.0.0.1", 0)).await?;
-                routes.write().insert(port, (proxy.clone(), false));
-                Some(proxy.forward_url(port))
+            let proxy = if server.proxy_enabled {
+                let proxy = Arc::new(
+                    Proxy::new(
+                        &server.upstream_proxy_mode,
+                        server.upstream_proxy_url.as_deref(),
+                        &dirs::home_dir().context("missing home")?,
+                        closing.clone(),
+                    )?
+                    .with_custom_models(
+                        Arc::new(crate::model_settings::ModelSettings::new(root)?),
+                        &server.upstream_proxy_mode,
+                        server.upstream_proxy_url.as_deref(),
+                    )?,
+                );
+                let http_proxy_url = if server.proxy_bash_enabled {
+                    let port = during_setup(stop, client.tcpip_forward("127.0.0.1", 0)).await?;
+                    routes.write().insert(port, (proxy.clone(), false));
+                    Some(proxy.forward_url(port))
+                } else {
+                    None
+                };
+                let b = during_setup(stop, client.tcpip_forward("127.0.0.1", 0)).await?;
+                routes.write().insert(b, (proxy.clone(), true));
+                Some(RemoteProxyConfig {
+                    http_proxy_url,
+                    proxy_bash_enabled: server.proxy_bash_enabled,
+                    llm_gateway_url: Some(format!("http://127.0.0.1:{b}")),
+                    llm_gateway_token: Some(proxy.token().into()),
+                    available_models: None,
+                })
             } else {
                 None
             };
-            let b = during_setup(stop, client.tcpip_forward("127.0.0.1", 0)).await?;
-            routes.write().insert(b, (proxy.clone(), true));
-            Some(RemoteProxyConfig {
-                http_proxy_url,
-                proxy_bash_enabled: server.proxy_bash_enabled,
-                llm_gateway_url: Some(format!("http://127.0.0.1:{b}")),
-                llm_gateway_token: Some(proxy.token().into()),
-                available_models: None,
-            })
-        } else {
-            None
-        };
-        // None probes the existing installation before deploying each available artifact.
-        let artifacts = (!force && exists)
-            .then_some(None)
-            .into_iter()
-            .chain(candidates.iter().filter(|p| p.is_file()).map(Some));
-        let mut failures = Vec::new();
-        for artifact in artifacts {
-            let attempt = async {
-                if let Some(path) = artifact {
-                    install_agent(client, &sftp, &bin, path, stop).await?;
+            while let Some(artifact) = attempts.remaining.pop_front() {
+                let attempt = async {
+                    if let Some(path) = &artifact {
+                        install_agent(client, &sftp, &bin, path, stop).await?;
+                    }
+                    start_agent(client, handler.clone(), stop).await
                 }
-                start_agent(client, handler.clone(), stop).await
+                .await;
+                match attempt {
+                    Ok((peer, process, ping)) => {
+                        return Ok(Some(Self {
+                            client: client.clone(),
+                            sftp,
+                            peer,
+                            process,
+                            sftp_channel: sftp_channel.clone(),
+                            closing: closing.clone(),
+                            pty_tasks: Default::default(),
+                            proxy,
+                            custom_models: ping["customModels"] == true,
+                            version: ping["version"].as_str().unwrap().to_owned(),
+                            os,
+                            arch,
+                        }))
+                    }
+                    Err(error) => {
+                        ensure!(!stop.is_cancelled(), "Delegation aborted");
+                        let candidate =
+                            artifact.map_or_else(|| bin.clone(), |p| p.display().to_string());
+                        attempts.failures.push(format!("{candidate}: {error:#}"));
+                        if error.is::<UnconfirmedChannel>() && !attempts.remaining.is_empty() {
+                            return Ok(None);
+                        }
+                    }
+                }
             }
-            .await;
-            match attempt {
-                Ok((peer, process, agent_exited, ping)) => {
-                    return Ok(Self {
-                        client: client.clone(),
-                        sftp,
-                        peer,
-                        process,
-                        agent_exited,
-                        closing: closing.clone(),
-                        pty_tasks: Default::default(),
-                        proxy,
-                        custom_models: ping["customModels"] == true,
-                        version: ping["version"].as_str().unwrap().to_owned(),
-                        os,
-                        arch,
-                    })
-                }
-                Err(error) => {
-                    ensure!(!stop.is_cancelled(), "Delegation aborted");
-                    let candidate =
-                        artifact.map_or_else(|| bin.clone(), |p| p.display().to_string());
-                    failures.push(format!("{candidate}: {error:#}"));
-                }
+            bail!("Install an updated marisa-agent-{os}-{arch} with agentTools and turnIds support in {} and check SSH execute/write access to {bin}. Attempts: {}",
+                root.join("cache/agents").display(), attempts.failures.join(", "))
+        }.await;
+        if !matches!(result, Ok(Some(_))) {
+            if let Err(error) = close_setup_channel(client, sftp_channel.writer.close()).await {
+                log::warn!("Retiring SSH connection with unconfirmed SFTP close: {error:#}");
             }
         }
-        bail!("Install an updated marisa-agent-{os}-{arch} with agentTools and turnIds support in {} and check SSH execute/write access to {bin}. Attempts: {}",
-            root.join("cache/agents").display(), failures.join(", "))
+        result
     }
     pub async fn channel(&self) -> Result<Channel<client::Msg>> {
         Ok(self.client.channel_open_session().await?)
@@ -740,9 +860,9 @@ impl Remote {
         self.peer.close();
         let grace = Duration::from_millis(1500);
         if tokio::time::timeout(grace, async {
-            let _ = self.process.eof().await;
-            let _ = self.process.signal(Sig::TERM).await;
-            tokio::join!(self.agent_exited.cancelled(), self.pty_tasks.wait());
+            let _ = self.process.writer.eof().await;
+            let _ = self.process.writer.signal(Sig::TERM).await;
+            tokio::join!(self.process.exited.cancelled(), self.pty_tasks.wait());
         })
         .await
         .is_err()
@@ -750,8 +870,9 @@ impl Remote {
             log::warn!("SSH agent or PTY did not finish within the shutdown grace period");
         }
         let _ = tokio::time::timeout(grace, async {
-            let _ = self.process.close().await;
+            let _ = self.process.writer.close().await;
             let _ = self.sftp.close().await;
+            let _ = self.sftp_channel.writer.close().await;
         })
         .await;
         let _ = tokio::time::timeout(
@@ -786,18 +907,24 @@ async fn install_agent(
     path: &Path,
     stop: &CancellationToken,
 ) -> Result<()> {
-    during_setup(
+    run(
+        client,
+        "umask 077 && mkdir -p \"$HOME/.marisa/bin\"",
         stop,
-        run(client, "umask 077 && mkdir -p \"$HOME/.marisa/bin\""),
+        COMMAND_TIMEOUT,
     )
     .await?;
     let tmp = format!("{bin}.{}", db::id());
-    let deploy = during_setup(stop, async {
+    let upload = during_setup(stop, async {
         let mut src = tokio::fs::File::open(path).await?;
         let mut dest = sftp.create(&tmp).await?;
         tokio::io::copy(&mut src, &mut dest).await?;
         dest.shutdown().await?;
-        run(
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    let deploy = match upload {
+        Ok(()) => run(
             client,
             &format!(
                 "chmod 700 {} && mv -f {} {}",
@@ -805,11 +932,15 @@ async fn install_agent(
                 quote(&tmp),
                 quote(bin)
             ),
+            stop,
+            COMMAND_TIMEOUT,
         )
-        .await?;
-        Ok::<_, anyhow::Error>(())
-    })
-    .await;
+        .await
+        .map(|_| ()),
+        // An interrupted SFTP operation can still own remote handles. End this
+        // subsystem and start the next candidate on a new connection.
+        Err(error) => Err(error.context(UnconfirmedChannel)),
+    };
     if deploy.is_err() {
         // Queue removal behind any outstanding SFTP open/write. A stalled SFTP subsystem
         // can still be cleaned up over an independent SSH command channel.
@@ -817,13 +948,18 @@ async fn install_agent(
             tokio::time::timeout(Duration::from_millis(250), sftp.remove_file(&tmp)).await,
             Ok(Ok(()))
         ) {
-            let cleanup = tokio::time::timeout(
+            let cleanup = run(
+                client,
+                &format!("rm -f {}", quote(&tmp)),
+                &CancellationToken::new(),
                 Duration::from_secs(1),
-                run(client, &format!("rm -f {}", quote(&tmp))),
             )
             .await;
-            if !matches!(cleanup, Ok(Ok(_))) {
-                log::warn!("Could not remove temporary agent {tmp}: {cleanup:?}");
+            if let Err(error) = cleanup {
+                log::warn!("Could not remove temporary agent {tmp}: {error:#}");
+                if error.is::<UnconfirmedChannel>() {
+                    return Err(error);
+                }
             }
         }
     }
@@ -834,13 +970,8 @@ async fn start_agent(
     client: &client::Handle<ClientHandler>,
     handler: Handler,
     stop: &CancellationToken,
-) -> Result<(
-    Peer,
-    russh::ChannelWriteHalf<client::Msg>,
-    CancellationToken,
-    serde_json::Value,
-)> {
-    let ch = during_setup(stop, client.channel_open_session()).await?;
+) -> Result<(Peer, SetupChannel, serde_json::Value)> {
+    let ch = open_setup_channel(client, stop, COMMAND_TIMEOUT).await?;
     if let Err(error) = during_setup(
         stop,
         ch.exec(
@@ -850,29 +981,12 @@ async fn start_agent(
     )
     .await
     {
-        let _ = tokio::time::timeout(Duration::from_secs(1), ch.close()).await;
+        close_setup_channel(client, ch.close()).await?;
         return Err(error);
     }
-    let (mut rx, process) = ch.split();
-    let (reader, mut bridge) = tokio::io::duplex(65536);
-    let agent_exited = CancellationToken::new();
-    let exited = agent_exited.clone();
-    tokio::spawn(async move {
-        while let Some(msg) = rx.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => {
-                    let _ = bridge.write_all(&data).await;
-                }
-                ChannelMsg::Eof
-                | ChannelMsg::Close
-                | ChannelMsg::ExitStatus { .. }
-                | ChannelMsg::ExitSignal { .. } => break,
-                _ => {}
-            }
-        }
-        exited.cancel();
-    });
-    let peer = Peer::spawn(reader, process.make_writer(), handler);
+    let (process, stream) = SetupChannel::stream(ch);
+    let (r, w) = io::split(stream);
+    let peer = Peer::spawn(r, w, handler);
     let check = during_setup(stop, async {
         let v = tokio::time::timeout(
             Duration::from_secs(20),
@@ -892,39 +1006,57 @@ async fn start_agent(
     })
     .await;
     match check {
-        Ok(ping) => Ok((peer, process, agent_exited, ping)),
+        Ok(ping) => Ok((peer, process, ping)),
         Err(error) => {
             peer.close();
-            let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                let _ = process.signal(Sig::TERM).await;
-                let _ = process.close().await;
-            })
-            .await;
+            let _ =
+                tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, process.writer.signal(Sig::TERM)).await;
+            close_setup_channel(client, process.writer.close()).await?;
             Err(error)
         }
     }
 }
 
-async fn run(c: &client::Handle<ClientHandler>, cmd: &str) -> Result<String> {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let mut ch = c.channel_open_session().await?;
+async fn run(
+    client: &client::Handle<ClientHandler>,
+    cmd: &str,
+    stop: &CancellationToken,
+    timeout: Duration,
+) -> Result<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut ch = open_setup_channel(client, stop, timeout).await?;
+    let execute = async {
         ch.exec(true, cmd).await?;
         let mut out = vec![];
         let mut status = None;
-        while let Some(m) = ch.wait().await {
-            match m {
+        while let Some(msg) = ch.wait().await {
+            match msg {
                 ChannelMsg::Data { data } => {
                     ensure!(out.len() + data.len() < 65536, "unexpected command output");
-                    out.extend_from_slice(&data)
+                    out.extend_from_slice(&data);
                 }
                 ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                ChannelMsg::Close => return Ok((status, out)),
                 _ => {}
             }
         }
-        ensure!(status == Some(0), "remote setup command failed");
-        Ok(String::from_utf8(out)?.trim().into())
+        bail!("SSH command stream ended before CHANNEL_CLOSE")
+    };
+    let result = during_setup(stop, async {
+        tokio::time::timeout_at(deadline, execute)
+            .await
+            .context("SSH command timed out")?
     })
-    .await?
+    .await;
+    let (status, out) = match result {
+        Ok(done) => done,
+        Err(error) => {
+            close_setup_channel(client, ch.close()).await?;
+            return Err(error);
+        }
+    };
+    ensure!(status == Some(0), "remote setup command failed");
+    Ok(String::from_utf8(out)?.trim().into())
 }
 
 #[cfg(test)]

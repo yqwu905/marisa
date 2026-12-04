@@ -59,8 +59,8 @@ interface Live {
 }
 
 export class SessionHub {
-  private sessions = new Map<string, Promise<Live>>();
-  private ready = new Map<string, Live>();
+  private opening = new Map<string, Promise<Live | undefined>>();
+  private sessions = new Map<string, Live>();
   private operations = new Map<string, Promise<void>>();
   private closing = new Map<string, Promise<{ closed: boolean }>>();
   private localModels?: Promise<ModelRuntime>;
@@ -68,11 +68,11 @@ export class SessionHub {
   private invocations = 0;
   private lastTurnId = 0;
   private host: HostClient;
-  get activeSessions() { return this.sessions.size; }
+  get activeSessions() { return this.sessions.size + this.opening.size; }
 
   get idle() {
-    return this.invocations === 0 && !this.operations.size && this.ready.size === this.sessions.size &&
-      [...this.ready.values()].every(live => live.pi.isIdle);
+    return this.invocations === 0 && !this.operations.size && !this.opening.size &&
+      [...this.sessions.values()].every(live => live.pi.isIdle);
   }
 
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
@@ -91,9 +91,9 @@ export class SessionHub {
       }),
       "session.updateConfig": p => this.withSession(p.sessionId, live => this.update(live, p)),
       "session.close": p => this.close(p.sessionId),
-      "question.resolve": response => ({ ok: [...this.ready.values()].some(live => live.questions.resolve(response)) }),
+      "question.resolve": response => ({ ok: [...this.sessions.values()].some(live => live.questions.resolve(response)) }),
       "approval.resolve": decision => {
-        for (const live of this.ready.values()) {
+        for (const live of this.sessions.values()) {
           if (live.approval.resolve(decision)) return { ok: true };
         }
         return { ok: false };
@@ -108,9 +108,10 @@ export class SessionHub {
     });
   }
 
-  private get(id: string) {
-    const live = this.sessions.get(id);
-    if (!live || this.closing.has(id)) throw new RpcError(-32001, "Session is closed or missing: " + id);
+  private async get(id: string) {
+    if (this.closing.has(id)) throw new RpcError(-32001, "Session is closing");
+    const live = this.sessions.get(id) ?? await this.opening.get(id);
+    if (!live) throw new RpcError(-32001, "Session is closed or missing: " + id);
     return live;
   }
 
@@ -159,21 +160,37 @@ export class SessionHub {
       throw new RpcError(-32602, "Invalid session JSONL header");
     }
     if (this.closing.has(id)) throw new RpcError(-32001, "Session is closing");
-    let started = this.sessions.get(id);
-    if (!started) {
-      started = this.create(p, entries).catch(error => { this.sessions.delete(id); throw error; });
-      this.sessions.set(id, started);
+    let live = this.sessions.get(id);
+    if (!live) {
+      let started = this.opening.get(id);
+      if (!started) {
+        started = this.createForOpen(p, entries);
+        this.opening.set(id, started);
+      }
+      live = await started;
+      if (!live) throw new RpcError(-32001, "Session open cancelled");
     }
-    const live = await started;
     if (p.cwd !== live.params.cwd || p.session.scope !== live.params.session.scope ||
         p.session.nodeHost !== live.params.session.nodeHost || p.session.projectId !== live.params.session.projectId ||
         p.session.folderId !== live.params.session.folderId || p.rootSessionId !== live.params.rootSessionId ||
         !isDeepStrictEqual(p.proxyConfig ?? null, live.params.proxyConfig ?? null)) {
       throw new RpcError(-32602, "Session binding changed. Close the session before reopening it.");
     }
-    this.ready.set(id, live);
     const { pi } = live;
     return { sessionId: id, model: pi.model ? pi.model.provider + "/" + pi.model.id : null };
+  }
+
+  private async createForOpen(p: Open, entries: FileEntry[]) {
+    const id = p.session.id;
+    try {
+      const live = await this.create(p, entries);
+      if (this.closing.has(id)) {
+        live.pi.dispose();
+        return undefined;
+      }
+      this.sessions.set(id, live);
+      return live;
+    } finally { this.opening.delete(id); }
   }
 
   private async create(params: Open, entries: FileEntry[]): Promise<Live> {
@@ -288,9 +305,11 @@ export class SessionHub {
         translate(event);
         if (event.type === "agent_settled") turnId = undefined;
       });
-      flush();
-      emit({ kind: "status_changed", status: "idle" });
-      if (initialTodos.tasks.length) emit({ kind: "todo_updated", ...initialTodos });
+      if (!this.closing.has(session.id)) {
+        flush();
+        emit({ kind: "status_changed", status: "idle" });
+        if (initialTodos.tasks.length) emit({ kind: "todo_updated", ...initialTodos });
+      }
       return live;
     } catch (error) { pi?.dispose(); throw error; }
   }
@@ -365,20 +384,23 @@ export class SessionHub {
   private close(id: string) {
     const existing = this.closing.get(id);
     if (existing) return existing;
-    const live = this.sessions.get(id);
-    if (!live) return Promise.resolve({ closed: false });
-    const closing = this.withSession(id, async ({ pi, flush, emit }) => {
-      try { await pi.abort(); flush(); emit({ kind: "status_changed", status: "closed" }); }
-      finally { pi.dispose(); }
-      return { closed: true };
-    }).finally(() => { this.ready.delete(id); this.sessions.delete(id); this.closing.delete(id); });
+    const opening = this.opening.get(id);
+    if (!opening && !this.sessions.has(id)) return Promise.resolve({ closed: false });
+    const dispose = opening
+      ? opening.then(() => ({ closed: true }))
+      : this.withSession(id, async ({ pi, flush, emit }) => {
+          try { await pi.abort(); flush(); emit({ kind: "status_changed", status: "closed" }); }
+          finally { pi.dispose(); }
+          return { closed: true };
+        });
+    const closing = dispose.finally(() => { this.sessions.delete(id); this.closing.delete(id); });
     this.closing.set(id, closing);
     return closing;
   }
 
   async shutdown() {
     this.stopped = true;
-    await Promise.allSettled([...this.sessions.keys()].map(id => this.close(id)));
+    await Promise.allSettled([...this.sessions.keys(), ...this.opening.keys()].map(id => this.close(id)));
     await (await this.localModels)?.settleCredentialWrites();
   }
 }

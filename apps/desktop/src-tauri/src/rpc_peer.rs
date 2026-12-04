@@ -22,6 +22,7 @@ struct Inner {
     send: mpsc::Sender<Vec<u8>>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>,
     seq: AtomicU64,
+    request_timeout: Duration,
     cancel: CancellationToken,
 }
 impl Drop for Inner {
@@ -32,7 +33,20 @@ impl Drop for Inner {
 #[derive(Clone)]
 pub struct Peer(Arc<Inner>);
 impl Peer {
-    pub fn spawn<R, W>(read: R, mut write: W, handler: Handler) -> Self
+    pub fn spawn<R, W>(read: R, write: W, handler: Handler) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::spawn_with_timeout(read, write, handler, Duration::from_secs(120))
+    }
+
+    pub(crate) fn spawn_with_timeout<R, W>(
+        read: R,
+        mut write: W,
+        handler: Handler,
+        request_timeout: Duration,
+    ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -43,6 +57,7 @@ impl Peer {
             send: tx,
             pending: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
+            request_timeout,
             cancel: cancel.clone(),
         }));
         let wc = cancel.clone();
@@ -143,12 +158,19 @@ impl Peer {
         let (tx, rx) = oneshot::channel();
         self.0.pending.lock().insert(id.clone(), tx);
         let _clean = Pending(&self.0, id.clone());
-        send(
-            &self.0,
-            json!({"jsonrpc":"2.0","id":id,"method":m,"params":p}),
-        )
-        .await?;
-        tokio::select! {_=self.0.cancel.cancelled()=>bail!("runtime disconnected"),r=tokio::time::timeout(Duration::from_secs(120),rx)=>r.map_err(|_|anyhow!("runtime RPC timed out"))??}
+        let request = async {
+            send(
+                &self.0,
+                json!({"jsonrpc":"2.0","id":id,"method":m,"params":p}),
+            )
+            .await?;
+            rx.await?
+        };
+        tokio::select! {
+            _ = self.0.cancel.cancelled() => bail!("runtime disconnected"),
+            r = tokio::time::timeout(self.0.request_timeout, request) =>
+                r.map_err(|_| anyhow!("runtime RPC timed out"))?,
+        }
     }
 }
 struct Pending<'a>(&'a Inner, String);

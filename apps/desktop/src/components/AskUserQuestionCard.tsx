@@ -614,7 +614,7 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
             </span>
             <button
               type="button"
-              onClick={() => selectTab(unansweredIndexes[0])}
+              onClick={() => selectTab(unansweredIndexes[0], true)}
               className="orca-btn-ghost h-6 shrink-0 px-2 text-[11.5px]"
             >
               去补答
@@ -650,7 +650,7 @@ export const AskUserQuestionCard: React.FC<AskUserQuestionCardProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => selectTab(idx)}
+                  onClick={() => selectTab(idx, true)}
                   className="orca-btn-ghost h-6 shrink-0 px-2 text-[11.5px]"
                 >
                   修改

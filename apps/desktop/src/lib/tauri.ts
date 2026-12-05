@@ -220,6 +220,8 @@ const mockState: {
     includePrereleaseUpdates: false,
     themeMode: "dark",
     sidebarProjectMode: "all",
+    notifyOnApproval: true,
+    notifyOnCompletion: true,
   },
   servers: [
     {
@@ -600,6 +602,10 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       };
       return { ...mockState.settings } as TauriCommandMap[K]["result"];
     }
+    case "get_pending_notification_click":
+      return null as TauriCommandMap[K]["result"];
+    case "ack_notification_click":
+      return true as TauriCommandMap[K]["result"];
     case "get_model_settings":
       return mockState.modelSettings as TauriCommandMap[K]["result"];
     case "save_model_settings": {

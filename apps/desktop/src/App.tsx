@@ -13,13 +13,24 @@ import {
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
-import type {
-  ProjectFolder,
-  ProjectTask,
-  SidebarProjectMode,
-  ThemeMode,
-  UpdateState,
+import {
+  TAURI_EVENTS,
+  type NotificationClickedEvent,
+  type ProjectFolder,
+  type ProjectTask,
+  type SidebarProjectMode,
+  type ThemeMode,
+  type UpdateState,
 } from "@marisa/shared";
+import { invokeCmd, listenEvent } from "./lib/tauri";
+import {
+  evaluateNotificationNavigation,
+  executeVerifiedNotificationNavigation,
+  getNotificationModalBlockCount,
+  isNewerNotificationClick,
+  shouldRetryFailedNotificationClick,
+  subscribeNotificationModalBlock,
+} from "./lib/notifications";
 import { useMarisaStore } from "./state/useMarisaStore";
 import { Sidebar } from "./components/Sidebar";
 import { SidebarResizeHandle } from "./components/SidebarResizeHandle";
@@ -87,6 +98,184 @@ export const App: React.FC = () => {
   latestUpdateStateRef.current = store.updateState;
   const lastBlockedArtifactRef = useRef<string | null>(null);
   const downloadInstallIntentRef = useRef(0);
+  const [pendingNotificationClick, setPendingNotificationClick] =
+    useState<NotificationClickedEvent | null>(null);
+  const [notificationRetryNonce, setNotificationRetryNonce] = useState(0);
+  const [externalModalBlocks, setExternalModalBlocks] = useState(() =>
+    getNotificationModalBlockCount()
+  );
+  const handledNotificationClickIdRef = useRef<number | null>(null);
+  const pausedFailedClickRef = useRef<NotificationClickedEvent | null>(null);
+  const verifyingNotificationClickRef = useRef<NotificationClickedEvent | null>(
+    null
+  );
+  const sessionRevisionRef = useRef(0);
+  const notificationVerifySeqRef = useRef(0);
+  const modalBlockingNotification =
+    projectModalState !== null || updateModalOpen || externalModalBlocks > 0;
+  const notificationNavContextRef = useRef({
+    loading: store.loading,
+    modalBlocking: modalBlockingNotification,
+    projects: store.projects,
+    activeProjectId: store.activeProjectId,
+    projectDataLoading: store.projectDataLoading,
+    sessions: store.sessions,
+    sessionsByProject: store.sessionsByProject,
+    selectProjectSession: store.selectProjectSession,
+    fetchProjectSessions: store.fetchProjectSessions,
+  });
+  notificationNavContextRef.current = {
+    loading: store.loading,
+    modalBlocking: modalBlockingNotification,
+    projects: store.projects,
+    activeProjectId: store.activeProjectId,
+    projectDataLoading: store.projectDataLoading,
+    sessions: store.sessions,
+    sessionsByProject: store.sessionsByProject,
+    selectProjectSession: store.selectProjectSession,
+    fetchProjectSessions: store.fetchProjectSessions,
+  };
+
+  useEffect(() => subscribeNotificationModalBlock(setExternalModalBlocks), []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    const enqueueClick = (evt: NotificationClickedEvent | null) => {
+      if (disposed || !evt) return;
+      setPendingNotificationClick((prev) => {
+        if (
+          !isNewerNotificationClick(
+            evt,
+            handledNotificationClickIdRef.current,
+            prev
+          )
+        ) {
+          return prev;
+        }
+        // Supersede any in-flight verification for an older click immediately so
+        // it can never jump after a newer click is deferred or ignored.
+        notificationVerifySeqRef.current += 1;
+        verifyingNotificationClickRef.current = null;
+        pausedFailedClickRef.current = null;
+        return evt;
+      });
+    };
+
+    void listenEvent(TAURI_EVENTS.NOTIFICATION_CLICKED, enqueueClick)
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+        return invokeCmd("get_pending_notification_click", {})
+          .then(enqueueClick)
+          .catch(() => {});
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      verifyingNotificationClickRef.current = null;
+      notificationVerifySeqRef.current += 1;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    sessionRevisionRef.current += 1;
+    if (pausedFailedClickRef.current) {
+      pausedFailedClickRef.current = null;
+      setNotificationRetryNonce((n) => n + 1);
+    }
+  }, [store.sessions, store.sessionsByProject]);
+
+  useEffect(() => {
+    if (!pendingNotificationClick) return;
+    const click = pendingNotificationClick;
+    if (
+      verifyingNotificationClickRef.current === click ||
+      pausedFailedClickRef.current === click
+    ) {
+      return;
+    }
+
+    const ctx = notificationNavContextRef.current;
+    const decision = evaluateNotificationNavigation(click, ctx);
+    if (decision.kind === "defer") {
+      return;
+    }
+
+    const finalizeClick = () => {
+      if (click.id !== undefined) {
+        handledNotificationClickIdRef.current = Math.max(
+          handledNotificationClickIdRef.current ?? 0,
+          click.id
+        );
+        void invokeCmd("ack_notification_click", { id: click.id }).catch(
+          () => {}
+        );
+      }
+      setPendingNotificationClick((prev) => (prev === click ? null : prev));
+    };
+
+    if (decision.kind === "ignore") {
+      notificationVerifySeqRef.current += 1;
+      finalizeClick();
+      return;
+    }
+
+    verifyingNotificationClickRef.current = click;
+    const seq = ++notificationVerifySeqRef.current;
+    const startSessionRevision = sessionRevisionRef.current;
+    void executeVerifiedNotificationNavigation(decision, {
+      fetchProjectSessions: (projectId) =>
+        notificationNavContextRef.current.fetchProjectSessions(projectId),
+      selectProjectSession: (projectId, sessionId) =>
+        notificationNavContextRef.current.selectProjectSession(
+          projectId,
+          sessionId
+        ),
+      openChatTab: () => setActiveTabId("chat"),
+      isCurrentRequest: () => notificationVerifySeqRef.current === seq,
+      isModalBlocking: () =>
+        notificationNavContextRef.current.modalBlocking ||
+        getNotificationModalBlockCount() > 0,
+    }).then((outcome) => {
+      if (verifyingNotificationClickRef.current === click) {
+        verifyingNotificationClickRef.current = null;
+      }
+      if (outcome === "navigated" || outcome === "ignored") {
+        finalizeClick();
+      } else if (outcome === "failed") {
+        if (
+          shouldRetryFailedNotificationClick(
+            startSessionRevision,
+            sessionRevisionRef.current
+          )
+        ) {
+          setNotificationRetryNonce((n) => n + 1);
+        } else {
+          // Keep the pending click in both memory and backend (unacked) until
+          // session data recovers or the WebView reloads.
+          pausedFailedClickRef.current = click;
+        }
+      } else if (
+        outcome === "deferred" &&
+        !notificationNavContextRef.current.modalBlocking &&
+        getNotificationModalBlockCount() === 0
+      ) {
+        setNotificationRetryNonce((n) => n + 1);
+      }
+    });
+  }, [
+    pendingNotificationClick,
+    notificationRetryNonce,
+    store.loading,
+    modalBlockingNotification,
+    store.projects,
+  ]);
 
   useEffect(() => {
     const status = store.updateState?.status;

@@ -7,7 +7,7 @@ import {
   createAgentSession, createBashToolDefinition, createEditToolDefinition, createFindToolDefinition,
   createGrepToolDefinition, createLsToolDefinition, createReadToolDefinition, createWriteToolDefinition,
   DefaultResourceLoader, defineTool, getAgentDir, ModelRuntime,
-  SessionManager, SettingsManager, type AgentSession, type FileEntry,
+  SessionManager, SettingsManager, type AgentSession, type AgentSessionEvent, type FileEntry,
 } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { MessageTokenUsage, RuntimeRpcMethods, SessionEventPayload } from "@marisa/shared";
@@ -56,6 +56,8 @@ interface Live {
   params: Open;
   approval: ApprovalPolicy;
   questions: Questions;
+  beginPrompt(): (error?: string) => void;
+  reportPromptError(message: string): void;
   flush(): void;
   emit(payload: SessionEventPayload): void;
 }
@@ -93,6 +95,10 @@ export class SessionHub {
       "session.steer": p => this.withSession(p.sessionId, async live => this.queue(live, p.text, "steer")),
       "session.followUp": p => this.withSession(p.sessionId, async live => this.queue(live, p.text, "followUp")),
       "session.abort": p => this.withSession(p.sessionId, async ({ pi }) => {
+        if (pi.isIdle && !pi.agent.state.isStreaming &&
+            !pi.agent.hasQueuedMessages() && pi.pendingMessageCount === 0) {
+          return { aborted: false };
+        }
         pi.clearQueue();
         await pi.abort();
         return { aborted: true };
@@ -307,11 +313,35 @@ export class SessionHub {
       if (names.some(name => !active.has(name)) || active.size !== names.length) throw new Error("Pi tool registration mismatch");
       const translate = eventTranslator(emit, message => assistantEntryIds.get(message),
         (message, messageId, usage) => pendingTimings.set(message, { messageId, usage }));
-      const live = { pi, params, approval, questions, flush, emit, acceptingQueue: false };
+      let promptFinished: ((error?: string) => void) | undefined;
+      let pendingSettlement: Extract<AgentSessionEvent, { type: "agent_settled" }> | undefined;
+      const settle = (event: NonNullable<typeof pendingSettlement>) => {
+        translate(event);
+        turnId = undefined;
+      };
+      // Pi normally emits agent_settled before the owning prompt resolves or rejects.
+      // Preparation after admission can also fail before Pi enters its finally block.
+      const reportPromptError = (message: string) => translate({ type: "prompt_error", message });
+      const beginPrompt = () => {
+        if (pendingSettlement) promptFinished?.();
+        const finish = (error?: string) => {
+          if (promptFinished !== finish) return;
+          promptFinished = undefined;
+          const event = pendingSettlement;
+          pendingSettlement = undefined;
+          if (!event && this.closing.has(session.id)) return;
+          if (error !== undefined) reportPromptError(error);
+          settle(event ?? { type: "agent_settled", aborted: false });
+        };
+        promptFinished = finish;
+        return finish;
+      };
+      const live = { pi, params, approval, questions, flush, emit, beginPrompt, reportPromptError, acceptingQueue: false };
       pi.subscribe(event => {
         // Pi drains its queues before agent_end and may run post-turn handlers
         // before isIdle changes. Input arriving in that interval needs a resume.
         if (event.type === "agent_start") {
+          if (pendingSettlement) promptFinished?.();
           turnId = ++this.lastTurnId;
           live.acceptingQueue = true;
         }
@@ -321,8 +351,10 @@ export class SessionHub {
           const result = questions.validationResult(event.toolCallId);
           if (result) return translate({ ...event, result, isError: false });
         }
-        translate(event);
-        if (event.type === "agent_settled") turnId = undefined;
+        if (event.type === "agent_settled") {
+          if (promptFinished) pendingSettlement = event;
+          else if (turnId !== undefined) settle(event);
+        } else translate(event);
       });
       if (!this.closing.has(session.id)) {
         flush();
@@ -372,10 +404,17 @@ export class SessionHub {
     return new Promise<{ accepted: boolean }>((resolve, reject) => {
       let accepted = false;
       const accept = () => { accepted = true; resolve({ accepted: true }); };
-      void live.pi.prompt(p.text, { streamingBehavior: p.streamingBehavior, source: "rpc", preflightResult: accept })
-        .then(accept, error => {
+      let finish: ((error?: string) => void) | undefined;
+      void live.pi.prompt(p.text, { streamingBehavior: p.streamingBehavior, source: "rpc", preflightResult: disposition => {
+        if (disposition === "started") finish = live.beginPrompt();
+        accept();
+      } })
+        .then(() => { finish?.(); accept(); }, error => {
+          const message = error instanceof Error ? error.message : String(error);
+          if (finish) finish(message);
+          else if (accepted) live.reportPromptError(message);
+          else live.emit({ kind: "error", message });
           if (!accepted) reject(error);
-          live.emit({ kind: "error", message: error instanceof Error ? error.message : String(error) });
         }).finally(live.flush);
     });
   }

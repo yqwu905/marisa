@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { MessageTokenUsage, SessionEventPayload } from "@marisa/shared";
+import type { MessageTokenUsage, SessionEventPayload, TurnOutcome } from "@marisa/shared";
 import { isRecord } from "./rpc-transport.js";
 import { splitToolArguments } from "./tools/intent.js";
 
@@ -55,9 +55,20 @@ export function eventTranslator(emit: (event: SessionEventPayload) => void,
   let outputDeltaCount = 0;
   let lastProgressAt = 0;
   const toolOutputs = new Map<string, string>();
-  return (event: AgentSessionEvent) => {
+  let outcome: TurnOutcome = "completed";
+  let detail: string | undefined;
+  const fail = (message: string) => {
+    outcome = "failed";
+    detail = message;
+    emit({ kind: "error", message });
+  };
+  return (event: AgentSessionEvent | { type: "prompt_error"; message: string }) => {
     switch (event.type) {
-      case "agent_start": return emit({ kind: "status_changed", status: "running" });
+      case "prompt_error": return fail(event.message);
+      case "agent_start":
+        outcome = "completed";
+        detail = undefined;
+        return emit({ kind: "status_changed", status: "running" });
       case "turn_start":
         startedAt = performance.now();
         return;
@@ -111,8 +122,10 @@ export function eventTranslator(emit: (event: SessionEventPayload) => void,
           if (m.role === "assistant") {
             startedAt = lastTokenAt = firstTokenAt = null;
             outputDeltaCount = 0;
+            if (m.stopReason === "error") return fail(m.errorMessage || "Model request failed");
+            outcome = m.stopReason === "aborted" ? "aborted" : "completed";
+            detail = undefined;
           }
-          if (m.role === "assistant" && m.stopReason === "error") emit({ kind: "error", message: m.errorMessage || "Model request failed" });
         }
         return;
       }
@@ -134,8 +147,16 @@ export function eventTranslator(emit: (event: SessionEventPayload) => void,
       }
       case "turn_end": return emit({ kind: "turn_end" });
       case "agent_end": if (!event.willRetry) emit({ kind: "agent_end" }); return;
-      case "agent_settled": return emit({ kind: "status_changed", status: "idle" });
-      case "compaction_end": if (event.errorMessage) emit({ kind: "error", message: event.errorMessage }); return;
+      case "agent_settled": {
+        const settledOutcome = event.aborted ? "aborted" : outcome;
+        const settledDetail = detail;
+        // An admitted prompt can finish before its first agent_start.
+        outcome = "completed";
+        detail = undefined;
+        return emit({ kind: "status_changed", status: "idle", outcome: settledOutcome,
+          ...(settledOutcome === "failed" && settledDetail ? { detail: settledDetail } : {}) });
+      }
+      case "compaction_end": if (event.errorMessage) fail(event.errorMessage); return;
     }
   };
 }

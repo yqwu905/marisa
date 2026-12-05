@@ -325,6 +325,7 @@ impl Fixture {
             root.path().into(),
             "0.1.0".into(),
             callback.clone(),
+            None,
         )
         .unwrap();
         Arc::get_mut(&mut core).unwrap().updater = Updater::with_source(
@@ -1320,7 +1321,13 @@ async fn inherited_installer_guard_rejects_old_and_delays_target_after_core_exit
     let launch = |version: &'static str| {
         let root = root.clone();
         tokio::task::spawn_blocking(move || {
-            Core::new_with_version(root.clone(), root, version.into(), Arc::new(|_, _| Ok(())))
+            Core::new_with_version(
+                root.clone(),
+                root,
+                version.into(),
+                Arc::new(|_, _| Ok(())),
+                None,
+            )
         })
     };
     let old = tokio::time::timeout(Duration::from_secs(2), launch("0.1.0")).await??;

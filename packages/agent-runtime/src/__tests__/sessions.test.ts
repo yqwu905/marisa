@@ -252,7 +252,7 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     }
     expect(rt.lines).toEqual(history);
     expect((await rt.call("runtime.ping", {})).activeSessions).toBe(1);
-    await rt.call("session.abort", { sessionId: "s" });
+    expect(await rt.call("session.abort", { sessionId: "s" })).toEqual({ aborted: false });
   } finally {
     await rt.end();
     trap.closeAllConnections();
@@ -383,7 +383,50 @@ it.each([
   }
 });
 
-it("rejects a steer received during Pi's agent_end notification without launching another turn", async () => {
+it("settles each admitted prompt that exits before Pi emits agent_settled", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-preflight-settle-"));
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const transport = new RpcTransport(input, output);
+  const host = new RpcTransport(output, input);
+  const hub = new SessionHub("remote-agent", transport, home);
+  const events: SessionStreamEvent["payload"][] = [];
+  host.on("event.jsonlAppend", () => {});
+  host.on("event.session", params => { events.push((params as SessionStreamEvent).payload); });
+  const message = "could not record model selection";
+  let rejectPrompt!: (error: Error) => void;
+  const failure = new Promise<void>((_, reject) => { rejectPrompt = reject; });
+  const prompt = vi.spyOn(AgentSession.prototype, "prompt").mockImplementation(async (text, options) => {
+    options?.preflightResult?.("started");
+    if (text === "fail") return failure;
+  });
+  try {
+    const p = openParams("folder");
+    p.cwd = home;
+    await host.request("session.open", p);
+    events.length = 0;
+    expect(await host.request("session.prompt", { sessionId: "s", text: "fail" })).toEqual({ accepted: true });
+    expect(events).toEqual([]);
+    rejectPrompt(new Error(message));
+    const failed = [
+      { kind: "error", message },
+      { kind: "status_changed", status: "idle", outcome: "failed", detail: message },
+    ];
+    await vi.waitFor(() => expect(events).toEqual(failed));
+    expect(await host.request("session.prompt", { sessionId: "s", text: "finish" })).toEqual({ accepted: true });
+    await vi.waitFor(() => expect(events).toEqual([...failed,
+      { kind: "status_changed", status: "idle", outcome: "completed" },
+    ]));
+  } finally {
+    prompt.mockRestore();
+    await hub.shutdown();
+    transport.close();
+    host.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it.each([false, true])("rejects late steering and abort after prompt settlement (rejects=%s)", async fails => {
   const home = await mkdtemp(join(tmpdir(), "marisa-late-steer-"));
   const input = new PassThrough();
   const output = new PassThrough();
@@ -394,6 +437,12 @@ it("rejects a steer received during Pi's agent_end notification without launchin
   const idle = new Promise<void>(resolve => { settled = resolve; });
   let steerResult!: (result: Promise<unknown>) => void;
   const late = new Promise<unknown>(resolve => { steerResult = resolve; });
+  const originalPrompt = AgentSession.prototype.prompt;
+  const prompt = vi.spyOn(AgentSession.prototype, "prompt").mockImplementation(async function(this: AgentSession, ...args) {
+    await originalPrompt.apply(this, args);
+    if (fails) throw new Error("accepted prompt failed");
+  });
+  const terminal: SessionStreamEvent["payload"][] = [];
   let starts = 0;
   let modelCalls = 0;
   let ended = false;
@@ -401,7 +450,10 @@ it("rejects a steer received during Pi's agent_end notification without launchin
   host.on("event.session", params => {
     const { payload } = params as SessionStreamEvent;
     if (payload.kind === "status_changed" && payload.status === "running") starts++;
-    if (payload.kind === "status_changed" && payload.status === "idle" && ended) settled();
+    if (payload.kind === "status_changed" && payload.status === "idle" && ended) {
+      terminal.push(payload);
+      settled();
+    }
     if (payload.kind === "agent_end" && !ended) {
       ended = true;
       // PassThrough delivers this RPC while Pi is still notifying listeners.
@@ -426,9 +478,13 @@ it("rejects a steer received during Pi's agent_end notification without launchin
     await host.request("session.prompt", { sessionId: "s", text: "finish" });
     await Promise.all([rejected, idle]);
     expect(await host.request("session.followUp", { sessionId: "s", text: "late" })).toEqual({ accepted: false });
+    expect(await host.request("session.abort", { sessionId: "s" })).toEqual({ aborted: false });
     expect(starts).toBe(1);
     expect(modelCalls).toBe(1);
+    expect(terminal).toEqual([{ kind: "status_changed", status: "idle", turnId: 1,
+      ...(fails ? { outcome: "failed", detail: "accepted prompt failed" } : { outcome: "completed" }) }]);
   } finally {
+    prompt.mockRestore();
     await hub.shutdown();
     transport.close();
     host.close();
@@ -534,6 +590,9 @@ it.each(["abort", "SIGINT", "SIGTERM", "EOF"] as const)("cancels an in-flight ap
       const lateSteer = rt.call("session.steer", { sessionId: "s", text: "late steer" });
       expect(await lateSteer).toEqual({ accepted: false });
       expect(await abort).toEqual({ aborted: true });
+      await vi.waitFor(() => expect(rt.events.map(e => e.payload)).toContainEqual({
+        kind: "status_changed", status: "idle", turnId: 1, outcome: "aborted",
+      }));
       expect(rt.events.filter(e => e.payload.kind === "status_changed" && e.payload.status === "running")).toHaveLength(1);
       expect(bodies).toHaveLength(1);
       await rt.call("session.prompt", { sessionId: "s", text: "fresh prompt" });

@@ -596,8 +596,9 @@ async fn close_setup_channel(
     confirmation: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     tokio::pin!(confirmation);
-    // Allow the process to finish and send its own CLOSE. Russh can discard a
-    // peer's response once a locally initiated CLOSE removes its protocol state.
+    // Allow the process to finish and send its own CLOSE. Russh removes local
+    // channel state on client-initiated CLOSE and discards the peer's reply,
+    // so falling back to CLOSE cannot confirm remote teardown.
     if let Ok(result) = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
         writer.eof().await?;
         confirmation.as_mut().await
@@ -606,13 +607,8 @@ async fn close_setup_channel(
     {
         return result.context(UnconfirmedChannel);
     }
-    tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
-        writer.close().await?;
-        confirmation.await
-    })
-    .await
-    .context(UnconfirmedChannel)?
-    .context(UnconfirmedChannel)
+    let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, writer.close()).await;
+    Err(anyhow!(UnconfirmedChannel))
 }
 
 async fn close_command_channel(ch: Channel<client::Msg>) -> Result<()> {
@@ -1078,12 +1074,22 @@ async fn exec_on_client<G>(
             let closing = closing.clone();
             let peer = peer.cloned();
             tokio::spawn(async move {
-                let cleanup = match tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, opening).await {
-                    Ok(Ok(channel)) => close_command_channel(channel).await,
-                    Ok(Err(russh::Error::ChannelOpenFailure(_))) => return,
-                    Ok(Err(error)) => Err(error.into()),
-                    Err(error) => Err(error.into()),
-                };
+                let cleanup: Result<()> =
+                    match tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, opening).await {
+                        // No exec was ever sent on this idle channel. Per RFC 4254,
+                        // send CHANNEL_CLOSE directly; russh removes channel state on
+                        // send and discards the peer's CLOSE ack, so do not wait on it.
+                        Ok(Ok(channel)) => tokio::time::timeout(
+                            CHANNEL_CLOSE_TIMEOUT,
+                            channel.close(),
+                        )
+                        .await
+                        .context(UnconfirmedChannel)
+                        .and_then(|res| res.map_err(Into::into)),
+                        Ok(Err(russh::Error::ChannelOpenFailure(_))) => return,
+                        Ok(Err(error)) => Err(error.into()),
+                        Err(error) => Err(error.into()),
+                    };
                 if let Err(error) = cleanup {
                     log::warn!("Late SSH channel cleanup was unconfirmed: {error:#}");
                     closing.cancel();

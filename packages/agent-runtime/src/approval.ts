@@ -71,15 +71,17 @@ function sensitiveCwd(cwd: string, lexical: boolean) {
   } catch { return true; }
 }
 
-// Read whole shell words before removing quotes, including adjacent quoted fragments.
+// Read whole shell words before removing quotes, including adjacent quoted fragments
+// and Bash line continuations (\<newline>) outside single quotes.
 function* outputTargets(command: string) {
-  const tokens = /(?:[^\s'"\\;&|<>()>]+|'[^']*'|"(?:(?:\\.)|[^"\\])*"|\\.)+|&>>?|>>|>\||>&|>|[^\s]/gs;
+  const tokens = /(?:[^\s'"\\;&|<>()>]+|'[^']*'|"(?:(?:\\\r?\n|\\.)|[^"\\])*"|\\\r?\n|\\.)+|&>>?|>>|>\||>&|>|[^\s]/gs;
   let output = "";
   for (const [word] of command.matchAll(tokens)) {
     if (output) {
       if (!(output === ">&" && /^(?:\d+|-)$/.test(word))) {
-        yield word.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/gs,
-          (_match, single, double, escaped) => single ?? double?.replace(/\\(["\\$\x60])/g, "$1") ?? escaped);
+        yield word.replace(/'([^']*)'|"((?:\\\r?\n|\\.|[^"\\])*)"|\\\r?\n|\\(.)/gs,
+          (_match, single, double, escaped) =>
+            single ?? double?.replace(/\\\r?\n/g, "").replace(/\\(["\\$\x60])/g, "$1") ?? escaped ?? "");
       }
       output = "";
     } else if ([">", ">>", ">|", ">&", "&>", "&>>"].includes(word)) output = word;
@@ -95,7 +97,7 @@ export function obviousRisk(call: ToolCall, cwd: string, lexical = false): strin
   lexical ||= cwd === "~" || cwd.startsWith("~/");
   if (sensitiveCwd(cwd, lexical)) return "Command targets a sensitive working directory.";
   const raw = String(call.input.command);
-  const command = raw.replace(/['"]/g, "");
+  const command = raw.replace(/\\\r?\n/g, "").replace(/['"]/g, "");
   if (/\brm\s+(?:--?[^\s]+\s+)+\/+(?:\*|\s|[;&|]|$)/.test(command) ||
       /\bmkfs(?:\.|\s|$)|\bdd\s+[^;&|]*\bof=\/dev\/|:\s*\(\s*\)\s*\{\s*:\s*\|\s*:/.test(command)) {
     return "Command may destroy system data or exhaust resources.";
@@ -188,6 +190,7 @@ export class ApprovalPolicy {
 
   async executeGuarded<T>(toolCallId: string, signal: AbortSignal | undefined,
     executing: { name: string; args: unknown }, run: (entry: EvaluatedApproval) => Promise<T>): Promise<T> {
+    let refreshedTarget = false;
     while (true) {
       signal?.throwIfAborted();
       const entry = this.prepared.get(toolCallId);
@@ -196,21 +199,35 @@ export class ApprovalPolicy {
         throw new Error("Prepared approval does not match this tool call");
       }
       if (entry.turnId !== this.currentTurn()) throw new Error("Prepared approval belongs to another turn");
-      if (entry.version === this.policyVersion || (!entry.target && (entry.approvedByUser || this.mode === "auto"))) {
+      if (!entry.target) {
+        if (entry.version === this.policyVersion || entry.approvedByUser || this.mode === "auto") {
+          this.prepared.delete(toolCallId);
+          return await run(entry);
+        }
+        const result = await this.check(entry.call, signal);
+        if (result?.block) throw new Error(result.reason || "Approval denied");
+        continue;
+      }
+      if (refreshedTarget && entry.version === this.policyVersion) {
         this.prepared.delete(toolCallId);
         return await run(entry);
       }
-      if (entry.target && entry.approvedByUser) {
-        const live = await this.bashTarget(entry.call.input, signal);
-        signal?.throwIfAborted();
-        if (this.prepared.get(toolCallId) !== entry || entry.turnId !== this.currentTurn()) continue;
-        if (live.targetFingerprint === entry.target.targetFingerprint) {
-          entry.version = this.policyVersion;
-          continue;
-        }
+      const live = await this.bashTarget(entry.call.input, signal);
+      signal?.throwIfAborted();
+      if (this.prepared.get(toolCallId) !== entry || entry.turnId !== this.currentTurn()) continue;
+      const levels = { auto: 0, smart: 1, ask: 2 };
+      const unchangedTarget = live.targetFingerprint === entry.target.targetFingerprint;
+      const policyOk = entry.approvedByUser || (
+        entry.version === this.policyVersion &&
+        levels[live.effectiveApprovalMode] <= levels[entry.mode]
+      );
+      if (unchangedTarget && policyOk) {
+        this.prepared.delete(toolCallId);
+        return await run(entry);
       }
       const result = await this.check(entry.call, signal);
       if (result?.block) throw new Error(result.reason || "Approval denied");
+      refreshedTarget = true;
     }
   }
 

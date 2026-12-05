@@ -321,6 +321,9 @@ it.each([
   ["~", 'echo hi > ".ssh/my key"', true],
   ["~/src", "echo hi > ../.ssh/config", true],
   ["/home/ci", "echo key >> .ssh/config", true],
+  ["/home/ci", "echo key >> .s\\\nsh/config", true],
+  ["/home/ci", 'echo key >> ".s\\\nsh/config"', true],
+  ["/home/ci", "echo key >> .s\\\r\nsh/config", true],
   ["/home/ci/.ssh", "ls", true], ["/home/ci/.ssh", "echo x > config", true],
   ["/root", "echo key > /root/.ssh/authorized_keys", true],
   ["/etc", "echo x > hosts", true], ["/etc", "echo x > hosts", false],
@@ -380,4 +383,24 @@ it.each([false, true])("preserves pending human approval after smart switches to
   expect(run).toHaveBeenCalledOnce();
   expect(run).toHaveBeenCalledWith(expect.objectContaining({ target, approvedByUser: true }));
   expect(calls.mock.calls.filter(([method]) => method === "host.approval.request")).toHaveLength(changed ? 2 : 1);
+});
+
+it("re-prompts instead of dispatching a stale fingerprint when a target changes after human approval without a policy change", async () => {
+  const action = { ...tool, toolName: "server_bash", input: { serverIdOrName: "Build", command: "pwd" } };
+  const target = { nodeHost: "remote", cwd: "/srv/a", effectiveApprovalMode: "ask", targetFingerprint: "first" };
+  const calls = vi.fn(async (method, params) => {
+    if (method === "host.server.bashTarget") return { ...target };
+    return { requestId: params.request.id, approved: true, approvedByUser: true };
+  });
+  const policy = new ApprovalPolicy({ call: calls } as unknown as HostClient, context, allow, () => 3, "smart");
+  await expect(policy.check(action)).resolves.toBeUndefined();
+  target.cwd = "/srv/b";
+  target.targetFingerprint = "second";
+  const run = vi.fn(async () => "done");
+  await policy.executeGuarded("tc", undefined, { name: action.toolName, args: action.input }, run);
+  const approvals = calls.mock.calls.filter(([method]) => method === "host.approval.request");
+  expect(approvals).toHaveLength(2);
+  expect(approvals[1][1].request).toMatchObject({ cwd: "/srv/b", targetFingerprint: "second", source: "ask_mode" });
+  expect(run).toHaveBeenCalledOnce();
+  expect(run).toHaveBeenCalledWith(expect.objectContaining({ target: expect.objectContaining({ cwd: "/srv/b", targetFingerprint: "second" }), approvedByUser: true }));
 });

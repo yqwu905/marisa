@@ -58,7 +58,7 @@ struct Observed {
     bash_channel: Option<ChannelId>,
     late_open: Option<(CancellationToken, CancellationToken)>,
     late_channel: Option<ChannelId>,
-    late_eof: CancellationToken,
+    late_closed: CancellationToken,
     withhold_bash_close: bool,
     bash_waiting: CancellationToken,
     fail_next_listing: bool,
@@ -310,6 +310,10 @@ impl server::Handler for Host {
                 observed.closed_chmod = true;
                 observed.stalled_chmod = None;
             }
+            if observed.late_channel == Some(id) {
+                observed.late_closed.cancel();
+                observed.late_channel = None;
+            }
         }
         if let Some((session_id, cancelled)) = self.sftp_channels.remove(&id) {
             self.observed.lock().closed_sftp_sessions.insert(session_id);
@@ -486,13 +490,6 @@ impl server::Handler for Host {
     async fn channel_eof(&mut self, id: ChannelId, s: &mut Session) -> Result<()> {
         {
             let mut observed = self.observed.lock();
-            if observed.late_channel == Some(id) {
-                observed.late_eof.cancel();
-                if !observed.withhold_bash_close {
-                    s.close(id)?;
-                }
-                return Ok(());
-            }
             if observed.bash_channel == Some(id) {
                 if !observed.withhold_bash_close {
                     s.close(id)?;
@@ -738,11 +735,10 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         let stop = CancellationToken::new();
         let entered = CancellationToken::new();
         let release = CancellationToken::new();
-        let late_eof = {
+        let late_closed = {
             let mut observed = state.lock();
-            observed.withhold_bash_close = fault == SetupFault::LateBashUnconfirmed;
             observed.late_open = Some((entered.clone(), release.clone()));
-            observed.late_eof.clone()
+            observed.late_closed.clone()
         };
         let timeout = if fault == SetupFault::LateBashCancel {
             Duration::from_secs(10)
@@ -763,13 +759,15 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         } else {
             assert!(result?.timed_out);
         }
-        release.cancel();
-        late_eof.cancelled().await;
         assert!(state.lock().bash_scripts.is_empty());
         if fault == SetupFault::LateBashUnconfirmed {
+            // Keep OPEN_CONFIRMATION withheld past CHANNEL_CLOSE_TIMEOUT so cleanup retires the transport.
             node.peer.closed().cancelled().await;
             assert!(remote.closing.is_cancelled());
+            release.cancel();
         } else {
+            release.cancel();
+            late_closed.cancelled().await;
             // The fixture accepts just one TCP connection.
             let (peer, mut args) = bash_callback(&core, id, "fixture-output").await?;
             args["evaluatedApprovalMode"] = json!("smart");

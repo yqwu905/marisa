@@ -5,6 +5,58 @@ use tokio_util::sync::CancellationToken;
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
+#[cfg(windows)]
+struct ProcessJob(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+// HANDLE is an opaque OS kernel handle safe to move across threads.
+unsafe impl Send for ProcessJob {}
+
+#[cfg(windows)]
+impl ProcessJob {
+    fn assign(child: &tokio::process::Child) -> Option<Self> {
+        use std::ptr::null;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        let handle = child.raw_handle()?;
+        let job = unsafe { CreateJobObjectW(null(), null()) };
+        if job.is_null() {
+            return None;
+        }
+        let guard = Self(job);
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = unsafe {
+            SetInformationJobObject(
+                guard.0,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0
+                && AssignProcessToJobObject(guard.0, handle) != 0
+        };
+        ok.then_some(guard)
+    }
+
+    fn terminate(&self) {
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct OutputTail {
     bytes: VecDeque<u8>,
@@ -78,7 +130,11 @@ pub(crate) async fn exec_local<G>(
         rx
     };
     #[cfg(not(unix))]
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    {
+        #[cfg(windows)]
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
     let mut child = {
         let _gate = authorize()?;
         if tokio::time::Instant::now() >= deadline {
@@ -89,6 +145,8 @@ pub(crate) async fn exec_local<G>(
     drop(cmd);
     #[cfg(unix)]
     let group = child.id().context("Missing bash process ID")? as i32;
+    #[cfg(windows)]
+    let job = ProcessJob::assign(&child);
     let mut tail = OutputTail::default();
     let run = async {
         let mut buf = [0; 8192];
@@ -138,19 +196,25 @@ pub(crate) async fn exec_local<G>(
         libc::killpg(group, libc::SIGKILL);
     }
     #[cfg(windows)]
-    if let Some(pid) = child.id() {
-        // taskkill must enumerate descendants while the shell still exists.
-        let result = Command::new("taskkill.exe")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .output()
-            .await;
-        match result {
-            Ok(output) if !output.status.success() => {
-                log::warn!("taskkill failed for bash process {pid}: {}", output.status);
+    {
+        if let Some(job) = job {
+            // Terminates every process in the job even if bash already exited
+            // while a descendant kept stdout/stderr open.
+            job.terminate();
+            drop(job);
+        } else if let Some(pid) = child.id() {
+            let result = Command::new("taskkill.exe")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                .output()
+                .await;
+            match result {
+                Ok(output) if !output.status.success() => {
+                    log::warn!("taskkill failed for bash process {pid}: {}", output.status);
+                }
+                Err(error) => log::warn!("Could not terminate bash process tree {pid}: {error}"),
+                _ => {}
             }
-            Err(error) => log::warn!("Could not terminate bash process tree {pid}: {error}"),
-            _ => {}
         }
     }
     let _ = child.kill().await;
@@ -204,20 +268,21 @@ mod tests {
     async fn local_timeout_and_abort_kill_descendants_holding_output_open() -> Result<()> {
         let root = tempfile::tempdir()?;
         let dir = root.path().to_str().unwrap();
-        for abort in [false, true] {
+        for (abort, wait_for_child) in [(false, true), (true, true), (false, false), (true, false)]
+        {
             let stop = CancellationToken::new();
             let timeout = if abort {
                 Duration::from_secs(10)
             } else {
                 Duration::from_millis(250)
             };
-            let run = exec_local(
-                "printf ready; (sleep 0.7; touch survived) & echo $! > started; wait",
-                dir,
-                Instant::now() + timeout,
-                &stop,
-                || Ok(()),
-            );
+            let script = if wait_for_child {
+                "printf ready; (sleep 0.7; touch survived) & echo $! > started; wait"
+            } else {
+                // Bash exits immediately while the background descendant keeps stdout open.
+                "printf ready; (sleep 0.7; touch survived) & echo $! > started"
+            };
+            let run = exec_local(script, dir, Instant::now() + timeout, &stop, || Ok(()));
             let cancel = async {
                 if abort {
                     tokio::time::timeout(Duration::from_secs(3), async {

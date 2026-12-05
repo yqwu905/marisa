@@ -317,6 +317,7 @@ fn expected_role(
     Ok(ExpectedRole { kind, parent })
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn send_session_prompt(
     c: App<'_>,
     session_id: String,

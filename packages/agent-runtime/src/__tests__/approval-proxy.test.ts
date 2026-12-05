@@ -224,6 +224,13 @@ it("resolves existing and future write targets against the real workspace", asyn
     const outside = join(tmp, "other");
     await Promise.all([mkdir(cwd), mkdir(outside)]);
     await writeFile(join(outside, "existing"), "");
+    const sshDir = join(cwd, "nested", ".ssh");
+    await mkdir(sshDir, { recursive: true });
+    for (const toolName of ["write", "edit"]) {
+      expect(obviousRisk({ ...tool, toolName, input: { path: "nested/.ssh/config" } }, cwd)).toBeTruthy();
+    }
+    expect(obviousRisk({ ...tool, input: { command: "ls" } }, sshDir)).toBeTruthy();
+    expect(obviousRisk({ ...tool, input: { command: "echo key > nested/.ssh/config" } }, cwd)).toBeTruthy();
     await symlink(outside, join(cwd, "linked-dir"));
     await symlink(join(outside, "existing"), join(cwd, "linked-file"));
     await symlink(join(outside, "missing"), join(cwd, "dangling"));
@@ -313,6 +320,9 @@ it.each([
   ["~", "echo key >> .ssh/authorized_keys", true],
   ["~", 'echo hi > ".ssh/my key"', true],
   ["~/src", "echo hi > ../.ssh/config", true],
+  ["/home/ci", "echo key >> .ssh/config", true],
+  ["/home/ci/.ssh", "ls", true], ["/home/ci/.ssh", "echo x > config", true],
+  ["/root", "echo key > /root/.ssh/authorized_keys", true],
   ["/etc", "echo x > hosts", true], ["/etc", "echo x > hosts", false],
   ["/etc", "pwd", false], ["/etc", "pwd", true],
   ["/srv/app", 'echo hi > "/etc/my file"', true],
@@ -346,4 +356,28 @@ it("re-evaluates the target floor after a smart model change even in an auto ses
   expect(judge).toHaveBeenCalledOnce();
   expect(host.mock.lastCall?.[1].request).toMatchObject({ targetFingerprint: "second", source: "ask_mode" });
   expect(run).toHaveBeenCalledWith(expect.objectContaining({ target, mode: "ask", turnId: 3, approvedByUser: true }));
+});
+
+it.each([false, true])("preserves pending human approval after smart switches to auto unless the target changes (changed %s)", async changed => {
+  const action = { ...tool, toolName: "server_bash", input: { serverIdOrName: "Build", command: "pwd" } };
+  const target = { nodeHost: "remote", cwd: "~", effectiveApprovalMode: "ask", targetFingerprint: "first" };
+  const calls = vi.fn(async (method, params) => {
+    if (method === "host.server.bashTarget") return { ...target };
+    if (target.targetFingerprint === "first") return new Promise<never>(() => {});
+    return { requestId: params.request.id, approved: true, approvedByUser: true };
+  });
+  const policy = new ApprovalPolicy({ call: calls } as unknown as HostClient, context, allow, () => 3, "smart");
+  const checking = policy.check(action);
+  await vi.waitFor(() => expect(calls.mock.lastCall?.[0]).toBe("host.approval.request"));
+  const card = calls.mock.lastCall![1].request;
+  expect(card.source).toBe("ask_mode");
+  policy.setMode("auto");
+  policy.resolve({ requestId: card.id, approved: true, approvedByUser: true });
+  await expect(checking).resolves.toBeUndefined();
+  if (changed) target.targetFingerprint = "second";
+  const run = vi.fn(async () => "done");
+  await policy.executeGuarded("tc", undefined, { name: action.toolName, args: action.input }, run);
+  expect(run).toHaveBeenCalledOnce();
+  expect(run).toHaveBeenCalledWith(expect.objectContaining({ target, approvedByUser: true }));
+  expect(calls.mock.calls.filter(([method]) => method === "host.approval.request")).toHaveLength(changed ? 2 : 1);
 });

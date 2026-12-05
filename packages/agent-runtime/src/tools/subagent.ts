@@ -5,7 +5,7 @@ import { tool } from "./definition.js";
 
 export function subagentTool(host: HostClient, session: AgentSessionRecord) {
   const str = Type.Optional(Type.String({ minLength: 1 }));
-  return tool("subagent", "Create, read, pause, resume, steer or list descendant agents. Create and resume run in the background unless wait is true. Use server_bash directly for simple one-off commands. Delegate multi-step or substantial folder work. Project agents must select a folder.", Type.Object({
+  return tool("subagent", "Create, read, pause, resume, steer or list descendant agents. Create and resume run in the background unless wait is true. Delegate multi-step or substantial folder work. Project agents must select a folder.", Type.Object({
     action: Type.Unsafe<"create" | "read" | "pause" | "resume" | "steer" | "list">({
       type: "string", enum: ["create", "read", "pause", "resume", "steer", "list"],
     }),

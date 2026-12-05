@@ -73,6 +73,7 @@ struct PendingQuestion {
     reply: oneshot::Sender<AskUserQuestionResponse>,
 }
 struct PendingApproval {
+    generation: String,
     bash_scope: Option<server_bash::BashScope>,
     turn_id: u64,
     request: ApprovalRequest,
@@ -915,8 +916,8 @@ impl Core {
                     PersistResult::Saved(saved, secret_changed) => (saved, secret_changed),
                     PersistResult::Skipped => return Ok(None),
                 };
+            self.bash_server_saved(id);
             if existing {
-                self.invalidate_bash_server(id);
                 if let Err(error) = self.reconcile_bash_targets() {
                     log::warn!("Could not update bash approval cards: {error:#}");
                 }
@@ -2487,7 +2488,9 @@ impl Core {
         }
         if d.approved && p.bash_scope.is_some() {
             let session = self.db.get(Sessions, &p.request.session_id)?;
-            if let Err(error) = self.approval_bash_target(&session, &p.request, &deleting) {
+            if let Err(error) =
+                self.approval_bash_target(&p.generation, &session, &p.request, &deleting)
+            {
                 d.approved = false;
                 d.approved_by_user = None;
                 d.reason = Some(error.to_string());
@@ -2968,7 +2971,7 @@ impl Core {
                 );
                 ensure!(!pending.contains_key(&a.id), "duplicate approval");
                 let (bash_scope, mode) = if a.tool_name == "server_bash" {
-                    let (scope, target) = self.approval_bash_target(&s, &a, &deleting)?;
+                    let (scope, target) = self.approval_bash_target(gen, &s, &a, &deleting)?;
                     a.node_host = target.node_host;
                     a.cwd = target.cwd;
                     (Some(scope), target.effective_approval_mode)
@@ -2989,6 +2992,7 @@ impl Core {
                 pending.insert(
                     a.id.clone(),
                     PendingApproval {
+                        generation: gen.to_owned(),
                         bash_scope,
                         turn_id,
                         request: a.clone(),

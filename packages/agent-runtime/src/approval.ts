@@ -35,13 +35,20 @@ function within(root: string, path: string) {
   return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
 }
 
+function hasSshDirectory(path: string) {
+  return path.split(sep).some(part => (process.platform === "win32" ? part.toLowerCase() : part) === ".ssh");
+}
+
 function unsafePath(cwd: string, path: string) {
   try {
     // Match Pi's file tool path expansion, including file URLs and Unicode spaces.
     const expanded = path.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ")
       .replace(/^@/, "").replace(/^~(?=\/|$)/, homedir());
-    const target = canonicalTarget(resolve(cwd, expanded.startsWith("file://") ? fileURLToPath(expanded) : expanded));
-    if (!within(realpathSync(cwd), target)) return true;
+    const filePath = expanded.startsWith("file://") ? fileURLToPath(expanded) : expanded;
+    const resolved = resolve(cwd, filePath);
+    const target = canonicalTarget(resolved);
+    const root = realpathSync(cwd);
+    if ([resolve(cwd), root, resolved, target].some(hasSshDirectory) || !within(root, target)) return true;
     return [...systemPaths, join(homedir(), ".ssh")]
       .some(dir => within(canonicalTarget(dir), target));
   } catch {
@@ -56,11 +63,11 @@ const expandRemoteHome = (path: string) => path.replace(/^~(?=\/|$)/, virtualHom
 function sensitiveCwd(cwd: string, lexical: boolean) {
   if (lexical) {
     const dir = posix.resolve("/", expandRemoteHome(cwd));
-    return [...systemPaths, virtualHome + "/.ssh", "/.ssh"].some(p => dir === p || dir.startsWith(p + "/"));
+    return dir.split("/").includes(".ssh") || systemPaths.some(p => dir === p || dir.startsWith(p + "/"));
   }
   try {
     const dir = canonicalTarget(cwd);
-    return [...systemPaths, join(homedir(), ".ssh")].some(p => within(canonicalTarget(p), dir));
+    return hasSshDirectory(resolve(cwd)) || hasSshDirectory(dir) || [...systemPaths, join(homedir(), ".ssh")].some(p => within(canonicalTarget(p), dir));
   } catch { return true; }
 }
 
@@ -171,6 +178,14 @@ export class ApprovalPolicy {
     else this.prepared.delete(toolCallId);
   }
 
+  private bashTarget(args: Record<string, unknown>, signal?: AbortSignal) {
+    return this.host.call("host.server.bashTarget", {
+      projectId: this.context.projectId, sessionId: this.context.sessionId,
+      serverIdOrName: args.serverIdOrName as string | undefined,
+      folderIdOrAlias: args.folderIdOrAlias as string | undefined, cwd: args.cwd as string | undefined,
+    }, signal);
+  }
+
   async executeGuarded<T>(toolCallId: string, signal: AbortSignal | undefined,
     executing: { name: string; args: unknown }, run: (entry: EvaluatedApproval) => Promise<T>): Promise<T> {
     while (true) {
@@ -184,6 +199,15 @@ export class ApprovalPolicy {
       if (entry.version === this.policyVersion || (!entry.target && (entry.approvedByUser || this.mode === "auto"))) {
         this.prepared.delete(toolCallId);
         return await run(entry);
+      }
+      if (entry.target && entry.approvedByUser) {
+        const live = await this.bashTarget(entry.call.input, signal);
+        signal?.throwIfAborted();
+        if (this.prepared.get(toolCallId) !== entry || entry.turnId !== this.currentTurn()) continue;
+        if (live.targetFingerprint === entry.target.targetFingerprint) {
+          entry.version = this.policyVersion;
+          continue;
+        }
       }
       const result = await this.check(entry.call, signal);
       if (result?.block) throw new Error(result.reason || "Approval denied");
@@ -212,11 +236,7 @@ export class ApprovalPolicy {
         let target: ServerBashTargetInfo | undefined;
         if (call.toolName === "server_bash") {
           try {
-            target = await this.host.call("host.server.bashTarget", {
-              projectId: this.context.projectId, sessionId: this.context.sessionId,
-              serverIdOrName: args.serverIdOrName as string | undefined,
-              folderIdOrAlias: args.folderIdOrAlias as string | undefined, cwd: args.cwd as string | undefined,
-            }, signal);
+            target = await this.bashTarget(args, signal);
           } catch (error) { return { block: true, reason: error instanceof Error ? error.message : String(error) }; }
           signal?.throwIfAborted();
           if (version !== this.policyVersion) continue;

@@ -31,7 +31,7 @@ export function marisaTools(host: HostClient, session: AgentSessionRecord, curre
     tool("memory_edit", "Replace matching text in project memory.", Type.Object({ path: str, oldText: str, newText: str }, { additionalProperties: false }),
       ({ path, oldText, newText }, s) => host.call("host.memory.edit", { ...project, path, oldText, newText }, s)),
   ];
-  return [...tools, serverBashTool(host, session, currentTurn, guarded), subagentTool(host, session)];
+  return [...tools, ...(session.nodeHost === "local" ? [serverBashTool(host, session, currentTurn, guarded)] : []), subagentTool(host, session)];
 }
 
 export function registerTools(pi: ExtensionAPI, tools: ToolDefinition<any>[]) {

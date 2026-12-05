@@ -1075,18 +1075,21 @@ async fn exec_on_client<G>(
         Ok(Some(channel)) => channel,
         interrupted => {
             // Keep the in-flight OPEN receiver alive for a delayed confirmation.
-            // Retire a shared transport before another call can reuse it.
-            closing.cancel();
+            let closing = closing.clone();
             let peer = peer.cloned();
             tokio::spawn(async move {
-                if let Ok(Ok(channel)) = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, opening).await
-                {
-                    if let Err(error) = close_command_channel(channel).await {
-                        log::warn!("Late SSH channel close was unconfirmed: {error:#}");
+                let cleanup = match tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, opening).await {
+                    Ok(Ok(channel)) => close_command_channel(channel).await,
+                    Ok(Err(russh::Error::ChannelOpenFailure(_))) => return,
+                    Ok(Err(error)) => Err(error.into()),
+                    Err(error) => Err(error.into()),
+                };
+                if let Err(error) = cleanup {
+                    log::warn!("Late SSH channel cleanup was unconfirmed: {error:#}");
+                    closing.cancel();
+                    if let Some(peer) = peer {
+                        peer.close();
                     }
-                }
-                if let Some(peer) = peer {
-                    peer.close();
                 }
             });
             interrupted?;

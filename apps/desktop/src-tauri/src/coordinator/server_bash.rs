@@ -36,6 +36,7 @@ struct Active {
 
 #[derive(Default)]
 pub(super) struct BashState {
+    server_config_revisions: HashMap<String, u64>,
     receipts: HashMap<ReceiptKey, Receipt>,
     active: HashMap<String, Active>,
 }
@@ -174,39 +175,47 @@ impl Core {
             "Invalid character in cwd"
         );
         // Server selection derives its authority from project membership. Include
-        // those revisions so removing and re-adding a host cannot revive a grant.
+        // the IDs and paths of all authorizing folders on this host.
         let mut members: Vec<_> = folders
             .iter()
-            .filter(|f| {
-                (host == "local" || folder.is_none())
-                    && f["sshServerId"].as_str().unwrap_or("local") == host
-            })
-            .map(|f| (&f["id"], &f["path"], &f["updatedAt"]))
+            .filter(|f| f["sshServerId"].as_str().unwrap_or("local") == host)
+            .map(|f| (&f["id"], &f["path"]))
             .collect();
         members.sort_by_key(|m| m.0.as_str());
         let server_config = if host == "local" {
             Value::Null
         } else {
             let server = self.db.get(Servers, &host)?;
-            json!([
-                "host",
-                "port",
-                "username",
-                "authMethod",
-                "privateKeyPath",
-                "proxyEnabled",
-                "proxyBashEnabled",
-                "upstreamProxyMode",
-                "upstreamProxyUrl",
-                "updatedAt"
-            ]
-            .map(|field| &server[field]))
+            let revision = self
+                .bash
+                .lock()
+                .server_config_revisions
+                .get(&host)
+                .copied()
+                .unwrap_or_default();
+            json!((
+                revision,
+                [
+                    "host",
+                    "port",
+                    "username",
+                    "authMethod",
+                    "privateKeyPath",
+                    "proxyEnabled",
+                    "proxyBashEnabled",
+                    "upstreamProxyMode",
+                    "upstreamProxyUrl",
+                    "hasStoredSecret",
+                    "defaultApprovalMode",
+                ]
+                .map(|field| &server[field])
+            ))
         };
         let identity = serde_json::to_vec(&(
             project,
             &host,
             &cwd,
-            folder.map(|f| (&f["id"], &f["updatedAt"])),
+            folder.map(|f| (&f["id"], &f["path"])),
             members,
             server_config,
         ))?;
@@ -228,12 +237,27 @@ impl Core {
         })
     }
 
+    fn require_local_bash_session(&self, gen: &str, session: &Value) -> Result<()> {
+        ensure!(
+            session["nodeHost"] == "local"
+                && self
+                    .nodes
+                    .lock()
+                    .get("local")
+                    .is_some_and(|node| node.generation == gen && node.peer.alive()),
+            "server_bash is only available from local sessions"
+        );
+        Ok(())
+    }
+
     pub(super) fn approval_bash_target(
         &self,
+        gen: &str,
         session: &Value,
         request: &ApprovalRequest,
         deleting: &Option<(db::Table, String)>,
     ) -> Result<(BashScope, ServerBashTargetInfo)> {
+        self.require_local_bash_session(gen, session)?;
         let args = Value::Object(request.args.clone());
         ensure!(
             !field(&args, "command")?.trim().is_empty(),
@@ -300,23 +324,27 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn invalidate_bash_server(&self, host: &str) {
-        self.bash
-            .lock()
-            .receipts
-            .retain(|_, r| r.scope.node_host != host);
+    pub(super) fn bash_server_saved(&self, host: &str) {
+        let mut state = self.bash.lock();
+        *state
+            .server_config_revisions
+            .entry(host.to_owned())
+            .or_default() += 1;
+        state.receipts.retain(|_, r| r.scope.node_host != host);
     }
 
     pub fn save_folder(&self, id: Option<&str>, input: &Value) -> Result<Value> {
         let _gate = self.input_gate.lock();
         let previous = id.map(|id| self.db.get(Folders, id)).transpose()?;
         let saved = self.db.folder(id, input)?;
-        if let Some(old) = previous {
-            if old["sshServerId"] != saved["sshServerId"] || old["path"] != saved["path"] {
+        if previous.as_ref().is_none_or(|old| {
+            old["sshServerId"] != saved["sshServerId"] || old["path"] != saved["path"]
+        }) {
+            if let Some(old) = previous {
                 self.invalidate_bash_folder(&old, false)?;
             }
+            self.forget_folder_receipts(&saved)?;
         }
-        self.forget_folder_receipts(&saved)?;
         self.reconcile_bash_targets()?;
         Ok(saved)
     }
@@ -324,12 +352,10 @@ impl Core {
     fn forget_folder_receipts(&self, folder: &Value) -> Result<()> {
         let project = field(folder, "projectId")?;
         let host = folder["sshServerId"].as_str().unwrap_or("local");
-        let id = field(folder, "id")?;
-        self.bash.lock().receipts.retain(|_, r| {
-            !(r.scope.project == project
-                && r.scope.node_host == host
-                && (host == "local" || r.scope.folder.as_deref().is_none_or(|f| f == id)))
-        });
+        self.bash
+            .lock()
+            .receipts
+            .retain(|_, r| r.scope.project != project || r.scope.node_host != host);
         Ok(())
     }
 
@@ -375,6 +401,7 @@ impl Core {
 
     fn bash_session(&self, gen: &str, params: &Value) -> Result<Value> {
         let session = self.owned(gen, field(params, "sessionId")?)?;
+        self.require_local_bash_session(gen, &session)?;
         ensure!(
             session["projectId"] == field(params, "projectId")?,
             "Foreign session"
@@ -589,8 +616,8 @@ impl Core {
 mod tests {
     use super::*;
 
-    #[test]
-    fn target_resolution_respects_project_hosts_ids_and_folders() -> Result<()> {
+    #[tokio::test]
+    async fn target_resolution_respects_project_hosts_ids_and_folders() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let core = Core::new(
             tmp.path().into(),
@@ -607,25 +634,13 @@ mod tests {
             .db
             .session(&json!({"projectId":project["id"],"scope":"project"}), None)?;
         let id = field(&session, "id")?;
-        core.bindings.lock().insert(
-            id.into(),
-            Binding {
-                generation: "peer".into(),
-                project: field(&project, "id")?.into(),
-                busy: true,
-                active_turn: Some(1),
-                latest_turn: 1,
-                policy_unconfirmed: false,
-                smart_approval_model_gen: 0,
-                closing: false,
-                notification_turn: None,
-                deferred_abort_notification: None,
-            },
-        );
+        let (_peer, _rx) = crate::coordinator::tests::attach(&core, "local");
+        core.open(id).await?;
+        let generation = core.nodes.lock()["local"].generation.clone();
         let resolve = |mut args: Value| {
             args["projectId"] = project["id"].clone();
             args["sessionId"] = json!(id);
-            core.bash_target("peer", &args)
+            core.bash_target(&generation, &args)
         };
         let folder = |project: &Value, alias: &str, host: &str, path: &str| {
             core.db.folder(None, &json!({"projectId":project["id"], "alias":alias,"path":path,
@@ -688,7 +703,7 @@ mod tests {
             assert!(resolve(json!({"folderIdOrAlias":"source","cwd":path})).is_err());
         }
         let foreign = json!({"sessionId":id,"projectId":other["id"],"serverIdOrName":"host-5"});
-        assert!(core.bash_target("peer", &foreign).is_err());
+        assert!(core.bash_target(&generation, &foreign).is_err());
         assert!(core.bash_target("foreign peer", &foreign).is_err());
         folder(&project, "here", "local", tmp.path().to_str().unwrap())?;
         assert_eq!(
@@ -714,6 +729,82 @@ mod tests {
             resolve(json!({"serverIdOrName":"local","cwd":"~/sub"}))?["cwd"],
             json!(dirs::home_dir().unwrap().join("sub"))
         );
+        // A session binding alone cannot authorize a retired local generation.
+        let (_replacement, _rx) = crate::coordinator::tests::attach(&core, "local");
+        assert!(resolve(json!({"serverIdOrName":"local"}))
+            .unwrap_err()
+            .to_string()
+            .contains("only available from local"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_peer_cannot_resolve_approve_or_run_server_bash_on_any_host() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let project = core
+            .db
+            .project(None, &json!({"name":"work"}), &ApprovalMode::Auto)?;
+        let project = &project["id"];
+        core.save_folder(
+            None,
+            &json!({"projectId":project,"alias":"local","locationType":"local","path":tmp.path()}),
+        )?;
+        let mut folders = Vec::new();
+        for name in ["remote", "sibling"] {
+            let server = core
+                .save_server(
+                    None,
+                    json!({"name":name,"host":"test.invalid","username":"ci","authMethod":"key"}),
+                )
+                .await?;
+            folders.push(core.save_folder(None, &json!({"projectId":project,"locationType":"ssh","sshServerId":server["id"],"alias":name,"path":"/work"}))?);
+        }
+        let session = core.db.session(
+            &json!({"projectId":project,"scope":"folder","folderId":folders[0]["id"]}),
+            None,
+        )?;
+        let sid = field(&session, "id")?;
+        let (_local, _local_rx) = crate::coordinator::tests::attach(&core, "local");
+        let (peer, _rx) =
+            crate::coordinator::tests::attach(&core, field(&folders[0], "sshServerId")?);
+        core.open(sid).await?;
+        peer.notify(
+            "event.session",
+            json!({"sessionId":sid,"rootSessionId":sid,"timestamp":"now",
+            "payload":{"kind":"status_changed","status":"running","turnId":1}}),
+        )
+        .await?;
+        for host in ["local", "remote", "sibling"] {
+            let args = json!({"command":"pwd","serverIdOrName":host});
+            let params = json!({"sessionId":sid,"projectId":project,"turnId":1,"toolCallId":"call","command":"pwd",
+                "serverIdOrName":host,"expectedTargetFingerprint":"test","evaluatedApprovalMode":"auto","approvedByUser":false});
+            let card = json!({"turnId":1,"request":{"id":"card","sessionId":sid,"rootSessionId":sid,"toolCallId":"call",
+                "toolName":"server_bash","args":args,"targetFingerprint":"test","cwd":"/work","nodeHost":host,"createdAt":"now","source":"ask_mode"}});
+            for (method, payload) in [
+                ("host.server.bashTarget", &params),
+                ("host.server.bash", &params),
+                ("host.approval.request", &card),
+            ] {
+                let error = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    peer.request(method, payload.clone()),
+                )
+                .await?
+                .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("server_bash is only available from local sessions"),
+                    "{host} {method}: {error}"
+                );
+            }
+        }
+        assert!(core.approval_list().is_empty());
         Ok(())
     }
 
@@ -892,6 +983,8 @@ mod tests {
         for (edit, source) in [
             ("smart", "ask_mode"),
             ("endpoint", "smart_escalated"),
+            ("secret", "smart_escalated"),
+            ("proxy", "smart_escalated"),
             ("folder", "smart_escalated"),
             ("auto", "smart_escalated"),
         ] {
@@ -907,7 +1000,22 @@ mod tests {
                 while core.approval_list().is_empty() {
                     tokio::task::yield_now().await;
                 }
-                if matches!(edit, "endpoint" | "folder") {
+                if edit == "endpoint" {
+                    core.server_state(
+                        host,
+                        json!({"status":"connected","os":"linux","arch":"x64"}),
+                    )?;
+                    core.save_folder(
+                        Some(field(&folder, "id")?),
+                        &json!({"description":"display only"}),
+                    )?;
+                    assert_eq!(
+                        peer.request("host.server.bashTarget", params.clone())
+                            .await?["targetFingerprint"],
+                        target["targetFingerprint"]
+                    );
+                }
+                if matches!(edit, "endpoint" | "folder" | "secret") {
                     assert!(core.approve(serde_json::from_value(
                         json!({"requestId":"card","approved":true})
                     )?)?);
@@ -916,6 +1024,14 @@ mod tests {
                 match edit {
                     "endpoint" => {
                         core.save_server(Some(host), json!({"port":2222,"secret":"test-key"}))
+                            .await?;
+                    }
+                    "secret" => {
+                        core.save_server(Some(host), json!({"secret":"rotated-test-key"}))
+                            .await?;
+                    }
+                    "proxy" => {
+                        core.save_server(Some(host), json!({"proxyBashEnabled":true}))
                             .await?;
                     }
                     "folder" => {
@@ -932,7 +1048,7 @@ mod tests {
                 tokio::try_join!(peer.request("host.approval.request", request), change)
             })
             .await??;
-            if matches!(edit, "endpoint" | "folder") {
+            if matches!(edit, "endpoint" | "folder" | "secret") {
                 assert_eq!(decision["approvedByUser"], true);
             } else {
                 assert_eq!(decision["recheck"], true);

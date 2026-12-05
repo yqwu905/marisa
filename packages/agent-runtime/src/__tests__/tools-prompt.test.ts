@@ -41,16 +41,19 @@ it("routes every tool through its typed host callback and supplies session-owned
   }
   expect(tools.find(t => t.name === "subagent")?.executionMode).toBe("parallel");
   for (const scope of ["folder", "subagent"] as const) {
-    expect(marisaTools({} as HostClient, openParams(scope).session, turn, guard).map(t => t.name)).toEqual([...cases.map(c => c[0]), "server_bash", "subagent"]);
+    const { session } = openParams(scope);
+    const names = (nodeHost: string) => marisaTools({} as HostClient, { ...session, nodeHost }, turn, guard).map(t => t.name);
+    expect(names("local")).toEqual([...cases.map(c => c[0]), "server_bash", "subagent"]);
+    expect(names("ssh-1")).toEqual([...cases.map(c => c[0]), "subagent"]);
   }
 });
 
 it("orients every role with linked task, folder info and at most 200 memory lines", () => {
   for (const [scope, role] of [["project", "Project Coordinator"], ["folder", "Folder Agent [source]"], ["subagent", "Folder Subagent [source]"]] as const) {
-    const { context } = openParams(scope);
+    const { session, context } = openParams(scope);
     context.linkedTask = { key: "T-7", title: "Build API", status: "in_progress", description: "Use SDK" } as typeof context.linkedTask & object;
     context.memoryIndexContent = Array.from({ length: 230 }, (_, i) => "line-" + (i + 1)).join("\n");
-    const prompt = orientation(scope, context);
+    const prompt = orientation(session, context);
     expect(prompt).toContain(role);
     expect(prompt).toContain("T-7 [in_progress] Build API");
     expect(prompt).toContain("| source | ssh-1 | " + process.cwd());
@@ -58,7 +61,7 @@ it("orients every role with linked task, folder info and at most 200 memory line
   }
 });
 
-it("publishes server_bash in each scope and formats command results for the agent", async () => {
+it("publishes server_bash in a local session and formats command results for the agent", async () => {
   const session = openParams("project").session;
   const base = { nodeHost: "ssh-1", serverName: "build", folderAlias: "source", cwd: "/work",
     truncated: false, timedOut: false, exitCode: 0, output: "", durationMs: 4 };
@@ -93,10 +96,13 @@ it("publishes server_bash in each scope and formats command results for the agen
 });
 
 it("places optional public servers before folders and directs simple work to server_bash", () => {
-  const { context } = openParams("project");
-  expect(orientation("project", context)).not.toContain("Servers\n");
+  const { session, context } = openParams("project");
+  expect(orientation(session, context)).not.toContain("Servers\n");
   context.servers = [{ name: "build|box", id: "ssh-1", host: "build.test" } as NonNullable<typeof context.servers>[number]];
-  const prompt = orientation("project", context);
+  const prompt = orientation(session, context);
+  const remotePrompt = orientation({ scope: "subagent", nodeHost: "ssh-1" }, context);
+  expect(remotePrompt).not.toContain("server_bash");
+  expect(remotePrompt).not.toContain("Servers\n");
   expect(prompt).toContain("server_bash directly for simple");
   expect(prompt).toContain("subagent for multi-step");
   expect(prompt).toContain("| Name | ID | Host |\n| --- | --- | --- |\n| build\\|box | ssh-1 | build.test |\nFolders\n");

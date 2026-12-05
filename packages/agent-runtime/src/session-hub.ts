@@ -297,7 +297,7 @@ export class SessionHub {
           const result = questions.validationResult(message.toolCallId, true);
           if (message.isError && result) return { message: { ...message, ...result, isError: false } };
         });
-        extension.on("before_agent_start", e => ({ systemPrompt: orientation(session.scope, context) + "\n\n" + e.systemPrompt }));
+        extension.on("before_agent_start", e => ({ systemPrompt: orientation(session, context) + "\n\n" + e.systemPrompt }));
         extension.on("tool_call", (call, ctx) => approval.check(call, ctx.signal));
       }],
     });

@@ -58,7 +58,7 @@ struct Observed {
     bash_channel: Option<ChannelId>,
     late_open: Option<(CancellationToken, CancellationToken)>,
     late_channel: Option<ChannelId>,
-    late_closed: bool,
+    late_eof: CancellationToken,
     withhold_bash_close: bool,
     bash_waiting: CancellationToken,
     fail_next_listing: bool,
@@ -297,7 +297,8 @@ impl server::Handler for Host {
         let withhold = {
             let observed = self.observed.lock();
             (observed.stalled_chmod == Some(id) && observed.withhold_chmod_close)
-                || (observed.bash_channel == Some(id) && observed.withhold_bash_close)
+                || ((observed.bash_channel == Some(id) || observed.late_channel == Some(id))
+                    && observed.withhold_bash_close)
         };
         if withhold {
             // Russh flushes its automatic CLOSE reply after the handler returns.
@@ -486,8 +487,10 @@ impl server::Handler for Host {
         {
             let mut observed = self.observed.lock();
             if observed.late_channel == Some(id) {
-                s.close(id)?;
-                observed.late_closed = true;
+                observed.late_eof.cancel();
+                if !observed.withhold_bash_close {
+                    s.close(id)?;
+                }
                 return Ok(());
             }
             if observed.bash_channel == Some(id) {
@@ -532,6 +535,7 @@ enum SetupFault {
     ColdBash,
     LateBashCancel,
     LateBashTimeout,
+    LateBashUnconfirmed,
     UnconfirmedBash,
     BashPeerDisconnect,
 }
@@ -729,12 +733,17 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
     assert_eq!(remote.version, "fixture");
     if matches!(
         fault,
-        SetupFault::LateBashCancel | SetupFault::LateBashTimeout
+        SetupFault::LateBashCancel | SetupFault::LateBashTimeout | SetupFault::LateBashUnconfirmed
     ) {
         let stop = CancellationToken::new();
         let entered = CancellationToken::new();
         let release = CancellationToken::new();
-        state.lock().late_open = Some((entered.clone(), release.clone()));
+        let late_eof = {
+            let mut observed = state.lock();
+            observed.withhold_bash_close = fault == SetupFault::LateBashUnconfirmed;
+            observed.late_open = Some((entered.clone(), release.clone()));
+            observed.late_eof.clone()
+        };
         let timeout = if fault == SetupFault::LateBashCancel {
             Duration::from_secs(10)
         } else {
@@ -755,10 +764,20 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
             assert!(result?.timed_out);
         }
         release.cancel();
-        node.peer.closed().cancelled().await;
-        {
-            let observed = state.lock();
-            assert!(observed.late_closed && observed.bash_scripts.is_empty());
+        late_eof.cancelled().await;
+        assert!(state.lock().bash_scripts.is_empty());
+        if fault == SetupFault::LateBashUnconfirmed {
+            node.peer.closed().cancelled().await;
+            assert!(remote.closing.is_cancelled());
+        } else {
+            // The fixture accepts just one TCP connection.
+            let (peer, mut args) = bash_callback(&core, id, "fixture-output").await?;
+            args["evaluatedApprovalMode"] = json!("smart");
+            let result = peer.request("host.server.bash", args).await?;
+            assert_eq!(result["output"], "stdoutstderr");
+            assert_eq!(result["exitCode"], 7);
+            assert!(node.peer.alive() && !remote.closing.is_cancelled());
+            core.disconnect(id).await?;
         }
         check_fixture_disconnect(server.await?)?;
         return Ok(());
@@ -1395,11 +1414,20 @@ async fn server_bash_deadline_includes_stalled_ssh_handshake() -> Result<()> {
 }
 
 #[tokio::test]
-async fn late_exec_open_is_closed_after_cancel_and_timeout() -> Result<()> {
+async fn clean_late_exec_open_preserves_shared_remote_after_cancel_and_timeout() -> Result<()> {
     for fault in [SetupFault::LateBashCancel, SetupFault::LateBashTimeout] {
         tokio::time::timeout(Duration::from_secs(12), run("password", fault)).await??;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn unconfirmed_late_exec_channel_close_retires_shared_remote() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        run("password", SetupFault::LateBashUnconfirmed),
+    )
+    .await?
 }
 
 #[tokio::test]

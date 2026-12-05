@@ -42,14 +42,16 @@ Host RPC callbacks authenticate the runtime peer by its connection generation. S
 
 Each Pi `agent_start` allocates a strictly increasing numeric `turnId` within its runtime process. The runtime includes it in the running and settled `status_changed` payloads and alongside `request` in `host.question.request` and `host.approval.request`. The host accepts these callbacks only for the active turn of the bound session and peer. Opening and closing an idle session can emit status without a turn ID.
 
-Project sessions run on the local sidecar. Folder and subagent sessions run in the selected folder on its local or SSH host, with Pi file and shell tools. All three scopes have access to project, folder, server, task and memory tools, plus the following session tools.
+Project sessions run on the local sidecar. Folder and subagent sessions run in the selected folder on its local or SSH host, with Pi file and shell tools. All three scopes have access to project, folder, server, task and memory tools, and the session tools listed below.
 
 | Tool | Protocol and persistence |
 | --- | --- |
 | `ask_user_question` | Sends 1–4 questions with 2–4 choices each to `host.question.request`. The host supplies ancestry and display metadata, sets `waiting_input`, and emits `question_required` and `marisa://question-required`. Desktop restores pending requests with `list_pending_questions` and submits `respond_question({ response })`. `question_resolved` carries answers, cancellation, optional global note and unanswered indexes. Abort, pause, close, settle and disconnect release pending requests. |
 | `todo` | Manages a session-local list using `create`, `update`, `list`, `get`, `delete` and `clear`. Mutations append a `rpiv-todo-state` custom JSONL entry and emit `todo_updated` with `tasks`, `nextId` and `action`. Replay and `get_session_todos({ sessionId })` prefer the latest valid custom snapshot, falling back to the latest valid todo result. |
-| `server_bash` | Runs a one-off shell command directly on a project server or in a project folder. The optional `servers` array in the `session.open` context lists project-visible SSH servers. |
+| `server_bash` | Available only to Project Coordinators and local folder or subagent sessions on the trusted desktop sidecar. Runs a one-off shell command directly on a project server or in a project folder. The optional `servers` array in the `session.open` context lists project-visible SSH servers. |
 | `subagent` | Calls `host.subagent.{create,read,pause,resume,steer,list}`. The host binds the caller to its peer and restricts targets to descendants in the same project. Create accepts a folder ID or alias. Folder and subagent callers default to their own folder, and project callers supply a folder. The maximum depth is three below a root. |
+
+The host rejects `host.server.bashTarget`, `host.server.bash` and `server_bash` approval requests from SSH peers for every target. Remote sessions use their native Pi `bash` on their own host.
 
 `host.server.bashTarget` takes `projectId`, `sessionId`, a server ID/name or folder ID/alias, and optional `cwd`. Both selectors may be supplied if they identify the same host. Local execution requires a local project folder. Relative directories require a folder. The default directory is the selected folder, the SSH user's home, or the sole local project folder (otherwise the local user's home). The response identifies `nodeHost`, `serverName`, `folderAlias`, `cwd`, `targetFingerprint` and `effectiveApprovalMode`.
 
@@ -69,7 +71,7 @@ Session statuses are `idle`, `starting`, `running`, `waiting_approval`, `waiting
 
 ## 4. Approval Modes (`auto` | `smart` | `ask`)
 
-For `server_bash`, the effective mode is the stricter of the session policy and the target server's approval floor. Rust resolves the target for the approval card and resolves it again before execution. An endpoint, credential, folder or authorizing membership change invalidates the prepared target. A tightened policy requires fresh evaluation. Ask and human-escalated smart decisions require a single-use receipt bound to the active session turn, tool call, host, working directory, target fingerprint and exact command. Settling or cancelling a session clears its receipts.
+For `server_bash`, the effective mode is the stricter of the session policy and the target server's approval floor. Rust resolves the target for the approval card and resolves it again before execution. An endpoint, credential, folder or authorizing membership change invalidates the prepared target. Routine SSH status changes preserve the fingerprint. A session policy change triggers fresh evaluation of automated decisions. Explicit human approval remains valid for the same target and command. Ask and human-escalated smart decisions require a single-use receipt bound to the active session turn, tool call, host, working directory, target fingerprint and exact command. Settling or cancelling a session clears its receipts.
 
 Implemented inside Pi extension `tool_call` hook:
 - Read-only tools (`read`, `grep`, `find`, `ls`, `server_list`, `server_get`, `project_*`, `folder_list`, `folder_get`, `task_list`, `task_get`, `memory_list`, `memory_read`) ALWAYS execute without blocking.

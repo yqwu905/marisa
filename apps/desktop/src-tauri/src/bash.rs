@@ -102,8 +102,14 @@ pub(crate) async fn exec_local<G>(
         }
         #[cfg(not(unix))]
         {
-            let mut stdout = child.stdout.take().context("Missing stdout")?;
-            let mut stderr = child.stderr.take().context("Missing stderr")?;
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| std::io::Error::other("Missing stdout"))?;
+            let mut stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| std::io::Error::other("Missing stderr"))?;
             let mut err_buf = [0; 8192];
             let (mut out_open, mut err_open) = (true, true);
             while out_open || err_open {
@@ -131,6 +137,22 @@ pub(crate) async fn exec_local<G>(
     unsafe {
         libc::killpg(group, libc::SIGKILL);
     }
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        // taskkill must enumerate descendants while the shell still exists.
+        let result = Command::new("taskkill.exe")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+            .await;
+        match result {
+            Ok(output) if !output.status.success() => {
+                log::warn!("taskkill failed for bash process {pid}: {}", output.status);
+            }
+            Err(error) => log::warn!("Could not terminate bash process tree {pid}: {error}"),
+            _ => {}
+        }
+    }
     let _ = child.kill().await;
     match result {
         None => bail!("Command aborted"),
@@ -139,12 +161,13 @@ pub(crate) async fn exec_local<G>(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::Instant;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn local_bash_combines_streams_and_preserves_nonzero_status() -> Result<()> {
         let output = exec_local(
@@ -161,6 +184,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn local_bash_preserves_utf8_in_rolling_tail() -> Result<()> {
         let output = exec_local(

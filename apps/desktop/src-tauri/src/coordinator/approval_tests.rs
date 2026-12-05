@@ -510,6 +510,13 @@ async fn a_paused_child_keeps_its_requested_minimum_while_its_sibling_inherits()
         let pinned = core.db.get(Sessions, &strict)?;
         assert_eq!(pinned["approvalMode"], "ask");
         assert_eq!(pinned["requestedApprovalMode"], "ask");
+        core.release(&sibling);
+        core.open(&sibling).await?;
+        let history = f.history.lock();
+        let (method, params) = history.last().unwrap();
+        assert_eq!(method, "session.open");
+        assert_eq!(params["session"]["id"], sibling);
+        assert_eq!(params["session"]["approvalMode"], mode);
     }
     Ok(())
 }
@@ -660,7 +667,8 @@ async fn resaving_the_same_model_retries_only_sessions_missing_its_generation() 
 }
 
 #[tokio::test]
-async fn upgrading_legacy_children_preserves_only_explicit_stricter_modes() -> Result<()> {
+async fn legacy_children_keep_their_mode_on_open_and_inherit_on_explicit_parent_config(
+) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("marisa.db");
     let db = Db::open(&path)?;
@@ -682,18 +690,35 @@ async fn upgrading_legacy_children_preserves_only_explicit_stricter_modes() -> R
     };
     let auto = root("auto")?;
     let ask = root("ask")?;
-    let pinned = child(&auto, &local)?;
+    let strict = child(&auto, &local)?;
     let inherited = child(&ask, &local)?;
     let ssh = child(&auto, &remote)?;
-    let grandchild = child(&pinned, &local)?;
-    {
-        let conn = db.0.lock();
-        conn.execute_batch(
-            "PRAGMA user_version=1;
-            UPDATE sessions SET doc=json_remove(doc,'$.requestedApprovalMode');
-            UPDATE sessions SET doc=json_set(doc,'$.approvalMode','ask') WHERE parent IS NOT NULL;",
-        )?;
-    }
+    let grandchild = child(&strict, &local)?;
+    // The old format stored only the effective mode. A parent or SSH floor
+    // could already have been lowered without updating its children.
+    db.update::<AgentSessionRecord>(
+        Sessions,
+        field(&strict, "id")?,
+        json!({"approvalMode":"ask"}),
+        &["approvalMode"],
+    )?;
+    db.update::<AgentSessionRecord>(
+        Sessions,
+        field(&ask, "id")?,
+        json!({"approvalMode":"auto"}),
+        &["approvalMode"],
+    )?;
+    db.server(
+        "ssh",
+        true,
+        &json!({"defaultApprovalMode":"auto"}),
+        false,
+        &defaults(),
+    )?;
+    db.0.lock().execute_batch(
+        "PRAGMA user_version=1;
+         UPDATE sessions SET doc=json_remove(doc,'$.requestedApprovalMode');",
+    )?;
     drop(db);
     let core = Core::new(
         dir.path().into(),
@@ -702,39 +727,39 @@ async fn upgrading_legacy_children_preserves_only_explicit_stricter_modes() -> R
     )?;
     let (_local, mut local_calls) = attach(&core, "local");
     let (_remote, mut remote_calls) = attach(&core, "ssh");
-    for (session, requested) in [
-        (&pinned, Some(json!("ask"))),
-        (&inherited, None),
-        (&ssh, None),
-        (&grandchild, None),
-    ] {
+    for session in [&strict, &inherited, &ssh, &grandchild] {
         let id = field(session, "id")?;
-        let saved = core.db.get(Sessions, id)?;
-        assert_eq!(saved.get("requestedApprovalMode"), requested.as_ref());
+        assert!(core
+            .db
+            .get(Sessions, id)?
+            .get("requestedApprovalMode")
+            .is_none());
         core.open(id).await?;
         let calls = if session == &ssh {
             &mut remote_calls
         } else {
             &mut local_calls
         };
-        let (method, params) = calls.recv().await.context("missing open")?;
+        let (method, params) = calls.try_recv()?;
         assert_eq!(method, "session.open");
+        assert_eq!(params["session"]["id"], id);
         assert_eq!(params["session"]["approvalMode"], "ask");
+        assert_eq!(core.db.get(Sessions, id)?["approvalMode"], "ask");
     }
-    core.config(field(&ask, "id")?, json!({"approvalMode":"auto"}))
-        .await?;
-    let (method, params) = local_calls
-        .recv()
-        .await
-        .context("missing inherited config")?;
-    assert_eq!(method, "session.updateConfig");
-    assert_eq!(params["sessionId"], inherited["id"]);
-    assert_eq!(params["approvalMode"], "auto");
-    for (session, expected) in [(&inherited, "auto"), (&pinned, "ask"), (&ssh, "ask")] {
-        assert_eq!(
-            core.db.get(Sessions, field(session, "id")?)?["approvalMode"],
-            expected
-        );
+    for parent in [&ask, &auto] {
+        core.config(field(parent, "id")?, json!({"approvalMode":"auto"}))
+            .await?;
+    }
+    for (session, calls) in [(&inherited, &mut local_calls), (&ssh, &mut remote_calls)] {
+        let (method, params) = calls.try_recv()?;
+        assert_eq!(method, "session.updateConfig");
+        assert_eq!(params["sessionId"], session["id"]);
+        assert_eq!(params["approvalMode"], "auto");
+    }
+    for session in [&strict, &inherited, &ssh, &grandchild] {
+        let saved = core.db.get(Sessions, field(session, "id")?)?;
+        assert_eq!(saved["approvalMode"], "auto");
+        assert!(saved.get("requestedApprovalMode").is_none());
     }
     Ok(())
 }

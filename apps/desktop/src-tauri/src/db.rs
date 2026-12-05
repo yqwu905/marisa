@@ -3,7 +3,7 @@ use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::Path};
+use std::path::Path;
 
 use crate::models::*;
 
@@ -81,10 +81,6 @@ impl Db {
  UPDATE servers SET doc=json_set(doc,'$.status','disconnected') WHERE doc->>'status'!='disconnected';
  UPDATE sessions SET doc=json_set(doc,'$.status','idle') WHERE doc->>'status' IN ('starting','running','waiting_approval','waiting_input');
  "#)?;
-        if tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? < 2 {
-            Self::migrate_child_approval_modes(&tx)?;
-            tx.pragma_update(None, "user_version", 2)?;
-        }
         tx.commit()?;
         if let Err(e) = crate::token_usage::init(&c) {
             log::warn!("Could not initialize token usage index: {e:#}");
@@ -504,38 +500,6 @@ impl Db {
             server["defaultApprovalMode"].clone(),
         )?))
     }
-    fn migrate_child_approval_modes(c: &Connection) -> Result<()> {
-        let mut query = c.prepare(
-            "WITH RECURSIVE tree(id,depth) AS (
-                 SELECT id,0 FROM sessions WHERE parent IS NULL UNION ALL
-                 SELECT s.id,t.depth+1 FROM sessions s JOIN tree t ON s.parent=t.id
-             )
-             SELECT s.doc FROM tree t JOIN sessions s ON s.id=t.id ORDER BY t.depth",
-        )?;
-        let mut effective = HashMap::<String, ApprovalMode>::new();
-        let mut backfill = Vec::new();
-        let rows = query.query_map([], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            let session: AgentSessionRecord = serde_json::from_str(&row?)?;
-            let host_floor = Self::approval_mode(c, &session.node_host, &json!("auto"))?;
-            let mut inherited = host_floor;
-            if let Some(parent) = &session.parent_session_id {
-                inherited = inherited.max(effective[parent].clone());
-                if session.requested_approval_mode.is_none() && session.approval_mode > inherited {
-                    backfill.push(session.id.clone());
-                }
-            }
-            let own = session
-                .requested_approval_mode
-                .unwrap_or(ApprovalMode::Auto);
-            effective.insert(session.id, inherited.max(own).max(session.approval_mode));
-        }
-        for id in backfill {
-            c.execute("UPDATE sessions SET doc=json_set(doc,'$.requestedApprovalMode',doc->>'approvalMode') WHERE id=?1", [id])?;
-        }
-        Ok(())
-    }
-
     pub fn effective_mode(&self, host: &str, requested: &Value) -> Result<ApprovalMode> {
         Self::approval_mode(&self.0.lock(), host, requested)
     }

@@ -1691,7 +1691,7 @@ impl Core {
                 floors.get(&parent).context("missing parent policy")?;
             let depth = parent_depth + 1;
             let mode = self
-                .own_approval_mode(&record, None)?
+                .own_approval_mode(&record, None, true)?
                 .max(parent_mode.clone());
             floors.insert(child.clone(), (depth, mode.clone()));
             // A previous partial relaxation can leave one branch stricter
@@ -1756,7 +1756,9 @@ impl Core {
         &self,
         session: &Value,
         requested: Option<&Value>,
+        inherit_unrequested: bool,
     ) -> Result<ApprovalMode> {
+        // Only an explicit ancestor update replaces an unrequested historical floor.
         let inherited = json!("auto");
         let own = requested
             .or_else(|| {
@@ -1764,7 +1766,7 @@ impl Core {
                     .get("requestedApprovalMode")
                     .filter(|v| !v.is_null())
             })
-            .unwrap_or(if session["parentSessionId"].is_string() {
+            .unwrap_or(if inherit_unrequested {
                 &inherited
             } else {
                 &session["approvalMode"]
@@ -1777,14 +1779,14 @@ impl Core {
         session: &Value,
         requested: Option<&Value>,
     ) -> Result<ApprovalMode> {
-        let mut mode = self.own_approval_mode(session, requested)?;
+        let mut mode = self.own_approval_mode(session, requested, false)?;
         if let Some(parent) = session["parentSessionId"].as_str() {
             for ancestor in self.db.lineage(parent)? {
                 let record = self.db.get(Sessions, &ancestor)?;
                 // A failed relaxation leaves the ancestor's confirmed effective
                 // mode authoritative, even if its requested minimum was lower.
                 mode = mode
-                    .max(self.own_approval_mode(&record, None)?)
+                    .max(self.own_approval_mode(&record, None, false)?)
                     .max(serde_json::from_value(record["approvalMode"].clone())?);
             }
         }
@@ -1852,6 +1854,11 @@ impl Core {
         let previous: ApprovalMode = serde_json::from_value(s["approvalMode"].clone())?;
         let relaxing = node.is_some() && mode.as_ref().is_some_and(|mode| mode < &previous);
         if let Some(n) = &node {
+            let prepared = match self.prepare_config_rpc(n, s, p, mode.is_some()).await {
+                // No relaxation has reached the runtime or the database.
+                Err(error) if relaxing => return Err(error),
+                result => result,
+            };
             let was_unconfirmed = {
                 let _aborting = self.aborting.lock();
                 let _gate = self.input_gate.lock();
@@ -1872,7 +1879,11 @@ impl Core {
                 }
                 was_unconfirmed
             };
-            if let Err(error) = self.send_config(n, s, p, mode.is_some()).await {
+            let result = match prepared {
+                Ok((rpc, generation)) => self.send_config(n, id, rpc, generation).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
                 if relaxing {
                     if error.is::<RpcRemoteError>() {
                         // Restore only this update's fields, preserving concurrent status changes.
@@ -1999,28 +2010,39 @@ impl Core {
         self.live_node(id)
     }
 
-    async fn send_config(
+    async fn prepare_config_rpc(
         &self,
         node: &Node,
         session: &Value,
         mut rpc: Value,
         sync_approval_model: bool,
-    ) -> Result<()> {
+    ) -> Result<(Value, Option<u64>)> {
         let model = rpc.get("model").unwrap_or(&session["model"]);
         rpc["customModelGateway"] = self.custom_model_gateway(node, model).await?;
-        let snapshot = sync_approval_model.then(|| self.approval_model_snapshot());
-        if let Some((model, _)) = &snapshot {
+        let generation = sync_approval_model.then(|| {
+            let (model, generation) = self.approval_model_snapshot();
             rpc["smartApprovalModel"] = json!(model);
-        }
-        rpc["sessionId"] = session["id"].clone();
+            generation
+        });
+        rpc["sessionId"] = json!(field(session, "id")?);
+        Ok((rpc, generation))
+    }
+
+    async fn send_config(
+        &self,
+        node: &Node,
+        id: &str,
+        rpc: Value,
+        generation: Option<u64>,
+    ) -> Result<()> {
         let reply = node.peer.request("session.updateConfig", rpc).await?;
         match reply["ok"].as_bool() {
             Some(true) => {}
             Some(false) => return Err(RpcRemoteError("config rejected".into()).into()),
             None => bail!("invalid session.updateConfig response"),
         }
-        if let Some((_, generation)) = snapshot {
-            self.confirm_model(field(session, "id")?, node, generation);
+        if let Some(generation) = generation {
+            self.confirm_model(id, node, generation);
         }
         Ok(())
     }
@@ -2079,7 +2101,8 @@ impl Core {
                     return Ok(());
                 };
                 let s = self.db.get(Sessions, &id)?;
-                self.send_config(&node, &s, json!({}), true).await
+                let (rpc, generation) = self.prepare_config_rpc(&node, &s, json!({}), true).await?;
+                self.send_config(&node, &id, rpc, generation).await
             }
             .await;
             result.err().map(|error| format!("{id}: {error:#}"))

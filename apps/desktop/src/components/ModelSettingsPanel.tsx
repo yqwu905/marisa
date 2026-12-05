@@ -7,7 +7,6 @@ import {
   type CustomProviderSettings,
   type ModelCatalogItem,
   type ModelSettings,
-  type ModelThinkingLevel,
   type RequestHeaderInput,
   type SaveModelSettingsInput,
   type SubscriptionCli,
@@ -18,7 +17,9 @@ import {
   mergeDiscoveredModels,
   providerName,
 } from "../lib/modelOptions";
+import { effortLabel } from "../lib/picker";
 import { invokeCmd } from "../lib/tauri";
+import { OptionPicker } from "./OptionPicker";
 import { ProviderIcon } from "./ProviderIcon";
 import { CodexSignIn, SubscriptionTerminal } from "./SubscriptionSignIn";
 
@@ -900,33 +901,31 @@ function CustomModelEditor({
                   });
                 }}
               />
-              {level}
+              {effortLabel(level)}
             </label>
           ))}
         </div>
       </fieldset>
 
       <div className="flex flex-wrap items-end justify-between gap-2">
-        <label className="space-y-1">
-          <span className="text-[11px] text-[var(--fg-3)]">默认思考等级</span>
-          <select
-            className={selectField}
-            value={model.defaultThinkingLevel}
-            onChange={(event) =>
-              onChange({
-                defaultThinkingLevel: event.target.value as ModelThinkingLevel,
-              })
-            }
-          >
-            {MODEL_THINKING_LEVELS.filter((level) =>
+        <div className="min-w-[132px] space-y-1">
+          <span className="block text-[11px] text-[var(--fg-3)]">默认思考等级</span>
+          <OptionPicker
+            options={MODEL_THINKING_LEVELS.filter((level) =>
               model.thinkingLevels.includes(level)
-            ).map((level) => (
-              <option key={level} value={level}>
-                {level}
-              </option>
-            ))}
-          </select>
-        </label>
+            ).map((level) => ({
+              value: level,
+              label: effortLabel(level),
+            }))}
+            value={model.defaultThinkingLevel}
+            label="默认思考等级"
+            menuMinWidth={132}
+            className="h-8 w-full text-[12.5px]"
+            onChange={(defaultThinkingLevel) =>
+              onChange({ defaultThinkingLevel })
+            }
+          />
+        </div>
         <button
           type="button"
           onClick={onRemove}

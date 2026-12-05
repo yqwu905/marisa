@@ -13,7 +13,6 @@ import {
   Loader2,
   Server,
   Settings,
-  Shield,
   Sparkles,
   Square,
   Wrench,
@@ -54,7 +53,9 @@ import {
 import { SubagentCard, SubagentToolCallPill } from "./SubagentCard";
 import { TodoDock, TodoToolCallPill } from "./TodoDock";
 import { ModelPicker } from "./ModelPicker";
+import { ApprovalModePicker, OptionPicker } from "./OptionPicker";
 import type { ModelOption } from "../lib/modelOptions";
+import { effortLabel, resolveSelectedThinkingLevel } from "../lib/picker";
 
 interface ChatPaneProps {
   session: AgentSessionRecord | null;
@@ -115,38 +116,6 @@ interface ChatPaneProps {
 }
 
 const THINKING_LEVELS = ["off", "low", "medium", "high"];
-
-function effortLabel(level: string): string {
-  switch (level) {
-    case "off":
-      return "Off";
-    case "minimal":
-      return "Minimal";
-    case "low":
-      return "Low";
-    case "medium":
-      return "Medium";
-    case "high":
-      return "High";
-    case "xhigh":
-      return "XHigh";
-    case "max":
-      return "Max";
-    default:
-      return level;
-  }
-}
-
-function approvalToneClass(mode: ApprovalMode): string {
-  switch (mode) {
-    case "smart":
-      return "text-[var(--warning-text)]";
-    case "auto":
-      return "text-[var(--success-text)]";
-    case "ask":
-      return "text-[var(--fg-2)]";
-  }
-}
 
 export const ChatPane: React.FC<ChatPaneProps> = ({
   session,
@@ -304,6 +273,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const levels = customModel?.thinkingLevels ?? THINKING_LEVELS;
   const defaultThinking = customModel?.defaultThinkingLevel ?? "medium";
   const currentThinking = session.thinkingLevel ?? defaultThinking;
+  const selectedThinking = resolveSelectedThinkingLevel(
+    levels,
+    currentThinking,
+    defaultThinking
+  );
 
   const isRunning =
     session.status === "running" ||
@@ -757,36 +731,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             {/* Right Controls: Approval + Model + Effort + Send */}
             <div className="ml-auto flex flex-wrap items-center gap-1.5">
               {/* Approval Mode */}
-              <div
-                className={`relative inline-flex h-7 items-center rounded-[7px] transition hover:bg-[var(--surface-2)] ${approvalToneClass(
-                  session.approvalMode
-                )}`}
-              >
-                <Shield
-                  aria-hidden
-                  className="pointer-events-none absolute left-2 h-3.5 w-3.5 shrink-0"
-                />
-                <select
-                  aria-label="审批规则"
-                  value={session.approvalMode}
-                  onChange={(e) =>
-                    void onUpdateConfig(session.id, {
-                      approvalMode: e.target.value as ApprovalMode,
-                    })
-                  }
-                  className="h-full cursor-pointer rounded-[7px] bg-transparent pl-7 pr-[26px] text-[12px] font-medium outline-none"
-                >
-                  <option value="smart" className="bg-[var(--popover)] text-[var(--fg)]">
-                    智能审批
-                  </option>
-                  <option value="auto" className="bg-[var(--popover)] text-[var(--fg)]">
-                    自动执行
-                  </option>
-                  <option value="ask" className="bg-[var(--popover)] text-[var(--fg)]">
-                    人工审批
-                  </option>
-                </select>
-              </div>
+              <ApprovalModePicker
+                variant="composer"
+                value={session.approvalMode}
+                label="审批规则"
+                className="h-7 shrink-0"
+                onChange={(approvalMode) => {
+                  void onUpdateConfig(session.id, { approvalMode }).catch(() => {});
+                }}
+              />
 
               {/* Model Picker */}
               <ModelPicker
@@ -806,28 +759,20 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               />
 
               {/* Effort / Thinking Level */}
-              <select
-                aria-label="Effort"
-                value={
-                  levels.includes(currentThinking) ? currentThinking : defaultThinking
-                }
-                onChange={(event) => {
-                  void onUpdateConfig(session.id, {
-                    thinkingLevel: event.target.value,
-                  }).catch(() => {});
+              <OptionPicker
+                variant="composer"
+                options={levels.map((level) => ({
+                  value: level,
+                  label: effortLabel(level),
+                }))}
+                value={selectedThinking}
+                label="Effort"
+                menuMinWidth={124}
+                className="h-7 shrink-0"
+                onChange={(thinkingLevel) => {
+                  void onUpdateConfig(session.id, { thinkingLevel }).catch(() => {});
                 }}
-                className="h-7 cursor-pointer rounded-[7px] bg-transparent pl-2 pr-[26px] text-[12px] font-medium text-[var(--fg-2)] outline-none transition hover:bg-[var(--surface-2)] hover:text-[var(--fg)]"
-              >
-                {levels.map((level) => (
-                  <option
-                    key={level}
-                    value={level}
-                    className="bg-[var(--popover)] text-[var(--fg)]"
-                  >
-                    {effortLabel(level)}
-                  </option>
-                ))}
-              </select>
+              />
 
               {/* Send / Active Controls */}
               {isRunning ? (

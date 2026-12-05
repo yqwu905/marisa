@@ -226,8 +226,32 @@ async fn untracked_snapshot_requires_a_contained_open_for_stats_and_patch() -> R
         .unwrap_err();
     assert!(!error.to_string().contains("outside fixture"));
     assert!(repo.file_diff("docs/note", None).await.is_err());
-    let link = repo.file_diff("docs", None).await?;
-    assert!(link.diff.contains("new file mode 120000"));
+    assert!(repo.file_diff("docs", None).await.is_err());
+    std::os::unix::fs::symlink("original/note", root.path().join("safe-link"))?;
+    assert!(repo
+        .file_diff("safe-link", None)
+        .await?
+        .diff
+        .contains("new file mode 120000"));
+    let summary = repo.summary().await?;
+    assert_eq!(
+        summary
+            .files
+            .iter()
+            .find(|entry| entry.path == "docs")
+            .unwrap()
+            .additions,
+        0
+    );
+    assert_eq!(
+        summary
+            .files
+            .iter()
+            .find(|entry| entry.path == "original/note")
+            .unwrap()
+            .additions,
+        1
+    );
     Ok(())
 }
 
@@ -257,5 +281,52 @@ async fn untracked_patch_handles_empty_unterminated_and_invalid_utf8() -> Result
         .ends_with("@@ -0,0 +1,2 @@\n+one\n+文\n\\ No newline at end of file\n"));
     let binary = repo.file_diff("invalid", Some(6)).await?;
     assert!(binary.is_binary && binary.truncated && binary.diff == "diff -");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn colon_and_leading_dash_are_literal_git_filenames() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let f = folder(root);
+    let repo = Repository::new(&f, None);
+    git(root, &["init"]);
+    fs::write(root.join("-tracked"), "before\n")?;
+    git(root, &["add", "--", "-tracked"]);
+    git(root, &["commit", "-m", "base"]);
+    fs::write(root.join("-tracked"), "after\n")?;
+    fs::write(root.join("notes:today.txt"), "today\n")?;
+    let summary = repo.summary().await?;
+    assert_eq!(
+        (
+            summary.dirty_count,
+            summary.total_additions,
+            summary.total_deletions
+        ),
+        (2, 2, 1)
+    );
+    assert!(repo
+        .file_diff("notes:today.txt", None)
+        .await?
+        .diff
+        .contains("+today"));
+    assert!(repo
+        .file_diff("-tracked", None)
+        .await?
+        .diff
+        .contains("-before\n+after"));
+    for hazard in [
+        "C:relative",
+        "d:/file",
+        "/absolute",
+        "\\root",
+        "sub\\file",
+        "./file",
+        "sub/../file",
+        "",
+    ] {
+        assert!(validated_path(hazard).is_err(), "{hazard:?}");
+    }
     Ok(())
 }

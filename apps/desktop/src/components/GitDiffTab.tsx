@@ -5,6 +5,7 @@ import type {
   GitFileDiff,
   ProjectFolder,
 } from "@marisa/shared";
+import { folderCacheKey } from "../lib/rightPanel";
 import { invokeCmd } from "../lib/tauri";
 import { gitStatusBadge } from "./GitDiffPanel";
 import { UnifiedDiffBlock } from "./UnifiedDiffBlock";
@@ -20,92 +21,180 @@ const GitDiffTab: React.FC<GitDiffTabProps> = ({
   initialFilePath,
   onOpenFile,
 }) => {
-  const [summary, setSummary] = useState<GitDiffSummary | null>(null);
-  const [loadingSummary, setLoadingSummary] = useState(true);
-  const [summaryError, setSummaryError] = useState<string | null>(null);
-  const [selectedPath, setSelectedPath] = useState<string | null>(
-    initialFilePath ?? null
-  );
-  const [fileDiff, setFileDiff] = useState<GitFileDiff | null>(null);
-  const [loadingDiff, setLoadingDiff] = useState(false);
-  const [diffError, setDiffError] = useState<string | null>(null);
+  const folderKey = folderCacheKey(folder);
+
+  const [summaryState, setSummaryState] = useState<{
+    folderKey: string;
+    summary: GitDiffSummary | null;
+    loading: boolean;
+    error: string | null;
+  }>({
+    folderKey: "",
+    summary: null,
+    loading: true,
+    error: null,
+  });
+  const [selectedState, setSelectedState] = useState<{
+    folderKey: string;
+    path: string | null;
+  }>({
+    folderKey,
+    path: initialFilePath ?? null,
+  });
+  const [diffState, setDiffState] = useState<{
+    folderKey: string;
+    path: string | null;
+    diff: GitFileDiff | null;
+    loading: boolean;
+    error: string | null;
+  }>({
+    folderKey: "",
+    path: null,
+    diff: null,
+    loading: false,
+    error: null,
+  });
 
   const summarySeqRef = useRef(0);
   const diffSeqRef = useRef(0);
 
+  const summary =
+    summaryState.folderKey === folderKey ? summaryState.summary : null;
+  const loadingSummary =
+    summaryState.folderKey === folderKey ? summaryState.loading : true;
+  const summaryError =
+    summaryState.folderKey === folderKey ? summaryState.error : null;
+  const selectedPath =
+    selectedState.folderKey === folderKey ? selectedState.path : null;
+
   const loadSummary = useCallback(async () => {
     const seq = ++summarySeqRef.current;
-    setLoadingSummary(true);
-    setSummaryError(null);
+    const reqKey = folderKey;
+    setSummaryState((prev) =>
+      prev.folderKey === reqKey
+        ? { ...prev, loading: true, error: null }
+        : { folderKey: reqKey, summary: null, loading: true, error: null }
+    );
     try {
       const res = await invokeCmd("get_git_diff_summary", {
         folderId: folder.id,
       });
       if (seq !== summarySeqRef.current) return;
-      setSummary(res);
-      setSelectedPath((prev) => {
-        if (prev && res.files.some((f) => f.path === prev)) return prev;
+      setSummaryState({
+        folderKey: reqKey,
+        summary: res,
+        loading: false,
+        error: null,
+      });
+      setSelectedState((prev) => {
+        const prevPath = prev.folderKey === reqKey ? prev.path : null;
+        if (prevPath && res.files.some((f) => f.path === prevPath)) {
+          return { folderKey: reqKey, path: prevPath };
+        }
         if (
           initialFilePath &&
           res.files.some((f) => f.path === initialFilePath)
         ) {
-          return initialFilePath;
+          return { folderKey: reqKey, path: initialFilePath };
         }
-        return res.files[0]?.path ?? null;
+        return { folderKey: reqKey, path: res.files[0]?.path ?? null };
       });
     } catch (e) {
       if (seq !== summarySeqRef.current) return;
-      setSummaryError(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (seq === summarySeqRef.current) {
-        setLoadingSummary(false);
-      }
+      setSummaryState({
+        folderKey: reqKey,
+        summary: null,
+        loading: false,
+        error: e instanceof Error ? e.message : String(e),
+      });
+      setSelectedState({ folderKey: reqKey, path: null });
+      setDiffState({
+        folderKey: reqKey,
+        path: null,
+        diff: null,
+        loading: false,
+        error: null,
+      });
     }
-  }, [folder.id, initialFilePath]);
+  }, [folder.id, folderKey, initialFilePath]);
 
+  // Immediately invalidate cached summary/selection/diff whenever folder path/host changes
   useEffect(() => {
+    diffSeqRef.current += 1;
+    setSelectedState({ folderKey, path: initialFilePath ?? null });
+    setDiffState({
+      folderKey,
+      path: null,
+      diff: null,
+      loading: false,
+      error: null,
+    });
     void loadSummary();
     return () => {
       summarySeqRef.current += 1;
     };
-  }, [loadSummary, folder.path, folder.locationType, folder.sshServerId]);
+  }, [folderKey, initialFilePath, loadSummary]);
 
   useEffect(() => {
-    if (!selectedPath) {
-      setFileDiff(null);
-      setDiffError(null);
+    if (!selectedPath || !summary) {
+      diffSeqRef.current += 1;
+      setDiffState({
+        folderKey,
+        path: null,
+        diff: null,
+        loading: false,
+        error: null,
+      });
       return;
     }
     const seq = ++diffSeqRef.current;
-    setLoadingDiff(true);
-    setDiffError(null);
-    setFileDiff(null);
+    const reqKey = folderKey;
+    const reqPath = selectedPath;
+    setDiffState({
+      folderKey: reqKey,
+      path: reqPath,
+      diff: null,
+      loading: true,
+      error: null,
+    });
     void invokeCmd("get_git_file_diff", {
       folderId: folder.id,
-      path: selectedPath,
+      path: reqPath,
       maxBytes: 512 * 1024,
     })
       .then((res) => {
         if (seq !== diffSeqRef.current) return;
-        setFileDiff(res);
+        setDiffState({
+          folderKey: reqKey,
+          path: reqPath,
+          diff: res,
+          loading: false,
+          error: null,
+        });
       })
       .catch((e) => {
         if (seq !== diffSeqRef.current) return;
-        setDiffError(e instanceof Error ? e.message : String(e));
-      })
-      .finally(() => {
-        if (seq === diffSeqRef.current) {
-          setLoadingDiff(false);
-        }
+        setDiffState({
+          folderKey: reqKey,
+          path: reqPath,
+          diff: null,
+          loading: false,
+          error: e instanceof Error ? e.message : String(e),
+        });
       });
 
     return () => {
       diffSeqRef.current += 1;
     };
-  }, [folder.id, selectedPath, summary]);
+  }, [folder.id, folderKey, selectedPath, summary]);
 
   const selectedEntry =
     summary?.files.find((f) => f.path === selectedPath) ?? null;
+  const diffMatches =
+    diffState.folderKey === folderKey && diffState.path === selectedPath;
+  const fileDiff = diffMatches ? diffState.diff : null;
+  const loadingDiff = diffMatches ? diffState.loading : Boolean(selectedEntry);
+  const diffError = diffMatches ? diffState.error : null;
 
   return (
     <div className="flex h-full min-h-0 flex-1 bg-[var(--bg)]">
@@ -162,7 +251,9 @@ const GitDiffTab: React.FC<GitDiffTabProps> = ({
                   <button
                     key={entry.path}
                     type="button"
-                    onClick={() => setSelectedPath(entry.path)}
+                    onClick={() =>
+                      setSelectedState({ folderKey, path: entry.path })
+                    }
                     className={`flex w-full items-center justify-between gap-2 rounded-[6px] px-2 py-1.5 text-left text-[12px] transition ${
                       active
                         ? "bg-[var(--surface-2)] font-medium text-[var(--fg)]"

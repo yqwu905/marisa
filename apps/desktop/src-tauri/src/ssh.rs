@@ -989,6 +989,64 @@ impl Remote {
         }
         result
     }
+    /// Open each component relative to the previous descriptor. SSH/SFTP v3
+    /// cannot express a no-follow open relative to an already opened directory.
+    pub async fn read_contained_regular(
+        &self,
+        root: &str,
+        relative: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<(Vec<u8>, bool)> {
+        const SCRIPT: &str = r#"import os, stat, sys
+root, path, limit = sys.argv[1:]
+parts = path.split("/")
+try:
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError("invalid relative path")
+    directory = os.O_RDONLY | os.O_DIRECTORY
+    fd = os.open(root, directory)
+    for part in parts[:-1]:
+        child = os.open(part, directory | os.O_NOFOLLOW, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    os.close(fd)
+    mode = os.fstat(leaf).st_mode
+    if not stat.S_ISREG(mode):
+        raise ValueError("expected a regular file")
+    with os.fdopen(leaf, "rb", buffering=0) as file:
+        remaining = int(limit) + 1
+        while remaining:
+            chunk = file.read(min(remaining, 65536))
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+            remaining -= len(chunk)
+        if remaining == 0:
+            raise ValueError("file exceeds the remote read limit")
+        if mode & stat.S_IXUSR:
+            sys.stderr.write("100755")
+except (OSError, ValueError) as error:
+    sys.exit("Contained file read failed: " + str(error))
+"#;
+        let cmd = format!(
+            "python3 -I -c {} {} {} {}",
+            quote(SCRIPT),
+            quote(root),
+            quote(relative),
+            quote(&max_bytes.to_string())
+        );
+        let out = self.exec_output(&cmd, timeout, max_bytes).await?;
+        ensure!(
+            out.code == 0,
+            "Remote file read failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        ensure!(!out.truncated, "File exceeds the remote read limit");
+        Ok((out.stdout, out.stderr == b"100755"))
+    }
+
     pub async fn contained(&self, root: &str, relative: &str) -> Result<String> {
         crate::memory::relative(relative)?;
         let base = self.sftp.canonicalize(root).await?;

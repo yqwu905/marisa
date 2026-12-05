@@ -1,10 +1,9 @@
 use crate::{
-    memory,
     models::{GitDiffFileEntry, GitDiffSummary, GitFileDiff, GitFileStatus, ProjectFolder},
     ssh::{self, capture, ExecOutput, Remote},
 };
 use anyhow::{ensure, Context, Result};
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::{stream, StreamExt};
 use std::{collections::BTreeMap, process::Stdio, str, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -12,7 +11,7 @@ use tokio::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
-const METADATA_LIMIT: usize = 16 * 1024 * 1024;
+const GIT_READ_LIMIT: usize = 16 * 1024 * 1024;
 const DIFF_OPTIONS: &[&str] = &[
     "diff",
     "--no-ext-diff",
@@ -214,11 +213,14 @@ fn complete(out: ExecOutput) -> Result<Vec<u8>> {
 }
 
 fn validated_path(path: &str) -> Result<()> {
-    memory::relative(path)?;
+    let drive_prefix =
+        matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
     ensure!(
         !path.is_empty()
-            && !path.starts_with('-')
-            && !path.split('/').any(|p| p == "." || p == ".."),
+            && !path.starts_with('/')
+            && !path.contains(['\\', '\0'])
+            && !drive_prefix
+            && !path.split('/').any(|p| matches!(p, "." | "..")),
         "invalid Git diff path"
     );
     Ok(())
@@ -393,7 +395,7 @@ impl<'a> Repository<'a> {
                     "--",
                     ".",
                 ],
-                METADATA_LIMIT,
+                GIT_READ_LIMIT,
             )
             .await?,
         )?)?;
@@ -435,36 +437,31 @@ impl<'a> Repository<'a> {
     }
 
     async fn read_untracked(&self, path: &str, limit: usize) -> Result<UntrackedFile> {
-        let relative = memory::relative(path)?;
+        validated_path(path)?;
         if let Some(remote) = self.remote {
-            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-            let parent = remote.contained(&self.folder.path, parent).await?;
-            let entry = format!("{parent}/{name}");
-            let meta = remote.sftp.symlink_metadata(&entry).await?;
-            if meta.is_symlink() {
-                let target = remote.sftp.read_link(entry).await?;
-                return UntrackedFile::inspect(target.as_bytes(), "120000", limit).await;
-            }
-            ensure!(meta.is_regular(), "expected regular file");
-            let resolved = remote.contained(&self.folder.path, path).await?;
-            let file = remote.sftp.open(&resolved).await?;
-            let meta = file.metadata().await?;
-            ensure!(
-                meta.is_regular() && remote.contained(&self.folder.path, path).await? == resolved,
-                "file changed during open"
-            );
-            let mode = if meta.permissions.unwrap_or_default() & 0o100 != 0 {
-                "100755"
-            } else {
-                "100644"
-            };
-            return UntrackedFile::inspect(file, mode, limit).await;
+            let (bytes, executable) = remote
+                .read_contained_regular(&self.folder.path, path, GIT_READ_LIMIT, TIMEOUT)
+                .await?;
+            return UntrackedFile::inspect(
+                bytes.as_slice(),
+                if executable { "100755" } else { "100644" },
+                limit,
+            )
+            .await;
         }
+        let relative = std::path::Path::new(path);
         let dir =
             cap_std::fs::Dir::open_ambient_dir(&self.folder.path, cap_std::ambient_authority())?;
         let meta = dir.symlink_metadata(relative)?;
         if meta.is_symlink() {
             let target = dir.read_link_contents(relative)?;
+            // Check the captured link text relative to its own parent before displaying it.
+            let destination = relative.parent().unwrap_or(relative).join(&target);
+            if let Err(error) = dir.canonicalize(destination) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error.into());
+                }
+            }
             return UntrackedFile::inspect(target.as_os_str().as_encoded_bytes(), "120000", limit)
                 .await;
         }
@@ -535,7 +532,7 @@ impl<'a> Repository<'a> {
         let mut changes = self.changes().await?;
         for layer in [Layer::Index, Layer::Worktree] {
             let raw = complete(
-                self.patch(layer, DiffFormat::Numstat, false, &["."], METADATA_LIMIT)
+                self.patch(layer, DiffFormat::Numstat, false, &["."], GIT_READ_LIMIT)
                     .await?,
             )?;
             for (path, c) in numstat(&raw)? {
@@ -549,15 +546,16 @@ impl<'a> Repository<'a> {
         summary.files = stream::iter(changes.into_values())
             .map(|mut change| async move {
                 if change.untracked && !change.entry.path.ends_with('/') {
-                    let c = self.untracked_file(&change.entry.path, 0).await?.counts;
-                    change.entry.additions += c.additions;
-                    change.entry.is_binary |= c.binary;
+                    if let Ok(file) = self.untracked_file(&change.entry.path, 0).await {
+                        change.entry.additions += file.counts.additions;
+                        change.entry.is_binary |= file.counts.binary;
+                    }
                 }
-                Ok::<_, anyhow::Error>(change.entry)
+                change.entry
             })
             .buffered(4)
-            .try_collect()
-            .await?;
+            .collect()
+            .await;
         summary.dirty_count = summary.files.len();
         summary.total_additions = summary.files.iter().map(|e| e.additions).sum();
         summary.total_deletions = summary.files.iter().map(|e| e.deletions).sum();
@@ -614,7 +612,7 @@ impl<'a> Repository<'a> {
                     DiffFormat::Numstat,
                     copy_only,
                     &paths,
-                    METADATA_LIMIT,
+                    GIT_READ_LIMIT,
                 )
                 .await?,
             )?;

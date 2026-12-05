@@ -306,6 +306,58 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
   }
 }, 20000);
 
+it("uses Pi's configured default on open, main model reset, and an inherited Side Chat turn", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-default-model-"));
+  const dir = join(home, ".pi", "agent");
+  await mkdir(dir, { recursive: true });
+  const requests: string[] = [];
+  const server = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    requests.push(JSON.parse(text).model);
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(anthropicStream());
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const baseUrl = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  await writeFile(join(dir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
+  await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl } } }));
+  const main = start("local-sidecar", home, { PI_OFFLINE: "1" });
+  const side = start("local-sidecar", home, { PI_OFFLINE: "1" });
+  try {
+    const available = (await main.call("runtime.listModels", {})).models.filter(m => m.hasAuth);
+    const first = available[0]!;
+    const configured = available.find(m => m.provider === "anthropic" && m.id !== first.id)!;
+    expect(configured.fullId).not.toBe(first.fullId);
+    await writeFile(join(dir, "settings.json"), JSON.stringify({ defaultProvider: configured.provider, defaultModel: configured.id }));
+
+    const parent = openParams("project");
+    expect((await main.call("session.open", parent)).model).toBe(configured.fullId);
+    await main.call("session.updateConfig", { sessionId: parent.session.id, model: first.fullId });
+    expect((await main.call("session.open", parent)).model).toBe(first.fullId);
+    const chat = openParams("project");
+    chat.session.id = chat.rootSessionId = "side";
+    chat.session.sessionKind = "side_chat";
+    chat.session.parentSessionId = parent.session.id;
+    chat.readOnly = true;
+    chat.effectiveModel = first.fullId;
+    expect((await side.call("session.open", chat)).model).toBe(first.fullId);
+
+    await main.call("session.updateConfig", { sessionId: parent.session.id, model: null });
+    expect((await main.call("session.open", parent)).model).toBe(configured.fullId);
+    await main.call("session.prompt", { sessionId: parent.session.id, text: "main", effectiveModel: null });
+    await main.settled;
+    await side.call("session.prompt", { sessionId: chat.session.id, text: "side", effectiveModel: null });
+    await side.settled;
+    expect(requests).toEqual([configured.id, configured.id]);
+  } finally {
+    await Promise.all([main.end(), side.end()]);
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 20000);
+
 it.each([
   ["success", "open cancelled"],
   ["creation failure", "fixture creation failed"],

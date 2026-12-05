@@ -1,5 +1,5 @@
 //! Loopback SSH server. It implements the setup commands and a tiny SFTP filesystem,
-//! without running shell commands or accessing the user's SSH account.
+//! Git tests execute generated Git and file-read commands against a temporary repository.
 use super::*;
 use anyhow::{ensure, Result};
 use futures_util::FutureExt;
@@ -56,8 +56,6 @@ struct Observed {
     link_stats: Vec<String>,
 }
 type Shared = Arc<Mutex<Observed>>;
-const GIT_FILE: &str = "/repo with 'quotes/a'b";
-const GIT_CONTENT: &[u8] = b"first\nsecond\n";
 struct Sftp {
     observed: Shared,
     session_id: usize,
@@ -123,37 +121,6 @@ impl russh_sftp::server::Handler for Sftp {
         };
         Ok(sftp::Attrs { id, attrs })
     }
-    async fn lstat(&mut self, id: u32, path: String) -> Result<sftp::Attrs, StatusCode> {
-        if path != GIT_FILE {
-            return Err(StatusCode::NoSuchFile);
-        }
-        Ok(sftp::Attrs {
-            id,
-            attrs: attributes(0o100000),
-        })
-    }
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<sftp::Attrs, StatusCode> {
-        self.lstat(id, handle).await
-    }
-    async fn read(
-        &mut self,
-        id: u32,
-        handle: String,
-        offset: u64,
-        len: u32,
-    ) -> Result<sftp::Data, StatusCode> {
-        if handle != GIT_FILE {
-            return Err(StatusCode::PermissionDenied);
-        }
-        let bytes = GIT_CONTENT
-            .get(offset as usize..)
-            .filter(|b| !b.is_empty())
-            .ok_or(StatusCode::Eof)?;
-        Ok(sftp::Data {
-            id,
-            data: bytes[..bytes.len().min(len as usize)].to_vec(),
-        })
-    }
     async fn opendir(&mut self, id: u32, path: String) -> Result<sftp::Handle, StatusCode> {
         if std::mem::take(&mut self.observed.lock().fail_next_listing) {
             return Err(StatusCode::ConnectionLost);
@@ -211,9 +178,6 @@ impl russh_sftp::server::Handler for Sftp {
         _: sftp::OpenFlags,
         _: sftp::FileAttributes,
     ) -> Result<sftp::Handle, StatusCode> {
-        if path == GIT_FILE {
-            return Ok(sftp::Handle { id, handle: path });
-        }
         if !path.starts_with("/home/test/.marisa/bin/marisa-agent.") {
             return Err(StatusCode::PermissionDenied);
         }
@@ -341,31 +305,21 @@ impl server::Handler for Host {
         self.observed.lock().exec_requests += 1;
         let raw = std::str::from_utf8(cmd)?;
         let output = match raw {
-            c if c.starts_with("LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 git ") => {
-                // Verify the shell representation the real SSH connection carries.
-                ensure!(
-                    c.contains(r#"'-C' '/repo with '"'"'quotes'"#),
-                    "unquoted Git folder: {c}"
-                );
-                let (code, bytes): (u32, &[u8]) = if c.ends_with("'--is-inside-work-tree'") {
-                    (0, b"true\n")
-                } else if c.contains("'symbolic-ref'") {
-                    (0, b"main\n")
-                } else if c.contains("'--verify'") {
-                    (1, b"")
-                } else if c.ends_with("'--show-prefix'") {
-                    (0, b"\n")
-                } else if c.contains("'status'") {
-                    (0, b"?? a'b\0")
-                } else if c.contains("'--numstat'") {
-                    (0, b"")
-                } else {
-                    anyhow::bail!("unexpected Git fixture command: {c}");
-                };
-                if !bytes.is_empty() {
-                    s.data(id, bytes.to_vec())?;
+            #[cfg(unix)]
+            c if c.starts_with("LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 git ")
+                || c.starts_with("python3 -I -c ") =>
+            {
+                let output = tokio::process::Command::new("sh")
+                    .args(["-c", c])
+                    .output()
+                    .await?;
+                if !output.stdout.is_empty() {
+                    s.data(id, output.stdout)?;
                 }
-                s.exit_status_request(id, code)?;
+                if !output.stderr.is_empty() {
+                    s.extended_data(id, 1, output.stderr)?;
+                }
+                s.exit_status_request(id, output.status.code().unwrap_or(1) as u32)?;
                 s.eof(id)?;
                 s.close(id)?;
                 return Ok(());
@@ -534,6 +488,86 @@ fn check_fixture_disconnect(result: Result<()>) -> Result<()> {
         }
     }
     result
+}
+
+#[cfg(unix)]
+async fn check_remote_untracked_files(
+    remote: &ssh::Remote,
+    folder: &models::ProjectFolder,
+    root: &std::path::Path,
+) -> Result<()> {
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+    };
+    let repo_path = root.join("repo with 'quotes");
+    fs::create_dir(&repo_path)?;
+    ensure!(tokio::process::Command::new("git")
+        .current_dir(&repo_path)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .await?
+        .success());
+    let name = "docs/a'b/notes:today.txt";
+    let file = repo_path.join(name);
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::write(&file, "first\nsecond\n")?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+    let secret = "external fixture content";
+    fs::write(root.join("private.txt"), secret)?;
+    symlink(root.join("private.txt"), repo_path.join("leaf"))?;
+    symlink(root, repo_path.join("ancestor"))?;
+
+    let mut folder = folder.clone();
+    folder.path = repo_path.to_str().unwrap().to_owned();
+    let repo = crate::git::Repository::new(&folder, Some(remote));
+    let summary = repo.summary().await?;
+    assert_eq!(summary.branch.as_deref(), Some("main"));
+    assert_eq!((summary.dirty_count, summary.total_additions), (3, 2));
+    assert_eq!(
+        summary
+            .files
+            .iter()
+            .find(|f| f.path == name)
+            .unwrap()
+            .additions,
+        2
+    );
+    let diff = repo.file_diff(name, None).await?;
+    assert!(diff.diff.contains("new file mode 100755") && diff.diff.contains("+first\n+second\n"));
+    let prefix = repo.file_diff(name, Some(14)).await?;
+    assert!(prefix.truncated && prefix.diff == diff.diff[..14]);
+    let error = repo.file_diff("leaf", None).await.unwrap_err().to_string();
+    assert!(error.contains("Contained file read failed") && !error.contains(secret));
+    let error = remote
+        .read_contained_regular(
+            &folder.path,
+            "ancestor/private.txt",
+            1024,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Contained file read failed") && !error.contains(secret));
+    let timeout = Duration::from_secs(5);
+    for (path, limit, diagnostic) in [
+        ("docs", 1024, "expected a regular file"),
+        (name, 12, "exceeds the remote read limit"),
+    ] {
+        let error = remote
+            .read_contained_regular(&folder.path, path, limit, timeout)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+    }
+    assert_eq!(
+        remote
+            .read_contained_regular(&folder.path, name, 13, timeout)
+            .await?,
+        (b"first\nsecond\n".to_vec(), true)
+    );
+    Ok(())
 }
 
 async fn run(method: &str, fault: SetupFault) -> Result<()> {
@@ -744,15 +778,9 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
     let folder: models::ProjectFolder = serde_json::from_value(
         json!({"id":"f","projectId":"p","alias":"F","locationType":"ssh","sshServerId":"fixture","path":"/work","description":"","createdAt":"","updatedAt":""}),
     )?;
+    #[cfg(unix)]
     if fault == SetupFault::None && method == "key" {
-        let mut git_folder: models::ProjectFolder = folder.clone();
-        git_folder.path = "/repo with 'quotes".into();
-        let repo = crate::git::Repository::new(&git_folder, Some(remote));
-        let summary = repo.summary().await?;
-        assert_eq!(summary.branch.as_deref(), Some("main"));
-        assert_eq!((summary.dirty_count, summary.total_additions), (1, 2));
-        let diff = repo.file_diff("a'b", Some(14)).await?;
-        assert!(diff.truncated && diff.diff == "diff --git a/a");
+        check_remote_untracked_files(remote, &folder, root.path()).await?;
     }
     let terms = terminal::Terminals::default();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

@@ -64,6 +64,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   modelCatalog,
   projectModel,
   onSelectSideChat,
+  onCreateSideChat,
   onSendSidePrompt,
   onAbort,
   onUpdateConfig,
@@ -158,14 +159,22 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   const handleSubmit = async (streamingBehavior?: "steer" | "followUp") => {
     const text = input.trim();
     const submitKey = draftKey;
-    const submitSideChatId = activeSideChat?.id ?? null;
     if (!text || !submitKey || sending) return;
     setSendingKey(submitKey);
-    setInputForKey(submitKey, "");
+    let targetSideChatId = activeSideChat?.id ?? null;
     try {
-      await onSendSidePrompt(text, submitSideChatId, streamingBehavior);
-    } catch {
-      setInputForKey(submitKey, text);
+      if (!targetSideChatId) {
+        const created = await onCreateSideChat();
+        if (!created) return;
+        targetSideChatId = created.id;
+      }
+      const targetKey = sideChatDraftKey(mainSession.id, targetSideChatId);
+      setInputForKey(submitKey, "");
+      try {
+        await onSendSidePrompt(text, targetSideChatId, streamingBehavior);
+      } catch {
+        setInputForKey(targetKey, text);
+      }
     } finally {
       setSendingKey((curr) => (curr === submitKey ? null : curr));
     }

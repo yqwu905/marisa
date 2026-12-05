@@ -34,7 +34,6 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateModal, type BlockedActiveWorkState } from "./components/UpdateModal";
 import { invokeCmd } from "./lib/tauri";
 import {
-  deriveSideChatTitle,
   folderCacheKey,
   isSideChatSession,
   isStandardSession,
@@ -539,11 +538,14 @@ export const App: React.FC = () => {
     streamingBehavior?: "steer" | "followUp"
   ) => {
     if (!activeSession) return;
-    let sid = targetSideChatId ?? activeSideChatId;
-    if (!sid || !activeSideChats.some((s) => s.id === sid)) {
-      const rec = await handleCreateSideChat(deriveSideChatTitle(text));
-      if (!rec) return;
-      sid = rec.id;
+    let sid = targetSideChatId ?? null;
+    if (!sid) {
+      sid = activeSideChatId;
+      if (!sid || !activeSideChats.some((s) => s.id === sid)) {
+        const rec = await handleCreateSideChat();
+        if (!rec) return;
+        sid = rec.id;
+      }
     }
     await store.sendPrompt(sid, text, streamingBehavior, {
       expectedSessionKind: "side_chat",
@@ -560,9 +562,7 @@ export const App: React.FC = () => {
     ) {
       setActiveTabId("chat");
     }
-    const rec = await handleCreateSideChat(
-      promptText ? deriveSideChatTitle(promptText) : "Side Chat"
-    );
+    const rec = await handleCreateSideChat();
     if (rec && promptText) {
       await store.sendPrompt(rec.id, promptText, undefined, {
         expectedSessionKind: "side_chat",

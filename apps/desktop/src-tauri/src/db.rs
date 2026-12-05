@@ -228,9 +228,53 @@ impl Db {
         p: Value,
         keys: &[&str],
     ) -> Result<Value> {
-        let c = self.0.lock();
-        let v = patch(Self::read(&c, t, id)?, &p, keys)?;
-        save_checked::<T>(&c, t, v)
+        self.update_if::<T>(t, id, p, keys, |_| Ok(()))
+    }
+
+    pub fn update_if<T: DeserializeOwned>(
+        &self,
+        t: Table,
+        id: &str,
+        p: Value,
+        keys: &[&str],
+        check: impl FnOnce(&Value) -> Result<()>,
+    ) -> Result<Value> {
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = Self::read(&tx, t, id)?;
+        check(&current)?;
+        let saved = save_checked::<T>(&tx, t, patch(current, &p, keys)?)?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    pub fn promote_side_chat(&self, id: &str, title: Option<String>) -> Result<Value> {
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut chat = Self::read(&tx, Sessions, id)?;
+        ensure!(chat["sessionKind"] == "side_chat", "Expected a Side Chat");
+        ensure!(
+            !matches!(
+                chat["status"].as_str(),
+                Some("starting" | "running" | "waiting_approval" | "waiting_input")
+            ),
+            "Side Chat is busy"
+        );
+        let parent = Self::read(&tx, Sessions, field(&chat, "parentSessionId")?)?;
+        for key in ["model", "thinkingLevel"] {
+            if chat[key].is_null() {
+                chat[key] = parent[key].clone();
+            }
+        }
+        chat["sessionKind"] = json!("standard");
+        chat["parentSessionId"] = Value::Null;
+        chat["status"] = json!("idle");
+        if let Some(title) = title {
+            chat["title"] = json!(title);
+        }
+        let saved = save_checked::<AgentSessionRecord>(&tx, Sessions, chat)?;
+        tx.commit()?;
+        Ok(saved)
     }
     pub fn project(
         &self,

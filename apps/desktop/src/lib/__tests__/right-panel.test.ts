@@ -25,6 +25,7 @@ import {
   createSessionStatusTracker,
   endSessionSnapshot,
   reconcileSessionSnapshot,
+  recordSessionsDeleted,
   recordSessionStatusEvent,
 } from "../../state/storeReconcile";
 
@@ -195,6 +196,47 @@ describe("rightPanel helpers", () => {
     expect(merged[0].sessionKind).toBe("standard");
     expect(merged[0].parentSessionId).toBeNull();
     expect(merged[0].title).toBe("Promoted");
+  });
+
+  it("keeps a promoted Side Chat visible even when its former parent is deleted during a stale refresh", () => {
+    const tracker = createSessionStatusTracker();
+    const staleParent = session({
+      id: "main-1",
+      sessionKind: "standard",
+      parentSessionId: null,
+      title: "Main",
+    });
+    const staleSideChat = session({
+      id: "sc-1",
+      sessionKind: "side_chat",
+      parentSessionId: "main-1",
+      title: "Side Chat",
+    });
+    const promoted = session({
+      id: "sc-1",
+      sessionKind: "standard",
+      parentSessionId: null,
+      title: "Promoted",
+    });
+
+    const lease = beginSessionSnapshot(tracker);
+    // 1. Promote Side Chat while snapshot is in flight
+    recordSessionStatusEvent(tracker, promoted.id, true);
+    // 2. Delete former parent while snapshot is still in flight
+    recordSessionsDeleted(tracker, ["main-1"]);
+    // 3. Stale snapshot (containing old parent link) finishes
+    const merged = reconcileSessionSnapshot(
+      tracker,
+      [promoted],
+      [staleParent, staleSideChat],
+      "proj-1",
+      lease.startSeq
+    );
+    endSessionSnapshot(tracker, lease.token);
+
+    expect(merged.map((s) => s.id)).toEqual(["sc-1"]);
+    expect(merged[0].sessionKind).toBe("standard");
+    expect(merged[0].parentSessionId).toBeNull();
   });
 
   it("handles prototype-named directories safely in file tree filtering", () => {

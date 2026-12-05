@@ -19,7 +19,10 @@ impl Core {
             }), Some(&input.parent_session_id))?
         };
         let id = field(&chat, "id")?;
-        if let Err(error) = self.open_admitted(id, &CancellationToken::new()).await {
+        if let Err(error) = self
+            .open_admitted(id, &ExpectedRole::default(), &CancellationToken::new())
+            .await
+        {
             self.delete_session(id).await?;
             return Err(error);
         }
@@ -62,17 +65,8 @@ impl Core {
             }
         }
         self.release(id);
-        let mut patch = json!({"sessionKind":"standard", "parentSessionId":null, "status":"idle"});
-        if let Some(title) = title {
-            patch["title"] = json!(title);
-        }
         Ok(serde_json::from_value(
-            self.db.update::<AgentSessionRecord>(
-                Sessions,
-                id,
-                patch,
-                &["sessionKind", "parentSessionId", "status", "title"],
-            )?,
+            self.db.promote_side_chat(id, title)?,
         )?)
     }
 
@@ -93,16 +87,24 @@ impl Core {
                     .chars()
                     .take(240)
                     .collect();
-                let output = if call.output.trim().is_empty() {
-                    call.diff.as_deref().unwrap_or_default()
-                } else {
-                    &call.output
-                };
-                let output: String = output.chars().take(1_200).collect();
                 body.push_str(&format!(
-                    "\n[{} {:?}] {} {args}\n{output}",
+                    "\n[{} {:?}] {} {args}",
                     call.tool_name, call.status, intent
                 ));
+                for excerpt in [
+                    Some(call.output.as_str()),
+                    call.diff.as_deref(),
+                    call.patch
+                        .as_deref()
+                        .filter(|patch| Some(*patch) != call.diff.as_deref()),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                {
+                    body.push('\n');
+                    body.extend(excerpt.chars().take(1_200));
+                }
             }
             if body.trim().is_empty() {
                 continue;

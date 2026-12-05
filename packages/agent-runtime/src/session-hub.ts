@@ -9,6 +9,8 @@ import {
   DefaultResourceLoader, defineTool, getAgentDir, ModelRuntime,
   SessionManager, SettingsManager, type AgentSession, type FileEntry,
 } from "@earendil-works/pi-coding-agent";
+// Pi 1.8 does not re-export the resolver that its SDK uses for new sessions.
+import { findInitialModel } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/model-resolver.js";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { MessageTokenUsage, RuntimeRpcMethods, SessionEventPayload } from "@marisa/shared";
 import { ApprovalPolicy, modelClassifier } from "./approval.js";
@@ -39,6 +41,14 @@ function modelByName(runtime: ModelRuntime, name?: string | null, required = tru
   const model = split >= 0 ? runtime.getModel(name.slice(0, split), name.slice(split + 1)) :
     runtime.getModels().find(m => m.id === name);
   if (!model && required) throw new RpcError(-32602, "Unknown model: " + name);
+  return model;
+}
+
+async function resolveDefaultModel(runtime: ModelRuntime, settings: SettingsManager) {
+  const { model } = await findInitialModel({
+    modelRuntime: runtime, scopedModels: [], isContinuing: false,
+    defaultProvider: settings.getDefaultProvider(), defaultModelId: settings.getDefaultModel(),
+  });
   return model;
 }
 
@@ -216,10 +226,11 @@ export class SessionHub {
     const remote = this.mode === "remote-agent";
     const runtime = await this.runtime(proxyConfig);
     syncCustomModels(runtime, params.customModelGateway ?? null);
-    const modelName = params.effectiveModel !== undefined ? params.effectiveModel : session.model ?? context.project.defaultModel;
-    const model = modelByName(runtime, modelName, params.effectiveModel !== undefined || !modelName?.startsWith(CUSTOM_PROVIDER_PREFIX));
+    const modelName = params.effectiveModel !== undefined ? params.effectiveModel : session.model || context.project.defaultModel;
     const trust = { projectTrusted: false };
     const settings = remote ? SettingsManager.inMemory({}, trust) : SettingsManager.create(cwd, this.agentDir, trust);
+    const model = modelName ? modelByName(runtime, modelName, params.effectiveModel !== undefined || !modelName.startsWith(CUSTOM_PROVIDER_PREFIX))
+      : await resolveDefaultModel(runtime, settings);
     // reload() resolves packages before it checks noExtensions. Give resource discovery
     // an install-free snapshot while preserving Pi's file-backed user preferences.
     const resourceSettings = SettingsManager.inMemory({ ...settings.getGlobalSettings(), packages: [] }, trust);
@@ -383,15 +394,10 @@ export class SessionHub {
     const runtime = pi.modelRuntime;
     if (p.customModelGateway !== undefined) syncCustomModels(runtime, p.customModelGateway);
     const effective = p.effectiveModel === undefined ? params.effectiveModel : p.effectiveModel;
-    const selected = effective === undefined ? params.session.model ?? params.context.project.defaultModel : effective;
+    const selected = effective === undefined ? params.session.model || params.context.project.defaultModel : effective;
     const active = pi.model;
     if (p.effectiveModel !== undefined || selected?.startsWith(CUSTOM_PROVIDER_PREFIX) || active?.provider.startsWith(CUSTOM_PROVIDER_PREFIX)) {
-      let current = selected ? modelByName(runtime, selected) : active && runtime.getModel(active.provider, active.id);
-      if (p.effectiveModel === null && params.effectiveModel) {
-        const provider = pi.settingsManager.getDefaultProvider();
-        const id = pi.settingsManager.getDefaultModel();
-        current = (provider && id ? runtime.getModel(provider, id) : undefined) ?? runtime.getAvailableSnapshot()[0];
-      }
+      const current = selected ? modelByName(runtime, selected) : await resolveDefaultModel(runtime, pi.settingsManager);
       if (!current && (selected || active)) throw new RpcError(-32602, "Select an available model before sending a prompt");
       if (current && !isDeepStrictEqual(current, active)) await pi.setModel(current);
     }
@@ -438,7 +444,8 @@ export class SessionHub {
     if (p.approvalMode !== undefined && !["ask", "smart", "auto"].includes(p.approvalMode)) throw new RpcError(-32602, "Invalid approval mode");
     if (p.customModelGateway !== undefined) syncCustomModels(pi.modelRuntime, p.customModelGateway);
     if (p.model !== undefined) {
-      const model = modelByName(pi.modelRuntime, p.model ?? params.context.project.defaultModel) ?? pi.modelRuntime.getAvailableSnapshot()[0];
+      const name = p.model || params.context.project.defaultModel;
+      const model = name ? modelByName(pi.modelRuntime, name) : await resolveDefaultModel(pi.modelRuntime, pi.settingsManager);
       if (!model) throw new RpcError(-32602, "No available default model");
       await pi.setModel(model);
       params.session.model = p.model;

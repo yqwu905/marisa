@@ -550,17 +550,23 @@ export function reconcileSessionSnapshot(
   projectId: string,
   startSeq: number
 ): AgentSessionRecord[] {
-  const excluded = collectDeletedIdsInRecords(tracker, [...snapshot, ...prev]);
   const prevById = new Map(prev.map((s) => [s.id, s]));
+  // Merge authoritative live fields (including promoted sessionKind / detached parentSessionId)
+  // BEFORE computing cascade exclusions so deleting a former parent cannot hide a promoted session.
+  const mergedSnapshot = snapshot.map((snap) =>
+    mergeSessionRecordWithLive(tracker, snap, prevById.get(snap.id), startSeq)
+  );
+  const excluded = collectDeletedIdsInRecords(tracker, [
+    ...mergedSnapshot,
+    ...prev,
+  ]);
   const seen = new Set<string>();
   const result: AgentSessionRecord[] = [];
 
-  for (const snap of snapshot) {
-    if (excluded.has(snap.id)) continue;
-    seen.add(snap.id);
-    result.push(
-      mergeSessionRecordWithLive(tracker, snap, prevById.get(snap.id), startSeq)
-    );
+  for (const rec of mergedSnapshot) {
+    if (excluded.has(rec.id)) continue;
+    seen.add(rec.id);
+    result.push(rec);
   }
 
   for (const live of prev) {

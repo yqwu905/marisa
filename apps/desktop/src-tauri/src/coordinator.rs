@@ -37,14 +37,23 @@ pub struct ExpectedRole {
     pub parent: Option<Option<String>>,
 }
 impl ExpectedRole {
-    fn check(&self, session: &Value) -> Result<()> {
+    fn observed(session: &Value) -> Self {
         let kind = if session["sessionKind"] == "side_chat" {
             SessionKind::SideChat
         } else {
             SessionKind::Standard
         };
+        Self {
+            kind: Some(kind),
+            parent: Some(session["parentSessionId"].as_str().map(str::to_owned)),
+        }
+    }
+
+    fn check(&self, session: &Value) -> Result<()> {
+        let read_only = session["sessionKind"] == "side_chat";
         ensure!(
-            self.kind.is_none_or(|expected| expected == kind)
+            self.kind
+                .is_none_or(|kind| (kind == SessionKind::SideChat) == read_only)
                 && self.parent.as_ref().is_none_or(
                     |expected| expected.as_deref() == session["parentSessionId"].as_str()
                 ),
@@ -84,6 +93,7 @@ pub struct Node {
     local_model_gateway: OnceCell<(String, String)>,
 }
 struct Binding {
+    read_only: bool,
     generation: String,
     project: String,
     busy: bool,
@@ -1374,7 +1384,10 @@ impl Core {
         let _permit = self.admit_work().await?;
         let session = self.reserve_session(&json!(input), None)?;
         let id = field(&session, "id")?;
-        if let Err(error) = self.open_admitted(id, &CancellationToken::new()).await {
+        if let Err(error) = self
+            .open_admitted(id, &ExpectedRole::default(), &CancellationToken::new())
+            .await
+        {
             self.delete_session(id).await?;
             return Err(error);
         }
@@ -1421,7 +1434,8 @@ impl Core {
     #[cfg(test)]
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Arc<Node>> {
         let _permit = self.admit_work().await?;
-        self.open_admitted(id, &CancellationToken::new()).await
+        self.open_admitted(id, &ExpectedRole::default(), &CancellationToken::new())
+            .await
     }
 
     fn effective_settings(&self, session: &Value, project: &Value) -> Result<(Value, Value)> {
@@ -1443,6 +1457,7 @@ impl Core {
     async fn open_admitted(
         self: &Arc<Self>,
         id: &str,
+        expected: &ExpectedRole,
         stop: &CancellationToken,
     ) -> Result<Arc<Node>> {
         let lock = self.lock(format!("session/{id}"));
@@ -1458,6 +1473,7 @@ impl Core {
         };
         ensure!(!self.aborting.lock().contains_key(id), "Session aborting");
         let mut s = self.db.get(Sessions, id)?;
+        expected.check(&s)?;
         let host = field(&s, "nodeHost")?.to_owned();
         let read_only = s["sessionKind"] == "side_chat";
         let node = self
@@ -1483,12 +1499,17 @@ impl Core {
                 json!({"approvalMode":mode}),
                 &["approvalMode"],
             )?;
+            expected.check(&s)?;
+            ensure!(
+                (s["sessionKind"] == "side_chat") == read_only,
+                "Session role changed; reload before sending"
+            );
         }
         if self
             .bindings
             .lock()
             .get(id)
-            .is_some_and(|b| b.generation == node.generation)
+            .is_some_and(|b| b.generation == node.generation && b.read_only == read_only)
         {
             return Ok(node);
         }
@@ -1548,6 +1569,7 @@ impl Core {
         self.bindings.lock().insert(
             id.into(),
             Binding {
+                read_only,
                 generation: node.generation.clone(),
                 project: project.into(),
                 busy: false,
@@ -1592,11 +1614,20 @@ impl Core {
         self.set_status_locked(id, status)
     }
     fn set_status_locked(&self, id: &str, status: &str) -> Result<()> {
-        let s = self.db.update::<AgentSessionRecord>(
+        self.set_status_locked_for_role(id, status, &ExpectedRole::default())
+    }
+    fn set_status_locked_for_role(
+        &self,
+        id: &str,
+        status: &str,
+        expected: &ExpectedRole,
+    ) -> Result<()> {
+        let s = self.db.update_if::<AgentSessionRecord>(
             Sessions,
             id,
             json!({"status":status}),
             &["status"],
+            |s| expected.check(s),
         )?;
         if let Some(b) = self.bindings.lock().get_mut(id) {
             match status {
@@ -1637,6 +1668,8 @@ impl Core {
                 Some(_) => bail!("invalid streaming behavior"),
             };
         }
+        expected.check(&session)?;
+        let expected = ExpectedRole::observed(&session);
         let permit = self.admit_work().await?;
         self.prompt_admitted(id, text, behavior, expected, &Default::default(), permit)
             .await
@@ -1659,11 +1692,16 @@ impl Core {
             _ = stop.cancelled() => bail!("Delegation aborted"),
             guard = serial.lock() => guard
         };
-        let session = self.db.get(Sessions, id)?;
-        expected.check(&session)?;
-        let n = self.open_admitted(id, stop).await?;
+        let n = self.open_admitted(id, &expected, stop).await?;
+        ensure!(
+            expected
+                .kind
+                .is_none_or(|kind| (kind == SessionKind::SideChat) == n.read_only),
+            "Session role changed; reload before sending"
+        );
         ensure!(!stop.is_cancelled(), "Delegation aborted");
         let session = self.db.get(Sessions, id)?;
+        expected.check(&session)?;
         let project = self.db.get(Projects, field(&session, "projectId")?)?;
         let (model, thinking) = self.effective_settings(&session, &project)?;
         let custom_gateway = self.custom_model_gateway(&n, &model).await?;
@@ -1688,12 +1726,14 @@ impl Core {
             let bindings = self.bindings.lock();
             let binding = bindings
                 .get(id)
-                .filter(|b| b.generation == n.generation)
+                .filter(|b| b.generation == n.generation && b.read_only == n.read_only)
                 .context("session disconnected")?;
             let already_running = binding.busy;
             if !already_running {
                 drop(bindings);
-                self.set_status_locked(id, "running")?;
+                self.set_status_locked_for_role(id, "running", &expected)?;
+            } else {
+                expected.check(&self.db.get(Sessions, id)?)?;
             }
             already_running
         };
@@ -2761,6 +2801,129 @@ mod tests {
         assert!(!transcript.contains("END"));
         Ok(())
     }
+    #[tokio::test]
+    async fn side_chat_prompt_rejects_out_of_band_promotion_before_peer_selection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let other = Db::open(&root.path().join("marisa.db"))?;
+        let (_writable, mut writes) = attach(&core, "local");
+        let (_readonly, mut reads) = attach_role(&core, "local", true);
+        let project = core
+            .db
+            .project(None, &json!({"name":"p"}), &ApprovalMode::Auto)?;
+        let main = core
+            .db
+            .session(&json!({"scope":"project","projectId":project["id"]}), None)?;
+        let parent_id = field(&main, "id")?;
+        for role in [
+            ExpectedRole::default(),
+            ExpectedRole {
+                kind: Some(SessionKind::SideChat),
+                parent: Some(Some(parent_id.into())),
+            },
+        ] {
+            let side = core.db.session(
+                &json!({"scope":"project","sessionKind":"side_chat","projectId":project["id"]}),
+                Some(parent_id),
+            )?;
+            let id = field(&side, "id")?;
+            let lock = core.lock(format!("session/{id}"));
+            let guard = lock.lock().await;
+            let future = core.prompt(id, "side question", None, role);
+            tokio::pin!(future);
+            // Drive the first read and prompt admission, then block the second read inside open.
+            assert!(futures_util::poll!(future.as_mut()).is_pending());
+            assert!(core.lock(format!("prompt/{id}")).try_lock().is_err());
+            other.update::<AgentSessionRecord>(
+                Sessions,
+                id,
+                json!({"sessionKind":"standard","parentSessionId":null}),
+                &["sessionKind", "parentSessionId"],
+            )?;
+            drop(guard);
+            assert!(future
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Session role changed"));
+            assert!(writes.try_recv().is_err() && reads.try_recv().is_err());
+            assert_eq!(other.get(Sessions, id)?["status"], "idle");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn promotion_keeps_parent_model_and_effort_when_project_default_differs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let project = core.db.project(
+            None,
+            &json!({"name":"p","defaultModel":"A"}),
+            &ApprovalMode::Auto,
+        )?;
+        let main = core.db.session(&json!({"scope":"project","projectId":project["id"],"model":"B","thinkingLevel":"high"}), None)?;
+        for (model, level, expected_model, expected_level) in [
+            (None, None, "B", "high"),
+            (Some("C"), None, "C", "high"),
+            (None, Some("low"), "B", "low"),
+        ] {
+            let side = core.db.session(&json!({"scope":"project","sessionKind":"side_chat","projectId":project["id"],"model":model,"thinkingLevel":level}), main["id"].as_str())?;
+            let promoted = core.promote_side_chat(field(&side, "id")?, None).await?;
+            assert!(promoted.parent_session_id.is_none());
+            let saved = core.db.get(Sessions, &promoted.id)?;
+            assert_eq!(saved["model"], expected_model);
+            assert_eq!(saved["thinkingLevel"], expected_level);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parent_transcript_includes_tool_output_diff_and_distinct_patch() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let id = "parent";
+        let mut lines = Vec::new();
+        for (call, details) in [
+            (
+                "edit1",
+                json!({"diff":"-before\n+after","patch":"+extra hunk"}),
+            ),
+            ("edit2", json!({"patch":"+patch only"})),
+            (
+                "edit3",
+                json!({"diff":"+same change","patch":"+same change"}),
+            ),
+        ] {
+            lines.push(json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":call,"name":"edit","arguments":{"path":"foo.ts"}}]}}).to_string());
+            lines.push(json!({"type":"message","message":{"role":"toolResult","toolCallId":call,"content":"Successfully replaced foo.ts","details":details}}).to_string());
+        }
+        core.history.append(id, &lines)?;
+        let transcript = core.parent_transcript(&json!({"parentSessionId":id}))?;
+        for excerpt in [
+            "Successfully replaced foo.ts",
+            r#"{"path":"foo.ts"}"#,
+            "-before\n+after",
+            "+extra hunk",
+            "+patch only",
+        ] {
+            assert!(transcript.contains(excerpt));
+        }
+        assert_eq!(transcript.matches("+same change").count(), 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn side_chat_context_permissions_lifecycle_and_promotion() -> Result<()> {
         let root = tempfile::tempdir()?;

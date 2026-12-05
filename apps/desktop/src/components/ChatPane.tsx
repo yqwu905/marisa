@@ -56,6 +56,7 @@ import { ModelPicker } from "./ModelPicker";
 import { ApprovalModePicker, OptionPicker } from "./OptionPicker";
 import type { ModelOption } from "../lib/modelOptions";
 import { effortLabel, resolveSelectedThinkingLevel } from "../lib/picker";
+import { parseBtwCommand } from "../lib/rightPanel";
 
 interface ChatPaneProps {
   session: AgentSessionRecord | null;
@@ -83,6 +84,7 @@ interface ChatPaneProps {
     text: string,
     streamingBehavior?: "steer" | "followUp"
   ) => Promise<void>;
+  onSendBtw?: (text: string) => Promise<void>;
   onAbort: (sessionId: string) => Promise<void>;
   onUpdateConfig: (
     sessionId: string,
@@ -139,6 +141,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   modelCatalog,
   projectModel,
   onSendPrompt,
+  onSendBtw,
   onAbort,
   onUpdateConfig,
   onRespondQuestion,
@@ -303,6 +306,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const handleSubmit = async (streamingBehavior?: "steer" | "followUp") => {
     const text = input.trim();
     if (!text || sending) return;
+    const btw = parseBtwCommand(text);
+    if (btw.isBtw && onSendBtw) {
+      setSending(true);
+      setInput("");
+      try {
+        await onSendBtw(btw.prompt);
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
     setSending(true);
     setInput("");
     try {
@@ -690,7 +704,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 void handleSubmit(isRunning ? "steer" : undefined);
               }
             }}
-            placeholder="输入消息…"
+            placeholder="输入消息，或 /btw…"
             className="w-full resize-none bg-transparent px-1.5 py-1 text-[13.5px] leading-relaxed text-[var(--fg)] placeholder-[var(--fg-4)] outline-none"
           />
 
@@ -777,23 +791,36 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               {/* Send / Active Controls */}
               {isRunning ? (
                 <div className="ml-1 flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => void handleSubmit("steer")}
-                    disabled={!input.trim()}
-                    className="orca-btn-ghost h-7 px-2.5 text-[12px]"
-                  >
-                    <CornerDownLeft className="h-3.5 w-3.5" />
-                    插队
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleSubmit("followUp")}
-                    disabled={!input.trim()}
-                    className="orca-btn-ghost h-7 px-2.5 text-[12px]"
-                  >
-                    追问
-                  </button>
+                  {onSendBtw && parseBtwCommand(input).isBtw ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleSubmit()}
+                      disabled={sending}
+                      className="orca-btn-primary h-7 px-2.5 text-[12px]"
+                    >
+                      /btw
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleSubmit("steer")}
+                        disabled={!input.trim()}
+                        className="orca-btn-ghost h-7 px-2.5 text-[12px]"
+                      >
+                        <CornerDownLeft className="h-3.5 w-3.5" />
+                        插队
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSubmit("followUp")}
+                        disabled={!input.trim()}
+                        className="orca-btn-ghost h-7 px-2.5 text-[12px]"
+                      >
+                        追问
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() => void onAbort(session.id)}

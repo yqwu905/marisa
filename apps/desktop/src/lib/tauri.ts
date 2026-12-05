@@ -8,9 +8,12 @@ import {
   type AskUserQuestionRequest,
   type AskUserQuestionResponse,
   type ChatMessageView,
+  type CreateSideChatInput,
   type DiscoverModelsInput,
   type FileContentPreview,
   type FileEntry,
+  type GitDiffSummary,
+  type GitFileDiff,
   type GlobalTokenStatsQuery,
   type GlobalTokenStatsResponse,
   type ImportSshServersResult,
@@ -1301,6 +1304,52 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       mockState.messages[rec.id] = [];
       return rec as TauriCommandMap[K]["result"];
     }
+    case "create_side_chat": {
+      const input = a.input as CreateSideChatInput;
+      const parent = mockState.sessions.find((s) => s.id === input.parentSessionId);
+      if (!parent) throw new Error("Parent session not found");
+      if (parent.scope === "subagent" || parent.sessionKind === "side_chat") {
+        throw new Error("Side chat requires a standard main session");
+      }
+      const rec: AgentSessionRecord = {
+        id: `side-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        projectId: parent.projectId,
+        scope: parent.scope,
+        folderId: parent.folderId,
+        parentSessionId: parent.id,
+        linkedTaskId: null,
+        sessionKind: "side_chat",
+        title: input.title?.trim() || "Side Chat",
+        model: input.model !== undefined ? input.model : parent.model,
+        thinkingLevel:
+          input.thinkingLevel !== undefined
+            ? input.thinkingLevel
+            : parent.thinkingLevel,
+        approvalMode: "ask",
+        status: "idle",
+        nodeHost: parent.nodeHost,
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+      };
+      mockState.sessions.unshift(rec);
+      mockState.messages[rec.id] = [];
+      return rec as TauriCommandMap[K]["result"];
+    }
+    case "promote_side_chat": {
+      const sessionId = String(a.sessionId);
+      const s = mockState.sessions.find((x) => x.id === sessionId);
+      if (!s) throw new Error("Session not found");
+      if (s.sessionKind !== "side_chat") {
+        throw new Error("Session is not a side chat");
+      }
+      s.sessionKind = "standard";
+      s.parentSessionId = null;
+      if (typeof a.title === "string" && a.title.trim()) {
+        s.title = a.title.trim();
+      }
+      s.updatedAt = nowIso();
+      return { ...s } as TauriCommandMap[K]["result"];
+    }
     case "delete_session": {
       const sessionId = String(a.sessionId);
       const deletedSessionIds = removeMockSessionsCascade([sessionId]);
@@ -1473,6 +1522,42 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         isBinary: false,
       };
       return preview as TauriCommandMap[K]["result"];
+    }
+    case "get_git_diff_summary": {
+      const summary: GitDiffSummary = {
+        folderId: String(a.folderId),
+        isGitRepo: true,
+        branch: "main",
+        headShortSha: "preview",
+        dirtyCount: 1,
+        totalAdditions: 4,
+        totalDeletions: 1,
+        files: [
+          {
+            path: "README.md",
+            oldPath: null,
+            status: "modified",
+            staged: false,
+            unstaged: true,
+            additions: 4,
+            deletions: 1,
+            isBinary: false,
+          },
+        ],
+      };
+      return summary as TauriCommandMap[K]["result"];
+    }
+    case "get_git_file_diff": {
+      const path = String(a.path);
+      const diff: GitFileDiff = {
+        folderId: String(a.folderId),
+        path,
+        status: "modified",
+        diff: `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1,2 +1,5 @@\n # Preview\n-old line\n+new line 1\n+new line 2`,
+        truncated: false,
+        isBinary: false,
+      };
+      return diff as TauriCommandMap[K]["result"];
     }
     case "open_terminal": {
       const info: TerminalSessionInfo = {

@@ -10,6 +10,7 @@ import {
   type AskUserQuestionResponse,
   type ChatMessageView,
   type CreateSessionInput,
+  type CreateSideChatInput,
   type CreateTaskInput,
   type GlobalTokenStatsQuery,
   type GlobalTokenStatsResponse,
@@ -37,6 +38,7 @@ import {
 } from "@marisa/shared";
 import { invokeCmd, isTauriRuntime, listenEvent } from "../lib/tauri";
 import { buildModelOptions, EMPTY_MODEL_SETTINGS, type ModelOption } from "../lib/modelOptions";
+import { deriveSideChatTitle, isSideChatSession } from "../lib/rightPanel";
 import { estimateTokensFromText } from "../lib/tokenFormat";
 import {
   beginPendingSnapshot,
@@ -140,6 +142,7 @@ export interface MarisaStore {
   sessionStatsStateBySession: Record<string, SessionStatsLoadState>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
   tokenUsageRevision: number;
+  workspaceTurnRevision: number;
   subagentsByParent: Record<string, SubagentRunSummary[]>;
   pendingQuestions: AskUserQuestionRequest[];
   pendingApprovals: ApprovalRequest[];
@@ -198,6 +201,11 @@ export interface MarisaStore {
   deleteMemoryFile: (projectId: string, path: string) => Promise<void>;
 
   createSession: (input: CreateSessionInput) => Promise<AgentSessionRecord>;
+  createSideChat: (input: CreateSideChatInput) => Promise<AgentSessionRecord>;
+  promoteSideChat: (
+    sessionId: string,
+    title?: string
+  ) => Promise<AgentSessionRecord>;
   deleteSession: (sessionId: string) => Promise<void>;
   loadSessionMessages: (sessionId: string) => Promise<void>;
   loadSessionTodos: (sessionId: string) => Promise<void>;
@@ -271,6 +279,7 @@ export function useMarisaStore(): MarisaStore {
     Record<string, LiveStreamingSpeed>
   >({});
   const [tokenUsageRevision, setTokenUsageRevision] = useState(0);
+  const [workspaceTurnRevision, setWorkspaceTurnRevision] = useState(0);
   const [subagentsByParent, setSubagentsByParent] = useState<
     Record<string, SubagentRunSummary[]>
   >({});
@@ -1488,8 +1497,13 @@ export function useMarisaStore(): MarisaStore {
           }));
           break;
         }
+        case "turn_end": {
+          setWorkspaceTurnRevision((r) => r + 1);
+          break;
+        }
         case "agent_end": {
           clearLiveSpeed(sessionId);
+          setWorkspaceTurnRevision((r) => r + 1);
           break;
         }
         default:
@@ -2021,6 +2035,65 @@ export function useMarisaStore(): MarisaStore {
     [selectProjectSession, wrapErr]
   );
 
+  const createSideChat = useCallback(
+    (input: CreateSideChatInput) =>
+      wrapErr(async () => {
+        const rec = await invokeCmd("create_side_chat", { input });
+        recordSessionStatusEvent(statusTrackerRef.current, rec.id, true);
+        setSessionsByProject((prev) => {
+          const existing = prev[rec.projectId] ?? [];
+          return {
+            ...prev,
+            [rec.projectId]: existing.some((s) => s.id === rec.id)
+              ? existing
+              : [rec, ...existing],
+          };
+        });
+        setMessagesBySession((prev) => ({ ...prev, [rec.id]: [] }));
+        if (activeProjectRef.current === rec.projectId) {
+          setSessions((prev) =>
+            prev.some((s) => s.id === rec.id) ? prev : [rec, ...prev]
+          );
+        }
+        return rec;
+      }),
+    [wrapErr]
+  );
+
+  const promoteSideChat = useCallback(
+    (sessionId: string, title?: string) =>
+      wrapErr(async () => {
+        const updated = await invokeCmd("promote_side_chat", {
+          sessionId,
+          title,
+        });
+        if (!isSessionRecordDeleted(statusTrackerRef.current, updated)) {
+          recordSessionStatusEvent(statusTrackerRef.current, updated.id, true);
+          setSessions((prev) =>
+            prev.some((s) => s.id === updated.id)
+              ? prev.map((s) => (s.id === updated.id ? updated : s))
+              : [updated, ...prev]
+          );
+          setSessionsByProject((prev) => {
+            const list = prev[updated.projectId] ?? [];
+            return {
+              ...prev,
+              [updated.projectId]: list.some((s) => s.id === updated.id)
+                ? list.map((s) => (s.id === updated.id ? updated : s))
+                : [updated, ...list],
+            };
+          });
+          if (activeProjectRef.current === updated.projectId) {
+            setActiveSessionId(updated.id);
+          } else {
+            selectProjectSession(updated.projectId, updated.id);
+          }
+        }
+        return updated;
+      }),
+    [selectProjectSession, wrapErr]
+  );
+
   const deleteSession = useCallback(
     (sessionId: string) =>
       wrapErr(async () => {
@@ -2059,6 +2132,34 @@ export function useMarisaStore(): MarisaStore {
             }));
           }
           throw err;
+        }
+        const targetSession =
+          sessionsRef.current.find((s) => s.id === sessionId) ??
+          Object.values(sessionsByProjectRef.current)
+            .flat()
+            .find((s) => s.id === sessionId);
+        if (
+          targetSession &&
+          isSideChatSession(targetSession) &&
+          (!targetSession.title.trim() || targetSession.title === "Side Chat")
+        ) {
+          const nextTitle = deriveSideChatTitle(text);
+          const now = new Date().toISOString();
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sessionId ? { ...s, title: nextTitle, updatedAt: now } : s
+            )
+          );
+          setSessionsByProject((prev) => {
+            const list = prev[targetSession.projectId];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [targetSession.projectId]: list.map((s) =>
+                s.id === sessionId ? { ...s, title: nextTitle, updatedAt: now } : s
+              ),
+            };
+          });
         }
         if (!isTauriRuntime()) {
           await loadSessionMessages(sessionId);
@@ -2123,7 +2224,7 @@ export function useMarisaStore(): MarisaStore {
           [updated.projectId]: [updated, ...list],
         };
       });
-      if (updated.parentSessionId) {
+      if (updated.scope === "subagent" && updated.parentSessionId) {
         const parentKey = updated.parentSessionId;
         setSubagentsByParent((prev) => {
           const list = [...(prev[parentKey] ?? [])];
@@ -2328,6 +2429,7 @@ export function useMarisaStore(): MarisaStore {
     sessionStatsStateBySession,
     liveSpeedBySession,
     tokenUsageRevision,
+    workspaceTurnRevision,
     subagentsByParent,
     pendingQuestions,
     pendingApprovals,
@@ -2364,6 +2466,8 @@ export function useMarisaStore(): MarisaStore {
     writeMemoryFile,
     deleteMemoryFile,
     createSession,
+    createSideChat,
+    promoteSideChat,
     deleteSession,
     loadSessionMessages,
     loadSessionTodos,

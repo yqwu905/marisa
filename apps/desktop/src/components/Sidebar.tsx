@@ -33,6 +33,7 @@ import type {
   SshServer,
   UpdateState,
 } from "@marisa/shared";
+import { isStandardSession } from "../lib/rightPanel";
 
 import { SIDEBAR_WIDTH_BOUNDS } from "../lib/sidebarLayout";
 
@@ -175,7 +176,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       projectId === activeProjectId && sessions.length > 0
         ? sessions
         : sessionsByProject[projectId] ?? (projectId === activeProjectId ? sessions : []);
-    return list.filter((s) => s.scope !== "subagent");
+    return list.filter((s) => isStandardSession(s));
   };
 
   const matchesText = (text: string) =>

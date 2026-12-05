@@ -6,8 +6,8 @@ import { TAURI_EVENTS, type ProjectFolder, type SubscriptionCli } from "@marisa/
 import { invokeCmd, listenEvent } from "../lib/tauri";
 
 type TerminalTabProps =
-  | { folder: ProjectFolder; subscription?: never }
-  | { subscription: SubscriptionCli; folder?: never };
+  | { folder: ProjectFolder; subscription?: never; compact?: boolean; visible?: boolean }
+  | { subscription: SubscriptionCli; folder?: never; compact?: boolean; visible?: boolean };
 
 function getTerminalTheme() {
   const isDark =
@@ -28,15 +28,23 @@ function getTerminalTheme() {
       };
 }
 
-const TerminalTab: React.FC<TerminalTabProps> = ({ folder, subscription }) => {
+const TerminalTab: React.FC<TerminalTabProps> = ({
+  folder,
+  subscription,
+  compact = false,
+  visible = true,
+}) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const fitRef = useRef<(() => void) | null>(null);
   const [statusText, setStatusText] = useState("连接中…");
+  const [statusError, setStatusError] = useState(false);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
     setStatusText("连接中…");
+    setStatusError(false);
 
     let terminalId: string | null = null;
     let disposed = false;
@@ -47,7 +55,7 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder, subscription }) => {
     const term = new Terminal({
       fontFamily:
         '"JetBrains Mono Variable", "JetBrains Mono", "SF Mono", "Cascadia Code", Menlo, monospace',
-      fontSize: 13,
+      fontSize: compact ? 12 : 13,
       fontWeight: "500",
       cursorBlink: true,
       scrollback: 2000,
@@ -56,7 +64,23 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder, subscription }) => {
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(el);
-    fitAddon.fit();
+    if (el.clientWidth > 0 && el.clientHeight > 0) {
+      fitAddon.fit();
+    }
+
+    const syncFit = () => {
+      if (disposed) return;
+      if (el.clientWidth === 0 || el.clientHeight === 0) return;
+      fitAddon.fit();
+      if (terminalId) {
+        void invokeCmd("resize_terminal", {
+          terminalId,
+          cols: term.cols,
+          rows: term.rows,
+        }).catch(() => {});
+      }
+    };
+    fitRef.current = syncFit;
 
     const themeObserver = new MutationObserver(() => {
       if (!disposed) {
@@ -68,18 +92,7 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder, subscription }) => {
       attributeFilter: ["class", "data-theme"],
     });
 
-    const resizeObserver = new ResizeObserver(() => {
-      if (disposed) return;
-      if (el.clientWidth === 0 || el.clientHeight === 0) return;
-      fitAddon.fit();
-      if (terminalId) {
-        void invokeCmd("resize_terminal", {
-          terminalId,
-          cols: term.cols,
-          rows: term.rows,
-        }).catch(() => {});
-      }
-    });
+    const resizeObserver = new ResizeObserver(syncFit);
     resizeObserver.observe(el);
 
     const dataDisposable = term.onData((data) => {
@@ -158,12 +171,14 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder, subscription }) => {
         if (disposed) return;
         const msg = e instanceof Error ? e.message : String(e);
         setStatusText(`失败: ${msg}`);
+        setStatusError(true);
         term.writeln(`\x1b[31m${msg}\x1b[0m`);
       }
     })();
 
     return () => {
       disposed = true;
+      fitRef.current = null;
       themeObserver.disconnect();
       resizeObserver.disconnect();
       dataDisposable.dispose();
@@ -176,16 +191,31 @@ const TerminalTab: React.FC<TerminalTabProps> = ({ folder, subscription }) => {
       }
       term.dispose();
     };
-  }, [folder?.id, folder?.locationType, folder?.sshServerId, folder?.path, subscription]);
+  }, [folder?.id, folder?.locationType, folder?.sshServerId, folder?.path, subscription, compact]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const raf = window.requestAnimationFrame(() => {
+      fitRef.current?.();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [visible]);
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-[var(--bg)]">
-      <div className="flex h-9 shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--bg)] px-3.5 text-[12px] text-[var(--fg-2)]">
-        <span className="font-mono-code truncate">
-          {folder ? `${folder.alias} · ` : null}{statusText}
-        </span>
-      </div>
-      <div ref={containerRef} className="min-h-0 flex-1 p-2" />
+      {(!compact || statusError) && (
+        <div
+          className={`flex shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--bg)] text-[11.5px] ${
+            compact ? "h-7 px-2.5" : "h-9 px-3.5 text-[12px]"
+          } ${statusError ? "text-[var(--danger)]" : "text-[var(--fg-2)]"}`}
+        >
+          <span className="font-mono-code truncate">
+            {folder ? `${folder.alias} · ` : null}
+            {statusText}
+          </span>
+        </div>
+      )}
+      <div ref={containerRef} className="min-h-0 flex-1 p-1.5" />
     </div>
   );
 };

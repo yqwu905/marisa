@@ -86,30 +86,102 @@ impl Vault {
 }
 
 #[cfg(windows)]
-impl Vault {
-    fn entry(&self, id: &str) -> Result<keyring::Entry> {
-        Ok(keyring::Entry::new(
-            "dev.marisa.workbench.ssh",
-            component(id)?,
-        )?)
+mod win_vault {
+    use super::component;
+    use anyhow::{anyhow, Result};
+    use parking_lot::Mutex;
+    use std::sync::{mpsc, OnceLock};
+
+    enum Op {
+        Read {
+            id: String,
+            reply: mpsc::SyncSender<Result<Option<String>>>,
+        },
+        Set {
+            id: String,
+            value: Option<String>,
+            reply: mpsc::SyncSender<Result<()>>,
+        },
     }
+
+    // Windows Credential Manager does not guarantee cross-thread ordering for
+    // rapid writes/deletes/reads of the same target; serialize on one OS thread.
+    fn worker() -> &'static Mutex<mpsc::Sender<Op>> {
+        static TX: OnceLock<Mutex<mpsc::Sender<Op>>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Op>();
+            std::thread::Builder::new()
+                .name("marisa-win-vault".into())
+                .spawn(move || {
+                    while let Ok(op) = rx.recv() {
+                        match op {
+                            Op::Read { id, reply } => {
+                                let res = keyring::Entry::new("dev.marisa.workbench.ssh", &id)
+                                    .map_err(anyhow::Error::from)
+                                    .and_then(|entry| match entry.get_password() {
+                                        Ok(s) => Ok(Some(s)),
+                                        Err(keyring::Error::NoEntry) => Ok(None),
+                                        Err(e) => Err(e.into()),
+                                    });
+                                let _ = reply.send(res);
+                            }
+                            Op::Set { id, value, reply } => {
+                                let res = keyring::Entry::new("dev.marisa.workbench.ssh", &id)
+                                    .map_err(anyhow::Error::from)
+                                    .and_then(|entry| {
+                                        if let Some(s) = value.as_deref() {
+                                            entry.set_password(s)?;
+                                        } else {
+                                            match entry.delete_credential() {
+                                                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                                                Err(e) => return Err(e.into()),
+                                            }
+                                        }
+                                        Ok(())
+                                    });
+                                let _ = reply.send(res);
+                            }
+                        }
+                    }
+                })
+                .expect("spawn Windows vault worker thread");
+            Mutex::new(tx)
+        })
+    }
+
+    pub fn read(id: &str) -> Result<Option<String>> {
+        let id = component(id)?.to_owned();
+        let (reply, rx) = mpsc::sync_channel(1);
+        worker()
+            .lock()
+            .send(Op::Read { id, reply })
+            .map_err(|_| anyhow!("Windows vault worker stopped"))?;
+        rx.recv()
+            .map_err(|_| anyhow!("Windows vault worker disconnected"))?
+    }
+
+    pub fn set(id: &str, v: Option<&str>) -> Result<()> {
+        let id = component(id)?.to_owned();
+        let (reply, rx) = mpsc::sync_channel(1);
+        worker()
+            .lock()
+            .send(Op::Set {
+                id,
+                value: v.map(str::to_owned),
+                reply,
+            })
+            .map_err(|_| anyhow!("Windows vault worker stopped"))?;
+        rx.recv()
+            .map_err(|_| anyhow!("Windows vault worker disconnected"))?
+    }
+}
+
+#[cfg(windows)]
+impl Vault {
     pub fn read(&self, id: &str) -> Result<Option<String>> {
-        match self.entry(id)?.get_password() {
-            Ok(s) => Ok(Some(s)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        win_vault::read(id)
     }
     pub fn set(&self, id: &str, v: Option<&str>) -> Result<()> {
-        let e = self.entry(id)?;
-        if let Some(s) = v {
-            e.set_password(s)?;
-        } else {
-            match e.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
+        win_vault::set(id, v)
     }
 }

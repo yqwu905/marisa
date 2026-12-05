@@ -1204,7 +1204,10 @@ impl Core {
             Some(Value::Null) => None,
             Some(v) => Some(v.as_str().context("expected secret string")?),
         };
-        let changed = new != old.as_deref();
+        let changed = new != old.as_deref()
+            || (new.is_none()
+                && secret.is_some()
+                && previous.is_some_and(|row| row["hasStoredSecret"] == true));
         if changed {
             self.vault.set(id, new)?;
         }

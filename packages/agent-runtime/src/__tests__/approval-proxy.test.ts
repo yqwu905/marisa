@@ -341,6 +341,11 @@ it.each([
   ["/srv/app", "# comment \\\necho hi > /tmp/pwned", true],
   ["/srv/app", "echo $'don\\'t' > \\\n/tmp/pwned", true],
   ["/srv/app", "echo $'don\\'t' > /tmp/pwned && echo 'done'", true],
+  ["/srv/app", "echo \u00a0#not-a-comment > /tmp/pwned", true],
+  ["/srv/app", "echo a\u00a0#not-a-comment > /tmp/pwned", true],
+  ["/srv/app", "echo \v#not-a-comment > /tmp/pwned", true],
+  ["/srv/app", "echo \f#not-a-comment > /tmp/pwned", true],
+  ["/srv/app", "echo \r#not-a-comment > /tmp/pwned", true],
 ] as const)("escalates redirection or sensitive cwd %s %s (lexical %s)", (cwd, command, lexical) => {
   expect(obviousRisk({ ...tool, input: { command } }, cwd, lexical)).toBeTruthy();
 });

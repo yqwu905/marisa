@@ -1074,22 +1074,20 @@ async fn exec_on_client<G>(
             let closing = closing.clone();
             let peer = peer.cloned();
             tokio::spawn(async move {
-                let cleanup: Result<()> =
-                    match tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, opening).await {
-                        // No exec was ever sent on this idle channel. Per RFC 4254,
-                        // send CHANNEL_CLOSE directly; russh removes channel state on
-                        // send and discards the peer's CLOSE ack, so do not wait on it.
-                        Ok(Ok(channel)) => tokio::time::timeout(
-                            CHANNEL_CLOSE_TIMEOUT,
-                            channel.close(),
-                        )
+                let cleanup: Result<()> = match tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, opening)
+                    .await
+                {
+                    // No exec was ever sent on this idle channel. Per RFC 4254,
+                    // send CHANNEL_CLOSE directly; russh removes channel state on
+                    // send and discards the peer's CLOSE ack, so do not wait on it.
+                    Ok(Ok(channel)) => tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close())
                         .await
                         .context(UnconfirmedChannel)
                         .and_then(|res| res.map_err(Into::into)),
-                        Ok(Err(russh::Error::ChannelOpenFailure(_))) => return,
-                        Ok(Err(error)) => Err(error.into()),
-                        Err(error) => Err(error.into()),
-                    };
+                    Ok(Err(russh::Error::ChannelOpenFailure(_))) => return,
+                    Ok(Err(error)) => Err(error.into()),
+                    Err(error) => Err(error.into()),
+                };
                 if let Err(error) = cleanup {
                     log::warn!("Late SSH channel cleanup was unconfirmed: {error:#}");
                     closing.cancel();

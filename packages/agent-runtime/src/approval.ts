@@ -117,7 +117,8 @@ function normalizeShell(src: string): string {
       quote = ch;
       wordStart = false;
     } else if (!quote) {
-      wordStart = /[\s;&|<>()]/.test(ch);
+      // Only POSIX/Bash blanks (space, tab), newline, and shell metacharacters start a word.
+      wordStart = /[ \t\n;&|<>()]/.test(ch);
     }
   }
   return out;
@@ -125,7 +126,7 @@ function normalizeShell(src: string): string {
 
 // Read whole shell words before removing quotes, including adjacent quoted fragments.
 function* outputTargets(command: string) {
-  const tokens = /(?:\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:(?:\\.)|[^"\\])*"|\\.|[^\s'"\\;&|<>()>$]+|\$(?!'))+|&>>?|>>|>\||>&|>|[^\s]/gs;
+  const tokens = /(?:\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:(?:\\.)|[^"\\])*"|\\.|[^ \t\n'"\\;&|<>()>$]+|\$(?!'))+|&>>?|>>|>\||>&|>|[^ \t\n]/gs;
   let output = "";
   for (const [word] of command.matchAll(tokens)) {
     if (output) {

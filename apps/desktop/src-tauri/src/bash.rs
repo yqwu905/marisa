@@ -33,8 +33,7 @@ mod win {
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
             Threading::{
-                OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-                THREAD_SUSPEND_RESUME,
+                OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
             },
         },
     };
@@ -93,7 +92,7 @@ mod win {
         }
     }
 
-    fn resume_suspended_process(pid: u32) -> Result<()> {
+    fn open_process_threads(pid: u32) -> Result<Vec<OwnedHandle>> {
         const MIN_THREAD_ENTRY: u32 =
             (offset_of!(THREADENTRY32, th32OwnerProcessID) + size_of::<u32>()) as u32;
         let mut snapshot = None;
@@ -116,7 +115,7 @@ mod win {
             ..Default::default()
         };
         let mut ok = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) };
-        let mut resumed = 0usize;
+        let mut threads = Vec::new();
         while ok != 0 {
             if entry.dwSize >= MIN_THREAD_ENTRY && entry.th32OwnerProcessID == pid {
                 let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
@@ -124,17 +123,22 @@ mod win {
                     return Err(io::Error::last_os_error())
                         .context("Could not open bash main thread");
                 }
-                let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
-                if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-                    return Err(io::Error::last_os_error())
-                        .context("Could not resume bash main thread");
-                }
-                resumed += 1;
+                threads.push(unsafe { OwnedHandle::from_raw_handle(thread) });
             }
             entry.dwSize = size_of::<THREADENTRY32>() as u32;
             ok = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) };
         }
-        ensure!(resumed > 0, "Could not locate bash main thread");
+        ensure!(!threads.is_empty(), "Could not locate bash main thread");
+        Ok(threads)
+    }
+
+    fn resume_threads(threads: &[OwnedHandle]) -> Result<()> {
+        for thread in threads {
+            if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+                return Err(io::Error::last_os_error())
+                    .context("Could not resume bash main thread");
+            }
+        }
         Ok(())
     }
 
@@ -175,7 +179,7 @@ mod win {
             } else {
                 // Spawn suspended so the process joins the Job Object before its first
                 // instruction executes, while keeping the authorization gate held through
-                // Job assignment, deadline/cancel recheck, and thread resume.
+                // Job assignment, thread lookup, final deadline/cancel recheck, and resume.
                 match cmd.spawn().context("Could not start bash") {
                     Err(error) => Launch::Failed(error, None),
                     Ok(mut child) => {
@@ -183,17 +187,30 @@ mod win {
                         if let Err(error) = job.assign(&child) {
                             let _ = child.kill();
                             Launch::Failed(error, Some(child))
-                        } else if tokio::time::Instant::now() >= deadline {
-                            job.terminate();
-                            Launch::TimedOut(Some(child))
-                        } else if stop.is_cancelled() {
-                            job.terminate();
-                            Launch::Failed(anyhow::anyhow!("Command aborted"), Some(child))
-                        } else if let Err(error) = resume_suspended_process(child.id()) {
-                            job.terminate();
-                            Launch::Failed(error, Some(child))
                         } else {
-                            Launch::Running(child)
+                            match open_process_threads(child.id()) {
+                                Err(error) => {
+                                    job.terminate();
+                                    Launch::Failed(error, Some(child))
+                                }
+                                Ok(threads) => {
+                                    if tokio::time::Instant::now() >= deadline {
+                                        job.terminate();
+                                        Launch::TimedOut(Some(child))
+                                    } else if stop.is_cancelled() {
+                                        job.terminate();
+                                        Launch::Failed(
+                                            anyhow::anyhow!("Command aborted"),
+                                            Some(child),
+                                        )
+                                    } else if let Err(error) = resume_threads(&threads) {
+                                        job.terminate();
+                                        Launch::Failed(error, Some(child))
+                                    } else {
+                                        Launch::Running(child)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -229,7 +246,8 @@ mod win {
             }
             drop(tx);
             let status = child.wait()?;
-            Ok(status.code().map(i64::from))
+            // Preserve the raw unsigned Win32 exit code instead of sign-extending high-bit codes.
+            Ok(status.code().map(|code| i64::from(code as u32)))
         });
 
         let mut tail = OutputTail::default();

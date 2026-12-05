@@ -305,6 +305,48 @@ impl server::Handler for Host {
         self.observed.lock().exec_requests += 1;
         let raw = std::str::from_utf8(cmd)?;
         let output = match raw {
+            c if c.starts_with("LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 git ") => {
+                // Verify the shell representation the real SSH connection carries.
+                ensure!(
+                    c.contains(r#"'-C' '/repo with '"'"'quotes'"#),
+                    "unquoted Git folder: {c}"
+                );
+                let (code, bytes): (u32, &[u8]) = if c.ends_with("'--is-inside-work-tree'") {
+                    (0, b"true\n")
+                } else if c.contains("'symbolic-ref'") {
+                    (0, b"main\n")
+                } else if c.contains("'--verify'") {
+                    (1, b"")
+                } else if c.ends_with("'--show-prefix'") {
+                    (0, b"\n")
+                } else if c.contains("'status'") {
+                    (0, b"?? a'b\0")
+                } else if c.contains("'--no-index'") {
+                    ensure!(
+                        c.ends_with(r#"'/dev/null' 'a'"'"'b'"#),
+                        "unquoted Git path: {c}"
+                    );
+                    if c.contains("'--numstat'") {
+                        (1, b"2\t0\t\0/dev/null\0a'b\0")
+                    } else {
+                        (
+                            1,
+                            b"--- /dev/null\n+++ b/a'b\n@@ -0,0 +1,2 @@\n+first\n+second\n",
+                        )
+                    }
+                } else if c.contains("'--numstat'") {
+                    (0, b"")
+                } else {
+                    anyhow::bail!("unexpected Git fixture command: {c}");
+                };
+                if !bytes.is_empty() {
+                    s.data(id, bytes.to_vec())?;
+                }
+                s.exit_status_request(id, code)?;
+                s.eof(id)?;
+                s.close(id)?;
+                return Ok(());
+            }
             "uname -s" => Some("Linux\n"),
             "uname -m" => Some("aarch64\n"),
             c if c.starts_with("umask 077 && mkdir") => {
@@ -674,9 +716,19 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
     let mut response = String::new();
     gateway.read_to_string(&mut response).await?;
     assert!(response.starts_with("HTTP/1.1 403"));
-    let folder = serde_json::from_value(
+    let folder: models::ProjectFolder = serde_json::from_value(
         json!({"id":"f","projectId":"p","alias":"F","locationType":"ssh","sshServerId":"fixture","path":"/work","description":"","createdAt":"","updatedAt":""}),
     )?;
+    if fault == SetupFault::None && method == "key" {
+        let mut git_folder: models::ProjectFolder = folder.clone();
+        git_folder.path = "/repo with 'quotes".into();
+        let repo = crate::git::Repository::new(&git_folder, Some(remote));
+        let summary = repo.summary().await?;
+        assert_eq!(summary.branch.as_deref(), Some("main"));
+        assert_eq!((summary.dirty_count, summary.total_additions), (1, 2));
+        let diff = repo.file_diff("a'b", Some(14)).await?;
+        assert!(diff.truncated && diff.diff == "--- /dev/null\n");
+    }
     let terms = terminal::Terminals::default();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let events: Events = Arc::new(move |name, v| {

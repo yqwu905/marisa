@@ -764,3 +764,66 @@ it("runs a custom OpenAI-compatible model through the SSH agent gateway", async 
     await rm(home, { recursive: true, force: true });
   }
 });
+
+it.each(["folder", "project"] as const)("projects fresh %s context on read-only turns and restores full tools on promotion", async scope => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-side-chat-"));
+  const requests: any[] = [];
+  const gateway = createServer(async (req, res) => {
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    requests.push(JSON.parse(data));
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end(anthropicStream());
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const url = "http://127.0.0.1:" + (gateway.address() as AddressInfo).port;
+  const project = scope === "project";
+  if (project) {
+    const dir = join(home, ".pi", "agent");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
+    await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl: url } } }));
+  }
+  const rt = start(project ? "local-sidecar" : "remote-agent", home, { PI_OFFLINE: "1" });
+  try {
+    const p = openParams(scope);
+    if (!project) p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.session.sessionKind = "side_chat";
+    p.session.parentSessionId = "main";
+    if (!project) p.proxyConfig = { llmGatewayUrl: url,
+      llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+    p.mainSessionContext = "parent snapshot one";
+    expect((await rt.call("runtime.ping", {})).sideChat).toBe(true);
+    await expect(rt.call("session.open", p)).rejects.toThrow("read-only");
+    p.readOnly = true;
+    await rt.call("session.open", p);
+    const allowed = [...(project ? [] : ["read", "grep", "find", "ls"]), "server_list", "server_get", "project_get", "folder_list",
+      "folder_get", "task_list", "task_get", "memory_list", "memory_read"].sort();
+    for (let turn = 1; turn <= 2; turn++) {
+      await rt.call("session.prompt", { sessionId: "s", text: "question " + turn,
+        ...(turn === 2 ? { mainSessionContext: "parent snapshot two" } : {}) });
+      await vi.waitFor(() => expect(rt.events.filter(e =>
+        e.payload.kind === "status_changed" && e.payload.status === "idle" && e.payload.turnId)).toHaveLength(turn));
+      expect(requests[turn - 1].tools.map((t: { name: string }) => t.name).sort()).toEqual(allowed);
+      const system = JSON.stringify(requests[turn - 1].system);
+      expect(system).toContain("read-only /btw");
+      expect(system).toContain(turn === 1 ? "parent snapshot one" : "parent snapshot two");
+      if (turn === 2) expect(system).not.toContain("parent snapshot one");
+      expect(rt.lines.join("\n")).not.toContain("parent snapshot");
+    }
+    await rt.call("session.close", { sessionId: "s" });
+    await rt.call("session.open", { ...p, readOnly: false, initialJsonlLines: [...rt.lines], mainSessionContext: null,
+      session: { ...p.session, sessionKind: "standard", parentSessionId: null } });
+    await rt.call("session.prompt", { sessionId: "s", text: "promoted" });
+    await vi.waitFor(() => expect(requests).toHaveLength(3));
+    expect(requests[2].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "todo", "memory_edit"]));
+    expect(JSON.stringify(requests[2].system)).not.toContain("parent snapshot");
+  } finally {
+    await rt.end();
+    gateway.closeAllConnections();
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+});

@@ -5,6 +5,7 @@ mod coordinator;
 mod credentials;
 mod db;
 mod files;
+mod git;
 mod memory;
 mod model_settings;
 mod models;
@@ -89,6 +90,10 @@ pub fn run() {
             commands::delete_memory_file,
             commands::list_sessions,
             commands::create_session,
+            commands::create_side_chat,
+            commands::promote_side_chat,
+            commands::get_git_diff_summary,
+            commands::get_git_file_diff,
             commands::delete_session,
             commands::get_session_messages,
             commands::get_session_token_stats,

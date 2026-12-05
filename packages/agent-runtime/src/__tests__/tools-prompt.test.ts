@@ -20,8 +20,8 @@ it("routes every tool through its typed host callback and supplies session-owned
     ["task_update", { taskIdOrKey: "t", appendNote: "progress", status: "done" }, "task.update",
       { ...owner, taskIdOrKey: "t", patch: { status: "done", appendNote: note } }],
     ["memory_list", {}, "memory.list", project], ["memory_read", { path: "MEMORY.md" }, "memory.read", project],
-    ["memory_write", { path: "x", content: "y" }, "memory.write", project],
-    ["memory_edit", { path: "x", oldText: "a", newText: "b" }, "memory.edit", project],
+    ["memory_write", { path: "x", content: "y" }, "memory.write", owner],
+    ["memory_edit", { path: "x", oldText: "a", newText: "b" }, "memory.edit", owner],
   ];
   const registerTool = vi.fn();
   registerTools({ registerTool } as never, tools);

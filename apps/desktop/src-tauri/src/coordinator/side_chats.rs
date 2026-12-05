@@ -1,0 +1,117 @@
+use super::*;
+
+impl Core {
+    pub async fn create_side_chat(
+        self: &Arc<Self>,
+        input: &CreateSideChatInput,
+    ) -> Result<AgentSessionRecord> {
+        let _permit = self.admit_work().await?;
+        let chat = {
+            // Reserve before a cascade takes its snapshot, or after it has deleted the parent.
+            let _deletion = self.deletion_lock.lock().await;
+            let parent = self.db.get(Sessions, &input.parent_session_id)?;
+            self.reserve_session(&json!({
+                "sessionKind":"side_chat", "scope":parent["scope"], "projectId":parent["projectId"],
+                "folderId":parent["folderId"], "linkedTaskId":parent["linkedTaskId"],
+                "model":input.model.as_deref().or(parent["model"].as_str()),
+                "thinkingLevel":input.thinking_level.as_deref().or(parent["thinkingLevel"].as_str()),
+                "title":input.title.as_deref().unwrap_or("Side Chat")
+            }), Some(&input.parent_session_id))?
+        };
+        let id = field(&chat, "id")?;
+        if let Err(error) = self.open_admitted(id, &CancellationToken::new()).await {
+            self.delete_session(id).await?;
+            return Err(error);
+        }
+        Ok(serde_json::from_value(self.db.get(Sessions, id)?)?)
+    }
+
+    pub async fn promote_side_chat(
+        &self,
+        id: &str,
+        title: Option<String>,
+    ) -> Result<AgentSessionRecord> {
+        let _permit = self.admit_work().await?;
+        let _deletion = self.deletion_lock.lock().await;
+        let prompt = self.lock(format!("prompt/{id}"));
+        let _prompt = prompt.lock().await;
+        let session = self.lock(format!("session/{id}"));
+        let _session = session.lock().await;
+        let cleanup = self.lock(format!("open-cleanup/{id}"));
+        let _cleanup = cleanup.lock().await;
+        let s = self.db.get(Sessions, id)?;
+        ensure!(s["sessionKind"] == "side_chat", "Expected a Side Chat");
+        ensure!(
+            !matches!(
+                s["status"].as_str(),
+                Some("starting" | "running" | "waiting_approval" | "waiting_input")
+            ) && !self.bindings.lock().get(id).is_some_and(|b| b.busy),
+            "Side Chat is busy"
+        );
+        if let Some(n) = self.live_node(id) {
+            let reply = n
+                .peer
+                .request("session.close", json!({"sessionId":id}))
+                .await;
+            if !reply.as_ref().is_ok_and(|v| v["closed"].is_boolean()) {
+                // A lost reply may mean the read-only runtime still owns this id.
+                n.peer.close();
+                self.release(id);
+                reply?;
+                bail!("Invalid session.close response");
+            }
+        }
+        self.release(id);
+        let mut patch = json!({"sessionKind":"standard", "parentSessionId":null, "status":"idle"});
+        if let Some(title) = title {
+            patch["title"] = json!(title);
+        }
+        Ok(serde_json::from_value(
+            self.db.update::<AgentSessionRecord>(
+                Sessions,
+                id,
+                patch,
+                &["sessionKind", "parentSessionId", "status", "title"],
+            )?,
+        )?)
+    }
+
+    pub(super) fn parent_transcript(&self, session: &Value) -> Result<String> {
+        let messages = self.history.messages(field(session, "parentSessionId")?)?;
+        let mut remaining = 28_000;
+        let mut blocks = Vec::new();
+        for msg in messages.into_iter().rev() {
+            let role = match msg.role {
+                ChatMessageViewRole::User => "User",
+                ChatMessageViewRole::Assistant => "Assistant",
+                ChatMessageViewRole::System => "System",
+            };
+            let mut body = msg.content;
+            for call in msg.tool_calls.into_iter().flatten() {
+                let intent: String = call.intent.unwrap_or_default().chars().take(160).collect();
+                body.push_str(&format!(
+                    "\n[{} {:?}] {}",
+                    call.tool_name, call.status, intent
+                ));
+            }
+            if body.trim().is_empty() {
+                continue;
+            }
+            let prefix = role.len() + 2;
+            if remaining <= prefix {
+                break;
+            }
+            let count = remaining - prefix;
+            let start = body
+                .char_indices()
+                .rev()
+                .nth(count - 1)
+                .map_or(0, |(i, _)| i);
+            let block = format!("{role}: {}", &body[start..]);
+            remaining = remaining.saturating_sub(block.chars().count() + 2);
+            blocks.push(block);
+        }
+        blocks.reverse();
+        Ok(blocks.join("\n\n"))
+    }
+}

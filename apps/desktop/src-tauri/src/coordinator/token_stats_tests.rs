@@ -47,6 +47,7 @@ fn session(
     core.bindings.lock().insert(
         id(&s).into(),
         Binding {
+            read_only: false,
             generation: "peer".into(),
             project: id(project).into(),
             active_turn: None,

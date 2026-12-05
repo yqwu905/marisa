@@ -372,6 +372,8 @@ pub enum SessionStatus {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSessionRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_kind: Option<SessionKind>,
     pub id: String,
     pub project_id: String,
     pub scope: SessionScope,
@@ -1200,4 +1202,69 @@ pub struct MemoryUpdatedEvent {
 pub struct TerminalClosedEvent {
     pub terminal_id: String,
     pub exit_code: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitFileStatus {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Copied,
+    Untracked,
+    Conflicted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    Standard,
+    SideChat,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffFileEntry {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: GitFileStatus,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub additions: u64,
+    pub deletions: u64,
+    pub is_binary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffSummary {
+    pub folder_id: String,
+    pub is_git_repo: bool,
+    pub branch: Option<String>,
+    pub head_short_sha: Option<String>,
+    pub dirty_count: usize,
+    pub total_additions: u64,
+    pub total_deletions: u64,
+    pub files: Vec<GitDiffFileEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitFileDiff {
+    pub folder_id: String,
+    pub path: String,
+    pub status: GitFileStatus,
+    pub diff: String,
+    pub truncated: bool,
+    pub is_binary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSideChatInput {
+    pub parent_session_id: String,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub thinking_level: Option<String>,
 }

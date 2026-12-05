@@ -444,3 +444,37 @@ pub async fn open_update_release_page(c: App<'_>) -> Reply<bool> {
     c.updater.open_release_page()?;
     Ok(true)
 }
+
+#[tauri::command]
+pub async fn create_side_chat(c: App<'_>, input: CreateSideChatInput) -> Reply<AgentSessionRecord> {
+    Ok(c.create_side_chat(&input).await?)
+}
+#[tauri::command]
+pub async fn promote_side_chat(
+    c: App<'_>,
+    session_id: String,
+    title: Option<String>,
+) -> Reply<AgentSessionRecord> {
+    Ok(c.promote_side_chat(&session_id, title).await?)
+}
+#[tauri::command]
+pub async fn get_git_diff_summary(c: App<'_>, folder_id: String) -> Reply<GitDiffSummary> {
+    let folder = c.folder(&folder_id)?;
+    let remote = c.connected_remote(&folder)?;
+    Ok(crate::git::Repository::new(&folder, remote.as_deref())
+        .summary()
+        .await?)
+}
+#[tauri::command]
+pub async fn get_git_file_diff(
+    c: App<'_>,
+    folder_id: String,
+    path: String,
+    max_bytes: Option<usize>,
+) -> Reply<GitFileDiff> {
+    let folder = c.folder(&folder_id)?;
+    let remote = c.connected_remote(&folder)?;
+    Ok(crate::git::Repository::new(&folder, remote.as_deref())
+        .file_diff(&path, max_bytes)
+        .await?)
+}

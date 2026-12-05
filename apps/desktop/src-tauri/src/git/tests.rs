@@ -1,0 +1,206 @@
+use super::*;
+use serde_json::json;
+use std::{fs, path::Path};
+
+fn folder(path: &Path) -> ProjectFolder {
+    serde_json::from_value(
+        json!({"id":"f","projectId":"p","alias":"source","locationType":"local",
+        "sshServerId":null,"path":path,"description":"","createdAt":"","updatedAt":""}),
+    )
+    .unwrap()
+}
+
+fn git(path: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn non_repo_unborn_head_and_untracked_files() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let f = folder(tmp.path());
+    let repo = Repository::new(&f, None);
+    let empty = repo.summary().await?;
+    assert!(
+        !empty.is_git_repo
+            && empty.files.is_empty()
+            && empty.branch.is_none()
+            && empty.head_short_sha.is_none()
+    );
+    git(tmp.path(), &["init", "-b", "fixture"]);
+    fs::write(tmp.path().join("staged"), "one\n")?;
+    git(tmp.path(), &["add", "staged"]);
+    fs::write(tmp.path().join("staged"), "one\ntwo\n")?;
+    fs::write(tmp.path().join("untracked"), "line 1\nline 2\n")?;
+    fs::write(tmp.path().join("binary"), b"x\0y")?;
+    for path in [
+        "../x", "/x", "a/../x", "-x", "x\0y", "C:\\x", ":(glob)*", "",
+    ] {
+        assert!(repo.file_diff(path, None).await.is_err(), "{path:?}");
+    }
+    let s = repo.summary().await?;
+    assert!(s.is_git_repo && s.head_short_sha.is_none());
+    assert_eq!(s.branch.as_deref(), Some("fixture"));
+    assert_eq!(
+        (s.dirty_count, s.total_additions, s.total_deletions),
+        (3, 4, 0)
+    );
+    assert!(s.files[0].is_binary);
+    assert!(s.files[1].staged && s.files[1].unstaged);
+    assert_eq!(
+        (s.files[1].status, s.files[1].additions),
+        (GitFileStatus::Added, 2)
+    );
+    assert!(
+        !s.files[2].staged && s.files[2].unstaged && s.files[2].status == GitFileStatus::Untracked
+    );
+    let diff = repo.file_diff("untracked", None).await?;
+    assert!(diff
+        .diff
+        .contains("--- /dev/null\n+++ b/untracked\n@@ -0,0 +1,2 @@\n+line 1\n+line 2"));
+    assert!(repo.file_diff("staged", None).await?.diff.contains("+two"));
+    let diff = repo.file_diff("binary", Some(3)).await?;
+    assert!(diff.is_binary && diff.truncated && diff.diff.len() == 3);
+    let big = "中".repeat(400_000);
+    fs::write(tmp.path().join("untracked"), big)?;
+    let capped = repo.file_diff("untracked", Some(usize::MAX)).await?;
+    assert!(capped.truncated && capped.diff.len() <= 1024 * 1024);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tracked_layers_renames_and_literal_subfolder_paths() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let sub = root.join("sub space");
+    fs::create_dir(&sub)?;
+    git(root, &["init"]);
+    for (name, text) in [
+        ("change", "base\n"),
+        ("gone", "deleted\n"),
+        ("old", "rename me\n"),
+    ] {
+        fs::write(sub.join(name), text)?;
+    }
+    fs::write(root.join("outside"), "out\n")?;
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "base"]);
+    git(&sub, &["mv", "old", "new [x]'"]);
+    fs::write(sub.join("change"), "index\n")?;
+    git(&sub, &["add", "change"]);
+    fs::write(sub.join("change"), "worktree\n")?;
+    fs::remove_file(sub.join("gone"))?;
+    fs::remove_file(root.join("outside"))?;
+    let f = folder(&sub);
+    let repo = Repository::new(&f, None);
+    let s = repo.summary().await?;
+    assert!(s.head_short_sha.is_some());
+    assert_eq!(
+        (s.dirty_count, s.total_additions, s.total_deletions),
+        (3, 2, 3)
+    );
+    let modified = &s.files[0];
+    assert!(modified.staged && modified.unstaged);
+    assert_eq!(modified.status, GitFileStatus::Modified);
+    let renamed = &s.files[2];
+    assert_eq!(
+        (
+            renamed.path.as_str(),
+            renamed.old_path.as_deref(),
+            renamed.status
+        ),
+        ("new [x]'", Some("old"), GitFileStatus::Renamed)
+    );
+    let patch = repo.file_diff(&renamed.path, None).await?;
+    assert!(patch.diff.contains("rename from old") && patch.diff.contains("rename to new [x]'"));
+    let patch = repo.file_diff("change", None).await?;
+    assert!(patch.diff.contains("-base\n+index") && patch.diff.contains("-index\n+worktree"));
+    assert_eq!(
+        repo.file_diff("gone", None).await?.status,
+        GitFileStatus::Deleted
+    );
+    git(root, &["checkout", "--detach"]);
+    assert!(repo.summary().await?.branch.is_none());
+    Ok(())
+}
+
+#[test]
+fn porcelain_copy_and_conflict_states_are_distinct() -> Result<()> {
+    use GitFileStatus::*;
+    let rows = parse_status(
+        b"C  copy\0original\0UU conflict\0D  replaced\0?? replaced\0",
+        "",
+    )?;
+    assert_eq!(rows["copy"].entry.old_path.as_deref(), Some("original"));
+    assert_eq!(rows["copy"].entry.status, Copied);
+    let conflict = &rows["conflict"].entry;
+    assert!(conflict.staged && conflict.unstaged && conflict.status == Conflicted);
+    let replacement = &rows["replaced"];
+    assert!(replacement.entry.staged && replacement.entry.unstaged && replacement.untracked);
+    Ok(())
+}
+
+#[tokio::test]
+async fn copy_patch_excludes_source_edits_and_conflict_patch_is_available() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git(root, &["init", "-b", "main"]);
+    let source = "line\n".repeat(16);
+    fs::write(root.join("src"), &source)?;
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "base"]);
+    fs::write(root.join("copy"), &source)?;
+    fs::write(root.join("src"), format!("{source}extra\n"))?;
+    git(root, &["add", "."]);
+    let f = folder(root);
+    let repo = Repository::new(&f, None);
+    let s = repo.summary().await?;
+    assert_eq!(s.files[0].status, GitFileStatus::Copied);
+    let patch = repo.file_diff("copy", None).await?;
+    assert!(patch.diff.contains("copy from src") && !patch.diff.contains("+extra"));
+    git(root, &["commit", "-m", "copy"]);
+    git(root, &["switch", "-c", "another"]);
+    fs::write(root.join("src"), "their version\n")?;
+    git(root, &["commit", "-am", "theirs"]);
+    git(root, &["switch", "main"]);
+    fs::write(root.join("src"), "our version\n")?;
+    git(root, &["commit", "-am", "ours"]);
+    let merge = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "merge",
+            "another",
+        ])
+        .output()?;
+    assert_eq!(merge.status.code(), Some(1));
+    let s = repo.summary().await?;
+    assert_eq!(s.files[0].status, GitFileStatus::Conflicted);
+    assert!(repo
+        .file_diff("src", None)
+        .await?
+        .diff
+        .contains("our version"));
+    Ok(())
+}

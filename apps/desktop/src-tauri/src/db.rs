@@ -483,7 +483,11 @@ impl Db {
         while let Some(id) = next {
             ensure!(!chain.contains(&id), "session ancestry cycle");
             let row = Self::read(c, Sessions, &id)?;
-            next = row["parentSessionId"].as_str().map(str::to_owned);
+            next = if row["sessionKind"] == "side_chat" {
+                None
+            } else {
+                row["parentSessionId"].as_str().map(str::to_owned)
+            };
             chain.push(id);
         }
         Ok(chain)
@@ -517,7 +521,7 @@ impl Db {
         )
     }
 
-    // Close descendants before SQLite cascades their rows. The path guard
+    // Operational subtree for abort and subagent operations. The path guard
     // also terminates traversal if an older database contains a parent cycle.
     pub fn subtree(&self, id: &str) -> Result<Vec<String>> {
         let c = self.0.lock();
@@ -525,7 +529,7 @@ impl Db {
             "WITH RECURSIVE children(id,depth,path) AS (
             SELECT id,0,'/'||id||'/' FROM sessions WHERE id=?1 UNION ALL
             SELECT s.id,c.depth+1,c.path||s.id||'/' FROM sessions s JOIN children c ON s.parent=c.id
-            WHERE instr(c.path,'/'||s.id||'/')=0)
+            WHERE s.doc->>'scope'='subagent' AND instr(c.path,'/'||s.id||'/')=0)
             SELECT id FROM children ORDER BY depth DESC,id",
         )?;
         let ids = stmt
@@ -544,10 +548,15 @@ impl Db {
             .map(|id| Self::read(&c, Folders, id))
             .transpose()?;
         let scope = field(input, "scope")?;
+        let side_chat = input["sessionKind"] == "side_chat";
         ensure!(
             matches!(
-                (scope, folder.is_some(), parent.is_some()),
-                ("project", false, false) | ("folder", true, false) | ("subagent", true, true)
+                (scope, folder.is_some(), parent.is_some(), side_chat),
+                ("project", false, false, false)
+                    | ("folder", true, false, false)
+                    | ("subagent", true, true, false)
+                    | ("project", false, true, true)
+                    | ("folder", true, true, true)
             ),
             "invalid session scope"
         );
@@ -557,6 +566,18 @@ impl Db {
         let requested = if let Some(id) = parent {
             let parent = Self::read(&c, Sessions, id)?;
             ensure!(parent["projectId"] == project, "foreign parent session");
+            ensure!(
+                parent["sessionKind"] != "side_chat",
+                "Side Chats cannot own child sessions"
+            );
+            if side_chat {
+                ensure!(
+                    parent["parentSessionId"].is_null()
+                        && parent["scope"] == scope
+                        && parent["folderId"] == input["folderId"],
+                    "Side Chat requires a matching main session"
+                );
+            }
             ensure!(
                 Self::lineage_in(&c, id)?.len() <= MAX_SUBAGENT_DEPTH,
                 "maximum subagent depth is {MAX_SUBAGENT_DEPTH}"
@@ -579,7 +600,7 @@ impl Db {
             .as_ref()
             .and_then(|f| f["sshServerId"].as_str())
             .unwrap_or("local");
-        let v = json!({
+        let mut v = json!({
             "id": id(),
             "projectId": project,
             "scope": scope,
@@ -594,6 +615,9 @@ impl Db {
             "nodeHost": host,
             "createdAt": now(),
         });
+        if side_chat {
+            v["sessionKind"] = json!("side_chat");
+        }
         let session = save_checked::<AgentSessionRecord>(&c, Sessions, v)?;
         c.commit()?;
         Ok(session)

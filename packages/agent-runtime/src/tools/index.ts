@@ -8,7 +8,10 @@ import { subagentTool } from "./subagent.js";
 import { taskTools } from "./tasks.js";
 import { withToolIntent } from "./intent.js";
 
-export function marisaTools(host: HostClient, session: AgentSessionRecord): ToolDefinition<any>[] {
+const readOnlyNames = new Set(["server_list", "server_get", "project_get", "folder_list", "folder_get",
+  "task_list", "task_get", "memory_list", "memory_read"]);
+
+export function marisaTools(host: HostClient, session: AgentSessionRecord, readOnly = false): ToolDefinition<any>[] {
   const project = { projectId: session.projectId };
   const empty = Type.Object({}, { additionalProperties: false });
   const str = Type.String();
@@ -25,10 +28,11 @@ export function marisaTools(host: HostClient, session: AgentSessionRecord): Tool
     tool("memory_read", "Read a project-relative memory file.", Type.Object({ path: str }, { additionalProperties: false }),
       ({ path }, s) => host.call("host.memory.read", { ...project, path }, s)),
     tool("memory_write", "Write a project-relative memory file.", Type.Object({ path: str, content: str }, { additionalProperties: false }),
-      ({ path, content }, s) => host.call("host.memory.write", { ...project, path, content }, s)),
+      ({ path, content }, s) => host.call("host.memory.write", { ...project, sessionId: session.id, path, content }, s)),
     tool("memory_edit", "Replace matching text in project memory.", Type.Object({ path: str, oldText: str, newText: str }, { additionalProperties: false }),
-      ({ path, oldText, newText }, s) => host.call("host.memory.edit", { ...project, path, oldText, newText }, s)),
+      ({ path, oldText, newText }, s) => host.call("host.memory.edit", { ...project, sessionId: session.id, path, oldText, newText }, s)),
   ];
+  if (readOnly) return tools.filter(tool => readOnlyNames.has(tool.name));
   return [...tools, subagentTool(host, session)];
 }
 

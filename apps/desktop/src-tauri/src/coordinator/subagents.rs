@@ -22,6 +22,10 @@ impl Core {
         action: &str,
         p: &Value,
     ) -> Result<Value> {
+        ensure!(
+            parent["sessionKind"] != "side_chat",
+            "Side Chat is read-only"
+        );
         let pid = field(parent, "id")?;
         match action {
             "create" => return self.start_child(parent, None, p).await,

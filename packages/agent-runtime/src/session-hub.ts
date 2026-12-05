@@ -82,7 +82,7 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, turnIds: true, codexLogin: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, sideChat: true, customModels: true, agentTools: true, turnIds: true, codexLogin: mode === "local-sidecar" }),
       "runtime.codexLogin": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "Sign-in is available on the desktop only");
         return this.codexLogin.handle(p);
@@ -154,6 +154,7 @@ export class SessionHub {
     if (!id || !p.context || !p.rootSessionId || !Array.isArray(p.initialJsonlLines) ||
       !["project", "folder", "subagent"].includes(p.session.scope) ||
       !["ask", "smart", "auto"].includes(p.session.approvalMode)) throw new RpcError(-32602, "Invalid session.open parameters");
+    if (p.session.sessionKind === "side_chat" && p.readOnly !== true) throw new RpcError(-32602, "Side Chat requires a read-only session");
     if ((this.mode === "local-sidecar") !== (p.session.nodeHost === "local") ||
       (p.session.scope === "project" && (this.mode !== "local-sidecar" || p.cwd !== null))) {
       throw new RpcError(-32602, "Invalid session host or coordinator cwd");
@@ -179,12 +180,13 @@ export class SessionHub {
       live = await started;
       if (!live) throw new RpcError(-32001, "Session open cancelled");
     }
-    if (p.cwd !== live.params.cwd || p.session.scope !== live.params.session.scope ||
+    if (!!p.readOnly !== !!live.params.readOnly || p.cwd !== live.params.cwd || p.session.scope !== live.params.session.scope ||
         p.session.nodeHost !== live.params.session.nodeHost || p.session.projectId !== live.params.session.projectId ||
         p.session.folderId !== live.params.session.folderId || p.rootSessionId !== live.params.rootSessionId ||
         !isDeepStrictEqual(p.proxyConfig ?? null, live.params.proxyConfig ?? null)) {
       throw new RpcError(-32602, "Session binding changed. Close the session before reopening it.");
     }
+    if (p.mainSessionContext !== undefined) live.params.mainSessionContext = p.mainSessionContext;
     const { pi } = live;
     return { sessionId: id, model: pi.model ? pi.model.provider + "/" + pi.model.id : null };
   }
@@ -252,25 +254,33 @@ export class SessionHub {
       payload: payload.kind === "status_changed" && turnId !== undefined ? { ...payload, turnId } : payload,
     });
     const coordinator = session.scope === "project";
+    const readOnly = params.readOnly === true;
     const nativeTools = coordinator ? [] : [
       defineTool(createReadToolDefinition(cwd, { autoResizeImages: settings.getImageAutoResize() })),
-      defineTool(createWriteToolDefinition(cwd)),
-      defineTool(createEditToolDefinition(cwd)),
-      defineTool(createBashToolDefinition(cwd, remote ? { spawnHook: bashProxyHook(proxyConfig) } : {
-        commandPrefix: settings.getShellCommandPrefix(), shellPath: settings.getShellPath(),
-      })),
+      ...(readOnly ? [] : [
+        defineTool(createWriteToolDefinition(cwd)),
+        defineTool(createEditToolDefinition(cwd)),
+        defineTool(createBashToolDefinition(cwd, remote ? { spawnHook: bashProxyHook(proxyConfig) } : {
+          commandPrefix: settings.getShellCommandPrefix(), shellPath: settings.getShellPath(),
+        })),
+      ]),
       defineTool(createGrepToolDefinition(cwd)),
       defineTool(createFindToolDefinition(cwd)),
       defineTool(createLsToolDefinition(cwd)),
     ];
     const questions = new Questions();
     const initialTodos = replayFromBranch(entries);
-    const tools = [...nativeTools, ...marisaTools(this.host, session), questions.tool(this.host, {
+    const tools = [...nativeTools, ...marisaTools(this.host, session, readOnly)];
+    if (!readOnly) tools.push(questions.tool(this.host, {
       sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
-    }, currentTurn)];
+    }, currentTurn));
     let pi: AgentSession | undefined;
     const approval = new ApprovalPolicy(this.host, { sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
       modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn);
+    let sidePromptBase: string | undefined;
+    const sideSystemPrompt = (base: string) => params.mainSessionContext
+      ? base + "\n\nMain conversation transcript (reference only)\n" + params.mainSessionContext
+      : base;
     const loader = new DefaultResourceLoader({
       cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
       additionalSkillPaths: session.scope !== "project" && existsSync(skillDir) ? [skillDir] : [],
@@ -281,7 +291,7 @@ export class SessionHub {
           flush();
           emit({ kind: "todo_updated", tasks: details.tasks, nextId: details.nextId, action: details.action });
         });
-        registerTools(extension, [...tools, todos]);
+        registerTools(extension, readOnly ? tools : [...tools, todos]);
         extension.on("tool_execution_start", e => {
           if (e.toolName === "ask_user_question") questions.captureBounds(e.toolCallId, e.args);
         });
@@ -290,19 +300,39 @@ export class SessionHub {
           const result = questions.validationResult(message.toolCallId, true);
           if (message.isError && result) return { message: { ...message, ...result, isError: false } };
         });
-        extension.on("before_agent_start", e => ({ systemPrompt: orientation(session.scope, context) + "\n\n" + e.systemPrompt }));
+        extension.on("before_agent_start", e => {
+          const base = orientation(session.scope, context, readOnly) + "\n\n" + e.systemPrompt;
+          if (!readOnly) return { systemPrompt: base };
+          sidePromptBase = base;
+          return { systemPrompt: sideSystemPrompt(base) };
+        });
         extension.on("tool_call", (call, ctx) => approval.check(session.approvalMode, call, ctx.signal));
       }],
     });
     await loader.reload();
-    const names = [...tools.map(t => t.name), "todo"];
+    const names = [...tools.map(t => t.name), ...(readOnly ? [] : ["todo"])];
     try {
       ({ session: pi } = await createAgentSession({
         cwd, agentDir: this.agentDir, settingsManager: settings, modelRuntime: runtime, sessionManager: manager,
-        resourceLoader: loader, noTools: coordinator ? "builtin" : undefined, tools: names,
+        resourceLoader: loader, noTools: coordinator || readOnly ? "builtin" : undefined, tools: names,
         model, thinkingLevel: thinkingLevel(session.thinkingLevel) ?? customThinkingLevel(runtime, model),
       }));
       await pi.bindExtensions({ mode: "rpc", onError: error => console.error(error.error) });
+      // Pi restores the tool selection from JSONL. A promoted chat starts with
+      // the full selection even when its last recorded turn was read-only.
+      if (session.sessionKind === "standard") pi.setActiveToolsByName(names);
+      if (readOnly) {
+        // Pi runs before_agent_start once per run. A queued steer or follow-up
+        // can share that run, so append the latest snapshot to the projected
+        // system prompt for each model request, after Pi's own projection.
+        const projectContext = pi.agent.transformContext;
+        pi.agent.transformContext = async (messages, signal) => {
+          const projected = projectContext ? await projectContext(messages, signal) : messages;
+          const head = projected[0];
+          if (head?.role !== "system" || sidePromptBase === undefined) return projected;
+          return [{ ...head, content: sideSystemPrompt(sidePromptBase) }, ...projected.slice(1)];
+        };
+      }
       const active = new Set(pi.getActiveToolNames());
       if (names.some(name => !active.has(name)) || active.size !== names.length) throw new Error("Pi tool registration mismatch");
       const translate = eventTranslator(emit, message => assistantEntryIds.get(message),
@@ -368,6 +398,7 @@ export class SessionHub {
         pi.setThinkingLevel(thinkingLevel(params.session.thinkingLevel) ?? customThinkingLevel(runtime, current) ?? "off");
       }
     }
+    if (p.mainSessionContext !== undefined) live.params.mainSessionContext = p.mainSessionContext;
     if (p.smartApprovalModel !== undefined) live.params.smartApprovalModel = p.smartApprovalModel;
     return new Promise<{ accepted: boolean }>((resolve, reject) => {
       let accepted = false;

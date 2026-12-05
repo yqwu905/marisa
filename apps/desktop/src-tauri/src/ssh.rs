@@ -530,6 +530,20 @@ impl SftpBrowser {
     }
 }
 
+#[derive(Default)]
+pub struct ExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub code: i32,
+    pub truncated: bool,
+}
+
+pub(crate) fn capture(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) -> bool {
+    let take = bytes.len().min(limit.saturating_sub(buffer.len()));
+    buffer.extend_from_slice(&bytes[..take]);
+    take < bytes.len()
+}
+
 pub struct Remote {
     client: Arc<client::Handle<ClientHandler>>,
     pub sftp: SftpSession,
@@ -920,6 +934,43 @@ impl Remote {
                 .disconnect(Disconnect::ByApplication, "Marisa disconnected", "en"),
         )
         .await;
+    }
+    pub async fn exec_output(
+        &self,
+        command: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<ExecOutput> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut channel = open_setup_channel(&self.client, &self.closing, timeout).await?;
+        let execute = async {
+            channel.exec(true, command).await?;
+            let mut out = ExecOutput::default();
+            let mut status = None;
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => {
+                        out.truncated |= capture(&mut out.stdout, &data, max_bytes)
+                    }
+                    ChannelMsg::ExtendedData { data, ext: 1 } => {
+                        capture(&mut out.stderr, &data, 8192);
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status as i32),
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            out.code = status.context("SSH command ended without an exit status")?;
+            Ok(out)
+        };
+        let result = tokio::select! {
+            _ = self.closing.cancelled() => Err(anyhow!("SSH connection is closing")),
+            result = tokio::time::timeout_at(deadline, execute) => result.context("SSH command timed out").and_then(|v| v),
+        };
+        if result.is_err() {
+            let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+        }
+        result
     }
     pub async fn contained(&self, root: &str, relative: &str) -> Result<String> {
         crate::memory::relative(relative)?;

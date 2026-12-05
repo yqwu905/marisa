@@ -5,7 +5,7 @@ import type {
   ApprovalMode,
   ApprovalRequest, AskUserQuestionRequest, AskUserQuestionResponse, SessionTodoState,
   ChatMessageView,
-  CreateSessionInput,
+  CreateSessionInput, CreateSideChatInput, GitDiffSummary, GitFileDiff,
   DeleteCascadeResult,
   CreateTaskInput,
   FileContentPreview,
@@ -156,7 +156,12 @@ export interface TauriCommandMap {
   };
   delete_memory_file: { args: { projectId: string; path: string }; result: boolean };
 
+  get_git_diff_summary: { args: { folderId: string }; result: GitDiffSummary };
+  get_git_file_diff: { args: { folderId: string; path: string; maxBytes?: number }; result: GitFileDiff };
+
   // Sessions & Approvals
+  create_side_chat: { args: { input: CreateSideChatInput }; result: AgentSessionRecord };
+  promote_side_chat: { args: { sessionId: string; title?: string }; result: AgentSessionRecord };
   list_sessions: { args: { projectId: string }; result: AgentSessionRecord[] };
   create_session: { args: { input: CreateSessionInput }; result: AgentSessionRecord };
   delete_session: { args: { sessionId: string }; result: DeleteCascadeResult };

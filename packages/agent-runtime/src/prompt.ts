@@ -1,6 +1,6 @@
 import type { SessionInitContext, SessionScope } from "@marisa/shared";
 
-export function orientation(scope: SessionScope, context: SessionInitContext): string {
+export function orientation(scope: SessionScope, context: SessionInitContext, readOnly = false): string {
   const { project, currentFolder, linkedTask, folders, memoryIndexContent } = context;
   const alias = currentFolder?.alias ?? "?";
   const role = scope === "project" ? "Project Coordinator"
@@ -9,7 +9,7 @@ export function orientation(scope: SessionScope, context: SessionInitContext): s
   return [
     "Role: " + role, "Project: " + project.name,
     "Include intent in every tool call. In one short sentence in the user's language, explain what the call is meant to accomplish for the current task.",
-    "Use subagent to create or manage child agents. Project sessions must select a folder when creating a child.",
+    readOnly ? "This is a read-only /btw side conversation. Answer independently using the main transcript as reference. Only inspection tools are available." : "Use subagent to create or manage child agents. Project sessions must select a folder when creating a child.",
     linkedTask && "Linked task: " + linkedTask.key + " [" + linkedTask.status + "] "
       + linkedTask.title + (linkedTask.description ? " — " + linkedTask.description : ""),
     "Folders\n| Alias | Host | Directory | Description |\n| --- | --- | --- | --- |",

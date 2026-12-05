@@ -39,6 +39,43 @@ pub fn session_is_active(session: &Value) -> bool {
     )
 }
 pub const MAX_SUBAGENT_DEPTH: usize = 3;
+#[derive(Default)]
+pub struct ExpectedRole {
+    pub kind: Option<SessionKind>,
+    pub parent: Option<Option<String>>,
+}
+impl ExpectedRole {
+    pub fn observed(session: &Value) -> Self {
+        let kind = if session["sessionKind"] == "side_chat" {
+            SessionKind::SideChat
+        } else {
+            SessionKind::Standard
+        };
+        Self {
+            kind: Some(kind),
+            parent: Some(session["parentSessionId"].as_str().map(str::to_owned)),
+        }
+    }
+
+    fn matches(&self, session: &Value) -> bool {
+        let read_only = session["sessionKind"] == "side_chat";
+        self.kind
+            .is_none_or(|kind| (kind == SessionKind::SideChat) == read_only)
+            && self
+                .parent
+                .as_ref()
+                .is_none_or(|expected| expected.as_deref() == session["parentSessionId"].as_str())
+    }
+
+    pub fn check(&self, session: &Value) -> Result<()> {
+        ensure!(
+            self.matches(session),
+            "Session role changed; reload before sending"
+        );
+        Ok(())
+    }
+}
+
 pub struct TurnLock {
     session_id: String,
     _file: File,
@@ -165,17 +202,21 @@ impl Db {
         Ok(lock)
     }
 
-    pub fn recover_session_status(&self, turn: &TurnLock) -> Result<Value> {
-        let id = turn.session_id();
+    pub fn recover_session_status_if_exists(&self, id: &str) -> Result<Option<Value>> {
+        // A single transaction covers row lookup, lock-file creation, and status recovery.
         let mut connection = self.0.lock();
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut row = Self::read(&tx, Sessions, id)?;
+        let Some(mut row) = Self::read_optional(&tx, Sessions, id)? else {
+            return Ok(None);
+        };
         if session_is_active(&row) {
-            row["status"] = json!("idle");
-            row = save_checked::<AgentSessionRecord>(&tx, Sessions, row)?;
+            if let Some(_turn) = self.lock_file(id)? {
+                row["status"] = json!("idle");
+                row = save_checked::<AgentSessionRecord>(&tx, Sessions, row)?;
+            }
         }
         tx.commit()?;
-        Ok(row)
+        Ok(Some(row))
     }
 
     pub fn runtime_status(
@@ -198,14 +239,19 @@ impl Db {
         Ok(())
     }
     fn read(c: &Connection, t: Table, id: &str) -> Result<Value> {
-        let s: String = c
+        Self::read_optional(c, t, id)?.ok_or_else(|| anyhow!("{} record not found", t.name()))
+    }
+    fn read_optional(c: &Connection, t: Table, id: &str) -> Result<Option<Value>> {
+        let Some(s): Option<String> = c
             .query_row(
                 &format!("SELECT doc FROM {} WHERE id=?1", t.name()),
                 [id],
                 |r| r.get(0),
             )
             .optional()?
-            .ok_or_else(|| anyhow!("{} record not found", t.name()))?;
+        else {
+            return Ok(None);
+        };
         let mut v: Value = serde_json::from_str(&s)?;
         if matches!(t, Tasks) {
             for (key, sql) in [
@@ -231,7 +277,7 @@ impl Db {
                     .collect::<Result<Vec<_>, _>>()?
             );
         }
-        Ok(v)
+        Ok(Some(v))
     }
     pub fn get(&self, t: Table, id: &str) -> Result<Value> {
         Self::read(&self.0.lock(), t, id)
@@ -246,7 +292,9 @@ impl Db {
         let ids = q
             .query_map([project], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        ids.iter().map(|id| Self::read(&c, t, id)).collect()
+        ids.iter()
+            .filter_map(|id| Self::read_optional(&c, t, id).transpose())
+            .collect()
     }
     pub fn delete(&self, t: Table, id: &str) -> Result<bool> {
         Ok(self
@@ -645,20 +693,44 @@ impl Db {
         Ok(self.lineage(id)?.pop().expect("lineage includes session"))
     }
 
-    pub fn cascade_sessions(&self, table: Table, id: &str) -> Result<Vec<String>> {
-        Self::cascade_sessions_in(&self.0.lock(), table, id)
+    pub fn cascade_sessions(
+        &self,
+        table: Table,
+        id: &str,
+        expected: &ExpectedRole,
+    ) -> Result<Vec<String>> {
+        Self::cascade_sessions_in(&self.0.lock(), table, id, expected)
     }
 
-    pub fn delete_cascade(&self, table: Table, id: &str) -> Result<(bool, Vec<String>)> {
+    pub fn delete_cascade(
+        &self,
+        table: Table,
+        id: &str,
+        expected: &ExpectedRole,
+    ) -> Result<(bool, Vec<String>)> {
         let mut connection = self.0.lock();
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let ids = Self::cascade_sessions_in(&tx, table, id)?;
+        let ids = Self::cascade_sessions_in(&tx, table, id, expected)?;
         let deleted = tx.execute(&format!("DELETE FROM {} WHERE id=?1", table.name()), [id])? != 0;
         tx.commit()?;
         Ok((deleted, ids))
     }
 
-    fn cascade_sessions_in(c: &Connection, table: Table, id: &str) -> Result<Vec<String>> {
+    fn cascade_sessions_in(
+        c: &Connection,
+        table: Table,
+        id: &str,
+        expected: &ExpectedRole,
+    ) -> Result<Vec<String>> {
+        if matches!(table, Sessions) && (expected.kind.is_some() || expected.parent.is_some()) {
+            let Some(row) = Self::read_optional(c, Sessions, id)? else {
+                return Ok(Vec::new());
+            };
+            ensure!(
+                expected.matches(&row),
+                "Session role changed; reload before deleting"
+            );
+        }
         let column = match table {
             Projects => "project",
             Folders => "folder",

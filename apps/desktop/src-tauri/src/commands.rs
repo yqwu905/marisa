@@ -1,6 +1,6 @@
 use crate::{
     coordinator::Core,
-    db::{field, Table::*},
+    db::{field, ExpectedRole, Table::*},
     files,
     models::*,
 };
@@ -253,8 +253,14 @@ pub async fn create_session(c: App<'_>, input: CreateSessionInput) -> Reply<Agen
     Ok(c.create_session(&input).await?)
 }
 #[tauri::command]
-pub async fn delete_session(c: App<'_>, session_id: String) -> Reply<DeleteCascadeResult> {
-    Ok(c.delete_session(&session_id).await?)
+pub async fn delete_session(
+    c: App<'_>,
+    session_id: String,
+    expected_session_kind: Option<SessionKind>,
+    request: tauri::ipc::Request<'_>,
+) -> Reply<DeleteCascadeResult> {
+    let role = expected_role(expected_session_kind, &request)?;
+    Ok(c.delete_session_checked(&session_id, &role).await?)
 }
 #[tauri::command]
 pub async fn get_session_messages(c: App<'_>, session_id: String) -> Reply<Vec<ChatMessageView>> {
@@ -276,6 +282,20 @@ pub async fn get_global_token_stats(
 ) -> Reply<GlobalTokenStatsResponse> {
     Ok(c.db.global_token_stats(query.unwrap_or_default())?)
 }
+fn expected_role(
+    kind: Option<SessionKind>,
+    request: &tauri::ipc::Request<'_>,
+) -> Reply<ExpectedRole> {
+    // Tauri's Option argument deserializer would collapse an explicit null and an omitted parent.
+    let tauri::ipc::InvokeBody::Json(args) = request.body() else {
+        return Err(anyhow::anyhow!("JSON arguments required").into());
+    };
+    let parent = args
+        .get("expectedParentSessionId")
+        .map(|v| serde_json::from_value::<Option<String>>(v.clone()))
+        .transpose()?;
+    Ok(ExpectedRole { kind, parent })
+}
 #[tauri::command]
 pub async fn send_session_prompt(
     c: App<'_>,
@@ -285,24 +305,11 @@ pub async fn send_session_prompt(
     expected_session_kind: Option<SessionKind>,
     request: tauri::ipc::Request<'_>,
 ) -> Reply<bool> {
-    // Tauri's Option argument deserializer would collapse an explicit null and an omitted parent.
-    let tauri::ipc::InvokeBody::Json(args) = request.body() else {
-        return Err(anyhow::anyhow!("JSON arguments required").into());
-    };
-    let parent = args
-        .get("expectedParentSessionId")
-        .map(|v| serde_json::from_value::<Option<String>>(v.clone()))
-        .transpose()?;
-    Ok(c.prompt(
-        &session_id,
-        &text,
-        streaming_behavior.as_deref(),
-        crate::coordinator::ExpectedRole {
-            kind: expected_session_kind,
-            parent,
-        },
+    let role = expected_role(expected_session_kind, &request)?;
+    Ok(
+        c.prompt(&session_id, &text, streaming_behavior.as_deref(), role)
+            .await?,
     )
-    .await?)
 }
 #[tauri::command]
 pub async fn abort_session(c: App<'_>, session_id: String) -> Reply<bool> {

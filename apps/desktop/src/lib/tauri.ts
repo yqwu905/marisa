@@ -1350,6 +1350,21 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     }
     case "delete_session": {
       const sessionId = String(a.sessionId);
+      const target = mockState.sessions.find((x) => x.id === sessionId);
+      if (target) {
+        if (
+          a.expectedSessionKind !== undefined &&
+          (target.sessionKind ?? "standard") !== a.expectedSessionKind
+        ) {
+          throw new Error("Session role changed; reload before deleting");
+        }
+        if (
+          a.expectedParentSessionId !== undefined &&
+          (target.parentSessionId ?? null) !== (a.expectedParentSessionId ?? null)
+        ) {
+          throw new Error("Session role changed; reload before deleting");
+        }
+      }
       const deletedSessionIds = removeMockSessionsCascade([sessionId]);
       return {
         deleted: deletedSessionIds.length > 0,

@@ -79,9 +79,33 @@ export const App: React.FC = () => {
   const [activeSideChatByMain, setActiveSideChatByMain] = useState<
     Record<string, string>
   >({});
+  const [detachedSideChatIds, setDetachedSideChatIds] = useState<Set<string>>(
+    () => new Set()
+  );
   const [sideChatDraftsByKey, setSideChatDraftsByKey] = useState<
     Map<string, string>
   >(() => new Map());
+
+  const markSideChatDetached = useCallback(
+    (mainId: string | null, sideChatId: string) => {
+      if (!sideChatId) return;
+      setDetachedSideChatIds((prev) => {
+        if (prev.has(sideChatId)) return prev;
+        const next = new Set(prev);
+        next.add(sideChatId);
+        return next;
+      });
+      if (mainId) {
+        setActiveSideChatByMain((prev) => {
+          if (prev[mainId] !== sideChatId) return prev;
+          const next = { ...prev };
+          delete next[mainId];
+          return next;
+        });
+      }
+    },
+    []
+  );
 
   const setSideChatDraft = useCallback((key: string, value: string) => {
     if (!key) return;
@@ -287,18 +311,42 @@ export const App: React.FC = () => {
       (s) => s.id === store.activeSessionId && isStandardSession(s)
     ) ?? null;
 
+  useEffect(() => {
+    setDetachedSideChatIds((prev) => {
+      if (prev.size === 0) return prev;
+      const presentSideChats = new Set(
+        store.sessions.filter((s) => isSideChatSession(s)).map((s) => s.id)
+      );
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (presentSideChats.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [store.sessions]);
+
   const activeSideChats = useMemo(() => {
     if (!activeSession) return [];
     return activeProjectSessions
       .filter(
-        (s) => isSideChatSession(s) && s.parentSessionId === activeSession.id
+        (s) =>
+          isSideChatSession(s) &&
+          s.parentSessionId === activeSession.id &&
+          !detachedSideChatIds.has(s.id)
       )
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }, [activeProjectSessions, activeSession]);
+  }, [activeProjectSessions, activeSession, detachedSideChatIds]);
 
-  const activeSideChatId = activeSession
-    ? activeSideChatByMain[activeSession.id] ?? activeSideChats[0]?.id ?? null
-    : null;
+  const activeSideChatId = useMemo(() => {
+    if (!activeSession) return null;
+    const preferred = activeSideChatByMain[activeSession.id];
+    if (preferred && activeSideChats.some((s) => s.id === preferred)) {
+      return preferred;
+    }
+    return activeSideChats[0]?.id ?? null;
+  }, [activeSession, activeSideChatByMain, activeSideChats]);
 
   const sideChatRunning = activeSideChats.some(
     (s) =>
@@ -585,13 +633,7 @@ export const App: React.FC = () => {
       });
     } catch (err) {
       if (isSideChatDetachedError(err)) {
-        const mainId = activeSession.id;
-        setActiveSideChatByMain((prev) => {
-          if (prev[mainId] !== sid) return prev;
-          const next = { ...prev };
-          delete next[mainId];
-          return next;
-        });
+        markSideChatDetached(activeSession.id, sid);
         if (activeProject) {
           await store.refreshProjectData(activeProject.id).catch(() => {});
         }
@@ -622,12 +664,7 @@ export const App: React.FC = () => {
         });
       } catch (err) {
         if (isSideChatDetachedError(err)) {
-          setActiveSideChatByMain((prev) => {
-            if (prev[mainId] !== rec.id) return prev;
-            const next = { ...prev };
-            delete next[mainId];
-            return next;
-          });
+          markSideChatDetached(mainId, rec.id);
           if (activeProject) {
             void store.refreshProjectData(activeProject.id);
           }
@@ -642,7 +679,20 @@ export const App: React.FC = () => {
 
   const handleDeleteSideChat = async (sideChatId: string) => {
     const mainId = activeSession?.id ?? null;
-    await store.deleteSession(sideChatId);
+    try {
+      await store.deleteSession(sideChatId, {
+        expectedSessionKind: "side_chat",
+        ...(mainId ? { expectedParentSessionId: mainId } : {}),
+      });
+    } catch (err) {
+      if (isSideChatDetachedError(err)) {
+        markSideChatDetached(mainId, sideChatId);
+        if (activeProject) {
+          void store.refreshProjectData(activeProject.id);
+        }
+      }
+      throw err;
+    }
     if (mainId) {
       setSideChatDraft(sideChatDraftKey(mainId, sideChatId), "");
       setActiveSideChatByMain((prev) => {
@@ -658,7 +708,17 @@ export const App: React.FC = () => {
 
   const handlePromoteSideChat = async (sideChatId: string) => {
     const mainId = activeSession?.id ?? null;
-    await store.promoteSideChat(sideChatId);
+    try {
+      await store.promoteSideChat(sideChatId);
+    } catch (err) {
+      if (isSideChatDetachedError(err)) {
+        markSideChatDetached(mainId, sideChatId);
+        if (activeProject) {
+          void store.refreshProjectData(activeProject.id);
+        }
+      }
+      throw err;
+    }
     if (mainId) {
       setSideChatDraft(sideChatDraftKey(mainId, sideChatId), "");
       setActiveSideChatByMain((prev) => {

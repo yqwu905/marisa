@@ -165,7 +165,14 @@ export interface TauriCommandMap {
   promote_side_chat: { args: { sessionId: string; title?: string }; result: AgentSessionRecord };
   list_sessions: { args: { projectId: string }; result: AgentSessionRecord[] };
   create_session: { args: { input: CreateSessionInput }; result: AgentSessionRecord };
-  delete_session: { args: { sessionId: string }; result: DeleteCascadeResult };
+  delete_session: {
+    args: {
+      sessionId: string;
+      expectedSessionKind?: SessionKind;
+      expectedParentSessionId?: string | null;
+    };
+    result: DeleteCascadeResult;
+  };
   get_session_messages: { args: { sessionId: string }; result: ChatMessageView[] };
   send_session_prompt: {
     args: {

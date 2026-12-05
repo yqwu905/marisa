@@ -2,7 +2,7 @@ mod side_chats;
 mod subagents;
 use crate::{
     credentials::{self, Vault},
-    db::{self, field, Db, Table::*, TurnLock},
+    db::{self, field, Db, ExpectedRole, Table::*, TurnLock},
     memory::Memory,
     model_settings::{ModelSettings, CUSTOM_PREFIX},
     models::*,
@@ -30,38 +30,6 @@ use std::{
 };
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, OnceCell, OwnedRwLockReadGuard, RwLock};
 use tokio_util::sync::CancellationToken;
-
-#[derive(Default)]
-pub struct ExpectedRole {
-    pub kind: Option<SessionKind>,
-    pub parent: Option<Option<String>>,
-}
-impl ExpectedRole {
-    fn observed(session: &Value) -> Self {
-        let kind = if session["sessionKind"] == "side_chat" {
-            SessionKind::SideChat
-        } else {
-            SessionKind::Standard
-        };
-        Self {
-            kind: Some(kind),
-            parent: Some(session["parentSessionId"].as_str().map(str::to_owned)),
-        }
-    }
-
-    fn check(&self, session: &Value) -> Result<()> {
-        let read_only = session["sessionKind"] == "side_chat";
-        ensure!(
-            self.kind
-                .is_none_or(|kind| (kind == SessionKind::SideChat) == read_only)
-                && self.parent.as_ref().is_none_or(
-                    |expected| expected.as_deref() == session["parentSessionId"].as_str()
-                ),
-            "Session role changed; reload before sending"
-        );
-        Ok(())
-    }
-}
 
 fn side_chat_title(prompt: &str) -> String {
     // Match ECMAScript /\s+/ used by deriveSideChatTitle, including the BOM.
@@ -1461,7 +1429,7 @@ impl Core {
         self.db.session(input, parent)
     }
 
-    fn recover_session_for_read(&self, row: Value) -> Result<Value> {
+    fn recover_session_for_read(&self, row: Value) -> Result<Option<Value>> {
         if db::session_is_active(&row) {
             let id = field(&row, "id")?;
             let bindings = self.bindings.lock();
@@ -1469,24 +1437,23 @@ impl Core {
                 .get(id)
                 .is_some_and(|b| b.busy || b.turn_lock.is_some())
             {
-                if let Some(turn) = self.db.try_turn_lock(id)? {
-                    return self.db.recover_session_status(&turn);
-                }
+                return self.db.recover_session_status_if_exists(id);
             }
         }
-        Ok(row)
+        Ok(Some(row))
     }
 
     pub fn list_sessions(&self, project: Option<&str>) -> Result<Vec<Value>> {
         self.db
             .list(Sessions, project)?
             .into_iter()
-            .map(|row| self.recover_session_for_read(row))
+            .filter_map(|row| self.recover_session_for_read(row).transpose())
             .collect()
     }
 
     pub fn get_session(&self, id: &str) -> Result<Value> {
-        self.recover_session_for_read(self.db.get(Sessions, id)?)
+        self.recover_session_for_read(self.db.get(Sessions, id)?)?
+            .context("sessions record not found")
     }
 
     pub async fn create_session(
@@ -2102,21 +2069,39 @@ impl Core {
                 }
                 fresh
             };
-            if fresh {
-                self.update_runtime_config(&n, id, &s, &p).await?;
+            let saved = if fresh {
+                match self.update_runtime_config(&n, id, &s, &p).await {
+                    Ok(()) => return save_config(p),
+                    Err(error) => {
+                        // The runtime can still flush this request after the RPC deadline.
+                        let _events = self.notification_gate.lock();
+                        let _input = self.input_gate.lock();
+                        if let Some(b) = self.bindings.lock().get_mut(id) {
+                            b.retiring = true;
+                        }
+                        Err(error)
+                    }
+                }
             } else {
-                let saved = save_config(p);
-                if self
-                    .close_session_or_retire(host, &n, id, turn.as_ref())
-                    .await?
-                {
+                save_config(p)
+            };
+            match self
+                .close_session_or_retire(host, &n, id, turn.as_ref())
+                .await
+            {
+                Ok(true) => {
                     // A subagent resume may own its next turn while replacing its old binding.
                     let _events = self.notification_gate.lock();
                     let _gate = self.input_gate.lock();
                     self.release_binding_locked(id);
                 }
-                return saved;
+                Ok(false) => {}
+                Err(error) if saved.is_err() => {
+                    log::warn!("Could not close session {id}: {error:#}")
+                }
+                Err(error) => return Err(error),
             }
+            return saved;
         }
         save_config(p)
     }
@@ -2146,15 +2131,26 @@ impl Core {
         Ok(())
     }
     pub async fn delete_project(&self, id: &str) -> Result<DeleteCascadeResult> {
-        self.delete_cascade(Projects, id).await
+        self.delete_cascade(Projects, id, &ExpectedRole::default())
+            .await
     }
 
     pub async fn remove_folder(&self, id: &str) -> Result<DeleteCascadeResult> {
-        self.delete_cascade(Folders, id).await
+        self.delete_cascade(Folders, id, &ExpectedRole::default())
+            .await
     }
 
     pub async fn delete_session(&self, id: &str) -> Result<DeleteCascadeResult> {
-        self.delete_cascade(Sessions, id).await
+        self.delete_session_checked(id, &ExpectedRole::default())
+            .await
+    }
+
+    pub async fn delete_session_checked(
+        &self,
+        id: &str,
+        expected: &ExpectedRole,
+    ) -> Result<DeleteCascadeResult> {
+        self.delete_cascade(Sessions, id, expected).await
     }
 
     fn restore_preserved_sessions<'a>(&self, ids: impl IntoIterator<Item = &'a (String, bool)>) {
@@ -2183,7 +2179,12 @@ impl Core {
         }
     }
 
-    async fn delete_cascade(&self, table: db::Table, id: &str) -> Result<DeleteCascadeResult> {
+    async fn delete_cascade(
+        &self,
+        table: db::Table,
+        id: &str,
+        expected: &ExpectedRole,
+    ) -> Result<DeleteCascadeResult> {
         let _serial = self.deletion_lock.lock().await;
         *self.deleting_container.lock() = Some((table, id.to_owned()));
         let _container = ContainerTeardown(self);
@@ -2191,7 +2192,7 @@ impl Core {
         let ids;
         let gates = {
             let mut aborting = self.aborting.lock();
-            ids = self.db.cascade_sessions(table, id)?;
+            ids = self.db.cascade_sessions(table, id, expected)?;
             ids.iter()
                 .map(|id| AbortGuard::enter_locked(self, id, &mut aborting))
                 .collect::<Vec<_>>()
@@ -2243,7 +2244,7 @@ impl Core {
             self.release(child);
         }
         // SQLite applies all foreign-key cascades atomically in this single DELETE.
-        let (deleted, deleted_session_ids) = match self.db.delete_cascade(table, id) {
+        let (deleted, deleted_session_ids) = match self.db.delete_cascade(table, id, expected) {
             Ok(deleted) => deleted,
             Err(e) => {
                 self.restore_preserved_sessions(&closed);
@@ -3422,6 +3423,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_refresh_skips_a_running_session_deleted_after_the_snapshot() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let reader = shared_instance(root.path())?;
+        let writer = shared_instance(root.path())?;
+        let survivor = project_session(&reader)?;
+        let project = field(&survivor, "projectId")?;
+        let stale = writer
+            .db
+            .session(&json!({"scope":"project","projectId":project}), None)?;
+        let id = field(&stale, "id")?;
+        writer.set_status(id, "running")?;
+        let snapshot = reader.db.list(Sessions, Some(project))?;
+        assert_eq!(snapshot[1]["status"], "running");
+        assert!(writer.delete_session(id).await?.deleted);
+        assert!(reader
+            .recover_session_for_read(snapshot.into_iter().nth(1).unwrap())?
+            .is_none());
+        assert_eq!(reader.list_sessions(Some(project))?, [survivor]);
+        assert_eq!(
+            reader.get_session(id).unwrap_err().to_string(),
+            "sessions record not found"
+        );
+        assert!(!reader.db.turn_lock_path(id)?.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_reads_heal_abandoned_turns_and_preserve_locked_turns() -> Result<()> {
         let root = tempfile::tempdir()?;
         let owner = shared_instance(root.path())?;
@@ -3552,6 +3580,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn config_timeout_retires_binding_before_another_instance_can_append() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let a = shared_instance(root.path())?;
+        let b = shared_instance(root.path())?;
+        let session = project_session(&a)?;
+        let id = field(&session, "id")?;
+        let closing = CancellationToken::new();
+        let confirm = CancellationToken::new();
+        let peer_a = attach_with_timeout(
+            &a,
+            "local",
+            Arc::new({
+                let closing = closing.clone();
+                let confirm = confirm.clone();
+                move |method, params| {
+                    let closing = closing.clone();
+                    let confirm = confirm.clone();
+                    async move {
+                        Ok(match method.as_str() {
+                            "session.open" => json!({"sessionId":params["session"]["id"]}),
+                            "session.updateConfig" => return std::future::pending().await,
+                            "session.close" => {
+                                closing.cancel();
+                                confirm.cancelled().await;
+                                json!({"closed":true})
+                            }
+                            _ => bail!("unexpected RPC {method}"),
+                        })
+                    }
+                    .boxed()
+                }
+            }),
+            Duration::from_millis(500),
+        );
+        let (peer_b, _calls) = attach(&b, "local");
+        a.open(id).await?;
+        let stale = json!({"type":"thinking_level_change","id":"cfg","parentId":null,"thinkingLevel":"high"}).to_string();
+        let late_flush =
+            || peer_a.request("event.jsonlAppend", json!({"sessionId":id,"lines":[stale]}));
+        let check_close = async {
+            tokio::time::timeout(Duration::from_secs(3), closing.cancelled()).await?;
+            assert!(a.bindings.lock()[id].retiring);
+            assert!(b.db.try_turn_lock(id)?.is_none());
+            late_flush().await?;
+            assert!(a.history.lines(id)?.is_empty());
+            confirm.cancel();
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, checked) =
+            tokio::join!(a.config(id, json!({"thinkingLevel":"high"})), check_close);
+        checked?;
+        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        assert!(!a.bindings.lock().contains_key(id));
+        assert!(b.prompt(id, "B1", None, Default::default()).await?);
+        let b1 = json!({"type":"message","id":"B1","parentId":null,"message":{"role":"user","content":"B1"}}).to_string();
+        peer_b
+            .request("event.jsonlAppend", json!({"sessionId":id,"lines":[b1]}))
+            .await?;
+        late_flush().await?;
+        assert_eq!(a.history.lines(id)?, [b1]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn config_closes_a_side_chat_binding_after_external_promotion() -> Result<()> {
         let root = tempfile::tempdir()?;
         let a = shared_instance(root.path())?;
@@ -3653,6 +3745,94 @@ mod tests {
             settle(pa, vec![a2.clone()]).await?;
             assert_eq!(a.history.lines(id)?, [header, a1, b1, a2]);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn guarded_delete_preserves_a_side_chat_promoted_before_or_during_close() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let other = shared_instance(root.path())?;
+        let parent = project_session(&core)?;
+        let parent_id = field(&parent, "id")?;
+        let _runtime = attach_role_with_timeout(
+            &core,
+            "local",
+            true,
+            Arc::new({
+                let other = other.clone();
+                move |method, params| {
+                    let other = other.clone();
+                    async move {
+                        Ok(match method.as_str() {
+                            "runtime.ping" => json!({"sideChat":true}),
+                            "session.open" => json!({"sessionId":params["session"]["id"]}),
+                            "session.close" => {
+                                other
+                                    .promote_side_chat(field(&params, "sessionId")?, None)
+                                    .await?;
+                                json!({"closed":true})
+                            }
+                            _ => bail!("unexpected RPC {method}"),
+                        })
+                    }
+                    .boxed()
+                }
+            }),
+            Duration::from_secs(5),
+        );
+        let chat = core
+            .create_side_chat(&serde_json::from_value(
+                json!({"parentSessionId":parent_id}),
+            )?)
+            .await?;
+        let id = &chat.id;
+        let history =
+            vec![json!({"type":"message","message":{"role":"user","content":"keep"}}).to_string()];
+        core.history.append(id, &history)?;
+        let wrong_parent = ExpectedRole {
+            kind: None,
+            parent: Some(None),
+        };
+        let expected = ExpectedRole {
+            kind: Some(SessionKind::SideChat),
+            parent: Some(Some(parent_id.into())),
+        };
+        assert!(core
+            .delete_session_checked(id, &wrong_parent)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Session role changed"));
+        assert!(core.live_node(id).is_some());
+        assert!(core
+            .delete_session_checked(id, &expected)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Session role changed"));
+        assert!(core.live_node(id).is_none());
+        let promoted = other.db.get(Sessions, id)?;
+        assert_eq!(promoted["sessionKind"], "standard");
+        assert!(promoted["parentSessionId"].is_null());
+        assert_eq!(promoted["status"], "idle");
+        assert_eq!(other.history.lines(id)?, history);
+
+        let (_writable, _calls) = attach(&core, "local");
+        core.open(id).await?;
+        assert!(core
+            .delete_session_checked(id, &expected)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Session role changed"));
+        assert!(core.live_node(id).is_some());
+        assert_eq!(other.db.get(Sessions, id)?["sessionKind"], "standard");
+        assert_eq!(other.history.lines(id)?, history);
+        let missing = core
+            .delete_session_checked("already-gone", &expected)
+            .await?;
+        assert!(!missing.deleted && missing.deleted_session_ids.is_empty());
         Ok(())
     }
 
@@ -4070,7 +4250,9 @@ mod tests {
             } else {
                 &project
             };
-            let deleted = core.delete_cascade(container, field(id, "id")?).await?;
+            let deleted = core
+                .delete_cascade(container, field(id, "id")?, &ExpectedRole::default())
+                .await?;
             assert!(deleted.deleted_session_ids.contains(&side.id));
             assert!(
                 core.db.get(Sessions, &side.id).is_err()

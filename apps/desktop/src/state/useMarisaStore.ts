@@ -207,7 +207,13 @@ export interface MarisaStore {
     sessionId: string,
     title?: string
   ) => Promise<AgentSessionRecord>;
-  deleteSession: (sessionId: string) => Promise<void>;
+  deleteSession: (
+    sessionId: string,
+    options?: {
+      expectedSessionKind?: SessionKind;
+      expectedParentSessionId?: string | null;
+    }
+  ) => Promise<void>;
   loadSessionMessages: (sessionId: string) => Promise<void>;
   loadSessionTodos: (sessionId: string) => Promise<void>;
   loadSessionTokenStats: (sessionId: string) => Promise<SessionTokenStats | null>;
@@ -2105,9 +2111,23 @@ export function useMarisaStore(): MarisaStore {
   );
 
   const deleteSession = useCallback(
-    (sessionId: string) =>
+    (
+      sessionId: string,
+      options?: {
+        expectedSessionKind?: SessionKind;
+        expectedParentSessionId?: string | null;
+      }
+    ) =>
       wrapErr(async () => {
-        const res = await invokeCmd("delete_session", { sessionId });
+        const res = await invokeCmd("delete_session", {
+          sessionId,
+          ...(options?.expectedSessionKind !== undefined
+            ? { expectedSessionKind: options.expectedSessionKind }
+            : {}),
+          ...(options?.expectedParentSessionId !== undefined
+            ? { expectedParentSessionId: options.expectedParentSessionId }
+            : {}),
+        });
         // SQLite returns the exact authoritative set of deleted sessions; do not expand
         // through stale client-side parentSessionId links or a concurrently promoted Side Chat
         // could be tombstoned as deleted.

@@ -75,7 +75,6 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   onLoadSessionMessages,
 }) => {
   const [sendingKeys, setSendingKeys] = useState<Set<string>>(() => new Set());
-  const [detachedIds, setDetachedIds] = useState<Set<string>>(() => new Set());
   const [openThinkingIds, setOpenThinkingIds] = useState<Set<string>>(
     () => new Set()
   );
@@ -84,30 +83,11 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   );
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    setDetachedIds((prev) => {
-      if (prev.size === 0) return prev;
-      const present = new Set(sideChats.map((s) => s.id));
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (present.has(id)) next.add(id);
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
-  }, [sideChats]);
-
-  const visibleSideChats =
-    detachedIds.size > 0
-      ? sideChats.filter((s) => !detachedIds.has(s.id))
-      : sideChats;
-
   const activeSideChat =
     (activeSideChatId
-      ? visibleSideChats.find((s) => s.id === activeSideChatId)
+      ? sideChats.find((s) => s.id === activeSideChatId)
       : null) ??
-    visibleSideChats[0] ??
+    sideChats[0] ??
     null;
 
   const preCreateKey = sideChatDraftKey(mainSession?.id, null);
@@ -222,12 +202,6 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
         await onSendSidePrompt(text, targetSideChatId, streamingBehavior);
       } catch (err) {
         if (isSideChatDetachedError(err)) {
-          const detachedId = targetSideChatId;
-          setDetachedIds((prev) => {
-            const next = new Set(prev);
-            next.add(detachedId);
-            return next;
-          });
           // Restore to preCreateKey; once the surviving Side Chat list renders
           // (whether empty or after refresh), any active chat adopts preCreateKey automatically.
           if (preCreateKey && preCreateKey !== targetKey) {
@@ -251,9 +225,9 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-drawer)]">
       {/* Side Chat Thread Pills */}
-      {visibleSideChats.length > 0 && (
+      {sideChats.length > 0 && (
         <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--border)] bg-[var(--bg)] px-2 py-1.5">
-          {visibleSideChats.map((sc) => {
+          {sideChats.map((sc) => {
             const active = activeSideChat?.id === sc.id;
             const scRunning =
               sc.status === "running" || sc.status === "starting";
@@ -276,8 +250,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onChangeDraft(sideChatDraftKey(mainSession.id, sc.id), "");
-                    void onDeleteSideChat(sc.id);
+                    void onDeleteSideChat(sc.id).catch(() => {});
                   }}
                   title="删除"
                   aria-label="删除"

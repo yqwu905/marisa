@@ -211,8 +211,8 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
     folders.length > 0 &&
     Boolean(targetFolder);
 
-  const [promotingSideChatId, setPromotingSideChatId] = useState<string | null>(
-    null
+  const [promotingSideChatIds, setPromotingSideChatIds] = useState<Set<string>>(
+    () => new Set()
   );
   const activeSideChat =
     (activeSideChatId
@@ -221,7 +221,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
     sideChats[0] ??
     null;
   const promotingActiveSideChat = Boolean(
-    activeSideChat && promotingSideChatId === activeSideChat.id
+    activeSideChat && promotingSideChatIds.has(activeSideChat.id)
   );
 
   return (
@@ -332,13 +332,20 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
                     disabled={promotingActiveSideChat}
                     onClick={() => {
                       const targetId = activeSideChat.id;
-                      setPromotingSideChatId(targetId);
+                      setPromotingSideChatIds((prev) => {
+                        const next = new Set(prev);
+                        next.add(targetId);
+                        return next;
+                      });
                       void onPromoteSideChat(targetId)
                         .catch(() => {})
                         .finally(() => {
-                          setPromotingSideChatId((curr) =>
-                            curr === targetId ? null : curr
-                          );
+                          setPromotingSideChatIds((prev) => {
+                            if (!prev.has(targetId)) return prev;
+                            const next = new Set(prev);
+                            next.delete(targetId);
+                            return next;
+                          });
                         });
                     }}
                     title="转正为正式会话"
@@ -349,7 +356,9 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => void onDeleteSideChat(activeSideChat.id)}
+                    onClick={() =>
+                      void onDeleteSideChat(activeSideChat.id).catch(() => {})
+                    }
                     title="删除"
                     aria-label="删除"
                     className="orca-icon-btn h-6.5 w-6.5 hover:text-[var(--danger)]"

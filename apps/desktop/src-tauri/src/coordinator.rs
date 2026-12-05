@@ -91,6 +91,7 @@ impl HistoryDigest {
 struct Binding {
     history_digest: HistoryDigest,
     retiring: bool,
+    retire_error: bool,
     read_only: bool,
     generation: String,
     project: String,
@@ -764,14 +765,14 @@ impl Core {
             }
             self.wait_node_exit(&n).await?;
             self.nodes.lock().remove(&key);
-            let ids: Vec<_> = self
+            let sessions: Vec<_> = self
                 .bindings
                 .lock()
                 .iter()
                 .filter(|(_, b)| b.generation == n.generation)
-                .map(|(s, _)| s.clone())
+                .map(|(id, b)| (id.clone(), b.retire_error))
                 .collect();
-            for id in ids {
+            for (id, retire_error) in sessions {
                 // Keep the original lock through disconnect cleanup, or take it
                 // temporarily if this was only an idle binding.
                 let turn_lock = self
@@ -781,13 +782,15 @@ impl Core {
                     .and_then(|b| b.turn_lock.clone())
                     .or_else(|| self.db.try_turn_lock(&id).ok().flatten().map(Arc::new));
                 self.release(&id);
+                let _input = self.input_gate.lock();
                 if turn_lock.is_some()
                     && self
                         .db
                         .get(Sessions, &id)
                         .is_ok_and(|s| s["status"] != "paused")
                 {
-                    let _ = self.set_status(&id, "idle");
+                    let status = if retire_error { "error" } else { "idle" };
+                    let _ = self.set_status_locked(&id, status);
                 }
             }
         }
@@ -1689,6 +1692,7 @@ impl Core {
             Binding {
                 history_digest: HistoryDigest::new(&contents),
                 retiring: false,
+                retire_error: false,
                 read_only,
                 generation: node.generation.clone(),
                 project: project.into(),
@@ -2086,6 +2090,7 @@ impl Core {
                 let mut bindings = self.bindings.lock();
                 let b = bindings.get_mut(id).context("Session disconnected")?;
                 b.retiring = true;
+                b.retire_error = b.busy;
                 (Err(error), b.busy)
             } else {
                 (save_config(p), false)
@@ -3673,20 +3678,33 @@ mod tests {
 
     #[tokio::test]
     async fn config_timeout_retires_binding_before_another_instance_can_append() -> Result<()> {
-        check_unconfirmed_config(false, false).await
+        check_unconfirmed_config(false, ConfigFailure::UpdateTimeout).await
     }
 
     #[tokio::test]
     async fn running_config_timeout_publishes_error_after_confirmed_close() -> Result<()> {
-        check_unconfirmed_config(true, false).await
+        check_unconfirmed_config(true, ConfigFailure::UpdateTimeout).await
     }
 
     #[tokio::test]
     async fn malformed_config_reply_retires_running_turn() -> Result<()> {
-        check_unconfirmed_config(true, true).await
+        check_unconfirmed_config(true, ConfigFailure::MalformedReply).await
     }
 
-    async fn check_unconfirmed_config(running: bool, malformed: bool) -> Result<()> {
+    #[tokio::test]
+    async fn running_config_and_close_timeouts_publish_error_only_after_runtime_exit() -> Result<()>
+    {
+        check_unconfirmed_config(true, ConfigFailure::UpdateAndCloseTimeout).await
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ConfigFailure {
+        UpdateTimeout,
+        MalformedReply,
+        UpdateAndCloseTimeout,
+    }
+
+    async fn check_unconfirmed_config(running: bool, failure: ConfigFailure) -> Result<()> {
         let root = tempfile::tempdir()?;
         let (events, mut statuses) = mpsc::unbounded_channel();
         let a = Core::new(
@@ -3718,7 +3736,9 @@ mod tests {
                         Ok(match method.as_str() {
                             "session.open" => json!({"sessionId":params["session"]["id"]}),
                             "session.prompt" => json!({"accepted":true}),
-                            "session.updateConfig" if malformed => json!({"ok":"false"}),
+                            "session.updateConfig" if failure == ConfigFailure::MalformedReply => {
+                                json!({"ok":"false"})
+                            }
                             "session.updateConfig" => return std::future::pending().await,
                             "session.close" => {
                                 closing.cancel();
@@ -3733,6 +3753,12 @@ mod tests {
             }),
             Duration::from_millis(500),
         );
+        let (exit, exited) = watch::channel(false);
+        if failure == ConfigFailure::UpdateAndCloseTimeout {
+            let mut nodes = a.nodes.lock();
+            let node = nodes.get_mut(&("local".into(), false)).unwrap();
+            Arc::get_mut(node).unwrap().exited = Some(exited);
+        }
         let (peer_b, _calls) = attach(&b, "local");
         if running {
             assert!(a.prompt(id, "A1", None, Default::default()).await?);
@@ -3753,14 +3779,22 @@ mod tests {
                 assert_eq!(a.db.get(Sessions, id)?["status"], "running");
             }
             assert!(statuses.try_recv().is_err());
-            confirm.cancel();
+            if failure == ConfigFailure::UpdateAndCloseTimeout {
+                tokio::time::timeout(Duration::from_secs(3), peer_a.closed().cancelled()).await?;
+                assert_eq!(a.db.get(Sessions, id)?["status"], "running");
+                assert!(b.db.try_turn_lock(id)?.is_none());
+                assert!(statuses.try_recv().is_err());
+                exit.send(true)?;
+            } else {
+                confirm.cancel();
+            }
             Ok::<_, anyhow::Error>(())
         };
         let (result, checked) =
             tokio::join!(a.config(id, json!({"thinkingLevel":"high"})), check_close);
         checked?;
         let error = result.unwrap_err();
-        if malformed {
+        if failure == ConfigFailure::MalformedReply {
             assert_eq!(error.to_string(), "invalid session.updateConfig response");
         } else {
             assert!(error.is::<tokio::time::error::Elapsed>());
@@ -3768,6 +3802,7 @@ mod tests {
         if running {
             assert_eq!(a.db.get(Sessions, id)?["status"], "error");
             assert_eq!(statuses.try_recv()?, "error");
+            assert!(statuses.try_recv().is_err());
         } else {
             assert_eq!(a.db.get(Sessions, id)?["status"], session["status"]);
             assert!(statuses.try_recv().is_err());
@@ -3778,7 +3813,9 @@ mod tests {
         peer_b
             .request("event.jsonlAppend", json!({"sessionId":id,"lines":[b1]}))
             .await?;
-        late_flush().await?;
+        if failure != ConfigFailure::UpdateAndCloseTimeout {
+            late_flush().await?;
+        }
         assert_eq!(a.history.lines(id)?, [b1]);
         Ok(())
     }

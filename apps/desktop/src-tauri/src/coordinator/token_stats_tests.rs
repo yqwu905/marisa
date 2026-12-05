@@ -49,6 +49,7 @@ fn session(
         Binding {
             history_digest: HistoryDigest::new(""),
             retiring: false,
+            retire_error: false,
             read_only: false,
             generation: "peer".into(),
             project: id(project).into(),

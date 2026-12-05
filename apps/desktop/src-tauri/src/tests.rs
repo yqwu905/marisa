@@ -275,6 +275,42 @@ async fn rpc_correlates_out_of_order_and_services_callbacks_on_same_stream() -> 
 }
 
 #[tokio::test]
+async fn malformed_rpc_frames_close_peer_without_rejecting_pending_config() -> Result<()> {
+    let error = json!({"code":-32000,"message":"model unavailable"});
+    for mut frame in [
+        json!({"method":null,"error":error}),
+        json!({"method":"host.echo","error":error}),
+        json!({"method":"host.echo","result":null}),
+        json!({"params":null,"error":error}),
+        json!({"params":{},"result":null}),
+    ] {
+        let (host, agent) = tokio::io::duplex(1024);
+        let (r, w) = tokio::io::split(host);
+        let peer = Peer::spawn(
+            r,
+            w,
+            Arc::new(|_, _| panic!("malformed request dispatched")),
+        );
+        let (r, mut w) = tokio::io::split(agent);
+        let mut lines = BufReader::new(r).lines();
+        let reply = async {
+            let request: Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+            frame["jsonrpc"] = json!("2.0");
+            frame["id"] = request["id"].clone();
+            w.write_all(format!("{frame}\n").as_bytes()).await
+        };
+        let (result, sent) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(peer.request("session.updateConfig", json!({})), reply)
+        })
+        .await?;
+        sent?;
+        assert!(!result.unwrap_err().is::<rpc_peer::RpcResponseError>());
+        assert!(!peer.alive());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn local_file_preview_respects_folder_and_binary_limits() -> Result<()> {
     let tmp = tempdir()?;
     std::fs::write(tmp.path().join("file"), "ABC東京")?;

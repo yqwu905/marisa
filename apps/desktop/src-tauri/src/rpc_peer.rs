@@ -97,7 +97,11 @@ impl Peer {
                     break;
                 }
                 let Some(inner) = weak.upgrade() else { break };
-                if let Some(m) = v["method"].as_str() {
+                if let Some(method) = v.get("method") {
+                    let Some(m) = method.as_str() else { break };
+                    if v.get("result").is_some() || v.get("error").is_some() {
+                        break;
+                    }
                     let params = v.get("params").cloned().unwrap_or(json!({}));
                     let h = handler.clone();
                     if let Some(id) = v.get("id").cloned() {
@@ -120,6 +124,8 @@ impl Peer {
                     } else if !m.starts_with("event.") || h(m.into(), params).await.is_err() {
                         break;
                     }
+                } else if v.get("params").is_some() {
+                    break;
                 } else if let Some(id) = v["id"].as_str() {
                     let reply = inner.pending.lock().remove(id);
                     if let Some(tx) = reply {

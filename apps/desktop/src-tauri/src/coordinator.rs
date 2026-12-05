@@ -3380,7 +3380,7 @@ mod tests {
             }
         }
         assert!(token_event);
-        let approval = json!({"turnId":1,"request":{"id":"approval","sessionId":leaf,"rootSessionId":"foreign","toolCallId":"tc","toolName":"edit","args":{},
+        let approval = json!({"turnId":1,"request":{"id":"approval","sessionId":leaf,"rootSessionId":"foreign","toolCallId":"tc","toolName":"edit","args":{},"intent":"Update the sample file.",
             "cwd":"/","nodeHost":"forged","source":"ask_mode","createdAt":"now"}});
         let ask = |rid: &str| {
             json!({"turnId":if rid == "third" {2} else {1},"request":{"id":rid,"sessionId":leaf,"rootSessionId":"foreign","toolCallId":"tc","cwd":"/",
@@ -3393,6 +3393,7 @@ mod tests {
         while let Some((name, v)) = ui.recv().await {
             if name == "marisa://approval-required" {
                 assert_eq!(v["rootSessionId"], root);
+                assert_eq!(v["intent"], "Update the sample file.");
                 break;
             }
         }

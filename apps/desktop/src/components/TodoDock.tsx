@@ -8,6 +8,7 @@ import {
   Loader2,
 } from "lucide-react";
 import type { ChatToolCallView, SessionTodoState, TodoItem } from "@marisa/shared";
+import { ToolCallIntent } from "./ToolCallIntent";
 
 export const COMPACT_ROW_BUDGET = 8;
 
@@ -416,7 +417,11 @@ export const TodoToolCallPill: React.FC<TodoToolCallPillProps> = ({ toolCall }) 
           <span className="font-mono-code shrink-0 rounded-[5px] border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--fg)]">
             todo{action ? ` · ${action}` : ""}
           </span>
-          <span className="truncate text-[var(--fg-2)]">{summary}</span>
+          {toolCall.intent ? (
+            <ToolCallIntent intent={toolCall.intent} />
+          ) : (
+            <span className="truncate text-[var(--fg-2)]">{summary}</span>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {toolCall.status === "running" ? (

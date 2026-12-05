@@ -344,6 +344,7 @@ export interface ApprovalRequest {
   rootSessionId: string;
   toolCallId: string;
   toolName: string;
+  intent?: string;
   args: Record<string, unknown>;
   cwd: string;
   nodeHost: string;
@@ -361,6 +362,7 @@ export interface ApprovalDecision {
 export interface ChatToolCallView {
   toolCallId: string;
   toolName: string;
+  intent?: string;
   args: Record<string, unknown>;
   status: "running" | "done" | "error";
   output: string;
@@ -518,6 +520,7 @@ export type SessionEventPayload =
       kind: "tool_start";
       toolCallId: string;
       toolName: string;
+      intent?: string;
       args: Record<string, unknown>;
     }
   | { kind: "tool_update"; toolCallId: string; outputDelta: string }

@@ -3,15 +3,19 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type {
   AgentSessionRecord,
+  ApprovalRequest,
   AskUserQuestionRequest,
   TodoItem,
 } from "@marisa/shared";
 import {
   AskUserQuestionCard,
+  AskUserQuestionResultCard,
   buildAnswersPayload,
   type QuestionDraft,
 } from "../../components/AskUserQuestionCard";
-import { computeCompactTodoView } from "../../components/TodoDock";
+import { ApprovalCard } from "../../components/ApprovalCard";
+import { SubagentToolCallPill } from "../../components/SubagentCard";
+import { computeCompactTodoView, TodoToolCallPill } from "../../components/TodoDock";
 import {
   beginPendingSnapshot,
   beginSessionSnapshot,
@@ -784,5 +788,31 @@ describe("Commit-bound lease release, container filtering, serialized config, an
     expect(guard.isCurrent("s-2", seqB)).toBe(true);
     guard.end("s-2");
     expect(guard.size()).toBe(0);
+  });
+});
+
+describe("Tool call intent", () => {
+  const intent = "确认构建设置后再继续";
+  const call = { toolCallId: "tc", args: {}, status: "running" as const, output: "" };
+
+  it.each([
+    ["ask_user_question", AskUserQuestionResultCard],
+    ["subagent", SubagentToolCallPill],
+    ["todo", TodoToolCallPill],
+  ] as const)("renders intent beside the %s tool name", (toolName, Card) => {
+    const html = renderToStaticMarkup(React.createElement(Card, {
+      toolCall: { ...call, toolName, intent },
+    }));
+    expect(html).toContain(`title="${intent}">${intent}</span>`);
+  });
+
+  it("shows the intent and proposed arguments before the decision buttons", () => {
+    const request: ApprovalRequest = {
+      id: "a", sessionId: "s", rootSessionId: "s", toolCallId: "tc",
+      toolName: "bash", args: { command: "pnpm test" }, intent, cwd: "/repo",
+      nodeHost: "local", source: "ask_mode", riskSummary: null, createdAt: "2026-12-05T00:00:00Z",
+    };
+    const html = renderToStaticMarkup(React.createElement(ApprovalCard, { request, onDecide: async () => {} }));
+    expect(html).toMatch(/确认构建设置后再继续[\s\S]*pnpm test[\s\S]*允许/);
   });
 });

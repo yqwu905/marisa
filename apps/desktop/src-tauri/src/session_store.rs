@@ -192,10 +192,19 @@ fn parse(lines: &[String]) -> Result<Vec<ChatMessageView>> {
         {
             if let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) {
                 calls.insert(id.into(), (out.len(), ts.len()));
+                let mut args = b["arguments"].as_object().cloned().unwrap_or_default();
+                let intent = args.remove("intent").and_then(|value| {
+                    value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
                 ts.push(ChatToolCallView {
                     tool_call_id: id.into(),
                     tool_name: name.into(),
-                    args: b["arguments"].as_object().cloned().unwrap_or_default(),
+                    args,
+                    intent,
                     status: ChatToolCallViewStatus::Running,
                     output: String::new(),
                     diff: None,

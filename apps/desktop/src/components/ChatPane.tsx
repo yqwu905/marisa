@@ -46,6 +46,7 @@ import {
 } from "../lib/tokenFormat";
 import { DiffViewer, LightweightMarkdown } from "../lib/markdown";
 import { ApprovalCard } from "./ApprovalCard";
+import { ToolCallIntent } from "./ToolCallIntent";
 import {
   AskUserQuestionCard,
   AskUserQuestionResultCard,
@@ -564,12 +565,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                           className="rounded-[9px] border border-[var(--border-card)] bg-[var(--surface)] p-2.5"
                         >
                           <div className="flex items-center justify-between gap-2 text-[12px]">
-                            <span className="font-mono-code inline-flex items-center gap-1.5 font-medium text-[var(--fg)]">
-                              <Wrench className="h-3.5 w-3.5 text-[var(--fg-3)]" />
-                              {tc.toolName}
-                            </span>
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span className="font-mono-code inline-flex shrink-0 items-center gap-1.5 font-medium text-[var(--fg)]">
+                                <Wrench className="h-3.5 w-3.5 text-[var(--fg-3)]" />
+                                {tc.toolName}
+                              </span>
+                              <ToolCallIntent intent={tc.intent} />
+                            </div>
                             <span
-                              className={`text-[11.5px] font-medium ${
+                              className={`shrink-0 text-[11.5px] font-medium ${
                                 tc.status === "running"
                                   ? "text-[var(--working)]"
                                   : tc.isError

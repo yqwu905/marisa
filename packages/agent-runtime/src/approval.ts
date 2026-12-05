@@ -7,6 +7,7 @@ import type { ModelRuntime, ToolCallEventResult } from "@earendil-works/pi-codin
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ApprovalDecision, ApprovalMode, ApprovalRequest } from "@marisa/shared";
 import type { HostClient } from "./host-client.js";
+import { splitToolArguments } from "./tools/intent.js";
 
 interface ToolCall { toolCallId: string; toolName: string; input: Record<string, unknown> }
 interface Context { sessionId: string; rootSessionId: string; cwd: string; nodeHost: string }
@@ -98,8 +99,10 @@ export class ApprovalPolicy {
     let riskSummary: string | null = null;
     try {
       const turnId = this.currentTurn();
+      const { args, intent } = splitToolArguments(call.input);
+      const action = { ...call, input: args };
       if (mode === "smart") {
-        riskSummary = obviousRisk(call, this.context.cwd) ?? null;
+        riskSummary = obviousRisk(action, this.context.cwd) ?? null;
         if (!riskSummary) {
           try {
             const timeout = AbortSignal.timeout(15_000);
@@ -110,7 +113,7 @@ export class ApprovalPolicy {
               const abort = () => reject(judgeSignal.reason);
               if (judgeSignal.aborted) { abort(); return; }
               judgeSignal.addEventListener("abort", abort, { once: true });
-              this.classify(call, this.context.cwd, judgeSignal).then(resolve, reject)
+              this.classify(action, this.context.cwd, judgeSignal).then(resolve, reject)
                 .finally(() => judgeSignal.removeEventListener("abort", abort));
             });
             judgeSignal.throwIfAborted();
@@ -121,7 +124,7 @@ export class ApprovalPolicy {
       }
       signal?.throwIfAborted();
       const request: ApprovalRequest = { ...this.context, id: randomUUID(), toolName: call.toolName,
-        toolCallId: call.toolCallId, args: call.input, createdAt: new Date().toISOString(),
+        toolCallId: call.toolCallId, args, intent, createdAt: new Date().toISOString(),
         source: mode === "ask" ? "ask_mode" : "smart_escalated", riskSummary };
       const cancel = new AbortController();
       const wait = signal ? AbortSignal.any([signal, cancel.signal]) : cancel.signal;

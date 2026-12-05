@@ -56,6 +56,12 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
         </div>
       </div>
 
+      {request.intent && (
+        <p className="mt-2.5 whitespace-pre-wrap break-words text-[13px] text-[var(--fg)]">
+          {request.intent}
+        </p>
+      )}
+
       {request.riskSummary && (
         <div className="mt-2.5 rounded-[7px] bg-[var(--warning-bg)] px-2.5 py-1.5 text-[12.5px] text-[var(--warning-text)]">
           {request.riskSummary}

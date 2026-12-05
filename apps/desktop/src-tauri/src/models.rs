@@ -557,6 +557,8 @@ pub struct ApprovalRequest {
     pub root_session_id: String,
     pub tool_call_id: String,
     pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
     pub args: Map<String, Value>,
     pub cwd: String,
     pub node_host: String,
@@ -587,6 +589,8 @@ pub enum ChatToolCallViewStatus {
 pub struct ChatToolCallView {
     pub tool_call_id: String,
     pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
     pub args: Map<String, Value>,
     pub status: ChatToolCallViewStatus,
     pub output: String,
@@ -850,6 +854,8 @@ pub enum SessionEventPayload {
     ToolStart {
         tool_call_id: String,
         tool_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<String>,
         args: Map<String, Value>,
     },
     #[serde(rename = "tool_update")]

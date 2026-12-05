@@ -4,7 +4,9 @@ import { isDeepStrictEqual } from "node:util";
 import { isAbsolute, join } from "node:path";
 import { stat } from "node:fs/promises";
 import {
-  createAgentSession, createBashToolDefinition, DefaultResourceLoader, getAgentDir, ModelRuntime,
+  createAgentSession, createBashToolDefinition, createEditToolDefinition, createFindToolDefinition,
+  createGrepToolDefinition, createLsToolDefinition, createReadToolDefinition, createWriteToolDefinition,
+  DefaultResourceLoader, defineTool, getAgentDir, ModelRuntime,
   SessionManager, SettingsManager, type AgentSession, type FileEntry,
 } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
@@ -30,7 +32,6 @@ type Open = Methods["session.open"]["params"];
 type Update = Methods["session.updateConfig"]["params"];
 export type Mode = Methods["runtime.ping"]["result"]["mode"];
 export const version = pkg.version;
-const native = ["read", "write", "edit", "bash", "grep", "find", "ls"];
 
 function modelByName(runtime: ModelRuntime, name?: string | null, required = true) {
   if (!name) return undefined;
@@ -250,9 +251,21 @@ export class SessionHub {
       sessionId: session.id, rootSessionId, timestamp: new Date().toISOString(),
       payload: payload.kind === "status_changed" && turnId !== undefined ? { ...payload, turnId } : payload,
     });
+    const coordinator = session.scope === "project";
+    const nativeTools = coordinator ? [] : [
+      defineTool(createReadToolDefinition(cwd, { autoResizeImages: settings.getImageAutoResize() })),
+      defineTool(createWriteToolDefinition(cwd)),
+      defineTool(createEditToolDefinition(cwd)),
+      defineTool(createBashToolDefinition(cwd, remote ? { spawnHook: bashProxyHook(proxyConfig) } : {
+        commandPrefix: settings.getShellCommandPrefix(), shellPath: settings.getShellPath(),
+      })),
+      defineTool(createGrepToolDefinition(cwd)),
+      defineTool(createFindToolDefinition(cwd)),
+      defineTool(createLsToolDefinition(cwd)),
+    ];
     const questions = new Questions();
     const initialTodos = replayFromBranch(entries);
-    const tools = [...marisaTools(this.host, session), questions.tool(this.host, {
+    const tools = [...nativeTools, ...marisaTools(this.host, session), questions.tool(this.host, {
       sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
     }, currentTurn)];
     let pi: AgentSession | undefined;
@@ -277,14 +290,12 @@ export class SessionHub {
           const result = questions.validationResult(message.toolCallId, true);
           if (message.isError && result) return { message: { ...message, ...result, isError: false } };
         });
-        if (remote && session.scope !== "project") extension.registerTool(createBashToolDefinition(cwd, { spawnHook: bashProxyHook(proxyConfig) }));
         extension.on("before_agent_start", e => ({ systemPrompt: orientation(session.scope, context) + "\n\n" + e.systemPrompt }));
         extension.on("tool_call", (call, ctx) => approval.check(session.approvalMode, call, ctx.signal));
       }],
     });
     await loader.reload();
-    const coordinator = session.scope === "project";
-    const names = [...(coordinator ? [] : native), ...tools.map(t => t.name), "todo"];
+    const names = [...tools.map(t => t.name), "todo"];
     try {
       ({ session: pi } = await createAgentSession({
         cwd, agentDir: this.agentDir, settingsManager: settings, modelRuntime: runtime, sessionManager: manager,

@@ -16,6 +16,7 @@ import type {
   ChatToolCallView,
 } from "@marisa/shared";
 import { LightweightMarkdown } from "../lib/markdown";
+import { ToolCallIntent } from "./ToolCallIntent";
 
 export interface QuestionDraft {
   optionIndex: number | null;
@@ -752,12 +753,15 @@ export const AskUserQuestionResultCard: React.FC<AskUserQuestionResultCardProps>
   return (
     <div className="rounded-[9px] border border-[var(--border-card)] bg-[var(--surface)] px-3 py-2.5">
       <div className="flex items-center justify-between gap-2 text-[12px]">
-        <span className="font-mono-code inline-flex items-center gap-1.5 font-medium text-[var(--fg)]">
-          <HelpCircle className="h-3.5 w-3.5 text-[var(--fg-3)]" />
-          ask_user_question
-        </span>
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="font-mono-code inline-flex shrink-0 items-center gap-1.5 font-medium text-[var(--fg)]">
+            <HelpCircle className="h-3.5 w-3.5 text-[var(--fg-3)]" />
+            ask_user_question
+          </span>
+          <ToolCallIntent intent={toolCall.intent} />
+        </div>
         <span
-          className={`text-[11.5px] font-medium ${
+          className={`shrink-0 text-[11.5px] font-medium ${
             running
               ? "text-[var(--working)]"
               : details?.error || toolCall.isError

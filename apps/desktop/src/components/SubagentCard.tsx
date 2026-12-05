@@ -27,6 +27,7 @@ import type { SubagentRunSummary } from "../state/useMarisaStore";
 import { formatTokenCount, formatTokenSpeed } from "../lib/tokenFormat";
 import { DiffViewer, LightweightMarkdown } from "../lib/markdown";
 import { AskUserQuestionResultCard } from "./AskUserQuestionCard";
+import { ToolCallIntent } from "./ToolCallIntent";
 import { MiniTodoStrip, TodoToolCallPill } from "./TodoDock";
 
 interface SubagentCardProps {
@@ -392,19 +393,22 @@ export const SubagentCard: React.FC<SubagentCardProps> = ({
                             key={tc.toolCallId}
                             className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-2"
                           >
-                            <div className="flex items-center justify-between text-[12px]">
-                              <span className="font-mono-code inline-flex items-center gap-1.5 text-[var(--fg)]">
-                                <Wrench className="h-3.5 w-3.5 text-[var(--fg-3)]" />
-                                {tc.toolName}
-                              </span>
+                            <div className="flex items-center justify-between gap-2 text-[12px]">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span className="font-mono-code inline-flex shrink-0 items-center gap-1.5 text-[var(--fg)]">
+                                  <Wrench className="h-3.5 w-3.5 text-[var(--fg-3)]" />
+                                  {tc.toolName}
+                                </span>
+                                <ToolCallIntent intent={tc.intent} />
+                              </div>
                               <span
-                                className={
+                                className={`shrink-0 ${
                                   tc.status === "running"
                                     ? "text-[var(--working)]"
                                     : tc.isError
                                     ? "text-[var(--danger)]"
                                     : "text-[var(--success-text)]"
-                                }
+                                }`}
                               >
                                 {tc.status === "running"
                                   ? "运行中"
@@ -584,7 +588,9 @@ export const SubagentToolCallPill: React.FC<SubagentToolCallPillProps> = ({
               {model}
             </span>
           )}
-          {promptText && (
+          {toolCall.intent ? (
+            <ToolCallIntent intent={toolCall.intent} />
+          ) : promptText && (
             <span className="truncate text-[var(--fg-3)]">{promptText}</span>
           )}
         </div>

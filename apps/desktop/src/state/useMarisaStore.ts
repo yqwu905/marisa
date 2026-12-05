@@ -1189,6 +1189,7 @@ export function useMarisaStore(): MarisaStore {
             target.toolCalls!.push({
               toolCallId: payload.toolCallId,
               toolName: payload.toolName,
+              intent: payload.intent,
               args: payload.args,
               status: "running",
               output: "",

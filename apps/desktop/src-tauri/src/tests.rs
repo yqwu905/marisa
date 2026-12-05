@@ -187,7 +187,7 @@ fn history_reads_pi_text_thinking_and_tool_results_offline() -> Result<()> {
     let entries = [
         json!({"type":"session","id":"s"}),
         json!({"type":"message","id":"u","timestamp":"now","message":{"role":"user","content":"Hello\u{2028}world"}}),
-        json!({"type":"message","id":"a","message":{"role":"assistant","timestamp":1000,"content":[{"type":"thinking","thinking":"think"},{"type":"text","text":"answer"},{"type":"toolCall","id":"tool","name":"edit","arguments":{"path":"a"}}]}}),
+        json!({"type":"message","id":"a","message":{"role":"assistant","timestamp":1000,"content":[{"type":"thinking","thinking":"think"},{"type":"text","text":"answer"},{"type":"toolCall","id":"tool","name":"edit","arguments":{"path":"a","intent":" Update the requested file. "}},{"type":"toolCall","id":"legacy","name":"read","arguments":{"path":"b"}}]}}),
         json!({"type":"message","id":"r","message":{"role":"toolResult","toolCallId":"tool","content":[{"type":"text","text":"failed"}],"isError":true,"details":{"diff":"diff","patch":"patch"}}}),
     ];
     let lines: Vec<_> = entries.iter().map(Value::to_string).collect();
@@ -205,6 +205,9 @@ fn history_reads_pi_text_thinking_and_tool_results_offline() -> Result<()> {
     assert_eq!(t.status, ChatToolCallViewStatus::Error);
     assert_eq!(t.diff.as_deref(), Some("diff"));
     assert_eq!(t.output, "failed");
+    assert_eq!(t.intent.as_deref(), Some("Update the requested file."));
+    assert_eq!(json!(t.args), json!({"path":"a"}));
+    assert!(m[1].tool_calls.as_ref().unwrap()[1].intent.is_none());
     assert!(store.lines("../s").is_err());
     Ok(())
 }

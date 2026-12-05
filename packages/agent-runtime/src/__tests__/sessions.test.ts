@@ -123,11 +123,11 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
   const home = await mkdtemp(join(tmpdir(), "marisa-test-"));
   const requests: { url: string; token: string | string[] | undefined; body: any }[] = [];
   const sequence: ToolUse[] = [
-    edit,
-    { name: "bash", input: { command: 'printf "proxy=%s" "$HTTPS_PROXY"' } },
+    { ...edit, input: { ...edit.input, intent: "Apply the requested change to the sample." } },
+    { name: "bash", input: { command: 'printf "proxy=%s" "$HTTPS_PROXY"', intent: " Check the shell proxy. " } },
     { name: "grep", input: { pattern: "after", path: "sample.txt" } },
     { name: "find", input: { pattern: "*.txt" } },
-    { name: "todo", input: { action: "create", tasks: JSON.stringify([{ subject: "Verify history" }]) } },
+    { name: "todo", input: { action: "create", intent: "Track the history check.", tasks: JSON.stringify([{ subject: "Verify history" }]) } },
     { name: "ask_user_question", input: { questions: "[]" } },
     { name: "ask_user_question", input: { questions: [{ question: "Proceed?", header: "Plan",
       options: [{ label: "Yes", description: "Continue" }, { label: "No", description: "Stop" }] }] } },
@@ -174,12 +174,26 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
       expect.stringContaining("/llm/anthropic/https://api.anthropic.com/v1/messages"), "ephemeral",
     ]));
     expect(JSON.stringify(requests[0].body.system)).toContain("Folder Subagent [source]");
+    expect(JSON.stringify(requests[0].body.system)).toContain("Include intent in every tool call");
     expect(requests[0].body.tools.map((t: { name: string }) => t.name)).toContain("grep");
+    for (const tool of requests[0].body.tools) {
+      const intent = tool.input_schema.properties.intent;
+      expect(intent?.anyOf ?? [intent], tool.name).toContainEqual(expect.objectContaining({ type: "string" }));
+    }
     expect(await readFile(join(cwd, "sample.txt"), "utf8")).toBe("after\n");
     const running = rt.events.map(e => e.payload).find(e => e.kind === "status_changed" && e.status === "running");
     expect(running).toMatchObject({ turnId: expect.any(Number) });
     expect(rt.inputTurns).toEqual(Array(3).fill(running?.kind === "status_changed" && running.turnId));
-    expect(rt.approval).toMatchObject({ source: "ask_mode", nodeHost: "ssh-1", rootSessionId: "parent" });
+    expect(rt.approval).toMatchObject({
+      source: "ask_mode", nodeHost: "ssh-1", rootSessionId: "parent", intent: "Check the shell proxy.",
+    });
+    expect(rt.approval.args).toEqual({ command: 'printf "proxy=%s" "$HTTPS_PROXY"' });
+    const toolStarts = rt.events.map(e => e.payload).filter(e => e.kind === "tool_start");
+    expect(toolStarts.find(e => e.toolName === "edit")).toMatchObject({
+      intent: "Apply the requested change to the sample.", args: edit.input,
+    });
+    expect(toolStarts.find(e => e.toolName === "todo")?.intent).toBe("Track the history check.");
+    expect(toolStarts.find(e => e.toolName === "find")?.intent).toBeUndefined();
     expect(rt.events.every(e => e.sessionId === "s" && e.rootSessionId === "parent")).toBe(true);
     expect(rt.events.map(e => e.payload)).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: "text_delta", delta: "done" }), { kind: "turn_end" }, { kind: "agent_end" },
@@ -194,6 +208,9 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     const completions = rt.events.flatMap(({ payload }) =>
       payload.kind === "message_end" && payload.usage ? [payload] : []);
     expect(assistantEntries).toHaveLength(requests.length);
+    expect(assistantEntries[1].message.content).toContainEqual(expect.objectContaining({
+      name: "bash", arguments: sequence[1].input,
+    }));
     expect(completions).toHaveLength(assistantEntries.length);
     expect(rt.batches.every(batch => batch.batchId)).toBe(true);
     expect(new Set(rt.batches.map(batch => batch.batchId)).size).toBe(rt.batches.length);

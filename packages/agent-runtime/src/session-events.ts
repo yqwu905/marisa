@@ -3,6 +3,7 @@ import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { MessageTokenUsage, SessionEventPayload } from "@marisa/shared";
 import { isRecord } from "./rpc-transport.js";
+import { splitToolArguments } from "./tools/intent.js";
 
 function textOf(value: unknown, kind = "text"): string {
   if (typeof value === "string") return kind === "text" ? value : "";
@@ -116,7 +117,8 @@ export function eventTranslator(emit: (event: SessionEventPayload) => void,
         return;
       }
       case "tool_execution_start":
-        return emit({ kind: "tool_start", toolCallId: event.toolCallId, toolName: event.toolName, args: event.args });
+        return emit({ kind: "tool_start", toolCallId: event.toolCallId, toolName: event.toolName,
+          ...splitToolArguments(isRecord(event.args) ? event.args : {}) });
       case "tool_execution_update": {
         const output = textOf(event.partialResult?.content);
         const previous = toolOutputs.get(event.toolCallId) ?? "";

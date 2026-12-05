@@ -6,6 +6,7 @@ import type { HostClient } from "../host-client.js";
 import { tool } from "./definition.js";
 import { subagentTool } from "./subagent.js";
 import { taskTools } from "./tasks.js";
+import { withToolIntent } from "./intent.js";
 
 export function marisaTools(host: HostClient, session: AgentSessionRecord): ToolDefinition<any>[] {
   const project = { projectId: session.projectId };
@@ -31,6 +32,6 @@ export function marisaTools(host: HostClient, session: AgentSessionRecord): Tool
   return [...tools, subagentTool(host, session)];
 }
 
-export function registerTools(pi: ExtensionAPI, tools: ReturnType<typeof marisaTools>) {
-  for (const tool of tools) pi.registerTool(tool);
+export function registerTools(pi: ExtensionAPI, tools: ToolDefinition<any>[]) {
+  for (const tool of tools) pi.registerTool(withToolIntent(tool));
 }

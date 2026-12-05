@@ -51,6 +51,7 @@ import {
   AskUserQuestionResultCard,
 } from "./AskUserQuestionCard";
 import { SubagentCard, SubagentToolCallPill } from "./SubagentCard";
+import { ServerBashToolCard } from "./ServerBashToolCard";
 import { TodoDock, TodoToolCallPill } from "./TodoDock";
 import { ModelPicker } from "./ModelPicker";
 import { ApprovalModePicker, OptionPicker } from "./OptionPicker";
@@ -530,6 +531,16 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                           <SubagentToolCallPill
                             key={tc.toolCallId}
                             toolCall={tc}
+                          />
+                        );
+                      }
+                      if (tc.toolName === "server_bash") {
+                        return (
+                          <ServerBashToolCard
+                            key={tc.toolCallId}
+                            toolCall={tc}
+                            serverMap={serverMap}
+                            folders={folders}
                           />
                         );
                       }

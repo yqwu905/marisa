@@ -1,3 +1,4 @@
+use crate::bash::{BashOutput as RemoteBashOutput, OutputTail};
 use crate::{
     credentials, db,
     models::*,
@@ -882,6 +883,59 @@ impl Remote {
         }
         result
     }
+    pub async fn exec_bash(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+        timeout: Duration,
+        stop: &CancellationToken,
+    ) -> Result<RemoteBashOutput> {
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        let mut tail = OutputTail::default();
+        let mut channel = tokio::select! { biased;
+            _ = stop.cancelled() => bail!("Command aborted"),
+            _ = self.closing.cancelled() => bail!("SSH connection closed"),
+            _ = &mut deadline => return Ok(tail.finish(None, true)),
+            channel = self.channel() => channel?,
+        };
+        let script = build_remote_bash_script(command, cwd, self.proxy.as_ref());
+        let execute = async {
+            channel.exec(true, script).await?;
+            let mut code = None;
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                        tail.push(&data)
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => code = Some(i64::from(exit_status)),
+                    ChannelMsg::ExitSignal { .. } => code = None,
+                    ChannelMsg::Failure => bail!("SSH server rejected the command"),
+                    ChannelMsg::Close => return Ok(code),
+                    _ => {}
+                }
+            }
+            bail!("SSH connection closed")
+        };
+        let result = tokio::select! { biased;
+            _ = stop.cancelled() => Err(anyhow!("Command aborted")),
+            _ = self.closing.cancelled() => Err(anyhow!("SSH connection closed")),
+            _ = &mut deadline => Ok(None),
+            result = execute => result.map(Some),
+        };
+        if let Ok(Some(code)) = result {
+            return Ok(tail.finish(code, false));
+        }
+        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
+            let _ = channel.signal(Sig::TERM).await;
+            let _ = channel.eof().await;
+            let _ = channel.close().await;
+        })
+        .await;
+        result?;
+        Ok(tail.finish(None, true))
+    }
+
     pub async fn channel(&self) -> Result<Channel<client::Msg>> {
         Ok(self.client.channel_open_session().await?)
     }
@@ -936,6 +990,42 @@ impl Remote {
         Ok(path)
     }
 }
+fn build_remote_bash_script(
+    command: &str,
+    cwd: Option<&str>,
+    proxy: Option<&RemoteProxyConfig>,
+) -> String {
+    let mut script = String::new();
+    if let Some(dir) = cwd {
+        let dir = match dir {
+            "~" => r#""$HOME""#.to_owned(),
+            _ if dir.starts_with("~/") => format!(r#""$HOME"/{}"#, quote(&dir[2..])),
+            _ => quote(dir),
+        };
+        script.push_str(&format!("cd {dir} || exit 1\n"));
+    }
+    if let Some(url) = proxy
+        .filter(|p| p.proxy_bash_enabled)
+        .and_then(|p| p.http_proxy_url.as_deref())
+    {
+        let url = quote(url);
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            script.push_str(&format!("export {name}={url}\n"));
+        }
+        script.push_str("export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost\n");
+    }
+    let command = quote(command);
+    script.push_str(&format!("if command -v bash >/dev/null 2>&1; then exec bash -c {command} </dev/null; else exec sh -c {command} </dev/null; fi"));
+    script
+}
+
 pub fn quote(v: &str) -> String {
     format!("'{}'", v.replace('\'', "'\"'\"'"))
 }
@@ -1328,6 +1418,63 @@ mod tests {
             std::fs::write(&path, invalid)?;
             assert!(verify_known_hosts(&path, "example.com", 22, &key).is_err());
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bash_script_tests {
+    use super::*;
+
+    #[test]
+    fn remote_shell_expands_only_the_home_prefix_and_preserves_command_quoting() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let name = "a 'quoted' $HOME";
+        let dir = home.path().join(name);
+        std::fs::create_dir(&dir)?;
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin)?;
+        std::os::unix::fs::symlink("/bin/sh", bin.join("sh"))?;
+        let proxy = RemoteProxyConfig {
+            http_proxy_url: Some("http://proxy.test/it's-a-path".into()),
+            proxy_bash_enabled: true,
+            llm_gateway_token: Some("secret-test-value".into()),
+            llm_gateway_url: None,
+            available_models: None,
+        };
+        for path in ["/bin", bin.to_str().unwrap()] {
+            for (cwd, expected) in [
+                ("~".to_owned(), home.path()),
+                (format!("~/{name}"), dir.as_path()),
+                (dir.to_str().unwrap().into(), dir.as_path()),
+            ] {
+                let script = build_remote_bash_script(
+                    "printf '%s|%s|%s' \"$PWD\" \"$HTTPS_PROXY\" \"it's literal\"",
+                    Some(&cwd),
+                    Some(&proxy),
+                );
+                assert!(!script.contains("secret-test-value"));
+                let result = std::process::Command::new("/bin/sh")
+                    .env_clear()
+                    .env("HOME", home.path())
+                    .env("PATH", path)
+                    .args(["-c", &script])
+                    .output()?;
+                assert!(result.status.success(), "{:?}", result.stderr);
+                assert_eq!(
+                    String::from_utf8(result.stdout)?,
+                    format!(
+                        "{}|http://proxy.test/it's-a-path|it's literal",
+                        expected.display()
+                    )
+                );
+            }
+        }
+        let disabled = RemoteProxyConfig {
+            proxy_bash_enabled: false,
+            ..proxy
+        };
+        assert!(!build_remote_bash_script("pwd", None, Some(&disabled)).contains("export "));
         Ok(())
     }
 }

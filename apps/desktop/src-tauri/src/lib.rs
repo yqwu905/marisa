@@ -1,3 +1,4 @@
+mod bash;
 mod binaries;
 mod browser;
 mod commands;

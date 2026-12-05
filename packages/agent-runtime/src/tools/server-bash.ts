@@ -1,0 +1,30 @@
+import { defineTool } from "@earendil-works/pi-coding-agent";
+import type { AgentSessionRecord } from "@marisa/shared";
+import { Type } from "typebox";
+import type { HostClient } from "../host-client.js";
+
+export function serverBashTool(host: HostClient, session: AgentSessionRecord, currentTurn?: () => number) {
+  const string = Type.String({ minLength: 1 });
+  const description = "Run a one-off bash command on a project server or in a project folder. Specify a server ID/name or folder ID/alias.";
+  return defineTool({
+    name: "server_bash", label: "Server bash", description, promptSnippet: description,
+    parameters: Type.Object({
+      command: string, serverIdOrName: Type.Optional(string), folderIdOrAlias: Type.Optional(string),
+      cwd: Type.Optional(string), timeoutSec: Type.Optional(Type.Integer({ minimum: 1, maximum: 300 })),
+    }, { additionalProperties: false }),
+    async execute(toolCallId, { command, serverIdOrName, folderIdOrAlias, cwd, timeoutSec }, signal) {
+      if (!command.trim()) throw new Error("command must not be blank");
+      if (!serverIdOrName && !folderIdOrAlias) throw new Error("Specify serverIdOrName or folderIdOrAlias");
+      const result = await host.call("host.server.bash", {
+        projectId: session.projectId, sessionId: session.id, ...(currentTurn ? { turnId: currentTurn() } : {}),
+        toolCallId, command, serverIdOrName, folderIdOrAlias, cwd, timeoutSec,
+      }, signal);
+      const isError = result.timedOut || result.exitCode !== 0;
+      const parts = [result.output || (isError ? "" : "(no output)")];
+      if (result.truncated) parts.push("[Output truncated to last 64KB]");
+      if (result.timedOut) parts.push(`Command timed out after ${timeoutSec ?? 60} seconds`);
+      else if (isError) parts.push(`Command exited with code ${result.exitCode ?? "unknown"}`);
+      return { content: [{ type: "text", text: parts.filter(Boolean).join("\n\n") }], details: result, isError };
+    },
+  });
+}

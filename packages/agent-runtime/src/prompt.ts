@@ -9,9 +9,14 @@ export function orientation(scope: SessionScope, context: SessionInitContext): s
   return [
     "Role: " + role, "Project: " + project.name,
     "Include intent in every tool call. In one short sentence in the user's language, explain what the call is meant to accomplish for the current task.",
-    "Use subagent to create or manage child agents. Project sessions must select a folder when creating a child.",
+    "Use server_bash directly for simple targeted commands, inspections, status checks, and one-off operations on a project server or folder.",
+    "Use subagent for multi-step or substantial work in a folder. Project sessions must select a folder when creating a child.",
     linkedTask && "Linked task: " + linkedTask.key + " [" + linkedTask.status + "] "
       + linkedTask.title + (linkedTask.description ? " — " + linkedTask.description : ""),
+    ...(context.servers?.length ? [
+      "Servers\n| Name | ID | Host |\n| --- | --- | --- |",
+      ...context.servers.map(s => "| " + [s.name, s.id, s.host].map(cell).join(" | ") + " |"),
+    ] : []),
     "Folders\n| Alias | Host | Directory | Description |\n| --- | --- | --- | --- |",
     ...folders.map(f => "| " + [f.alias, f.sshServerId ?? "local", f.path, f.description].map(cell).join(" | ") + " |"),
     "MEMORY.md\n" + memoryIndexContent.split("\n", 200).join("\n"),

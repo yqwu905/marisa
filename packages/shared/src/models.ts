@@ -35,6 +35,25 @@ export interface SshServer {
   updatedAt: string;
 }
 
+interface ServerBashLocation {
+  nodeHost: string;
+  serverName: string | null;
+  folderAlias: string | null;
+  cwd: string;
+}
+
+export interface ServerBashTargetInfo extends ServerBashLocation {
+  effectiveApprovalMode: ApprovalMode;
+}
+
+export interface ServerBashResult extends ServerBashLocation {
+  exitCode: number | null;
+  output: string;
+  truncated: boolean;
+  timedOut: boolean;
+  durationMs: number;
+}
+
 export interface SshServerPublicInfo {
   id: string;
   name: string;

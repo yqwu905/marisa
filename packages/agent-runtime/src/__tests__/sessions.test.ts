@@ -40,6 +40,12 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
     } else if (f.method === "event.session") {
       events.push(f.params);
       if (f.params.payload.kind === "agent_end") completed();
+    } else if (f.method === "host.server.bashTarget") {
+      send({ id: f.id, result: { nodeHost: "ssh-1", serverName: "Build", folderAlias: "source", cwd: "/srv/work", effectiveApprovalMode: "ask" } });
+    } else if (f.method === "host.server.bash") {
+      inputTurns.push(f.params.turnId);
+      send({ id: f.id, result: { nodeHost: "ssh-1", serverName: "Build", folderAlias: "source", cwd: "/srv/work",
+        output: "/srv/work", exitCode: 0, timedOut: false, truncated: false, durationMs: 2 } });
     } else if (f.method === "host.question.request") {
       inputTurns.push(f.params.turnId);
       const q = f.params.request;
@@ -251,7 +257,7 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
       expect(await rt.call("session.prompt", { sessionId: "s", text: "late", streamingBehavior })).toEqual({ accepted: false });
     }
     expect(rt.lines).toEqual(history);
-    expect((await rt.call("runtime.ping", {})).activeSessions).toBe(1);
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ activeSessions: 1, serverBash: true });
     await rt.call("session.abort", { sessionId: "s" });
   } finally {
     await rt.end();
@@ -274,10 +280,11 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
   const server = createServer(async (req, res) => {
     let text = "";
     for await (const chunk of req) text += chunk;
+    const first = !body;
     body = JSON.parse(text);
     key = req.headers["x-api-key"];
     res.writeHead(200, { "content-type": "text/event-stream" });
-    res.end(anthropicStream());
+    res.end(anthropicStream(first ? { name: "server_bash", input: { command: "pwd", folderIdOrAlias: "source", intent: "Check the working directory." } } : undefined));
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -291,12 +298,15 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
     await rt.call("session.prompt", { sessionId: "s", text: "/skill:fixture hello" });
     await rt.settled;
     expect(key).toBe("test-local-only");
+    expect(rt.approval).toMatchObject({ toolName: "server_bash", nodeHost: "ssh-1", cwd: "/srv/work", args: { command: "pwd", folderIdOrAlias: "source" } });
+    expect(rt.inputTurns).toEqual([1, 1]);
+    expect(JSON.stringify(body.messages)).toContain("/srv/work");
     const names = body.tools.map((t: { name: string }) => t.name);
-    expect(names).toEqual(expect.arrayContaining(["subagent", "todo", "ask_user_question"]));
+    expect(names).toEqual(expect.arrayContaining(["server_bash", "subagent", "todo", "ask_user_question"]));
     expect(names).not.toContain("bash");
     expect(names).not.toContain("read");
     expect(JSON.stringify(body.messages)).toContain("Follow fixture instructions.");
-    expect((await rt.call("runtime.ping", {})).activeSessions).toBe(1);
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ activeSessions: 1, serverBash: true });
     expect(await rt.exited).toEqual([0, null]);
   } finally {
     await rt.end();
@@ -748,7 +758,7 @@ it("runs a custom OpenAI-compatible model through the SSH agent gateway", async 
         thinkingLevels: ["off", "low"], defaultThinkingLevel: "low",
       }],
     }] };
-    expect(await rt.call("runtime.ping", {})).toMatchObject({ customModels: true, agentTools: true });
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ customModels: true, agentTools: true, serverBash: true });
     expect(await rt.call("session.open", p)).toEqual({ sessionId: "s", model: p.session.model });
     await rt.call("session.prompt", { sessionId: "s", text: "Test the custom model" });
     await rt.settled;

@@ -1166,7 +1166,33 @@ pub struct RemoteProxyConfig {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ServerBashTargetInfo {
+    pub node_host: String,
+    pub server_name: Option<String>,
+    pub folder_alias: Option<String>,
+    pub cwd: String,
+    pub effective_approval_mode: ApprovalMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerBashResult {
+    pub node_host: String,
+    pub server_name: Option<String>,
+    pub folder_alias: Option<String>,
+    pub cwd: String,
+    pub exit_code: Option<i64>,
+    pub output: String,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionInitContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers: Option<Vec<SshServerPublicInfo>>,
     pub project: Project,
     pub folders: Vec<ProjectFolder>,
     pub current_folder: Option<ProjectFolder>,

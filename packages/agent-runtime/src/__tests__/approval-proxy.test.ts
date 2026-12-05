@@ -11,7 +11,7 @@ import type { HostClient } from "../host-client.js";
 import type { ApprovalRequest } from "@marisa/shared";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 
-const context = { sessionId: "s", rootSessionId: "r", cwd: "/work", nodeHost: "server" };
+const context = { projectId: "p", sessionId: "s", rootSessionId: "r", cwd: "/work", nodeHost: "server" };
 const tool = { toolCallId: "tc", toolName: "bash", input: { command: "pwd" } };
 const allow = vi.fn<Classifier>(async () => ({ decision: "allow", reason: "folder work" }));
 const config = { llmGatewayUrl: "http://127.0.0.1:7777", llmGatewayToken: "connection-token",
@@ -30,7 +30,7 @@ it("always passes reads and auto mode; ask waits for the UI decision", async () 
   expect(await instance.check("auto", tool)).toBeUndefined();
   expect(call).not.toHaveBeenCalled();
   expect(await instance.check("ask", tool)).toEqual({ block: true, reason: "UI decision" });
-  expect(call.mock.calls[0][1].request).toMatchObject({ ...context, toolCallId: "tc", source: "ask_mode", riskSummary: null });
+  expect(call.mock.calls[0][1].request).toMatchObject({ sessionId: context.sessionId, rootSessionId: context.rootSessionId, nodeHost: context.nodeHost, cwd: context.cwd, toolCallId: "tc", source: "ask_mode", riskSummary: null });
   expect(await policy().instance.check("ask", tool)).toBeUndefined();
 });
 it.each([
@@ -156,4 +156,40 @@ it("accepts approval.resolve for the matching pending request and releases its c
   expect(await checking).toEqual({ block: true, reason: "Denied separately" });
   expect(call.mock.calls[0][2].aborted).toBe(true);
   expect(policy.resolve({ requestId: id, approved: true })).toBe(false);
+});
+
+it("resolves the server approval floor even in auto mode and blocks bad targets before requesting approval", async () => {
+  const call = vi.fn().mockResolvedValueOnce({ nodeHost: "other", serverName: "Build", folderAlias: null,
+    cwd: "/srv/work", effectiveApprovalMode: "ask" }).mockImplementationOnce(async (_, { request }) =>
+      ({ requestId: request.id, approved: true }));
+  const instance = new ApprovalPolicy({ call } as unknown as HostClient, context, allow, () => 4);
+  const action = { ...tool, toolName: "server_bash", input: { serverIdOrName: "Build", command: "pwd", intent: "Locate files" } };
+  const signal = new AbortController().signal;
+  await expect(instance.check("auto", action, signal)).resolves.toBeUndefined();
+  expect(call.mock.calls[0]).toEqual(["host.server.bashTarget", { projectId: "p", sessionId: "s", serverIdOrName: "Build" }, signal]);
+  expect(call.mock.calls[1][1]).toMatchObject({ turnId: 4, request: { toolCallId: "tc", toolName: "server_bash",
+    nodeHost: "other", cwd: "/srv/work", source: "ask_mode", intent: "Locate files" } });
+  expect(call.mock.calls[1][1].request.args).toEqual({ serverIdOrName: "Build", command: "pwd" });
+  call.mockRejectedValueOnce(new Error("Unknown project server"));
+  await expect(instance.check("ask", action)).resolves.toEqual({ block: true, reason: "Unknown project server" });
+  expect(call).toHaveBeenCalledTimes(3);
+});
+
+it("classifies remote commands against their POSIX target and escalates uncertain redirections", async () => {
+  const target = { nodeHost: "other", serverName: "Build", cwd: "/remote-only/work", effectiveApprovalMode: "smart" };
+  const call = vi.fn(async (method, p) => method === "host.server.bashTarget" ? target : { requestId: p.request.id, approved: true });
+  const classify = vi.fn<Classifier>(allow);
+  const instance = new ApprovalPolicy({ call } as unknown as HostClient, context, classify, () => 1);
+  const check = (command: string) => instance.check("auto", { ...tool, toolName: "server_bash", input: { serverIdOrName: "Build", command } });
+  await check("echo ok > /remote-only/work/log");
+  expect(classify).toHaveBeenCalledWith(expect.anything(), target.cwd, expect.anything(), target);
+  expect(call).toHaveBeenCalledTimes(1);
+  await check("echo ok > /");
+  expect(call.mock.lastCall?.[1].request.source).toBe("smart_escalated");
+  await check("echo ok > /remote-only/work2/log");
+  expect(call.mock.lastCall?.[1].request.source).toBe("smart_escalated");
+  target.cwd = "~";
+  await check("echo ok > /remote-only/work/log");
+  expect(call.mock.lastCall?.[1].request.source).toBe("smart_escalated");
+  expect(classify).toHaveBeenCalledTimes(1);
 });

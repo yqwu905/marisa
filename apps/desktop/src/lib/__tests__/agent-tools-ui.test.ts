@@ -14,6 +14,7 @@ import {
   type QuestionDraft,
 } from "../../components/AskUserQuestionCard";
 import { ApprovalCard } from "../../components/ApprovalCard";
+import { ServerBashToolCard } from "../../components/ServerBashToolCard";
 import { SubagentToolCallPill } from "../../components/SubagentCard";
 import { computeCompactTodoView, TodoToolCallPill } from "../../components/TodoDock";
 import {
@@ -799,6 +800,7 @@ describe("Tool call intent", () => {
     ["ask_user_question", AskUserQuestionResultCard],
     ["subagent", SubagentToolCallPill],
     ["todo", TodoToolCallPill],
+    ["server_bash", ServerBashToolCard],
   ] as const)("renders intent beside the %s tool name", (toolName, Card) => {
     const html = renderToStaticMarkup(React.createElement(Card, {
       toolCall: { ...call, toolName, intent },
@@ -814,5 +816,88 @@ describe("Tool call intent", () => {
     };
     const html = renderToStaticMarkup(React.createElement(ApprovalCard, { request, onDecide: async () => {} }));
     expect(html).toMatch(/确认构建设置后再继续[\s\S]*pnpm test[\s\S]*允许/);
+  });
+
+  it("renders server_bash target, command, exit status, and remote approval card", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(ServerBashToolCard, {
+        toolCall: {
+          toolCallId: "tc-sb",
+          toolName: "server_bash",
+          intent: "检查生产磁盘空间",
+          args: { serverIdOrName: "prod", command: "df -h" },
+          status: "error",
+          isError: true,
+          output: "permission denied\n\nCommand exited with code 1",
+          details: {
+            nodeHost: "srv-1",
+            serverName: "prod",
+            folderAlias: "api",
+            cwd: "/srv/api",
+            exitCode: 1,
+            truncated: false,
+            timedOut: false,
+            durationMs: 42,
+          },
+        },
+      })
+    );
+    expect(html).toContain("server_bash");
+    expect(html).toContain("prod · api");
+    expect(html).toContain("/srv/api");
+    expect(html).toContain("$ df -h");
+    expect(html).toContain("exit 1");
+    expect(html).toContain("失败");
+
+    const timeoutHtml = renderToStaticMarkup(
+      React.createElement(ServerBashToolCard, {
+        toolCall: {
+          toolCallId: "tc-to",
+          toolName: "server_bash",
+          args: { serverIdOrName: "local", command: "sleep 10" },
+          status: "error",
+          isError: true,
+          output: "Command timed out after 5 seconds",
+          details: {
+            nodeHost: "local",
+            serverName: null,
+            folderAlias: null,
+            cwd: "/tmp",
+            exitCode: null,
+            truncated: false,
+            timedOut: true,
+            durationMs: 5000,
+          },
+        },
+      })
+    );
+    expect(timeoutHtml).toContain("local");
+    expect(timeoutHtml).toContain("超时");
+
+    const approvalRequest: ApprovalRequest = {
+      id: "a-sb",
+      sessionId: "coord-1",
+      rootSessionId: "coord-1",
+      toolCallId: "tc-sb",
+      toolName: "server_bash",
+      args: { serverIdOrName: "prod", command: "systemctl restart app" },
+      intent: "重启服务",
+      cwd: "/srv/api",
+      nodeHost: "srv-1",
+      source: "ask_mode",
+      riskSummary: null,
+      createdAt: "2026-12-05T00:00:00Z",
+    };
+    const approvalHtml = renderToStaticMarkup(
+      React.createElement(ApprovalCard, {
+        request: approvalRequest,
+        serverName: "prod",
+        onDecide: async () => {},
+      })
+    );
+    expect(approvalHtml).toContain("server_bash");
+    expect(approvalHtml).toContain("prod");
+    expect(approvalHtml).toContain("/srv/api");
+    expect(approvalHtml).toContain("systemctl restart app");
   });
 });

@@ -82,7 +82,7 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, turnIds: true, codexLogin: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, serverBash: true, turnIds: true, codexLogin: mode === "local-sidecar" }),
       "runtime.codexLogin": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "Sign-in is available on the desktop only");
         return this.codexLogin.handle(p);
@@ -265,11 +265,11 @@ export class SessionHub {
     ];
     const questions = new Questions();
     const initialTodos = replayFromBranch(entries);
-    const tools = [...nativeTools, ...marisaTools(this.host, session), questions.tool(this.host, {
+    const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn), questions.tool(this.host, {
       sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
     }, currentTurn)];
     let pi: AgentSession | undefined;
-    const approval = new ApprovalPolicy(this.host, { sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
+    const approval = new ApprovalPolicy(this.host, { projectId: session.projectId, sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
       modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn);
     const loader = new DefaultResourceLoader({
       cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",

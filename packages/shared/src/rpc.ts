@@ -13,7 +13,7 @@ import type {
   ProjectFolder,
   ProjectTask,
   SessionEventPayload,
-  SshServerPublicInfo,
+  SshServerPublicInfo, ServerBashResult, ServerBashTargetInfo,
   TaskStatus,
   UpdateTaskInput,
 } from "./models.js";
@@ -84,6 +84,7 @@ export interface CustomModelGateway {
 export interface SessionInitContext {
   project: Project;
   folders: ProjectFolder[];
+  servers?: SshServerPublicInfo[];
   currentFolder: ProjectFolder | null;
   linkedTask: ProjectTask | null;
   memoryIndexContent: string;
@@ -95,7 +96,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; codexLogin?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; codexLogin?: boolean; serverBash?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -171,7 +172,16 @@ type SubagentTurnResult = {
   status: SessionStatus; summary?: string | null; isError?: boolean; paused?: boolean;
 };
 
+type ServerBashTargetParams = {
+  projectId: string; sessionId: string; serverIdOrName?: string; folderIdOrAlias?: string; cwd?: string;
+};
+
 export interface HostCallbackRpcMethods {
+  "host.server.bashTarget": { params: ServerBashTargetParams; result: ServerBashTargetInfo };
+  "host.server.bash": {
+    params: ServerBashTargetParams & { turnId?: number; toolCallId?: string; command: string; timeoutSec?: number };
+    result: ServerBashResult;
+  };
   "host.server.list": {
     params: { projectId: string };
     result: { servers: SshServerPublicInfo[] };

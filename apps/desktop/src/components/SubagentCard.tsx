@@ -27,6 +27,7 @@ import type { SubagentRunSummary } from "../state/useMarisaStore";
 import { formatTokenCount, formatTokenSpeed } from "../lib/tokenFormat";
 import { DiffViewer, LightweightMarkdown } from "../lib/markdown";
 import { AskUserQuestionResultCard } from "./AskUserQuestionCard";
+import { ServerBashToolCard } from "./ServerBashToolCard";
 import { ToolCallIntent } from "./ToolCallIntent";
 import { MiniTodoStrip, TodoToolCallPill } from "./TodoDock";
 
@@ -386,6 +387,16 @@ export const SubagentCard: React.FC<SubagentCardProps> = ({
                         if (tc.toolName === "subagent") {
                           return (
                             <SubagentToolCallPill key={tc.toolCallId} toolCall={tc} />
+                          );
+                        }
+                        if (tc.toolName === "server_bash") {
+                          return (
+                            <ServerBashToolCard
+                              key={tc.toolCallId}
+                              toolCall={tc}
+                              serverMap={serverMap}
+                              compact
+                            />
                           );
                         }
                         return (

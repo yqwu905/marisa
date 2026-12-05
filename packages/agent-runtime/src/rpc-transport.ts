@@ -63,7 +63,7 @@ export class RpcTransport {
         resolve: value => settle(() => resolve(value as T)),
         reject: error => settle(() => reject(error)),
       });
-      if (!["host.approval.request", "host.question.request", "host.subagent.create", "host.subagent.resume"].includes(method)) {
+      if (!["host.approval.request", "host.question.request", "host.subagent.create", "host.subagent.resume", "host.server.bash"].includes(method)) {
         timer = setTimeout(() => settle(() => reject(new Error("Host callback timed out: " + method))),
           this.options.callbackTimeoutMs ?? 30_000);
       }

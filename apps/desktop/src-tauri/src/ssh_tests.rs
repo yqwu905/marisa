@@ -52,6 +52,9 @@ struct Observed {
     stalled_listing: Option<usize>,
     disconnected: usize,
     exec_requests: usize,
+    bash_scripts: Vec<String>,
+    bash_terms: usize,
+    bash_waiting: CancellationToken,
     fail_next_listing: bool,
     link_stats: Vec<String>,
 }
@@ -305,6 +308,25 @@ impl server::Handler for Host {
         self.observed.lock().exec_requests += 1;
         let raw = std::str::from_utf8(cmd)?;
         let output = match raw {
+            script if script.starts_with("cd ") => {
+                self.observed.lock().bash_scripts.push(script.to_owned());
+                if script.contains("fixture-tail") {
+                    for _ in 0..10 {
+                        s.data(id, "日".repeat(3000).into_bytes())?;
+                    }
+                } else {
+                    s.data(id, b"stdout".to_vec())?;
+                }
+                s.extended_data(id, 1, b"stderr".to_vec())?;
+                if script.contains("fixture-wait") {
+                    self.observed.lock().bash_waiting.cancel();
+                    return Ok(());
+                }
+                s.exit_status_request(id, 7)?;
+                s.eof(id)?;
+                s.close(id)?;
+                return Ok(());
+            }
             "uname -s" => Some("Linux\n"),
             "uname -m" => Some("aarch64\n"),
             c if c.starts_with("umask 077 && mkdir") => {
@@ -415,6 +437,12 @@ impl server::Handler for Host {
         }
         Ok(())
     }
+    async fn signal(&mut self, _: ChannelId, signal: russh::Sig, _: &mut Session) -> Result<()> {
+        if matches!(signal, russh::Sig::TERM) {
+            self.observed.lock().bash_terms += 1;
+        }
+        Ok(())
+    }
     async fn channel_eof(&mut self, id: ChannelId, s: &mut Session) -> Result<()> {
         {
             let mut observed = self.observed.lock();
@@ -449,6 +477,7 @@ enum SetupFault {
     Chmod,
     Disconnect,
     WithholdClose,
+    ServerBash,
 }
 
 // A forced SSH transport shutdown can surface as an aborted or reset socket
@@ -544,7 +573,7 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
             None,
             json!({"name":"fixture","username":"tester","host":"127.0.0.1",
         "port":port,"authMethod":method,"privateKeyPath":identity_path,"upstreamProxyMode":"direct",
-        "proxyBashEnabled":bash,"secret":bash.then_some("test-only")}),
+        "defaultApprovalMode":if fault == SetupFault::ServerBash {"ask"} else {"smart"}, "proxyBashEnabled":bash,"secret":bash.then_some("test-only")}),
         )
         .await?;
     let id = saved["id"].as_str().unwrap();
@@ -623,6 +652,12 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
     let node = core.node(id, false).await?;
     let remote = node.remote.as_deref().unwrap();
     assert_eq!(remote.version, "fixture");
+    if fault == SetupFault::ServerBash {
+        check_server_bash(&core, remote, id, &state, root.path()).await?;
+        core.disconnect(id).await?;
+        check_fixture_disconnect(server.await?)?;
+        return Ok(());
+    }
     assert_eq!(
         state.lock().launches,
         if reuse_legacy || fail_ping { 2 } else { 1 }
@@ -940,4 +975,164 @@ async fn directory_browser_timeout_closes_its_channel_without_closing_the_agent_
         Ok(())
     })
     .await?
+}
+
+#[tokio::test]
+async fn server_bash_project_to_ssh_approvals_output_timeout_and_cancellation() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        run("password", SetupFault::ServerBash),
+    )
+    .await?
+}
+
+async fn check_server_bash(
+    core: &Arc<coordinator::Core>,
+    remote: &ssh::Remote,
+    host: &str,
+    state: &Shared,
+    tmp: &std::path::Path,
+) -> Result<()> {
+    let project = core
+        .db
+        .project(None, &json!({"name":"test"}), &models::ApprovalMode::Auto)?;
+    let dir = "/srv/Marisa's app";
+    core.db.folder(None,&json!({"projectId":project["id"],"alias":"app","locationType":"ssh","sshServerId":host,"path":dir}))?;
+    core.db.folder(
+        None,
+        &json!({"projectId":project["id"],"alias":"local","locationType":"local","path":tmp}),
+    )?;
+    let session = core
+        .db
+        .session(&json!({"projectId":project["id"],"scope":"project"}), None)?;
+    let (agent, mut requests) = coordinator::tests::attach(core, "local");
+    let sid = session["id"].as_str().unwrap();
+    core.open(sid).await?;
+    let (_, open) = requests.recv().await.unwrap();
+    assert_eq!(open["context"]["servers"][0]["id"], host);
+    agent
+        .notify(
+            "event.session",
+            json!({"sessionId":sid,"rootSessionId":sid,"timestamp":"now",
+        "payload":{"kind":"status_changed","status":"running","turnId":1}}),
+        )
+        .await?;
+    let args = json!({"projectId":project["id"],"sessionId":sid,"folderIdOrAlias":"app","toolCallId":"tc","turnId":1,"command":"fixture-output"});
+    assert_eq!(
+        agent
+            .request("host.server.bashTarget", args.clone())
+            .await?["effectiveApprovalMode"],
+        "ask"
+    );
+    let denied = || async {
+        ensure!(agent
+            .request("host.server.bash", args.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("matching approval"));
+        Ok::<_, anyhow::Error>(())
+    };
+    denied().await?;
+    for patch in [
+        json!({"command":"changed"}),
+        json!({"cwd":"/other"}),
+        json!({"folderIdOrAlias":"local", "cwd":dir}),
+        json!({}),
+    ] {
+        let request = json!({"turnId":1,"request":{"id":"approval","sessionId":sid,"rootSessionId":"spoof",
+            "nodeHost":"spoof","cwd":"/spoof","toolName":"server_bash","toolCallId":"tc","source":"ask_mode","createdAt":"now",
+            "args":{"folderIdOrAlias":"app","command":"fixture-output"}}});
+        let approve = async {
+            let card = loop {
+                if let Some(card) = core.approval_list().pop() {
+                    break card;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(card.node_host, host);
+            assert_eq!(card.cwd, dir);
+            assert_eq!(card.root_session_id, sid);
+            assert!(core.approve(models::ApprovalDecision {
+                request_id: card.id,
+                approved: true,
+                reason: None
+            })?);
+            Ok::<_, anyhow::Error>(())
+        };
+        let (decision, ()) =
+            tokio::try_join!(agent.request("host.approval.request", request), approve)?;
+        assert_eq!(decision["approved"], true);
+        let mut run = args.clone();
+        for (k, v) in patch.as_object().unwrap() {
+            run[k] = v.clone();
+        }
+        let result = agent.request("host.server.bash", run).await;
+        if patch == json!({}) {
+            let result = result?;
+            assert_eq!(result["nodeHost"], host);
+            assert_eq!(result["output"], "stdoutstderr");
+            assert_eq!(result["exitCode"], 7);
+        } else {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("matching approval"));
+        }
+        denied().await?;
+    }
+    let stop = CancellationToken::new();
+    let tail = remote
+        .exec_bash(
+            "fixture-tail",
+            Some("~/sub 'dir"),
+            Duration::from_secs(2),
+            &stop,
+        )
+        .await?;
+    assert!(tail.truncated);
+    assert_eq!(tail.output, "日".repeat((65536 - 6) / 3) + "stderr");
+    let timeout = remote
+        .exec_bash("fixture-wait", Some("~"), Duration::from_millis(250), &stop)
+        .await?;
+    assert!(timeout.timed_out);
+    assert_eq!(timeout.output, "stdoutstderr");
+    let waiting = CancellationToken::new();
+    state.lock().bash_waiting = waiting.clone();
+    let cancel = async {
+        waiting.cancelled().await;
+        stop.cancel();
+    };
+    let (result, ()) = tokio::join!(
+        remote.exec_bash("fixture-wait", Some("~"), Duration::from_secs(10), &stop),
+        cancel
+    );
+    assert_eq!(result.unwrap_err().to_string(), "Command aborted");
+    while state.lock().bash_terms < 2 {
+        tokio::task::yield_now().await;
+    }
+    let observed = state.lock();
+    assert_eq!(observed.bash_scripts.len(), 4);
+    let config = remote.proxy.as_ref().unwrap();
+    let script = &observed.bash_scripts[0];
+    assert!(script.starts_with(&format!("cd {} ||", ssh::quote(dir))));
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        assert!(script.contains(&format!(
+            "export {key}={}",
+            ssh::quote(config.http_proxy_url.as_ref().unwrap())
+        )));
+    }
+    assert!(script.contains("NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost"));
+    assert!(!script.contains(config.llm_gateway_token.as_ref().unwrap()));
+    assert!(observed.bash_scripts[1]
+        .starts_with(&format!("cd \"$HOME\"/{} ||", ssh::quote("sub 'dir"))));
+    assert!(observed.bash_scripts[2].starts_with("cd \"$HOME\" ||"));
+    Ok(())
 }

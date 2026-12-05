@@ -25,7 +25,7 @@ it("routes every tool through its typed host callback and supplies session-owned
   ];
   const registerTool = vi.fn();
   registerTools({ registerTool } as never, tools);
-  expect(registerTool.mock.calls.map(([tool]) => tool.name).sort()).toEqual([...cases.map(c => c[0]), "subagent"].sort());
+  expect(registerTool.mock.calls.map(([tool]) => tool.name).sort()).toEqual([...cases.map(c => c[0]), "server_bash", "subagent"].sort());
   for (const [name, args, method, expected] of cases) {
     const tool = tools.find(t => t.name === name)!;
     expect(tool.parameters.additionalProperties).toBe(false);
@@ -34,7 +34,7 @@ it("routes every tool through its typed host callback and supplies session-owned
   }
   expect(tools.find(t => t.name === "subagent")?.executionMode).toBe("parallel");
   for (const scope of ["folder", "subagent"] as const) {
-    expect(marisaTools({} as HostClient, openParams(scope).session).map(t => t.name)).toEqual([...cases.map(c => c[0]), "subagent"]);
+    expect(marisaTools({} as HostClient, openParams(scope).session).map(t => t.name)).toEqual([...cases.map(c => c[0]), "server_bash", "subagent"]);
   }
 });
 
@@ -49,4 +49,48 @@ it("orients every role with linked task, folder info and at most 200 memory line
     expect(prompt).toContain("| source | ssh-1 | " + process.cwd());
     expect(prompt).toMatch(/line-200$/);
   }
+});
+
+it("publishes server_bash in each scope and formats command results for the agent", async () => {
+  const session = openParams("project").session;
+  const base = { nodeHost: "ssh-1", serverName: "build", folderAlias: "source", cwd: "/work",
+    truncated: false, timedOut: false, exitCode: 0, output: "", durationMs: 4 };
+  const call = vi.fn().mockResolvedValue(base);
+  const registerTool = vi.fn();
+  registerTools({ registerTool } as never, marisaTools({ call } as unknown as HostClient, session, () => 8));
+  const tool = registerTool.mock.calls.find(([t]) => t.name === "server_bash")![0];
+  expect(tool.executionMode).toBeUndefined();
+  expect(tool.parameters).toMatchObject({ required: ["command"], additionalProperties: false, properties: {
+    intent: { type: "string" }, command: { minLength: 1 }, serverIdOrName: { minLength: 1 },
+    folderIdOrAlias: { minLength: 1 }, cwd: { minLength: 1 }, timeoutSec: { type: "integer", minimum: 1, maximum: 300 },
+  } });
+  const signal = new AbortController().signal;
+  const run = (args: object) => tool.execute("tc", args, signal);
+  await expect(run({ command: " ", serverIdOrName: "local" })).rejects.toThrow("blank");
+  await expect(run({ command: "pwd" })).rejects.toThrow("folderIdOrAlias");
+  expect(call).not.toHaveBeenCalled();
+  for (const [patch, text, isError] of [
+    [{}, "(no output)", false],
+    [{ output: "done" }, "done", false],
+    [{ output: "bad", exitCode: 2, truncated: true }, "bad\n\n[Output truncated to last 64KB]\n\nCommand exited with code 2", true],
+    [{ exitCode: null, timedOut: true }, "Command timed out after 60 seconds", true],
+    [{ exitCode: null }, "Command exited with code unknown", true],
+  ] as const) {
+    const details = { ...base, ...patch };
+    call.mockResolvedValueOnce(details);
+    await expect(run({ command: "pwd", folderIdOrAlias: "source", intent: "Check location" })).resolves
+      .toMatchObject({ content: [{ type: "text", text }], details, isError });
+    expect(call).toHaveBeenLastCalledWith("host.server.bash", { projectId: session.projectId, sessionId: session.id,
+      toolCallId: "tc", turnId: 8, command: "pwd", folderIdOrAlias: "source" }, signal);
+  }
+});
+
+it("places optional public servers before folders and directs simple work to server_bash", () => {
+  const { context } = openParams("project");
+  expect(orientation("project", context)).not.toContain("Servers\n");
+  context.servers = [{ name: "build|box", id: "ssh-1", host: "build.test" } as NonNullable<typeof context.servers>[number]];
+  const prompt = orientation("project", context);
+  expect(prompt).toContain("server_bash directly for simple");
+  expect(prompt).toContain("subagent for multi-step");
+  expect(prompt).toContain("| Name | ID | Host |\n| --- | --- | --- |\n| build\\|box | ssh-1 | build.test |\nFolders\n");
 });

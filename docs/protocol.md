@@ -36,7 +36,7 @@ When Rust Core connects to an SSH server with `proxyEnabled: true`:
 
 ## 3. Sessions and agent tools
 
-The desktop requires local and SSH agents to advertise both `agentTools: true` and `turnIds: true` in `runtime.ping`. Startup, handshake, or capability failures advance to the next available binary after cleanup. Setting `MARISA_AGENT_BINARY` selects a single local executable.
+The desktop requires local and SSH agents to advertise both `agentTools: true` and `turnIds: true` in `runtime.ping`. Current runtimes also advertise `serverBash: true` in both modes. The desktop requires this capability and `codexLogin` from the local sidecar. Older SSH agents can still connect and serve as execution targets. Startup, handshake, or capability failures advance to the next available binary after cleanup. Setting `MARISA_AGENT_BINARY` selects a single local executable.
 
 Each Pi `agent_start` allocates a strictly increasing numeric `turnId` within its runtime process. The runtime includes it in the running and settled `status_changed` payloads and alongside `request` in `host.question.request` and `host.approval.request`. The host accepts these callbacks only for the active turn of the bound session and peer. Opening and closing an idle session can emit status without a turn ID.
 
@@ -46,7 +46,12 @@ Project sessions run on the local sidecar. Folder and subagent sessions run in t
 | --- | --- |
 | `ask_user_question` | Sends 1–4 questions with 2–4 choices each to `host.question.request`. The host supplies ancestry and display metadata, sets `waiting_input`, and emits `question_required` and `marisa://question-required`. Desktop restores pending requests with `list_pending_questions` and submits `respond_question({ response })`. `question_resolved` carries answers, cancellation, optional global note and unanswered indexes. Abort, pause, close, settle and disconnect release pending requests. |
 | `todo` | Manages a session-local list using `create`, `update`, `list`, `get`, `delete` and `clear`. Mutations append a `rpiv-todo-state` custom JSONL entry and emit `todo_updated` with `tasks`, `nextId` and `action`. Replay and `get_session_todos({ sessionId })` prefer the latest valid custom snapshot, falling back to the latest valid todo result. |
+| `server_bash` | Runs a one-off shell command directly on a project server or in a project folder. The optional `servers` array in the `session.open` context lists project-visible SSH servers. |
 | `subagent` | Calls `host.subagent.{create,read,pause,resume,steer,list}`. The host binds the caller to its peer and restricts targets to descendants in the same project. Create accepts a folder ID or alias. Folder and subagent callers default to their own folder, and project callers supply a folder. The maximum depth is three below a root. |
+
+`host.server.bashTarget` takes `projectId`, `sessionId`, a server ID/name or folder ID/alias, and optional `cwd`. Both selectors may be supplied if they identify the same host. Local execution requires a local project folder. Relative directories require a folder. The default directory is the selected folder, the SSH user's home, or the sole local project folder (otherwise the local user's home). The response identifies `nodeHost`, `serverName`, `folderAlias`, `cwd` and `effectiveApprovalMode`.
+
+`host.server.bash` takes the same target, a `command`, `turnId`, `toolCallId`, and optional `timeoutSec` (1–300, default 60). It returns the resolved location, `exitCode` (null if unavailable), the last 64 KiB of combined stdout and stderr in `output`, `truncated`, `timedOut`, and `durationMs`. Aborting or settling the session cancels active commands. SSH commands use a separate exec channel and the target's bash proxy settings.
 
 Create and resume accept optional `model` and `thinkingLevel`. By default both return the reserved session, its ID, folder alias and `starting` status before runtime startup. The parent receives subsequent updates and completion on its stream. With `wait: true` they also return the final status, summary, error flag and pause flag. A new runtime `running` turn ID starts a fresh attempt. The final attempt supplies the summary or error. Read returns recent messages (default 20, maximum 1000) and the child's todos. List returns descendant records with absolute depth and the latest assistant summary when available.
 
@@ -62,9 +67,11 @@ Session statuses are `idle`, `starting`, `running`, `waiting_approval`, `waiting
 
 ## 4. Approval Modes (`auto` | `smart` | `ask`)
 
+For `server_bash`, the effective mode is the stricter of the session policy and the target server's approval floor. Rust resolves the target for the approval card and resolves it again before execution. Ask mode requires a single-use approval bound to the active session turn, tool call, host, working directory and exact command. Settling or cancelling a session clears its receipts.
+
 Implemented inside Pi extension `tool_call` hook:
-- Read-only tools (`read`, `grep`, `find`, `ls`, `server_*`, `project_*`, `folder_list`, `folder_get`, `task_list`, `task_get`, `memory_list`, `memory_read`) ALWAYS execute without blocking.
-- Mutating / shell tools (`bash`, `write`, `edit`):
+- Read-only tools (`read`, `grep`, `find`, `ls`, `server_list`, `server_get`, `project_*`, `folder_list`, `folder_get`, `task_list`, `task_get`, `memory_list`, `memory_read`) ALWAYS execute without blocking.
+- Mutating / shell tools (`bash`, `server_bash`, `write`, `edit`):
   - `auto`: Allow immediately.
   - `ask`: Call `host.approval.request` -> UI displays ApprovalCard -> allow or block with user reason.
   - `smart` (Model Auto-Approve, Codex-style):

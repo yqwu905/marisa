@@ -1,3 +1,4 @@
+mod server_bash;
 mod subagents;
 use crate::{
     credentials::{self, Vault},
@@ -105,6 +106,7 @@ pub struct Core {
     input_gate: Mutex<()>,
     questions: Mutex<HashMap<String, PendingQuestion>>,
     pausing: Mutex<HashMap<String, Option<SessionStreamEvent>>>,
+    bash: Mutex<server_bash::BashState>,
     approvals: Mutex<HashMap<String, PendingApproval>>,
     aborting: Mutex<HashMap<String, usize>>,
     turns: Mutex<HashMap<String, Turn>>,
@@ -296,6 +298,7 @@ impl Core {
             input_gate: Default::default(),
             questions: Default::default(),
             pausing: Default::default(),
+            bash: Default::default(),
             approvals: Default::default(),
             aborting: Default::default(),
             turns: Default::default(),
@@ -1054,6 +1057,7 @@ impl Core {
         self.cancel_pending_locked(id, reason);
     }
     fn cancel_pending_locked(&self, id: &str, reason: &str) {
+        self.bash.lock().cancel_session(id);
         for (rid, question) in self
             .questions
             .lock()
@@ -1386,7 +1390,7 @@ impl Core {
             "session": s,
             "rootSessionId": self.db.root_session_id(id)?,
             "cwd": folder.as_ref().and_then(|f|f["path"].as_str()),
-            "context": {"project":project_record,"folders":self.db.list(Folders,Some(project))?,"currentFolder":folder,"linkedTask":task,"memoryIndexContent":self.memory.read(project,"MEMORY.md")?.unwrap_or_default()},
+            "context": {"project":project_record,"servers":self.db.public_servers(project)?,"folders":self.db.list(Folders,Some(project))?,"currentFolder":folder,"linkedTask":task,"memoryIndexContent":self.memory.read(project,"MEMORY.md")?.unwrap_or_default()},
             "initialJsonlLines": self.history.lines(id)?,
             "proxyConfig": proxy,
             "customModelGateway": custom_gateway,
@@ -1673,6 +1677,9 @@ impl Core {
         let _serial = self.deletion_lock.lock().await;
         *self.deleting_container.lock() = Some((table, id.to_owned()));
         let _container = ContainerTeardown(self);
+        if matches!(table, Folders) {
+            self.bash.lock().cancel_folder(id);
+        }
         // start_child holds this same lock from its ancestry check through reservation.
         let ids;
         let gates = {
@@ -1811,6 +1818,9 @@ impl Core {
         };
         let s = self.db.get(Sessions, &p.request.session_id)?;
         let sent = p.reply.send(d.clone()).is_ok();
+        if sent && d.approved && !aborting.contains_key(&p.request.session_id) {
+            self.bash.lock().approved(&p.request, p.turn_id);
+        }
         self.stream(&s,json!({"kind":"approval_resolved","requestId":d.request_id,"approved":d.approved,"reason":d.reason}))?;
         if !aborting.contains_key(&p.request.session_id) {
             self.restore_input_status(&p.request.session_id, p.turn_id)?;
@@ -2094,7 +2104,11 @@ impl Core {
             let mut a: ApprovalRequest = serde_json::from_value(p["request"].clone())?;
             let s = self.owned(gen, &a.session_id)?;
             a.root_session_id = self.db.root_session_id(&a.session_id)?;
-            a.node_host = field(&s, "nodeHost")?.into();
+            if a.tool_name == "server_bash" {
+                self.approval_bash_target(&s, &mut a)?;
+            } else {
+                a.node_host = field(&s, "nodeHost")?.into();
+            }
             let (tx, rx) = oneshot::channel();
             {
                 let aborting = self.aborting.lock();
@@ -2143,6 +2157,8 @@ impl Core {
             rows.into_iter().find(|v| v["id"] == key || v[alias] == key)
         };
         let r = match m {
+            "host.server.bashTarget" => self.bash_target(gen, &p)?,
+            "host.server.bash" => json!(self.server_bash(gen, &p).await?),
             "host.server.list" => json!({"servers":self.db.public_servers(project)?}),
             "host.server.get" => {
                 json!({"server":find(self.db.public_servers(project)?,field(&p,"serverIdOrName")?,"name")})
@@ -2357,12 +2373,15 @@ impl Drop for TurnGuard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::json;
     use tokio::sync::mpsc;
     // Exercise both directions of a real byte stream while the runtimes are deterministic.
-    fn attach(core: &Arc<Core>, host: &str) -> (Peer, mpsc::UnboundedReceiver<(String, Value)>) {
+    pub(crate) fn attach(
+        core: &Arc<Core>,
+        host: &str,
+    ) -> (Peer, mpsc::UnboundedReceiver<(String, Value)>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let peer = attach_with(
             core,

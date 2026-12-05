@@ -96,7 +96,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; codexLogin?: boolean; serverBash?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; approvalRecheck?: boolean; codexLogin?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -179,7 +179,7 @@ type ServerBashTargetParams = {
 export interface HostCallbackRpcMethods {
   "host.server.bashTarget": { params: ServerBashTargetParams; result: ServerBashTargetInfo };
   "host.server.bash": {
-    params: ServerBashTargetParams & { turnId?: number; toolCallId?: string; command: string; timeoutSec?: number };
+    params: ServerBashTargetParams & { turnId: number; toolCallId: string; expectedTargetFingerprint: string; evaluatedApprovalMode: ApprovalMode; approvedByUser: boolean; command: string; timeoutSec?: number };
     result: ServerBashResult;
   };
   "host.server.list": {

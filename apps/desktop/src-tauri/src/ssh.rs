@@ -873,7 +873,7 @@ impl Remote {
                     }
                 }
             }
-            bail!("Install an updated marisa-agent-{os}-{arch} with agentTools and turnIds support in {} and check SSH execute/write access to {bin}. Attempts: {}",
+            bail!("Install an updated marisa-agent-{os}-{arch} with agentTools, turnIds and approvalRecheck support in {} and check SSH execute/write access to {bin}. Attempts: {}",
                 root.join("cache/agents").display(), attempts.failures.join(", "))
         }.await;
         if !matches!(result, Ok(Some(_))) {
@@ -883,57 +883,36 @@ impl Remote {
         }
         result
     }
-    pub async fn exec_bash(
+    pub(crate) async fn exec_bash_until<G>(
+        &self,
+        command: BashCommand<'_, G>,
+    ) -> Result<RemoteBashOutput> {
+        exec_on_client(
+            self.client.clone(),
+            self.proxy.as_ref(),
+            command,
+            &self.closing,
+            Some(&self.peer),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn exec_bash(
         &self,
         command: &str,
         cwd: Option<&str>,
         timeout: Duration,
         stop: &CancellationToken,
     ) -> Result<RemoteBashOutput> {
-        let deadline = tokio::time::sleep(timeout);
-        tokio::pin!(deadline);
-        let mut tail = OutputTail::default();
-        let mut channel = tokio::select! { biased;
-            _ = stop.cancelled() => bail!("Command aborted"),
-            _ = self.closing.cancelled() => bail!("SSH connection closed"),
-            _ = &mut deadline => return Ok(tail.finish(None, true)),
-            channel = self.channel() => channel?,
-        };
-        let script = build_remote_bash_script(command, cwd, self.proxy.as_ref());
-        let execute = async {
-            channel.exec(true, script).await?;
-            let mut code = None;
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                        tail.push(&data)
-                    }
-                    ChannelMsg::ExitStatus { exit_status } => code = Some(i64::from(exit_status)),
-                    ChannelMsg::ExitSignal { .. } => code = None,
-                    ChannelMsg::Failure => bail!("SSH server rejected the command"),
-                    ChannelMsg::Close => return Ok(code),
-                    _ => {}
-                }
-            }
-            bail!("SSH connection closed")
-        };
-        let result = tokio::select! { biased;
-            _ = stop.cancelled() => Err(anyhow!("Command aborted")),
-            _ = self.closing.cancelled() => Err(anyhow!("SSH connection closed")),
-            _ = &mut deadline => Ok(None),
-            result = execute => result.map(Some),
-        };
-        if let Ok(Some(code)) = result {
-            return Ok(tail.finish(code, false));
-        }
-        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
-            let _ = channel.signal(Sig::TERM).await;
-            let _ = channel.eof().await;
-            let _ = channel.close().await;
+        self.exec_bash_until(BashCommand {
+            command,
+            cwd,
+            deadline: tokio::time::Instant::now() + timeout,
+            stop,
+            authorize: &|| Ok(()),
         })
-        .await;
-        result?;
-        Ok(tail.finish(None, true))
+        .await
     }
 
     pub async fn channel(&self) -> Result<Channel<client::Msg>> {
@@ -990,6 +969,181 @@ impl Remote {
         Ok(path)
     }
 }
+pub(crate) struct BashCommand<'a, G> {
+    pub command: &'a str,
+    pub cwd: Option<&'a str>,
+    pub deadline: tokio::time::Instant,
+    pub stop: &'a CancellationToken,
+    pub authorize: &'a (dyn Fn() -> Result<G> + Send + Sync),
+}
+
+pub(crate) async fn exec_bash_direct<G>(
+    server: &SshServer,
+    secret: Option<String>,
+    root: &Path,
+    command: BashCommand<'_, G>,
+) -> Result<RemoteBashOutput> {
+    let routes = Routes::default();
+    let client = tokio::select! { biased;
+        _ = command.stop.cancelled() => bail!("Command aborted"),
+        _ = tokio::time::sleep_until(command.deadline) => return Ok(OutputTail::default().finish(None,true)),
+        client = connect_ssh(server, secret, root, routes.clone()) => Arc::new(client?),
+    };
+    let closing = CancellationToken::new();
+    let result = async {
+        let proxy = if server.proxy_enabled && server.proxy_bash_enabled {
+            let proxy = Arc::new(Proxy::new(
+                &server.upstream_proxy_mode,
+                server.upstream_proxy_url.as_deref(),
+                &dirs::home_dir().context("missing home")?,
+                closing.clone(),
+            )?);
+            let port = tokio::select! { biased;
+                _ = command.stop.cancelled() => bail!("Command aborted"),
+                _ = tokio::time::sleep_until(command.deadline) => return Ok(OutputTail::default().finish(None,true)),
+                port = client.tcpip_forward("127.0.0.1",0) => port?,
+            };
+            let url = proxy.forward_url(port);
+            routes.write().insert(port, (proxy, false));
+            Some(RemoteProxyConfig {
+                http_proxy_url: Some(url),
+                proxy_bash_enabled: true,
+                llm_gateway_url: None,
+                llm_gateway_token: None,
+                available_models: None,
+            })
+        } else {
+            None
+        };
+        exec_on_client(client.clone(), proxy.as_ref(), command, &closing, None).await
+    }.await;
+    closing.cancel();
+    let cleanup = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
+        if !client.is_closed() {
+            client
+                .disconnect(Disconnect::ByApplication, "Command finished", "en")
+                .await?;
+        }
+        // A delayed OPEN may still hold a handle. Its bounded cleanup releases
+        // that last reference after the transport receives DISCONNECT.
+        if let Ok(handle) = Arc::try_unwrap(client) {
+            if let Err(error) = handle.await {
+                // Russh also reports our locally initiated DISCONNECT as this error.
+                if !matches!(
+                    error.downcast_ref::<russh::Error>(),
+                    Some(russh::Error::Disconnect)
+                ) {
+                    return Err(error);
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("Timed out disconnecting temporary SSH client")
+    .and_then(|r| r);
+    if let Err(error) = cleanup {
+        if result.as_ref().is_ok_and(|output| !output.timed_out) {
+            return Err(error);
+        }
+        log::warn!("Temporary SSH disconnect after interrupted command: {error:#}");
+    }
+    result
+}
+
+async fn exec_on_client<G>(
+    client: Arc<client::Handle<ClientHandler>>,
+    proxy: Option<&RemoteProxyConfig>,
+    command: BashCommand<'_, G>,
+    closing: &CancellationToken,
+    peer: Option<&Peer>,
+) -> Result<RemoteBashOutput> {
+    let mut tail = OutputTail::default();
+    ensure!(!command.stop.is_cancelled(), "Command aborted");
+    ensure!(!closing.is_cancelled(), "SSH connection closed");
+    if tokio::time::Instant::now() >= command.deadline {
+        return Ok(tail.finish(None, true));
+    }
+    let mut opening = Box::pin(async move { client.channel_open_session().await });
+    let opened = tokio::select! { biased;
+        _ = command.stop.cancelled() => Err(anyhow!("Command aborted")),
+        _ = closing.cancelled() => Err(anyhow!("SSH connection closed")),
+        _ = tokio::time::sleep_until(command.deadline) => Ok(None),
+        channel = &mut opening => Ok(Some(channel?)),
+    };
+    let mut channel = match opened {
+        Ok(Some(channel)) => channel,
+        interrupted => {
+            // Keep the in-flight OPEN receiver alive for a delayed confirmation.
+            // Retire a shared transport before another call can reuse it.
+            closing.cancel();
+            let peer = peer.cloned();
+            tokio::spawn(async move {
+                if let Ok(Ok(channel)) = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, opening).await
+                {
+                    if let Err(error) = close_command_channel(channel).await {
+                        log::warn!("Late SSH channel close was unconfirmed: {error:#}");
+                    }
+                }
+                if let Some(peer) = peer {
+                    peer.close();
+                }
+            });
+            interrupted?;
+            return Ok(tail.finish(None, true));
+        }
+    };
+    let script = build_remote_bash_script(command.command, command.cwd, proxy);
+    let execute = async {
+        {
+            let send = channel.exec(true, script);
+            tokio::pin!(send);
+            // Hold the policy gate while enqueueing EXEC. Backpressure yields the
+            // gate and forces another validation when the SSH writer has capacity.
+            std::future::poll_fn(|cx| {
+                let _gate = (command.authorize)()?;
+                send.as_mut()
+                    .poll(cx)
+                    .map(|r| r.map_err(anyhow::Error::from))
+            })
+            .await?;
+        }
+        let mut code = None;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                    tail.push(&data)
+                }
+                ChannelMsg::ExitStatus { exit_status } => code = Some(i64::from(exit_status)),
+                ChannelMsg::ExitSignal { .. } => code = None,
+                ChannelMsg::Failure => bail!("SSH server rejected the command"),
+                ChannelMsg::Close => return Ok(code),
+                _ => {}
+            }
+        }
+        bail!("SSH connection closed")
+    };
+    let result = tokio::select! { biased;
+        _ = command.stop.cancelled() => Err(anyhow!("Command aborted")),
+        _ = closing.cancelled() => Err(anyhow!("SSH connection closed")),
+        _ = tokio::time::sleep_until(command.deadline) => Ok(None),
+        result = execute => result.map(Some),
+    };
+    if let Ok(Some(code)) = result {
+        return Ok(tail.finish(code, false));
+    }
+    let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.signal(Sig::TERM)).await;
+    if let Err(error) = close_command_channel(channel).await {
+        log::warn!("Retiring SSH connection after unconfirmed command close: {error:#}");
+        closing.cancel();
+        if let Some(peer) = peer {
+            peer.close();
+        }
+    }
+    result?;
+    Ok(tail.finish(None, true))
+}
+
 fn build_remote_bash_script(
     command: &str,
     cwd: Option<&str>,
@@ -1128,8 +1282,8 @@ async fn start_agent(
             "invalid remote runtime.ping"
         );
         ensure!(
-            v["agentTools"] == true && v["turnIds"] == true,
-            "remote agent lacks agentTools or turnIds"
+            v["agentTools"] == true && v["turnIds"] == true && v["approvalRecheck"] == true,
+            "remote agent lacks agentTools, turnIds or approvalRecheck"
         );
         Ok::<_, anyhow::Error>(v)
     })

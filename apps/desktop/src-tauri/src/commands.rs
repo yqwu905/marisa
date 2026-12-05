@@ -37,7 +37,7 @@ pub async fn get_settings(c: App<'_>) -> Reply<AppSettings> {
 }
 #[tauri::command]
 pub async fn update_settings(c: App<'_>, settings: Value) -> Reply<AppSettings> {
-    Ok(c.update_settings(&settings)?)
+    Ok(c.save_runtime_settings(&settings).await?)
 }
 #[tauri::command]
 pub async fn list_models(c: App<'_>) -> Reply<Vec<ModelCatalogItem>> {
@@ -172,11 +172,11 @@ pub async fn list_folders(c: App<'_>, project_id: String) -> Reply<Vec<ProjectFo
 }
 #[tauri::command]
 pub async fn add_folder(c: App<'_>, input: ProjectFolderInput) -> Reply<ProjectFolder> {
-    take(c.db.folder(None, &json!(input))?)
+    take(c.save_folder(None, &json!(input))?)
 }
 #[tauri::command]
 pub async fn update_folder(c: App<'_>, id: String, input: Value) -> Reply<ProjectFolder> {
-    take(c.db.folder(Some(&id), &input)?)
+    take(c.save_folder(Some(&id), &input)?)
 }
 #[tauri::command]
 pub async fn remove_folder(c: App<'_>, id: String) -> Reply<DeleteCascadeResult> {

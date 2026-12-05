@@ -42,6 +42,7 @@ struct Observed {
     temporary_upload: Option<String>,
     cleaned_upload: bool,
     launches: usize,
+    session_calls: Vec<String>,
     ports: Vec<u32>,
     agent: Option<ChannelId>,
     terminated: bool,
@@ -54,6 +55,11 @@ struct Observed {
     exec_requests: usize,
     bash_scripts: Vec<String>,
     bash_terms: usize,
+    bash_channel: Option<ChannelId>,
+    late_open: Option<(CancellationToken, CancellationToken)>,
+    late_channel: Option<ChannelId>,
+    late_closed: bool,
+    withhold_bash_close: bool,
     bash_waiting: CancellationToken,
     fail_next_listing: bool,
     link_stats: Vec<String>,
@@ -251,6 +257,12 @@ impl server::Handler for Host {
         s: &mut Session,
     ) -> Result<()> {
         self.observed.lock().handle = Some(s.handle());
+        let late = self.observed.lock().late_open.take();
+        if let Some((entered, release)) = late {
+            self.observed.lock().late_channel = Some(ch.id());
+            entered.cancel();
+            release.cancelled().await;
+        }
         self.channels.insert(ch.id(), ch);
         reply.accept().await;
         Ok(())
@@ -284,7 +296,8 @@ impl server::Handler for Host {
     async fn channel_close(&mut self, id: ChannelId, _: &mut Session) -> Result<()> {
         let withhold = {
             let observed = self.observed.lock();
-            observed.stalled_chmod == Some(id) && observed.withhold_chmod_close
+            (observed.stalled_chmod == Some(id) && observed.withhold_chmod_close)
+                || (observed.bash_channel == Some(id) && observed.withhold_bash_close)
         };
         if withhold {
             // Russh flushes its automatic CLOSE reply after the handler returns.
@@ -310,6 +323,20 @@ impl server::Handler for Host {
         let output = match raw {
             script if script.starts_with("cd ") => {
                 self.observed.lock().bash_scripts.push(script.to_owned());
+                #[cfg(unix)]
+                if script.contains("cold-ok") {
+                    let output = tokio::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(script)
+                        .output()
+                        .await?;
+                    s.data(id, output.stdout)?;
+                    s.extended_data(id, 1, output.stderr)?;
+                    s.exit_status_request(id, output.status.code().unwrap_or(1) as u32)?;
+                    s.eof(id)?;
+                    s.close(id)?;
+                    return Ok(());
+                }
                 if script.contains("fixture-tail") {
                     for _ in 0..10 {
                         s.data(id, "日".repeat(3000).into_bytes())?;
@@ -319,6 +346,7 @@ impl server::Handler for Host {
                 }
                 s.extended_data(id, 1, b"stderr".to_vec())?;
                 if script.contains("fixture-wait") {
+                    self.observed.lock().bash_channel = Some(id);
                     self.observed.lock().bash_waiting.cancel();
                     return Ok(());
                 }
@@ -375,15 +403,25 @@ impl server::Handler for Host {
                 };
                 let stream = self.channels.remove(&id).unwrap().into_stream();
                 let (r, w) = tokio::io::split(stream);
+                let observed = self.observed.clone();
                 let p = rpc_peer::Peer::spawn(
                     r,
                     w,
-                    Arc::new(move |m, _| {
+                    Arc::new(move |m, params| {
+                        if m.starts_with("session.") {
+                            observed.lock().session_calls.push(m.clone());
+                        }
                         async move {
                             ensure!(!fail_ping, "agent startup error");
-                            ensure!(m == "runtime.ping", "unknown mock method");
-                            let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true});
-                            if !legacy { result["agentTools"] = json!(true); result["turnIds"] = json!(true); }
+                            match m.as_str() {
+                                "session.open" => return Ok(json!({"sessionId":params["session"]["id"]})),
+                                "session.abort" => return Ok(json!({"aborted":true})),
+                                "session.close" => return Ok(json!({"closed":true})),
+                                "runtime.ping" => {}
+                                _ => anyhow::bail!("unknown mock method {m}"),
+                            }
+                            let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true,"agentTools":true,"turnIds":true});
+                            if !legacy { result["approvalRecheck"] = json!(true); }
                             Ok(result)
                         }.boxed()
                     }),
@@ -437,15 +475,28 @@ impl server::Handler for Host {
         }
         Ok(())
     }
-    async fn signal(&mut self, _: ChannelId, signal: russh::Sig, _: &mut Session) -> Result<()> {
-        if matches!(signal, russh::Sig::TERM) {
-            self.observed.lock().bash_terms += 1;
+    async fn signal(&mut self, id: ChannelId, signal: russh::Sig, _: &mut Session) -> Result<()> {
+        let mut observed = self.observed.lock();
+        if matches!(signal, russh::Sig::TERM) && observed.bash_channel == Some(id) {
+            observed.bash_terms += 1;
         }
         Ok(())
     }
     async fn channel_eof(&mut self, id: ChannelId, s: &mut Session) -> Result<()> {
         {
             let mut observed = self.observed.lock();
+            if observed.late_channel == Some(id) {
+                s.close(id)?;
+                observed.late_closed = true;
+                return Ok(());
+            }
+            if observed.bash_channel == Some(id) {
+                if !observed.withhold_bash_close {
+                    s.close(id)?;
+                    observed.bash_channel = None;
+                }
+                return Ok(());
+            }
             if observed.stalled_chmod == Some(id) {
                 observed.chmod_eof.cancel();
                 if !observed.withhold_chmod_close {
@@ -478,6 +529,11 @@ enum SetupFault {
     Disconnect,
     WithholdClose,
     ServerBash,
+    ColdBash,
+    LateBashCancel,
+    LateBashTimeout,
+    UnconfirmedBash,
+    BashPeerDisconnect,
 }
 
 // A forced SSH transport shutdown can surface as an aborted or reset socket
@@ -490,7 +546,9 @@ fn check_fixture_disconnect(result: Result<()>) -> Result<()> {
     if let Some(russh::Error::IO(error)) = error {
         if matches!(
             error.kind(),
-            std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+            std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
         ) {
             return Ok(());
         }
@@ -516,7 +574,7 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
     }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let reuse_legacy = method == "password";
+    let reuse_legacy = method == "password" && fault != SetupFault::ColdBash;
     let state = Arc::new(Mutex::new(Observed {
         installed: reuse_legacy,
         fail_ping_once: fail_ping,
@@ -573,7 +631,7 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
             None,
             json!({"name":"fixture","username":"tester","host":"127.0.0.1",
         "port":port,"authMethod":method,"privateKeyPath":identity_path,"upstreamProxyMode":"direct",
-        "defaultApprovalMode":if fault == SetupFault::ServerBash {"ask"} else {"smart"}, "proxyBashEnabled":bash,"secret":bash.then_some("test-only")}),
+        "defaultApprovalMode":if fault == SetupFault::ServerBash {"ask"} else if matches!(fault, SetupFault::ColdBash | SetupFault::BashPeerDisconnect) {"auto"} else {"smart"}, "proxyBashEnabled":bash,"secret":bash.then_some("test-only")}),
         )
         .await?;
     let id = saved["id"].as_str().unwrap();
@@ -649,9 +707,96 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         check_fixture_disconnect(server.await?)?;
         return Ok(());
     }
+    if fault == SetupFault::ColdBash {
+        let (peer, args) =
+            bash_callback(&core, id, "test -n \"$HTTP_PROXY\" && printf cold-ok").await?;
+        let result = peer.request("host.server.bash", args).await?;
+        assert_eq!(result["output"], "cold-ok");
+        assert_eq!(result["exitCode"], 0);
+        check_fixture_disconnect(server.await?)?;
+        let obs = state.lock();
+        assert_eq!(
+            (obs.launches, obs.sftp_sessions, obs.exec_requests),
+            (0, 0, 1)
+        );
+        assert!(!obs.installed);
+        assert_eq!(obs.ports, vec![45001]);
+        assert!(obs.bash_scripts[0].contains("export HTTP_PROXY="));
+        return Ok(());
+    }
     let node = core.node(id, false).await?;
     let remote = node.remote.as_deref().unwrap();
     assert_eq!(remote.version, "fixture");
+    if matches!(
+        fault,
+        SetupFault::LateBashCancel | SetupFault::LateBashTimeout
+    ) {
+        let stop = CancellationToken::new();
+        let entered = CancellationToken::new();
+        let release = CancellationToken::new();
+        state.lock().late_open = Some((entered.clone(), release.clone()));
+        let timeout = if fault == SetupFault::LateBashCancel {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_millis(250)
+        };
+        let (result, ()) = tokio::join!(
+            remote.exec_bash("fixture-output", Some("~"), timeout, &stop),
+            async {
+                entered.cancelled().await;
+                if fault == SetupFault::LateBashCancel {
+                    stop.cancel();
+                }
+            }
+        );
+        if fault == SetupFault::LateBashCancel {
+            assert_eq!(result.unwrap_err().to_string(), "Command aborted");
+        } else {
+            assert!(result?.timed_out);
+        }
+        release.cancel();
+        node.peer.closed().cancelled().await;
+        {
+            let observed = state.lock();
+            assert!(observed.late_closed && observed.bash_scripts.is_empty());
+        }
+        check_fixture_disconnect(server.await?)?;
+        return Ok(());
+    }
+    if fault == SetupFault::UnconfirmedBash {
+        state.lock().withhold_bash_close = true;
+        let result = remote
+            .exec_bash(
+                "fixture-wait",
+                Some("~"),
+                Duration::from_millis(250),
+                &CancellationToken::new(),
+            )
+            .await?;
+        assert!(result.timed_out && remote.closing.is_cancelled() && !node.peer.alive());
+        assert_eq!(state.lock().bash_terms, 1);
+        check_fixture_disconnect(server.await?)?;
+        return Ok(());
+    }
+    if fault == SetupFault::BashPeerDisconnect {
+        let (peer, args) = bash_callback(&core, id, "fixture-wait").await?;
+        let waiting = state.lock().bash_waiting.clone();
+        let (result, ()) = tokio::join!(peer.request("host.server.bash", args), async {
+            waiting.cancelled().await;
+            peer.close();
+        });
+        assert!(result.is_err());
+        loop {
+            if state.lock().bash_channel.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(state.lock().bash_terms > 0 && node.peer.alive());
+        core.disconnect(id).await?;
+        check_fixture_disconnect(server.await?)?;
+        return Ok(());
+    }
     if fault == SetupFault::ServerBash {
         check_server_bash(&core, remote, id, &state, root.path()).await?;
         core.disconnect(id).await?;
@@ -886,48 +1031,86 @@ async fn directory_browser_reuses_sftp_without_deploying_and_reconnects_after_in
     }).await?
 }
 
-#[tokio::test]
-async fn directory_browser_timeout_closes_its_channel_without_closing_the_agent_sftp() -> Result<()>
-{
-    tokio::time::timeout(Duration::from_secs(25), async {
-        let root = tempfile::tempdir()?;
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
-        let state = Arc::new(Mutex::new(Observed {
-            installed: true,
-            ..Observed::default()
-        }));
-        let key: PrivateKey =
-            Ed25519Keypair::from(Ed25519PrivateKey::from_bytes(&rand::random())).into();
-        let host = Host {
-            identity: key.public_key().clone(),
-            observed: state.clone(),
-            channels: HashMap::new(),
-            sftp_channels: HashMap::new(),
-            pty: None,
-        };
-        let server = tokio::spawn(async move {
-            // Only the Agent connection is accepted. Browsing must reuse its transport.
-            let (stream, _) = listener.accept().await?;
-            let config = Arc::new(server::Config {
-                keys: vec![key],
-                ..Default::default()
-            });
-            server::run_stream(config, stream, host).await?.await
+async fn unproxied_ssh_server(
+    core: &coordinator::Core,
+) -> Result<(String, Shared, tokio::task::JoinHandle<Result<()>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let state = Arc::new(Mutex::new(Observed {
+        installed: true,
+        ..Observed::default()
+    }));
+    let key: PrivateKey =
+        Ed25519Keypair::from(Ed25519PrivateKey::from_bytes(&rand::random())).into();
+    let host = Host {
+        identity: key.public_key().clone(),
+        observed: state.clone(),
+        channels: HashMap::new(),
+        sftp_channels: HashMap::new(),
+        pty: None,
+    };
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let config = Arc::new(server::Config {
+            keys: vec![key],
+            ..Default::default()
         });
+        server::run_stream(config, stream, host).await?.await
+    });
+    let row = core
+        .save_server(
+            None,
+            json!({"name":"unproxied SSH","host":"127.0.0.1","port":port,"username":"tester",
+                "authMethod":"password","secret":"test-only","proxyEnabled":false,"defaultApprovalMode":"auto"}),
+        )
+        .await?;
+    let id = row["id"].as_str().unwrap();
+    Ok((id.to_owned(), state, server))
+}
+
+#[tokio::test]
+async fn invalid_custom_model_does_not_relax_or_isolate_an_ssh_session() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let root = tempfile::tempdir()?;
         let core = coordinator::Core::new(
             root.path().into(),
             root.path().into(),
             Arc::new(|_, _| Ok(())),
         )?;
-        let row = core
-            .save_server(
-                None,
-                json!({"name":"stalled browser","host":"127.0.0.1","port":port,"username":"tester",
-                    "authMethod":"password","secret":"test-only","proxyEnabled":false}),
-            )
-            .await?;
-        let id = row["id"].as_str().unwrap();
+        let (host, state, server) = unproxied_ssh_server(&core).await?;
+        let project = core.db.project(None, &json!({"name":"P"}), &models::ApprovalMode::Ask)?;
+        let folder = core.db.folder(None, &json!({"projectId":project["id"],"alias":"ssh","locationType":"ssh","sshServerId":host,"path":"/work"}))?;
+        let session = core.db.session(
+            &json!({"projectId":project["id"],"scope":"folder","folderId":folder["id"],"model":"provider/original"}),
+            None,
+        )?;
+        let id = db::field(&session, "id")?;
+        core.open(id).await?;
+        let before = core.db.get(db::Table::Sessions, id)?;
+        assert_eq!(before["approvalMode"], "ask");
+        let error = core.config(id, json!({"approvalMode":"auto","model":"marisa-custom-test/m"})).await.unwrap_err();
+        assert!(error.to_string().contains("开启代理"), "{error:#}");
+        assert_eq!(core.db.get(db::Table::Sessions, id)?, before);
+        core.open(id).await?;
+        assert_eq!(state.lock().session_calls, ["session.open"]);
+        core.shutdown().await;
+        check_fixture_disconnect(server.await?)?;
+        Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn directory_browser_timeout_closes_its_channel_without_closing_the_agent_sftp() -> Result<()>
+{
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let root = tempfile::tempdir()?;
+        let core = coordinator::Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let (host, state, server) = unproxied_ssh_server(&core).await?;
+        let id = host.as_str();
         let node = core.node(id, false).await?;
         let remote = node.remote.as_deref().unwrap();
         core.complete_ssh_directory(id, "/", None).await?;
@@ -1017,13 +1200,17 @@ async fn check_server_bash(
         "payload":{"kind":"status_changed","status":"running","turnId":1}}),
         )
         .await?;
-    let args = json!({"projectId":project["id"],"sessionId":sid,"folderIdOrAlias":"app","toolCallId":"tc","turnId":1,"command":"fixture-output"});
+    let mut args = json!({"projectId":project["id"],"sessionId":sid,"approvedByUser":true,"evaluatedApprovalMode":"ask","folderIdOrAlias":"app","toolCallId":"tc","turnId":1,"command":"fixture-output"});
     assert_eq!(
         agent
             .request("host.server.bashTarget", args.clone())
             .await?["effectiveApprovalMode"],
         "ask"
     );
+    args["expectedTargetFingerprint"] = agent
+        .request("host.server.bashTarget", args.clone())
+        .await?["targetFingerprint"]
+        .clone();
     let denied = || async {
         ensure!(agent
             .request("host.server.bash", args.clone())
@@ -1040,7 +1227,7 @@ async fn check_server_bash(
         json!({"folderIdOrAlias":"local", "cwd":dir}),
         json!({}),
     ] {
-        let request = json!({"turnId":1,"request":{"id":"approval","sessionId":sid,"rootSessionId":"spoof",
+        let request = json!({"turnId":1,"request":{"targetFingerprint":args["expectedTargetFingerprint"],"id":"approval","sessionId":sid,"rootSessionId":"spoof",
             "nodeHost":"spoof","cwd":"/spoof","toolName":"server_bash","toolCallId":"tc","source":"ask_mode","createdAt":"now",
             "args":{"folderIdOrAlias":"app","command":"fixture-output"}}});
         let approve = async {
@@ -1054,6 +1241,8 @@ async fn check_server_bash(
             assert_eq!(card.cwd, dir);
             assert_eq!(card.root_session_id, sid);
             assert!(core.approve(models::ApprovalDecision {
+                approved_by_user: None,
+                recheck: None,
                 request_id: card.id,
                 approved: true,
                 reason: None
@@ -1135,4 +1324,98 @@ async fn check_server_bash(
         .starts_with(&format!("cd \"$HOME\"/{} ||", ssh::quote("sub 'dir"))));
     assert!(observed.bash_scripts[2].starts_with("cd \"$HOME\" ||"));
     Ok(())
+}
+
+async fn bash_callback(
+    core: &Arc<coordinator::Core>,
+    host: &str,
+    command: &str,
+) -> Result<(crate::rpc_peer::Peer, serde_json::Value)> {
+    let project = core
+        .db
+        .project(None, &json!({"name":"test"}), &models::ApprovalMode::Auto)?;
+    core.db.folder(None,&json!({"projectId":project["id"],"locationType":"ssh","sshServerId":host,"alias":"app","path":"/work"}))?;
+    let session = core
+        .db
+        .session(&json!({"projectId":project["id"],"scope":"project"}), None)?;
+    let (peer, _requests) = coordinator::tests::attach(core, "local");
+    let sid = session["id"].as_str().unwrap();
+    core.open(sid).await?;
+    peer.notify(
+        "event.session",
+        json!({"sessionId":sid,"rootSessionId":sid,"timestamp":"now",
+        "payload":{"kind":"status_changed","status":"running","turnId":1}}),
+    )
+    .await?;
+    let mut args = json!({"projectId":project["id"],"sessionId":sid,"serverIdOrName":host,"toolCallId":"call",
+        "turnId":1,"command":command,"evaluatedApprovalMode":"auto","approvedByUser":false});
+    args["expectedTargetFingerprint"] =
+        peer.request("host.server.bashTarget", args.clone()).await?["targetFingerprint"].clone();
+    Ok((peer, args))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_server_bash_uses_one_proxy_forward_without_sftp_or_agent() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        run("password", SetupFault::ColdBash),
+    )
+    .await?
+}
+
+#[tokio::test]
+async fn server_bash_deadline_includes_stalled_ssh_handshake() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = coordinator::Core::new(
+        root.path().into(),
+        root.path().into(),
+        Arc::new(|_, _| Ok(())),
+    )?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server = core
+        .save_server(
+            None,
+            json!({"name":"slow","host":"127.0.0.1","port":listener.local_addr()?.port(),
+        "username":"tester","authMethod":"key","defaultApprovalMode":"auto"}),
+        )
+        .await?;
+    let (peer, mut args) = bash_callback(&core, server["id"].as_str().unwrap(), "pwd").await?;
+    args["timeoutSec"] = json!(1);
+    let started = tokio::time::Instant::now();
+    let (result, socket) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(peer.request("host.server.bash", args), listener.accept())
+    })
+    .await?;
+    let _socket = socket?;
+    let result = result?;
+    assert_eq!(result["timedOut"], true);
+    assert!(result["exitCode"].is_null() && started.elapsed() >= Duration::from_secs(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_exec_open_is_closed_after_cancel_and_timeout() -> Result<()> {
+    for fault in [SetupFault::LateBashCancel, SetupFault::LateBashTimeout] {
+        tokio::time::timeout(Duration::from_secs(12), run("password", fault)).await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unconfirmed_exec_channel_close_retires_shared_remote() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        run("password", SetupFault::UnconfirmedBash),
+    )
+    .await?
+}
+
+#[tokio::test]
+async fn caller_peer_disconnect_terminates_remote_command() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        run("password", SetupFault::BashPeerDisconnect),
+    )
+    .await?
 }

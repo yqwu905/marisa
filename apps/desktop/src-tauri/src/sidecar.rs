@@ -91,7 +91,7 @@ async fn spawn_candidates(
         }
     }
     anyhow::bail!(
-        "Install an updated local marisa-agent with agentTools, turnIds, codexLogin and serverBash support. Attempts: {}",
+        "Install an updated local marisa-agent with agentTools, turnIds, approvalRecheck, codexLogin and serverBash support. Attempts: {}",
         failures.join(", ")
     )
 }
@@ -151,19 +151,25 @@ async fn start(
     )
     .await;
     let error = match health {
-        Ok(Ok(r)) if r["mode"] == "local-sidecar" && r["agentTools"] == true && r["turnIds"] == true && r["codexLogin"] == true && r["serverBash"] == true => None,
-        Ok(Ok(r)) if r["mode"] == "local-sidecar" => Some("Update the local marisa-agent binary to a version with agentTools, turnIds, codexLogin and serverBash support and reconnect"),
-        _ => Some("local sidecar failed runtime.ping"),
+        Ok(Ok(r)) if r["mode"] == "local-sidecar" => {
+            if r["agentTools"] == true
+                && r["turnIds"] == true
+                && r["codexLogin"] == true
+                && r["approvalRecheck"] == true
+                && r["serverBash"] == true
+            {
+                return Ok((guard.0.take().unwrap(), exited));
+            }
+            "Update the local marisa-agent binary to a version with agentTools, turnIds, approvalRecheck, codexLogin and serverBash support and reconnect"
+        }
+        _ => "local sidecar failed runtime.ping",
     };
-    if let Some(error) = error {
-        drop(guard);
-        exited
-            .wait_for(|done| *done)
-            .await
-            .context("Could not confirm failed sidecar exit")?;
-        anyhow::bail!(error)
-    }
-    Ok((guard.0.take().unwrap(), exited))
+    drop(guard);
+    exited
+        .wait_for(|done| *done)
+        .await
+        .context("Could not confirm failed sidecar exit")?;
+    anyhow::bail!(error)
 }
 
 #[cfg(all(test, unix))]
@@ -181,13 +187,15 @@ mod tests {
         let cached = root.path().join("cache/agents").join(&name);
         let packaged = root.path().join("agents").join(&name);
         let missing_login = root.path().join("missing-login");
-        for (path, server_bash, codex_login) in [
-            (&cached, false, true),
-            (&packaged, true, true),
-            (&missing_login, true, false),
+        let missing_recheck = root.path().join("missing-recheck");
+        for (path, server_bash, codex_login, recheck) in [
+            (&cached, false, true, true),
+            (&packaged, true, true, true),
+            (&missing_login, true, false, true),
+            (&missing_recheck, true, true, false),
         ] {
             std::fs::create_dir_all(path.parent().unwrap())?;
-            let reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"turnIds":true,"codexLogin":codex_login,"serverBash":server_bash}});
+            let reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"turnIds":true,"codexLogin":codex_login,"serverBash":server_bash,"approvalRecheck":recheck}});
             std::fs::write(
                 path,
                 format!("#!/bin/sh\nread -r ping\necho '{reply}'\ncat >/dev/null\n"),
@@ -209,6 +217,7 @@ mod tests {
         for (bin, expected_processes) in [
             (cached, 1),
             (missing_login, 1),
+            (missing_recheck, 1),
             (root.path().join("missing"), 0),
         ] {
             let mut starts = 0;

@@ -43,6 +43,7 @@ interface ServerBashLocation {
 }
 
 export interface ServerBashTargetInfo extends ServerBashLocation {
+  targetFingerprint: string;
   effectiveApprovalMode: ApprovalMode;
 }
 
@@ -264,6 +265,7 @@ export interface AgentSessionRecord {
   model: string | null;
   thinkingLevel: string | null;
   approvalMode: ApprovalMode;
+  requestedApprovalMode?: ApprovalMode;
   status: SessionStatus;
   /** "local" or an SshServer.id */
   nodeHost: string;
@@ -358,6 +360,7 @@ export interface SubagentSummaryRecord {
 }
 
 export interface ApprovalRequest {
+  targetFingerprint?: string;
   id: string;
   sessionId: string;
   rootSessionId: string;
@@ -373,9 +376,11 @@ export interface ApprovalRequest {
 }
 
 export interface ApprovalDecision {
+  approvedByUser?: boolean;
   requestId: string;
   approved: boolean;
   reason?: string | null;
+  recheck?: boolean;
 }
 
 export interface ChatToolCallView {

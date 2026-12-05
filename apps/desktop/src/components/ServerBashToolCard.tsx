@@ -5,8 +5,8 @@ import { ToolCallIntent } from "./ToolCallIntent";
 
 interface ServerBashToolCardProps {
   toolCall: ChatToolCallView;
-  serverMap?: Map<string, SshServer>;
-  folders?: ProjectFolder[];
+  serverMap?: ReadonlyMap<string, SshServer>;
+  folderMap?: ReadonlyMap<string, ProjectFolder>;
   compact?: boolean;
 }
 
@@ -16,10 +16,29 @@ function asNonEmptyString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function isAbsoluteOrHomePath(path: string): boolean {
+  return (
+    path.startsWith("/") ||
+    path === "~" ||
+    path.startsWith("~/") ||
+    /^[a-zA-Z]:[\\/]/.test(path)
+  );
+}
+
+function resolveDisplayCwd(
+  rawCwd: string | undefined,
+  folderPath: string | undefined
+): string | undefined {
+  if (!rawCwd) return folderPath;
+  if (isAbsoluteOrHomePath(rawCwd) || !folderPath) return rawCwd;
+  const trimmedBase = folderPath.replace(/\/+$/, "");
+  return trimmedBase ? `${trimmedBase}/${rawCwd}` : `/${rawCwd}`;
+}
+
 export const ServerBashToolCard: React.FC<ServerBashToolCardProps> = ({
   toolCall,
   serverMap,
-  folders,
+  folderMap,
   compact = false,
 }) => {
   const details =
@@ -31,10 +50,15 @@ export const ServerBashToolCard: React.FC<ServerBashToolCardProps> = ({
   const nodeHost = asNonEmptyString(details?.nodeHost);
   const rawServerArg = asNonEmptyString(args.serverIdOrName);
   const rawFolderArg = asNonEmptyString(args.folderIdOrAlias);
-  const matchedFolder =
-    rawFolderArg && folders
-      ? folders.find((f) => f.id === rawFolderArg || f.alias === rawFolderArg)
-      : undefined;
+  const matchedFolder = (() => {
+    if (!rawFolderArg || !folderMap) return undefined;
+    const byId = folderMap.get(rawFolderArg);
+    if (byId) return byId;
+    for (const folder of folderMap.values()) {
+      if (folder.alias === rawFolderArg) return folder;
+    }
+    return undefined;
+  })();
 
   const folderAlias =
     asNonEmptyString(details?.folderAlias) ??
@@ -42,10 +66,10 @@ export const ServerBashToolCard: React.FC<ServerBashToolCardProps> = ({
     rawFolderArg;
   const cwd =
     asNonEmptyString(details?.cwd) ??
-    asNonEmptyString(args.cwd) ??
-    matchedFolder?.path;
+    resolveDisplayCwd(asNonEmptyString(args.cwd), matchedFolder?.path);
   const command = asNonEmptyString(args.command);
   const timedOut = details?.timedOut === true;
+  const truncated = details?.truncated === true;
   const exitCode =
     typeof details?.exitCode === "number" ? details.exitCode : null;
 
@@ -103,6 +127,11 @@ export const ServerBashToolCard: React.FC<ServerBashToolCardProps> = ({
       ? "text-[var(--danger)]"
       : "text-[var(--success-text)]";
 
+  const displayOutput =
+    typeof details?.output === "string"
+      ? details.output
+      : toolCall.output || "";
+
   return (
     <div
       className={
@@ -139,6 +168,11 @@ export const ServerBashToolCard: React.FC<ServerBashToolCardProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {truncated && (
+            <span className="rounded-[4px] border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--fg-3)]">
+              已截断
+            </span>
+          )}
           {exitCode !== null && exitCode !== 0 && !timedOut && (
             <span className="font-mono-code rounded-[4px] bg-[var(--danger-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--danger)]">
               exit {exitCode}
@@ -156,13 +190,13 @@ export const ServerBashToolCard: React.FC<ServerBashToolCardProps> = ({
         </pre>
       )}
 
-      {toolCall.output && (
+      {displayOutput && (
         <pre
           className={`font-mono-code mt-2 overflow-auto rounded-[6px] bg-[var(--code-bg)] p-2.5 text-[11.5px] text-[var(--fg-2)] ${
             compact ? "max-h-36" : "max-h-48"
           }`}
         >
-          {toolCall.output}
+          {displayOutput}
         </pre>
       )}
     </div>

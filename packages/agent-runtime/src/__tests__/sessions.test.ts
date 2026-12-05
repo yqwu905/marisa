@@ -12,7 +12,7 @@ import { RpcTransport } from "../rpc-transport.js";
 import type { AddressInfo } from "node:net";
 import { it, expect, vi } from "vitest";
 import { openParams } from "./fixtures.js";
-import type { RuntimeRpcMethods, RuntimeToHostNotifications, SessionStreamEvent } from "@marisa/shared";
+import type { HostCallbackRpcMethods, RuntimeRpcMethods, RuntimeToHostNotifications, SessionStreamEvent } from "@marisa/shared";
 
 function start(mode: string, home: string, extra: Record<string, string> = {}, autoApprove = true) {
   const bin = process.env.MARISA_TEST_BINARY;
@@ -30,6 +30,7 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
   const settled = new Promise<void>(r => { completed = r; });
   let approval: any;
   const inputTurns: number[] = [];
+  const commands: HostCallbackRpcMethods["host.server.bash"]["params"][] = [];
   const send = (frame: object) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
   const frames = createInterface({ input: child.stdout, crlfDelay: Infinity });
   frames.on("line", line => {
@@ -41,8 +42,9 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
       events.push(f.params);
       if (f.params.payload.kind === "agent_end") completed();
     } else if (f.method === "host.server.bashTarget") {
-      send({ id: f.id, result: { nodeHost: "ssh-1", serverName: "Build", folderAlias: "source", cwd: "/srv/work", effectiveApprovalMode: "ask" } });
+      send({ id: f.id, result: { nodeHost: "ssh-1", serverName: "Build", folderAlias: "source", cwd: "/srv/work", effectiveApprovalMode: "ask", targetFingerprint: "build-v1" } });
     } else if (f.method === "host.server.bash") {
+      commands.push(f.params);
       inputTurns.push(f.params.turnId);
       send({ id: f.id, result: { nodeHost: "ssh-1", serverName: "Build", folderAlias: "source", cwd: "/srv/work",
         output: "/srv/work", exitCode: 0, timedOut: false, truncated: false, durationMs: 2 } });
@@ -55,7 +57,7 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
     } else if (f.method === "host.approval.request") {
       inputTurns.push(f.params.turnId);
       approval = f.params.request;
-      if (autoApprove) send({ id: f.id, result: { approved: true, requestId: approval.id } });
+      if (autoApprove) send({ id: f.id, result: { approved: true, approvedByUser: true, requestId: approval.id } });
     } else if (f.id) {
       const item = waiting.get(f.id);
       waiting.delete(f.id);
@@ -67,7 +69,7 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
   });
   let counter = 0;
   return {
-    events, lines, batches, inputTurns, get approval() { return approval; }, get stderr() { return stderr; }, settled, exited, child,
+    events, lines, batches, inputTurns, commands, get approval() { return approval; }, get stderr() { return stderr; }, settled, exited, child,
     call<K extends keyof RuntimeRpcMethods>(method: K, params: RuntimeRpcMethods[K]["params"]): Promise<RuntimeRpcMethods[K]["result"]> {
       const id = "host-" + ++counter;
       return new Promise((resolve, reject) => {
@@ -112,16 +114,24 @@ it("starts and cancels ChatGPT OAuth in the local sidecar", async () => {
 const model = "claude-haiku-4-5";
 type ToolUse = { name: string; input: Record<string, unknown> };
 const edit: ToolUse = { name: "edit", input: { path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] } };
-function anthropicStream(tool?: ToolUse) {
+function anthropicStream(tool?: ToolUse | ToolUse[], text = "done") {
   const events: [string, object][] = [
     ["message_start", { message: { id: "msg", type: "message", role: "assistant", model, content: [],
       stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 0 } } }],
-    ["content_block_start", { index: 0, content_block: tool ? { type: "tool_use", id: "tool-id", name: tool.name, input: {} } : { type: "text", text: "" } }],
-    ["content_block_delta", { index: 0, delta: tool ? { type: "input_json_delta", partial_json: JSON.stringify(tool.input) } : { type: "text_delta", text: "done" } }],
-    ["content_block_stop", { index: 0 }],
+  ];
+  for (const [index, part] of (Array.isArray(tool) ? tool : [tool]).entries()) {
+    events.push(
+      ["content_block_start", { index, content_block: part
+        ? { type: "tool_use", id: index ? "tool-" + index : "tool-id", name: part.name, input: {} } : { type: "text", text: "" } }],
+      ["content_block_delta", { index, delta: part
+        ? { type: "input_json_delta", partial_json: JSON.stringify(part.input) } : { type: "text_delta", text } }],
+      ["content_block_stop", { index }],
+    );
+  }
+  events.push(
     ["message_delta", { delta: { stop_reason: tool ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 6 } }],
     ["message_stop", {}],
-  ];
+  );
   return events.map(([type, data]) => "event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n").join("");
 }
 
@@ -300,6 +310,8 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
     expect(key).toBe("test-local-only");
     expect(rt.approval).toMatchObject({ toolName: "server_bash", nodeHost: "ssh-1", cwd: "/srv/work", args: { command: "pwd", folderIdOrAlias: "source" } });
     expect(rt.inputTurns).toEqual([1, 1]);
+    expect(rt.commands).toEqual([{ sessionId: "s", projectId: "p", turnId: 1, toolCallId: rt.approval.toolCallId,
+      folderIdOrAlias: "source", command: "pwd", expectedTargetFingerprint: "build-v1", evaluatedApprovalMode: "ask", approvedByUser: true }]);
     expect(JSON.stringify(body.messages)).toContain("/srv/work");
     const names = body.tools.map((t: { name: string }) => t.name);
     expect(names).toEqual(expect.arrayContaining(["server_bash", "subagent", "todo", "ask_user_question"]));
@@ -509,6 +521,112 @@ it("assigns a new turn to a folder follow-up crossing settlement and tags both i
     await rm(home, { recursive: true, force: true });
   }
 });
+
+it("changes the model and mode of an in-flight classification over session RPC", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-live-policy-"));
+  const judges: string[] = [];
+  let prompted = false;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const message = JSON.parse(body);
+    if (body.includes("Review this proposed coding tool action")) {
+      judges.push(message.model);
+      return; // Keep classification pending until the runtime cancels the request.
+    }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(anthropicStream(prompted ? undefined : edit));
+    prompted = true;
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const rt = start("remote-agent", home, {}, false);
+  try {
+    const p = openParams("subagent");
+    p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.session.approvalMode = "smart";
+    p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
+      llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+    await writeFile(join(home, "sample.txt"), "before");
+    await rt.call("session.open", p);
+    await rt.call("session.prompt", { sessionId: "s", text: "edit" });
+    await vi.waitFor(() => expect(judges).toEqual([model]));
+    const next = "claude-opus-4-5";
+    await rt.call("session.updateConfig", { sessionId: "s", smartApprovalModel: "anthropic/" + next });
+    await vi.waitFor(() => expect(judges).toEqual([model, next]));
+    await rt.call("session.updateConfig", { sessionId: "s", smartApprovalModel: "anthropic/" + next });
+    await rt.call("session.prompt", { sessionId: "s", text: "follow", streamingBehavior: "followUp", smartApprovalModel: null });
+    await vi.waitFor(() => expect(judges).toEqual([model, next, model]));
+    await rt.call("session.updateConfig", { sessionId: "s", approvalMode: "ask" });
+    await vi.waitFor(() => expect(rt.approval?.source).toBe("ask_mode"));
+    expect(await readFile(join(home, "sample.txt"), "utf8")).toBe("before");
+    await rt.call("session.updateConfig", { sessionId: "s", approvalMode: "smart" });
+    await rt.call("approval.resolve", { requestId: rt.approval.id, approved: false, recheck: true });
+    await vi.waitFor(() => expect(judges).toEqual([model, next, model, model]));
+    await rt.call("session.updateConfig", { sessionId: "s", approvalMode: "auto" });
+    await rt.settled;
+    expect(await readFile(join(home, "sample.txt"), "utf8")).toBe("after");
+    expect(rt.inputTurns).toEqual([1]);
+  } finally {
+    if (rt.child.exitCode === null && !rt.child.signalCode) rt.child.kill("SIGKILL");
+    await rt.exited;
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 12000);
+
+it.each([false, true])("rechecks a smart-approved tool before Pi executes its parallel batch (approve=%s)", async approved => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-batch-"));
+  const target = join(home, "result.txt");
+  const intent = "Write the result.";
+  let prompted = false;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (body.includes("Review this proposed coding tool action")) {
+      res.end(anthropicStream(undefined, JSON.stringify({ decision: "allow", reason: "workspace output" })));
+    } else {
+      res.end(anthropicStream(prompted ? undefined : [
+        { name: "bash", input: { command: "printf approved > result.txt", intent } },
+        { name: "bash", input: { command: "echo ../" } },
+      ]));
+      prompted = true;
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const rt = start("remote-agent", home, {}, false);
+  try {
+    const p = openParams("folder");
+    p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.session.approvalMode = "smart";
+    p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
+      llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+    await writeFile(target, "original");
+    await rt.call("session.open", p);
+    await rt.call("session.prompt", { sessionId: "s", text: "run both tools" });
+    await vi.waitFor(() => expect(rt.approval).toMatchObject({ toolCallId: "tool-1", source: "smart_escalated" }));
+    expect(await readFile(target, "utf8")).toBe("original");
+    await rt.call("session.updateConfig", { sessionId: "s", approvalMode: "ask" });
+    await rt.call("approval.resolve", { requestId: rt.approval.id, approved: true, approvedByUser: true });
+    await vi.waitFor(() => expect(rt.approval).toMatchObject({ toolCallId: "tool-id", source: "ask_mode", intent }));
+    expect(await readFile(target, "utf8")).toBe("original");
+    await rt.call("approval.resolve", { requestId: rt.approval.id, approved, approvedByUser: approved });
+    await rt.settled;
+    expect(rt.inputTurns).toEqual([1, 1]);
+    expect(await readFile(target, "utf8")).toBe(approved ? "approved" : "original");
+  } finally {
+    if (rt.child.exitCode === null && !rt.child.signalCode) rt.child.kill("SIGKILL");
+    await rt.exited;
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 12000);
 
 it.each(["abort", "SIGINT", "SIGTERM", "EOF"] as const)("cancels an in-flight approval on %s", async action => {
   const home = await mkdtemp(join(tmpdir(), "marisa-cancel-"));
@@ -758,7 +876,7 @@ it("runs a custom OpenAI-compatible model through the SSH agent gateway", async 
         thinkingLevels: ["off", "low"], defaultThinkingLevel: "low",
       }],
     }] };
-    expect(await rt.call("runtime.ping", {})).toMatchObject({ customModels: true, agentTools: true, serverBash: true });
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ customModels: true, agentTools: true, approvalRecheck: true, serverBash: true });
     expect(await rt.call("session.open", p)).toEqual({ sessionId: "s", model: p.session.model });
     await rt.call("session.prompt", { sessionId: "s", text: "Test the custom model" });
     await rt.settled;

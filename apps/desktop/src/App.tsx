@@ -26,12 +26,14 @@ import { SidebarResizeHandle } from "./components/SidebarResizeHandle";
 import { ChatPane } from "./components/ChatPane";
 import { TaskBoardPanel } from "./components/TaskBoardPanel";
 import { MemoryPanel } from "./components/MemoryPanel";
+import { SubagentDetailPanel } from "./components/SubagentDetailPanel";
 import { ProjectModal } from "./components/ProjectModal";
 import { SettingsView, type SettingsTabId } from "./components/SettingsView";
 import { TokenStatsPanel } from "./components/TokenStatsPanel";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateModal, type BlockedActiveWorkState } from "./components/UpdateModal";
 import { useSidebarWidths } from "./lib/sidebarLayout";
+import { collectDescendantSubagents } from "./lib/subagents";
 import { readStoredThemeMode, useResolvedTheme } from "./lib/theme";
 
 const LazyFilePreviewTab = React.lazy(() => import("./components/FilePreviewTab"));
@@ -46,8 +48,9 @@ type CenterTabId = "chat" | "tasks" | "settings" | "token-stats" | string;
 export const App: React.FC = () => {
   const store = useMarisaStore();
   const [rightDrawerOpen, setRightDrawerOpen] = useState(true);
-  const [rightTab, setRightTab] = useState<"tasks" | "memory">("tasks");
+  const [rightTab, setRightTab] = useState<"tasks" | "memory" | "subagent">("tasks");
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
+  const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(null);
 
   const [auxTabs, setAuxTabs] = useState<AuxTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<CenterTabId>("chat");
@@ -201,9 +204,13 @@ export const App: React.FC = () => {
 
   const activeProject =
     store.projects.find((p) => p.id === store.activeProjectId) ?? null;
-  const activeProjectFolders = activeProject
-    ? store.folders.filter((f) => f.projectId === activeProject.id)
-    : [];
+  const activeProjectFolders = useMemo(
+    () =>
+      activeProject
+        ? store.folders.filter((f) => f.projectId === activeProject.id)
+        : [],
+    [activeProject, store.folders]
+  );
   const activeProjectSessions = activeProject
     ? store.sessions.filter((s) => s.projectId === activeProject.id)
     : [];
@@ -212,6 +219,55 @@ export const App: React.FC = () => {
     : [];
   const activeSession =
     activeProjectSessions.find((s) => s.id === store.activeSessionId) ?? null;
+  const activeSessionSubagents = useMemo(
+    () => collectDescendantSubagents(activeSession?.id ?? null, store.subagentsByParent),
+    [activeSession?.id, store.subagentsByParent]
+  );
+  const activeFolderMap = useMemo(
+    () => new Map(activeProjectFolders.map((f) => [f.id, f])),
+    [activeProjectFolders]
+  );
+  const serverMap = useMemo(
+    () => new Map(store.servers.map((s) => [s.id, s])),
+    [store.servers]
+  );
+  const selectedSubagentRun = useMemo(() => {
+    if (activeSessionSubagents.length === 0) return null;
+    if (selectedSubagentId) {
+      const matched = activeSessionSubagents.find(
+        (item) => item.run.subSession.id === selectedSubagentId
+      );
+      if (matched) return matched;
+    }
+    return activeSessionSubagents[0] ?? null;
+  }, [activeSessionSubagents, selectedSubagentId]);
+
+  useEffect(() => {
+    setSelectedSubagentId(null);
+    setRightTab((curr) => (curr === "subagent" ? "tasks" : curr));
+  }, [activeSession?.id]);
+
+  useEffect(() => {
+    if (activeSessionSubagents.length === 0) {
+      if (rightTab === "subagent") setRightTab("tasks");
+      if (selectedSubagentId !== null) setSelectedSubagentId(null);
+      return;
+    }
+    if (
+      selectedSubagentId &&
+      !activeSessionSubagents.some(
+        (item) => item.run.subSession.id === selectedSubagentId
+      )
+    ) {
+      setSelectedSubagentId(activeSessionSubagents[0].run.subSession.id);
+    }
+  }, [activeSessionSubagents, rightTab, selectedSubagentId]);
+
+  const handleSelectSubagent = (subSessionId: string) => {
+    setSelectedSubagentId(subSessionId);
+    setRightTab("subagent");
+    setRightDrawerOpen(true);
+  };
 
   const recentSessions = useMemo(() => {
     const all = Object.values(store.sessionsByProject).flat();
@@ -676,6 +732,7 @@ export const App: React.FC = () => {
                   todosBySession={store.todosBySession}
                   todoCompletedHiddenBySession={store.todoCompletedHiddenBySession}
                   sessionStats={activeSessionStats}
+                  sessionStatsBySession={store.sessionStatsBySession}
                   sessionStatsLoading={
                     activeSession
                       ? store.sessionStatsStateBySession[activeSession.id]
@@ -693,12 +750,13 @@ export const App: React.FC = () => {
                       ? store.liveSpeedBySession[activeSession.id] ?? null
                       : null
                   }
-                  subagentRuns={
-                    activeSession
-                      ? store.subagentsByParent[activeSession.id] ?? []
-                      : []
+                  liveSpeedBySession={store.liveSpeedBySession}
+                  subagentRuns={activeSessionSubagents}
+                  selectedSubagentId={
+                    showRightDrawer && rightTab === "subagent"
+                      ? selectedSubagentRun?.run.subSession.id ?? null
+                      : null
                   }
-                  subagentsByParent={store.subagentsByParent}
                   pendingQuestions={store.pendingQuestions}
                   pendingApprovals={store.pendingApprovals}
                   folders={activeProjectFolders}
@@ -712,11 +770,7 @@ export const App: React.FC = () => {
                   onUpdateConfig={store.updateSessionConfig}
                   onRespondQuestion={store.respondQuestion}
                   onRespondApproval={store.respondApproval}
-                  onLoadSessionMessages={store.loadSessionMessages}
-                  onLoadSessionTodos={store.loadSessionTodos}
-                  onPauseSubagent={store.pauseSubagent}
-                  onResumeSubagent={store.resumeSubagent}
-                  onSteerSubagent={store.steerSubagent}
+                  onSelectSubagent={handleSelectSubagent}
                   onRetrySessionStats={(sid) =>
                     void store.loadSessionTokenStats(sid)
                   }
@@ -853,12 +907,12 @@ export const App: React.FC = () => {
                   style={{ width: sidebarLayout.widths.right }}
                   className="flex h-full min-w-0 shrink-0 flex-col border-l border-[var(--border)] bg-[var(--bg-drawer)]"
                 >
-                  <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border)] px-2.5">
-                    <div className="inline-flex items-center gap-1">
+                  <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border)] px-2">
+                    <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
                       <button
                         type="button"
                         onClick={() => setRightTab("tasks")}
-                        className={`rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition ${
+                        className={`shrink-0 whitespace-nowrap rounded-[6px] px-2 py-1 text-[11.5px] font-medium transition ${
                           rightTab === "tasks"
                             ? "bg-[var(--surface-2)] text-[var(--fg)]"
                             : "text-[var(--fg-3)] hover:text-[var(--fg)]"
@@ -869,7 +923,7 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setRightTab("memory")}
-                        className={`rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition ${
+                        className={`shrink-0 whitespace-nowrap rounded-[6px] px-2 py-1 text-[11.5px] font-medium transition ${
                           rightTab === "memory"
                             ? "bg-[var(--surface-2)] text-[var(--fg)]"
                             : "text-[var(--fg-3)] hover:text-[var(--fg)]"
@@ -877,11 +931,46 @@ export const App: React.FC = () => {
                       >
                         Memory ({store.memoryFiles.length})
                       </button>
+                      {activeSessionSubagents.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setRightTab("subagent")}
+                          className={`shrink-0 whitespace-nowrap rounded-[6px] px-2 py-1 text-[11.5px] font-medium transition ${
+                            rightTab === "subagent"
+                              ? "bg-[var(--surface-2)] text-[var(--fg)]"
+                              : "text-[var(--fg-3)] hover:text-[var(--fg)]"
+                          }`}
+                        >
+                          子 Agent ({activeSessionSubagents.length})
+                        </button>
+                      )}
                     </div>
                   </div>
 
                   <div className="min-h-0 flex-1">
-                    {rightTab === "tasks" ? (
+                    {rightTab === "subagent" && selectedSubagentRun ? (
+                      <SubagentDetailPanel
+                        runs={activeSessionSubagents}
+                        selectedRun={selectedSubagentRun}
+                        messagesBySession={store.messagesBySession}
+                        todosBySession={store.todosBySession}
+                        sessionStatsBySession={store.sessionStatsBySession}
+                        liveSpeedBySession={store.liveSpeedBySession}
+                        pendingQuestions={store.pendingQuestions}
+                        pendingApprovals={store.pendingApprovals}
+                        folderMap={activeFolderMap}
+                        serverMap={serverMap}
+                        onSelectSubagent={handleSelectSubagent}
+                        onLoadMessages={store.loadSessionMessages}
+                        onLoadTodos={store.loadSessionTodos}
+                        onLoadTokenStats={store.loadSessionTokenStats}
+                        onSendPrompt={store.sendPrompt}
+                        onPauseSubagent={store.pauseSubagent}
+                        onResumeSubagent={store.resumeSubagent}
+                        onRespondQuestion={store.respondQuestion}
+                        onRespondApproval={store.respondApproval}
+                      />
+                    ) : rightTab === "tasks" ? (
                       <TaskBoardPanel
                         variant="drawer"
                         projectId={activeProject.id}

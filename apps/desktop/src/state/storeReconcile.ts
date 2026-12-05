@@ -531,6 +531,7 @@ function mergeSessionRecordWithLive(
           model: live.model,
           thinkingLevel: live.thinkingLevel,
           approvalMode: live.approvalMode,
+          requestedApprovalMode: live.requestedApprovalMode,
         }
       : {}),
   };
@@ -811,6 +812,91 @@ export function createCommitBoundReleaseQueue(): CommitBoundReleaseQueue {
     },
     pendingCount(): number {
       return entries.length;
+    },
+  };
+}
+
+export interface SettingsSyncTracker {
+  beginWrite(): number;
+  endWrite(): void;
+  failWrite(seq: number): void;
+  beginRead(): { seq: number; writeSeq: number; hadInFlightWrite: boolean };
+  canApplyRead(snapshot: { seq: number; writeSeq: number; hadInFlightWrite: boolean }): boolean;
+  tryApplyWrite(seq: number): boolean;
+  applied(): number;
+}
+
+/**
+ * Coordinates concurrent settings reads (`refreshAll`) and writes (`updateSettings`):
+ * - A read (`get_settings`) that overlapped any in-flight or newer write never overwrites
+ *   freshly saved settings even if its promise resolves later.
+ * - A failed write advances `appliedSeq` so an older in-flight write cannot overwrite
+ *   partial persistence from the newer write when it resolves later.
+ * - When overlapping writes drain to zero, the final completion reconciles from backend.
+ */
+export function createSettingsSyncTracker(): SettingsSyncTracker {
+  let issued = 0;
+  let appliedSeq = 0;
+  let writeSeq = 0;
+  let inFlightWrites = 0;
+  let hadConcurrentWrites = false;
+  return {
+    beginWrite(): number {
+      if (inFlightWrites > 0) {
+        hadConcurrentWrites = true;
+      }
+      issued += 1;
+      writeSeq += 1;
+      inFlightWrites += 1;
+      return issued;
+    },
+    endWrite(): void {
+      if (inFlightWrites > 0) {
+        inFlightWrites -= 1;
+      }
+    },
+    failWrite(seq: number): void {
+      if (inFlightWrites > 0) {
+        inFlightWrites -= 1;
+      }
+      if (seq > appliedSeq) {
+        appliedSeq = seq;
+      }
+      if (inFlightWrites === 0) {
+        hadConcurrentWrites = false;
+      }
+    },
+    beginRead() {
+      issued += 1;
+      return {
+        seq: issued,
+        writeSeq,
+        hadInFlightWrite: inFlightWrites > 0,
+      };
+    },
+    canApplyRead(snapshot): boolean {
+      if (snapshot.hadInFlightWrite) return false;
+      if (inFlightWrites > 0 || writeSeq !== snapshot.writeSeq) return false;
+      if (snapshot.seq <= appliedSeq) return false;
+      appliedSeq = snapshot.seq;
+      return true;
+    },
+    tryApplyWrite(seq: number): boolean {
+      if (hadConcurrentWrites && inFlightWrites === 0) {
+        hadConcurrentWrites = false;
+        if (seq > appliedSeq) {
+          appliedSeq = seq;
+        }
+        return false;
+      }
+      if (seq > appliedSeq) {
+        appliedSeq = seq;
+        return true;
+      }
+      return false;
+    },
+    applied(): number {
+      return appliedSeq;
     },
   };
 }

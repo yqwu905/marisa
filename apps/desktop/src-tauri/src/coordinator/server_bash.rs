@@ -14,17 +14,23 @@ struct Resolved {
     folder_id: Option<String>,
 }
 
-#[derive(Debug, PartialEq)]
+pub(super) struct BashScope {
+    project: String,
+    node_host: String,
+    folder: Option<String>,
+}
+
 struct Receipt {
-    host: String,
+    scope: BashScope,
     cwd: String,
     command: String,
+    fingerprint: String,
 }
 type ReceiptKey = (String, u64, String);
 
 struct Active {
     session: String,
-    folder: Option<String>,
+    scope: BashScope,
     stop: CancellationToken,
 }
 
@@ -42,32 +48,31 @@ impl BashState {
         }
     }
 
-    pub fn cancel_folder(&self, id: &str) {
-        for active in self
-            .active
-            .values()
-            .filter(|a| a.folder.as_deref() == Some(id))
-        {
+    fn invalidate(&mut self, matches: impl Fn(&BashScope) -> bool) {
+        self.receipts.retain(|_, r| !matches(&r.scope));
+        for active in self.active.values().filter(|a| matches(&a.scope)) {
             active.stop.cancel();
         }
     }
 
-    pub fn approved(&mut self, request: &ApprovalRequest, turn: u64) {
-        if request.tool_name == "server_bash" {
-            if let Some(command) = request.args["command"].as_str() {
-                self.receipts.insert(
-                    (
-                        request.session_id.clone(),
-                        turn,
-                        request.tool_call_id.clone(),
-                    ),
-                    Receipt {
-                        host: request.node_host.clone(),
-                        cwd: request.cwd.clone(),
-                        command: command.into(),
-                    },
-                );
-            }
+    pub fn approved(&mut self, request: &ApprovalRequest, turn: u64, scope: BashScope) {
+        if let (Some(command), Some(fingerprint)) = (
+            request.args["command"].as_str(),
+            &request.target_fingerprint,
+        ) {
+            self.receipts.insert(
+                (
+                    request.session_id.clone(),
+                    turn,
+                    request.tool_call_id.clone(),
+                ),
+                Receipt {
+                    scope,
+                    cwd: request.cwd.clone(),
+                    command: command.into(),
+                    fingerprint: fingerprint.clone(),
+                },
+            );
         }
     }
 }
@@ -168,11 +173,50 @@ impl Core {
             !cwd.contains(['\0', '\r', '\n']),
             "Invalid character in cwd"
         );
+        // Server selection derives its authority from project membership. Include
+        // those revisions so removing and re-adding a host cannot revive a grant.
+        let mut members: Vec<_> = folders
+            .iter()
+            .filter(|f| {
+                (host == "local" || folder.is_none())
+                    && f["sshServerId"].as_str().unwrap_or("local") == host
+            })
+            .map(|f| (&f["id"], &f["path"], &f["updatedAt"]))
+            .collect();
+        members.sort_by_key(|m| m.0.as_str());
+        let server_config = if host == "local" {
+            Value::Null
+        } else {
+            let server = self.db.get(Servers, &host)?;
+            json!([
+                "host",
+                "port",
+                "username",
+                "authMethod",
+                "privateKeyPath",
+                "proxyEnabled",
+                "proxyBashEnabled",
+                "upstreamProxyMode",
+                "upstreamProxyUrl",
+                "updatedAt"
+            ]
+            .map(|field| &server[field]))
+        };
+        let identity = serde_json::to_vec(&(
+            project,
+            &host,
+            &cwd,
+            folder.map(|f| (&f["id"], &f["updatedAt"])),
+            members,
+            server_config,
+        ))?;
+        let fingerprint = hex::encode(ring::digest::digest(&ring::digest::SHA256, &identity));
         Ok(Resolved {
             folder_id: folder
                 .map(|f| field(f, "id").map(str::to_owned))
                 .transpose()?,
             info: ServerBashTargetInfo {
+                target_fingerprint: fingerprint,
                 effective_approval_mode: self.db.effective_mode(&host, &session["approvalMode"])?,
                 node_host: host,
                 cwd,
@@ -187,17 +231,145 @@ impl Core {
     pub(super) fn approval_bash_target(
         &self,
         session: &Value,
-        request: &mut ApprovalRequest,
-    ) -> Result<()> {
+        request: &ApprovalRequest,
+        deleting: &Option<(db::Table, String)>,
+    ) -> Result<(BashScope, ServerBashTargetInfo)> {
         let args = Value::Object(request.args.clone());
         ensure!(
             !field(&args, "command")?.trim().is_empty(),
             "Command must not be blank"
         );
-        ensure!(!request.tool_call_id.is_empty(), "Missing toolCallId");
-        let target = self.resolve_server_bash_target(session, &args)?.info;
-        request.node_host = target.node_host;
-        request.cwd = target.cwd;
+        ensure!(
+            !request.tool_call_id.trim().is_empty(),
+            "Missing toolCallId"
+        );
+        let resolved = self.resolve_server_bash_target(session, &args)?;
+        self.check_bash_container(deleting, field(session, "projectId")?, &resolved)?;
+        let target = resolved.info;
+        ensure!(
+            request.target_fingerprint.as_ref() == Some(&target.target_fingerprint),
+            "Server bash target changed before approval; retry the command"
+        );
+        Ok((
+            BashScope {
+                project: field(session, "projectId")?.into(),
+                node_host: target.node_host.clone(),
+                folder: resolved.folder_id,
+            },
+            target,
+        ))
+    }
+
+    // Called under input_gate. A changed snapshot gets a fresh evaluation, even if
+    // the edited configuration ultimately has the same effective mode.
+    pub(super) fn reconcile_bash_targets(&self) -> Result<()> {
+        let mut pending = self.approvals.lock();
+        let stale: Vec<_> = pending
+            .values()
+            .filter(|p| p.bash_scope.is_some())
+            .filter_map(|p| {
+                let s = self.db.get(Sessions, &p.request.session_id).ok()?;
+                let target =
+                    self.resolve_server_bash_target(&s, &Value::Object(p.request.args.clone()));
+                if target.is_ok_and(|r| {
+                    Some(&r.info.target_fingerprint) == p.request.target_fingerprint.as_ref()
+                }) {
+                    return None;
+                }
+                Some((p.request.id.clone(), s))
+            })
+            .collect();
+        for (id, s) in stale {
+            let p = pending.remove(&id).expect("pending approval");
+            let turn = p.turn_id;
+            drop(pending);
+            self.resolve_approval(
+                p,
+                ApprovalDecision {
+                    request_id: id,
+                    approved: false,
+                    approved_by_user: None,
+                    reason: None,
+                    recheck: Some(true),
+                },
+                &s,
+            )?;
+            self.restore_input_status(field(&s, "id")?, turn)?;
+            pending = self.approvals.lock();
+        }
+        Ok(())
+    }
+
+    pub(super) fn invalidate_bash_server(&self, host: &str) {
+        self.bash
+            .lock()
+            .receipts
+            .retain(|_, r| r.scope.node_host != host);
+    }
+
+    pub fn save_folder(&self, id: Option<&str>, input: &Value) -> Result<Value> {
+        let _gate = self.input_gate.lock();
+        let previous = id.map(|id| self.db.get(Folders, id)).transpose()?;
+        let saved = self.db.folder(id, input)?;
+        if let Some(old) = previous {
+            if old["sshServerId"] != saved["sshServerId"] || old["path"] != saved["path"] {
+                self.invalidate_bash_folder(&old, false)?;
+            }
+        }
+        self.forget_folder_receipts(&saved)?;
+        self.reconcile_bash_targets()?;
+        Ok(saved)
+    }
+
+    fn forget_folder_receipts(&self, folder: &Value) -> Result<()> {
+        let project = field(folder, "projectId")?;
+        let host = folder["sshServerId"].as_str().unwrap_or("local");
+        let id = field(folder, "id")?;
+        self.bash.lock().receipts.retain(|_, r| {
+            !(r.scope.project == project
+                && r.scope.node_host == host
+                && (host == "local" || r.scope.folder.as_deref().is_none_or(|f| f == id)))
+        });
+        Ok(())
+    }
+
+    pub(super) fn invalidate_bash_folder(&self, folder: &Value, deleting: bool) -> Result<()> {
+        self.forget_folder_receipts(folder)?;
+        let project = field(folder, "projectId")?;
+        let host = folder["sshServerId"].as_str().unwrap_or("local");
+        let id = field(folder, "id")?;
+        let no_members = !self.db.list(Folders, Some(project))?.iter().any(|f| {
+            f["sshServerId"].as_str().unwrap_or("local") == host && (!deleting || f["id"] != id)
+        });
+        self.bash.lock().invalidate(|s| {
+            s.project == project
+                && s.node_host == host
+                && (s.folder.as_deref() == Some(id) || no_members || (!deleting && host == "local"))
+        });
+        Ok(())
+    }
+
+    pub(super) fn invalidate_bash_project(&self, id: &str) {
+        self.bash.lock().invalidate(|s| s.project == id);
+    }
+
+    fn check_bash_container(
+        &self,
+        deleting: &Option<(db::Table, String)>,
+        project: &str,
+        resolved: &Resolved,
+    ) -> Result<()> {
+        Self::check_container(deleting, project, resolved.folder_id.as_deref())?;
+        if let Some((Folders, id)) = deleting {
+            ensure!(
+                self.db
+                    .list(Folders, Some(project))?
+                    .iter()
+                    .any(|f| f["id"] != id.as_str()
+                        && f["sshServerId"].as_str().unwrap_or("local") == resolved.info.node_host),
+                "Last authorizing folder is being deleted"
+            );
+        }
         Ok(())
     }
 
@@ -211,6 +383,7 @@ impl Core {
     }
 
     pub(super) fn bash_target(&self, gen: &str, params: &Value) -> Result<Value> {
+        let _gate = self.input_gate.lock();
         let session = self.bash_session(gen, params)?;
         Ok(json!(
             self.resolve_server_bash_target(&session, params)?.info
@@ -237,84 +410,160 @@ impl Core {
                 .filter(|s| (1..=300).contains(s))
                 .context("timeoutSec must be an integer between 1 and 300")?,
         };
-        let timeout = Duration::from_secs(seconds);
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+        let turn = p["turnId"].as_u64();
+        let tool = field(p, "toolCallId")?;
+        ensure!(!tool.trim().is_empty(), "Missing toolCallId");
+        let evaluated: ApprovalMode = serde_json::from_value(p["evaluatedApprovalMode"].clone())
+            .context("Missing evaluatedApprovalMode")?;
+        let fingerprint = field(p, "expectedTargetFingerprint")?;
+        let human = p["approvedByUser"]
+            .as_bool()
+            .context("Missing approvedByUser")?;
         let stop = CancellationToken::new();
         let call = db::id();
-        let target = {
+        let (target, remote, connection, authorized) = {
             let aborting = self.aborting.lock();
             let deleting = self.deleting_container.lock();
             let _gate = self.input_gate.lock();
             let session = self.bash_session(gen, p)?;
-            ensure!(!aborting.contains_key(session_id), "Session aborting");
+            let turn = self.input_turn(gen, session_id, turn)?;
+            ensure!(
+                self.approval_turn(&aborting, session_id)? == Some(turn),
+                "Session aborting"
+            );
             ensure!(session["status"] != "paused", "Session paused");
             let resolved = self.resolve_server_bash_target(&session, p)?;
-            Self::check_container(
-                &deleting,
-                field(&session, "projectId")?,
-                resolved.folder_id.as_deref(),
-            )?;
+            let project = field(&session, "projectId")?;
+            self.check_bash_container(&deleting, project, &resolved)?;
             let target = resolved.info;
-            let ask = target.effective_approval_mode == ApprovalMode::Ask;
-            let turn = p["turnId"].as_u64();
             let mut state = self.bash.lock();
-            if ask || p.get("turnId").is_some() {
-                self.input_turn(gen, session_id, turn)?;
-            } else {
-                ensure!(
-                    self.bindings
-                        .lock()
-                        .get(session_id)
-                        .is_some_and(|b| b.busy && !b.closing),
-                    "Session turn has settled"
-                );
-            }
-            let receipt = turn.zip(p["toolCallId"].as_str()).and_then(|(turn, tool)| {
-                state
-                    .receipts
-                    .remove(&(session_id.into(), turn, tool.into()))
+            let receipt = state
+                .receipts
+                .remove(&(session_id.into(), turn, tool.into()));
+            ensure!(
+                target.target_fingerprint == fingerprint,
+                "Target changed; retry for matching approval"
+            );
+            let requires_receipt =
+                human || receipt.is_some() || target.effective_approval_mode == ApprovalMode::Ask;
+            let authorized = receipt.is_some_and(|r| {
+                r.scope.node_host == target.node_host
+                    && r.cwd == target.cwd
+                    && r.command == command
+                    && r.fingerprint == fingerprint
             });
-            if ask || receipt.is_some() {
-                ensure!(
-                    p["toolCallId"].as_str().is_some_and(|id| !id.is_empty()),
-                    "Missing toolCallId"
-                );
-                ensure!(
-                    receipt.is_some_and(|r| r.host == target.node_host
-                        && r.cwd == target.cwd
-                        && r.command == command),
-                    "Command requires matching approval"
-                );
-            }
+            ensure!(
+                !requires_receipt || authorized,
+                "Command requires matching approval"
+            );
+            ensure!(
+                authorized || target.effective_approval_mode <= evaluated,
+                "Approval policy tightened; retry command"
+            );
+            // A node save/reconnect owns the lifecycle lock. In that case take an
+            // immutable credential snapshot and use an independent SSH connection.
+            let lifecycle = self.lock(format!("node/{}", target.node_host));
+            let remote = lifecycle
+                .try_lock()
+                .ok()
+                .and_then(|_guard| {
+                    self.nodes
+                        .lock()
+                        .get(&target.node_host)
+                        .filter(|n| n.peer.alive())
+                        .and_then(|n| n.remote.clone())
+                })
+                .filter(|r| !r.closing.is_cancelled());
+            let connection = if target.node_host != "local" && remote.is_none() {
+                Some((
+                    serde_json::from_value(self.db.get(Servers, &target.node_host)?)?,
+                    self.vault.read(&target.node_host)?,
+                ))
+            } else {
+                None
+            };
             state.active.insert(
                 call.clone(),
                 Active {
                     session: session_id.into(),
-                    folder: resolved.folder_id,
+                    scope: BashScope {
+                        project: project.into(),
+                        node_host: target.node_host.clone(),
+                        folder: resolved.folder_id,
+                    },
                     stop: stop.clone(),
                 },
             );
-            target
+            (target, remote, connection, authorized)
         };
         drop(permit);
-        // Peer disconnect drops the RPC future. Let the worker finish terminating its
-        // local process group or SSH channel before removing the active command.
         let _cancel_on_drop = stop.clone().drop_guard();
         let core = self.clone();
         let command = command.to_owned();
+        let params = p.clone();
+        let gen = gen.to_owned();
         tokio::spawn(async move {
-            let started = Instant::now();
+            // SSH setup can span policy updates. Validate immediately before exec.
+            let authorize = || {
+                let aborting = core.aborting.lock();
+                let deleting = core.deleting_container.lock();
+                let gate = core.input_gate.lock();
+                ensure!(!stop.is_cancelled(), "Command aborted");
+                let session = core.bash_session(&gen, &params)?;
+                let sid = field(&session, "id")?;
+                core.input_turn(&gen, sid, turn)?;
+                ensure!(
+                    core.approval_turn(&aborting, sid)? == turn,
+                    "Session aborting"
+                );
+                ensure!(
+                    !core
+                        .bindings
+                        .lock()
+                        .get(sid)
+                        .is_some_and(|b| b.policy_unconfirmed),
+                    "Approval policy is changing; retry command"
+                );
+                let current = core.resolve_server_bash_target(&session, &params)?;
+                core.check_bash_container(&deleting, field(&session, "projectId")?, &current)?;
+                ensure!(
+                    current.info.target_fingerprint == target.target_fingerprint,
+                    "Target changed; retry command"
+                );
+                ensure!(
+                    authorized
+                        || (current.info.effective_approval_mode <= evaluated
+                            && current.info.effective_approval_mode != ApprovalMode::Ask),
+                    "Approval policy tightened; retry command"
+                );
+                Ok((aborting, deleting, gate))
+            };
             let result = async {
                 if target.node_host == "local" {
-                    return crate::bash::exec_local(&command, &target.cwd, timeout, &stop).await;
+                    return crate::bash::exec_local(
+                        &command,
+                        &target.cwd,
+                        deadline,
+                        &stop,
+                        authorize,
+                    )
+                    .await;
                 }
-                let node = core
-                    .node_unless_cancelled(&target.node_host, false, &stop)
-                    .await?;
-                node.remote
-                    .as_ref()
-                    .context("Missing SSH connection")?
-                    .exec_bash(&command, Some(&target.cwd), timeout, &stop)
-                    .await
+                let exec = ssh::BashCommand {
+                    command: &command,
+                    cwd: Some(&target.cwd),
+                    deadline,
+                    stop: &stop,
+                    authorize: &authorize,
+                };
+                if let Some(remote) = remote {
+                    remote.exec_bash_until(exec).await
+                } else {
+                    let (server, secret) = connection.context("Missing SSH configuration")?;
+                    ssh::exec_bash_direct(&server, secret, &core.root, exec).await
+                }
             }
             .await;
             core.bash.lock().active.remove(&call);
@@ -366,6 +615,8 @@ mod tests {
                 busy: true,
                 active_turn: Some(1),
                 latest_turn: 1,
+                policy_unconfirmed: false,
+                smart_approval_model_gen: 0,
                 closing: false,
             },
         );
@@ -399,7 +650,7 @@ mod tests {
             let target = resolve(json!({"serverIdOrName":key}))?;
             assert_eq!(
                 target,
-                json!({"nodeHost":"host-1","cwd":"~","serverName":"build","folderAlias":null,"effectiveApprovalMode":"ask"})
+                json!({"targetFingerprint":target["targetFingerprint"],"nodeHost":"host-1","cwd":"~","serverName":"build","folderAlias":null,"effectiveApprovalMode":"ask"})
             );
         }
         let f = folder(&project, "source", "host-1", "/srv/source")?;
@@ -485,8 +736,16 @@ mod tests {
         let (agent, _rx) = crate::coordinator::tests::attach(&core, "local");
         core.open(id).await?;
         agent.notify("event.session",json!({"sessionId":id,"rootSessionId":id,"timestamp":"now","payload":{"kind":"status_changed","status":"running","turnId":1}})).await?;
-        let params = json!({"sessionId":id,"projectId":project["id"],"folderIdOrAlias":"work","turnId":1,"toolCallId":"running",
+        let mut params = json!({"sessionId":id,"projectId":project["id"],"folderIdOrAlias":"work","turnId":1,"toolCallId":"running",
             "command":"touch started; sleep 30"});
+        let target = agent
+            .request("host.server.bashTarget", params.clone())
+            .await?;
+        params["expectedTargetFingerprint"] = target["targetFingerprint"].clone();
+        params["evaluatedApprovalMode"] = json!("auto");
+        params["approvedByUser"] = json!(false);
+        // Only explicitly reviewed cards produce receipts.
+        core.config(id, json!({"approvalMode":"ask"})).await?;
         for value in [json!(0), json!(301), json!(1.5), json!("10")] {
             let mut invalid = params.clone();
             invalid["timeoutSec"] = value;
@@ -497,7 +756,7 @@ mod tests {
                 .to_string()
                 .contains("timeoutSec"));
         }
-        let request = agent.request("host.approval.request",json!({"turnId":1, "request":{"id":"pending","sessionId":id,
+        let request = agent.request("host.approval.request",json!({"turnId":1, "request":{"targetFingerprint":target["targetFingerprint"],"id":"pending","sessionId":id,
             "rootSessionId":id,"toolCallId":"unused","toolName":"server_bash","args":{"command":"pwd","folderIdOrAlias":"work"},
             "cwd":"/ignored", "nodeHost":"ignored","createdAt":"now","source":"ask_mode"}}));
         let approved = async {
@@ -505,6 +764,8 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             assert!(core.approve(ApprovalDecision {
+                approved_by_user: None,
+                recheck: None,
                 request_id: "pending".into(),
                 approved: true,
                 reason: None
@@ -516,6 +777,7 @@ mod tests {
         })
         .await??;
         assert_eq!(core.bash.lock().receipts.len(), 1);
+        core.config(id, json!({"approvalMode":"auto"})).await?;
         let cancel = async {
             while !tmp.path().join("started").exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -530,6 +792,188 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("Command aborted"));
         assert!(core.bash.lock().receipts.is_empty());
         assert!(core.bash.lock().active.is_empty());
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn server_selected_command_stops_when_last_local_membership_is_deleted() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let project = core
+            .db
+            .project(None, &json!({"name":"work"}), &ApprovalMode::Auto)?;
+        let folder = core.save_folder(None,&json!({"projectId":project["id"],"locationType":"local","alias":"work","path":tmp.path()}))?;
+        let session = core
+            .db
+            .session(&json!({"projectId":project["id"],"scope":"project"}), None)?;
+        let sid = field(&session, "id")?;
+        let (peer, _rx) = crate::coordinator::tests::attach(&core, "local");
+        core.open(sid).await?;
+        peer.notify(
+            "event.session",
+            json!({"sessionId":sid,"rootSessionId":sid,"timestamp":"now",
+            "payload":{"kind":"status_changed","status":"running","turnId":1}}),
+        )
+        .await?;
+        let mut args = json!({"sessionId":sid,"projectId":project["id"],"serverIdOrName":"local",
+            "command":"touch started; sleep 30","toolCallId":"run","turnId":1,"evaluatedApprovalMode":"auto","approvedByUser":false});
+        args["expectedTargetFingerprint"] =
+            peer.request("host.server.bashTarget", args.clone()).await?["targetFingerprint"]
+                .clone();
+        for (key, value) in [
+            ("turnId", Value::Null),
+            ("turnId", json!(2)),
+            ("toolCallId", json!("  ")),
+        ] {
+            let mut invalid = args.clone();
+            invalid[key] = value;
+            assert!(peer.request("host.server.bash", invalid).await.is_err());
+        }
+        let remove = async {
+            while !tmp.path().join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            core.remove_folder(field(&folder, "id")?).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (run, deleted) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(peer.request("host.server.bash", args), remove)
+        })
+        .await?;
+        deleted?;
+        assert!(run.unwrap_err().to_string().contains("aborted"));
+        assert!(core.bash.lock().active.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_and_folder_edits_invalidate_pending_cards_and_human_receipts() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let project = core
+            .db
+            .project(None, &json!({"name":"work"}), &ApprovalMode::Auto)?;
+        let server = core.save_server(None,json!({"name":"Build","host":"one.invalid","username":"ci","authMethod":"key","defaultApprovalMode":"ask"})).await?;
+        let host = field(&server, "id")?;
+        let folder = core.save_folder(None,&json!({"projectId":project["id"],"locationType":"ssh","sshServerId":host,"alias":"work","path":"/one"}))?;
+        let session = core
+            .db
+            .session(&json!({"projectId":project["id"],"scope":"project"}), None)?;
+        let sid = field(&session, "id")?;
+        let (peer, _rx) = crate::coordinator::tests::attach(&core, "local");
+        core.open(sid).await?;
+        peer.notify(
+            "event.session",
+            json!({"sessionId":sid,"rootSessionId":sid,"timestamp":"now",
+            "payload":{"kind":"status_changed","status":"running","turnId":1}}),
+        )
+        .await?;
+        let action = json!({"folderIdOrAlias":"work","command":"pwd"});
+        let mut params = action.clone();
+        for (key, value) in [
+            ("sessionId", json!(sid)),
+            ("projectId", project["id"].clone()),
+            ("toolCallId", json!("call")),
+            ("turnId", json!(1)),
+            ("approvedByUser", json!(true)),
+        ] {
+            params[key] = value;
+        }
+        for (edit, source) in [
+            ("smart", "ask_mode"),
+            ("endpoint", "smart_escalated"),
+            ("folder", "smart_escalated"),
+            ("auto", "smart_escalated"),
+        ] {
+            let target = peer
+                .request("host.server.bashTarget", params.clone())
+                .await?;
+            let request = json!({"turnId":1,"request":{"id":"card","sessionId":sid,"rootSessionId":sid,"toolName":"server_bash",
+                "toolCallId":"call","createdAt":"now","source":source,"args":action,"cwd":"ignored","nodeHost":"ignored",
+                "targetFingerprint":target["targetFingerprint"]}});
+            params["expectedTargetFingerprint"] = target["targetFingerprint"].clone();
+            params["evaluatedApprovalMode"] = target["effectiveApprovalMode"].clone();
+            let change = async {
+                while core.approval_list().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                if matches!(edit, "endpoint" | "folder") {
+                    assert!(core.approve(serde_json::from_value(
+                        json!({"requestId":"card","approved":true})
+                    )?)?);
+                    assert_eq!(core.bash.lock().receipts.len(), 1);
+                }
+                match edit {
+                    "endpoint" => {
+                        core.save_server(Some(host), json!({"port":2222,"secret":"test-key"}))
+                            .await?;
+                    }
+                    "folder" => {
+                        core.save_folder(Some(field(&folder, "id")?), &json!({"path":"/two"}))?;
+                    }
+                    mode => {
+                        core.save_server(Some(host), json!({"defaultApprovalMode":mode}))
+                            .await?;
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (decision, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::try_join!(peer.request("host.approval.request", request), change)
+            })
+            .await??;
+            if matches!(edit, "endpoint" | "folder") {
+                assert_eq!(decision["approvedByUser"], true);
+            } else {
+                assert_eq!(decision["recheck"], true);
+            }
+            assert!(core.approval_list().is_empty() && core.bash.lock().receipts.is_empty());
+            for human in [true, false] {
+                let mut stale = params.clone();
+                stale["approvedByUser"] = json!(human);
+                assert!(peer
+                    .request("host.server.bash", stale)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Target changed"));
+            }
+        }
+        // A new folder on the same SSH host cannot resurrect an old server-selected grant.
+        let mut by_host = params.clone();
+        by_host.as_object_mut().unwrap().remove("folderIdOrAlias");
+        by_host["serverIdOrName"] = json!(host);
+        let before = peer
+            .request("host.server.bashTarget", by_host.clone())
+            .await?;
+        core.remove_folder(field(&folder, "id")?).await?;
+        core.save_folder(None,&json!({"projectId":project["id"],"locationType":"ssh","sshServerId":host,"alias":"work","path":"/two"}))?;
+        assert_ne!(
+            before["targetFingerprint"],
+            peer.request("host.server.bashTarget", by_host).await?["targetFingerprint"]
+        );
+        // An auto dispatch prepared before a session policy edit cannot use a smart floor.
+        let target = peer
+            .request("host.server.bashTarget", params.clone())
+            .await?;
+        params["expectedTargetFingerprint"] = target["targetFingerprint"].clone();
+        params["evaluatedApprovalMode"] = json!("auto");
+        params["approvedByUser"] = json!(false);
+        core.config(sid, json!({"approvalMode":"smart"})).await?;
+        assert!(peer
+            .request("host.server.bash", params)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("tightened"));
         Ok(())
     }
 }

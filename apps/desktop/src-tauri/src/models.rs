@@ -382,6 +382,8 @@ pub struct AgentSessionRecord {
     pub model: Option<String>,
     pub thinking_level: Option<String>,
     pub approval_mode: ApprovalMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_approval_mode: Option<ApprovalMode>,
     pub status: SessionStatus,
     pub node_host: String,
     pub created_at: String,
@@ -552,6 +554,8 @@ pub struct SubagentSummaryRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_fingerprint: Option<String>,
     pub id: String,
     pub session_id: String,
     pub root_session_id: String,
@@ -569,6 +573,10 @@ pub struct ApprovalRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalDecision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by_user: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<bool>,
     pub request_id: String,
     pub approved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1167,6 +1175,7 @@ pub struct RemoteProxyConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerBashTargetInfo {
+    pub target_fingerprint: String,
     pub node_host: String,
     pub server_name: Option<String>,
     pub folder_alias: Option<String>,

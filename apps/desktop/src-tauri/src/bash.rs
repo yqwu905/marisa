@@ -1,5 +1,5 @@
 use anyhow::{bail, ensure, Context, Result};
-use std::{collections::VecDeque, process::Stdio, time::Duration};
+use std::{collections::VecDeque, process::Stdio};
 use tokio::{io::AsyncReadExt, process::Command};
 use tokio_util::sync::CancellationToken;
 
@@ -51,11 +51,12 @@ pub struct BashOutput {
     pub timed_out: bool,
 }
 
-pub(crate) async fn exec_local(
+pub(crate) async fn exec_local<G>(
     command: &str,
     cwd: &str,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
     stop: &CancellationToken,
+    authorize: impl FnOnce() -> Result<G>,
 ) -> Result<BashOutput> {
     ensure!(!stop.is_cancelled(), "Command aborted");
     ensure!(
@@ -78,7 +79,13 @@ pub(crate) async fn exec_local(
     };
     #[cfg(not(unix))]
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("Could not start bash")?;
+    let mut child = {
+        let _gate = authorize()?;
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(OutputTail::default().finish(None, true));
+        }
+        cmd.spawn().context("Could not start bash")?
+    };
     drop(cmd);
     #[cfg(unix)]
     let group = child.id().context("Missing bash process ID")? as i32;
@@ -114,7 +121,7 @@ pub(crate) async fn exec_local(
     };
     let result = tokio::select! { biased;
         _ = stop.cancelled() => None,
-        result = tokio::time::timeout(timeout, run) => Some(result),
+        result = tokio::time::timeout_at(deadline, run) => Some(result),
     };
     if let Some(Ok(Ok(status))) = result {
         return Ok(tail.finish(status.code().map(i64::from), false));
@@ -135,14 +142,17 @@ pub(crate) async fn exec_local(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tokio::time::Instant;
 
     #[tokio::test]
     async fn local_bash_combines_streams_and_preserves_nonzero_status() -> Result<()> {
         let output = exec_local(
             "printf out; printf err >&2; exit 7",
             "/",
-            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(2),
             &CancellationToken::new(),
+            || Ok(()),
         )
         .await?;
         assert_eq!(output.output, "outerr");
@@ -156,8 +166,9 @@ mod tests {
         let output = exec_local(
             "printf '%080000d' 0 | tr 0 x; printf '日%.0s' {1..30000}",
             "/",
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
             &CancellationToken::new(),
+            || Ok(()),
         )
         .await?;
         assert!(output.truncated);
@@ -179,8 +190,9 @@ mod tests {
             let run = exec_local(
                 "printf ready; (sleep 0.7; touch survived) & echo $! > started; wait",
                 dir,
-                timeout,
+                Instant::now() + timeout,
                 &stop,
+                || Ok(()),
             );
             let cancel = async {
                 if abort {

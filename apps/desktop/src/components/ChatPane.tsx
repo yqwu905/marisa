@@ -32,10 +32,8 @@ import type {
   SessionTokenStats,
   SshServer,
 } from "@marisa/shared";
-import type {
-  LiveStreamingSpeed,
-  SubagentRunSummary,
-} from "../state/useMarisaStore";
+import type { LiveStreamingSpeed } from "../state/useMarisaStore";
+import type { FlattenedSubagentRun } from "../lib/subagents";
 import {
   formatCostUsd,
   formatDurationMs,
@@ -50,7 +48,8 @@ import {
   AskUserQuestionCard,
   AskUserQuestionResultCard,
 } from "./AskUserQuestionCard";
-import { SubagentCard, SubagentToolCallPill } from "./SubagentCard";
+import { SubagentToolCallPill } from "./SubagentCard";
+import { SubagentFloatingWindow } from "./SubagentFloatingWindow";
 import { ServerBashToolCard } from "./ServerBashToolCard";
 import { TodoDock, TodoToolCallPill } from "./TodoDock";
 import { ModelPicker } from "./ModelPicker";
@@ -66,11 +65,13 @@ interface ChatPaneProps {
   todosBySession: Record<string, SessionTodoState>;
   todoCompletedHiddenBySession: Record<string, number[]>;
   sessionStats: SessionTokenStats | null;
+  sessionStatsBySession: Record<string, SessionTokenStats>;
   sessionStatsLoading: boolean;
   sessionStatsError: string | null;
   liveSpeed: LiveStreamingSpeed | null;
-  subagentRuns: SubagentRunSummary[];
-  subagentsByParent: Record<string, SubagentRunSummary[]>;
+  liveSpeedBySession: Record<string, LiveStreamingSpeed>;
+  subagentRuns: FlattenedSubagentRun[];
+  selectedSubagentId: string | null;
   pendingQuestions: AskUserQuestionRequest[];
   pendingApprovals: ApprovalRequest[];
   folders: ProjectFolder[];
@@ -95,18 +96,7 @@ interface ChatPaneProps {
   ) => Promise<void>;
   onRespondQuestion: (response: AskUserQuestionResponse) => Promise<void>;
   onRespondApproval: (decision: ApprovalDecision) => Promise<void>;
-  onLoadSessionMessages: (sessionId: string) => Promise<void>;
-  onLoadSessionTodos: (sessionId: string) => Promise<void>;
-  onPauseSubagent: (sessionId: string) => Promise<AgentSessionRecord>;
-  onResumeSubagent: (
-    sessionId: string,
-    opts?: {
-      prompt?: string | null;
-      model?: string | null;
-      thinkingLevel?: string | null;
-    }
-  ) => Promise<AgentSessionRecord>;
-  onSteerSubagent: (sessionId: string, text: string) => Promise<boolean>;
+  onSelectSubagent: (subSessionId: string) => void;
   onRetrySessionStats: (sessionId: string) => void;
   onCreateQuickProjectSession: () => void;
   onSelectSession: (projectId: string, sessionId: string) => void;
@@ -126,11 +116,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   todosBySession,
   todoCompletedHiddenBySession,
   sessionStats,
+  sessionStatsBySession,
   sessionStatsLoading,
   sessionStatsError,
   liveSpeed,
+  liveSpeedBySession,
   subagentRuns,
-  subagentsByParent,
+  selectedSubagentId,
   pendingQuestions,
   pendingApprovals,
   folders,
@@ -144,11 +136,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onUpdateConfig,
   onRespondQuestion,
   onRespondApproval,
-  onLoadSessionMessages,
-  onLoadSessionTodos,
-  onPauseSubagent,
-  onResumeSubagent,
-  onSteerSubagent,
+  onSelectSubagent,
   onRetrySessionStats,
   onCreateQuickProjectSession,
   onSelectSession,
@@ -175,12 +163,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     () => new Map(folders.map((f) => [f.id, f])),
     [folders]
   );
+  const knownSubagentIds = React.useMemo(
+    () => new Set(subagentRuns.map((item) => item.run.subSession.id)),
+    [subagentRuns]
+  );
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [
     messages.length,
-    subagentRuns.length,
     pendingApprovals.length,
     pendingQuestions.length,
   ]);
@@ -452,9 +443,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         )}
       </div>
 
-      {/* Messages & Subagents Stream */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
-        <div className="mx-auto flex w-full max-w-[780px] flex-col gap-4">
+      {/* Messages Stream + Top-Right Floating Subagents */}
+      <div className="relative min-h-0 flex-1">
+        <div className="h-full overflow-y-auto px-5 py-5">
+          <div className="mx-auto flex w-full max-w-[780px] flex-col gap-4">
           {messages.map((msg) => {
             const isUser = msg.role === "user";
             const isSystem = msg.role === "system";
@@ -531,6 +523,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                           <SubagentToolCallPill
                             key={tc.toolCallId}
                             toolCall={tc}
+                            knownSubagentIds={knownSubagentIds}
+                            onSelectSubagent={onSelectSubagent}
                           />
                         );
                       }
@@ -540,7 +534,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             key={tc.toolCallId}
                             toolCall={tc}
                             serverMap={serverMap}
-                            folders={folders}
+                            folderMap={folderMap}
                           />
                         );
                       }
@@ -626,26 +620,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             );
           })}
 
-          {subagentRuns.length > 0 && (
-            <div className="space-y-2 pt-1">
-              {subagentRuns.map((run) => (
-                <SubagentCard
-                  key={run.subSession.id}
-                  run={run}
-                  messagesBySession={messagesBySession}
-                  todosBySession={todosBySession}
-                  subagentsByParent={subagentsByParent}
-                  serverMap={serverMap}
-                  onLoadMessages={onLoadSessionMessages}
-                  onLoadTodos={onLoadSessionTodos}
-                  onPause={onPauseSubagent}
-                  onResume={onResumeSubagent}
-                  onSteer={onSteerSubagent}
-                />
-              ))}
-            </div>
-          )}
-
           {sessionQuestions.length > 0 && (
             <div className="space-y-2.5">
               {sessionQuestions.map((req) => (
@@ -681,7 +655,20 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           )}
 
           <div ref={bottomRef} />
+          </div>
         </div>
+
+        <SubagentFloatingWindow
+          sessionId={session.id}
+          runs={subagentRuns}
+          selectedSubagentId={selectedSubagentId}
+          folderMap={folderMap}
+          serverMap={serverMap}
+          sessionStatsBySession={sessionStatsBySession}
+          messagesBySession={messagesBySession}
+          liveSpeedBySession={liveSpeedBySession}
+          onSelectSubagent={onSelectSubagent}
+        />
       </div>
 
       {/* Orca Live Todo Dock + Floating Composer (Approval, Model & Effort LEFT of Send) */}

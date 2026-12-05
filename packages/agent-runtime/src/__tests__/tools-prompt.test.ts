@@ -1,13 +1,20 @@
 import { it, expect, vi } from "vitest";
+import { guardedTools } from "../approval.js";
 import type { HostClient } from "../host-client.js";
 import { marisaTools, registerTools } from "../tools/index.js";
 import { orientation } from "../prompt.js";
 import { openParams } from "./fixtures.js";
 
+const turn = () => 8;
+const target = { nodeHost: "ssh-1", serverName: "Build", folderAlias: null, cwd: "/work", effectiveApprovalMode: "ask", targetFingerprint: "test" } as const;
+const guard = guardedTools({
+  executeGuarded: (_id, _signal, _tool, run) => run({ target, mode: "ask", approvedByUser: true, turnId: turn() }),
+});
+
 it("routes every tool through its typed host callback and supplies session-owned IDs", async () => {
   const session = openParams("project").session;
   const call = vi.fn(async () => ({ reply: true }));
-  const tools = marisaTools({ call } as unknown as HostClient, session);
+  const tools = marisaTools({ call } as unknown as HostClient, session, turn, guard);
   const project = { projectId: "p" }, owner = { ...project, sessionId: "s" };
   const fields = { parentTaskId: "t1", blockedBy: ["t2"], folderIds: ["f"] };
   const note = { author: "agent", sessionId: "s", content: "progress" };
@@ -34,7 +41,7 @@ it("routes every tool through its typed host callback and supplies session-owned
   }
   expect(tools.find(t => t.name === "subagent")?.executionMode).toBe("parallel");
   for (const scope of ["folder", "subagent"] as const) {
-    expect(marisaTools({} as HostClient, openParams(scope).session).map(t => t.name)).toEqual([...cases.map(c => c[0]), "server_bash", "subagent"]);
+    expect(marisaTools({} as HostClient, openParams(scope).session, turn, guard).map(t => t.name)).toEqual([...cases.map(c => c[0]), "server_bash", "subagent"]);
   }
 });
 
@@ -57,7 +64,7 @@ it("publishes server_bash in each scope and formats command results for the agen
     truncated: false, timedOut: false, exitCode: 0, output: "", durationMs: 4 };
   const call = vi.fn().mockResolvedValue(base);
   const registerTool = vi.fn();
-  registerTools({ registerTool } as never, marisaTools({ call } as unknown as HostClient, session, () => 8));
+  registerTools({ registerTool } as never, marisaTools({ call } as unknown as HostClient, session, turn, guard));
   const tool = registerTool.mock.calls.find(([t]) => t.name === "server_bash")![0];
   expect(tool.executionMode).toBeUndefined();
   expect(tool.parameters).toMatchObject({ required: ["command"], additionalProperties: false, properties: {
@@ -81,7 +88,7 @@ it("publishes server_bash in each scope and formats command results for the agen
     await expect(run({ command: "pwd", folderIdOrAlias: "source", intent: "Check location" })).resolves
       .toMatchObject({ content: [{ type: "text", text }], details, isError });
     expect(call).toHaveBeenLastCalledWith("host.server.bash", { projectId: session.projectId, sessionId: session.id,
-      toolCallId: "tc", turnId: 8, command: "pwd", folderIdOrAlias: "source" }, signal);
+      toolCallId: "tc", turnId: 8, expectedTargetFingerprint: "test", evaluatedApprovalMode: "ask", approvedByUser: true, command: "pwd", folderIdOrAlias: "source" }, signal);
   }
 });
 

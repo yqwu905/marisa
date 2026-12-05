@@ -6,7 +6,7 @@ use crate::{
     memory::Memory,
     model_settings::{ModelSettings, CUSTOM_PREFIX},
     models::*,
-    rpc_peer::{Handler, Peer},
+    rpc_peer::{Handler, Peer, RpcResponseError},
     session_store::SessionStore,
     sidecar,
     ssh::{self, Remote, SftpBrowser},
@@ -2069,26 +2069,38 @@ impl Core {
                 }
                 fresh
             };
-            let saved = if fresh {
-                match self.update_runtime_config(&n, id, &s, &p).await {
-                    Ok(()) => return save_config(p),
-                    Err(error) => {
-                        // The runtime can still flush this request after the RPC deadline.
-                        let _events = self.notification_gate.lock();
-                        let _input = self.input_gate.lock();
-                        if let Some(b) = self.bindings.lock().get_mut(id) {
-                            b.retiring = true;
-                        }
-                        Err(error)
-                    }
-                }
+            let (saved, was_busy) = if fresh {
+                let rpc = self.runtime_config_payload(&n, id, &s, &p).await?;
+                let error = match n.peer.request("session.updateConfig", rpc).await {
+                    Ok(v) => match v["ok"].as_bool() {
+                        Some(true) => return save_config(p),
+                        Some(false) => bail!("config rejected"),
+                        None => anyhow::anyhow!("invalid session.updateConfig response"),
+                    },
+                    Err(error) if error.is::<RpcResponseError>() => return Err(error),
+                    Err(error) => error,
+                };
+                // An unconfirmed update may still flush JSONL after the request returns.
+                let _events = self.notification_gate.lock();
+                let _input = self.input_gate.lock();
+                let mut bindings = self.bindings.lock();
+                let b = bindings.get_mut(id).context("Session disconnected")?;
+                b.retiring = true;
+                (Err(error), b.busy)
             } else {
-                save_config(p)
+                (save_config(p), false)
             };
             match self
                 .close_session_or_retire(host, &n, id, turn.as_ref())
                 .await
             {
+                Ok(true) if was_busy => {
+                    self.release(id);
+                    let _input = self.input_gate.lock();
+                    if db::session_is_active(&self.db.get(Sessions, id)?) {
+                        self.set_status_locked(id, "error")?;
+                    }
+                }
                 Ok(true) => {
                     // A subagent resume may own its next turn while replacing its old binding.
                     let _events = self.notification_gate.lock();
@@ -2106,7 +2118,13 @@ impl Core {
         save_config(p)
     }
 
-    async fn update_runtime_config(&self, n: &Node, id: &str, s: &Value, p: &Value) -> Result<()> {
+    async fn runtime_config_payload(
+        &self,
+        n: &Node,
+        id: &str,
+        s: &Value,
+        p: &Value,
+    ) -> Result<Value> {
         let mut rpc = p.clone();
         rpc["sessionId"] = json!(id);
         let mut next = s.clone();
@@ -2124,11 +2142,7 @@ impl Core {
             rpc["thinkingLevel"] = level;
         }
         rpc["customModelGateway"] = self.custom_model_gateway(n, &model).await?;
-        ensure!(
-            n.peer.request("session.updateConfig", rpc).await?["ok"] == true,
-            "config rejected"
-        );
-        Ok(())
+        Ok(rpc)
     }
     pub async fn delete_project(&self, id: &str) -> Result<DeleteCascadeResult> {
         self.delete_cascade(Projects, id, &ExpectedRole::default())
@@ -3580,9 +3594,112 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn config_timeout_retires_binding_before_another_instance_can_append() -> Result<()> {
+    async fn rejected_config_preserves_running_turn_and_final_history() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let a = shared_instance(root.path())?;
+        let core = shared_instance(root.path())?;
+        let session = project_session(&core)?;
+        let id = field(&session, "id")?;
+        let (calls, mut requests) = mpsc::unbounded_channel();
+        let peer = attach_with(
+            &core,
+            "local",
+            Arc::new(move |method, params| {
+                let calls = calls.clone();
+                async move {
+                    calls.send(method.clone())?;
+                    Ok(match method.as_str() {
+                        "session.open" => json!({"sessionId":params["session"]["id"]}),
+                        "session.prompt" => json!({"accepted":true}),
+                        "session.updateConfig" if params["thinkingLevel"] == "low" => {
+                            json!({"ok":false})
+                        }
+                        "session.updateConfig" => bail!("model unavailable"),
+                        "session.close" => json!({"closed":true}),
+                        _ => bail!("unexpected RPC {method}"),
+                    })
+                }
+                .boxed()
+            }),
+        );
+        assert!(core.prompt(id, "hello", None, Default::default()).await?);
+        assert_eq!(requests.try_recv()?, "session.open");
+        assert_eq!(requests.try_recv()?, "session.prompt");
+        let status = |status| {
+            peer.request(
+                "event.session",
+                json!({"sessionId":id,"rootSessionId":id,
+            "timestamp":"now","payload":{"kind":"status_changed","status":status,"turnId":1}}),
+            )
+        };
+        status("running").await?;
+
+        // Gateway preparation cannot read the provider settings.
+        let settings = root.path().join("model-settings.json");
+        std::fs::write(&settings, "{")?;
+        let error = core
+            .config(id, json!({"model":"marisa-custom-test/model"}))
+            .await
+            .unwrap_err();
+        assert!(error.is::<serde_json::Error>());
+        assert!(requests.try_recv().is_err());
+        std::fs::remove_file(settings)?;
+
+        for (level, reason) in [("low", "config rejected"), ("high", "model unavailable")] {
+            let error = core
+                .config(id, json!({"thinkingLevel":level}))
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), reason);
+            assert_eq!(requests.try_recv()?, "session.updateConfig");
+            assert!(requests.try_recv().is_err());
+        }
+        let row = core.db.get(Sessions, id)?;
+        assert_eq!(row["status"], "running");
+        assert_eq!(row["model"], session["model"]);
+        assert_eq!(row["thinkingLevel"], session["thinkingLevel"]);
+        assert!(core.db.try_turn_lock(id)?.is_none());
+        assert!(!core.bindings.lock()[id].retiring);
+        let entry = json!({"type":"message","id":"final","parentId":null,
+            "message":{"role":"assistant","content":[{"type":"text","text":"done"}]}})
+        .to_string();
+        peer.request("event.jsonlAppend", json!({"sessionId":id,"lines":[entry]}))
+            .await?;
+        status("idle").await?;
+        assert_eq!(core.history.lines(id)?, [entry]);
+        assert_eq!(core.db.get(Sessions, id)?["status"], "idle");
+        assert!(core.db.try_turn_lock(id)?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn config_timeout_retires_binding_before_another_instance_can_append() -> Result<()> {
+        check_unconfirmed_config(false, false).await
+    }
+
+    #[tokio::test]
+    async fn running_config_timeout_publishes_error_after_confirmed_close() -> Result<()> {
+        check_unconfirmed_config(true, false).await
+    }
+
+    #[tokio::test]
+    async fn malformed_config_reply_retires_running_turn() -> Result<()> {
+        check_unconfirmed_config(true, true).await
+    }
+
+    async fn check_unconfirmed_config(running: bool, malformed: bool) -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (events, mut statuses) = mpsc::unbounded_channel();
+        let a = Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(move |name, event| {
+                if name == "marisa://session-stream" && event["payload"]["kind"] == "status_changed"
+                {
+                    events.send(event["payload"]["status"].clone())?;
+                }
+                Ok(())
+            }),
+        )?;
         let b = shared_instance(root.path())?;
         let session = project_session(&a)?;
         let id = field(&session, "id")?;
@@ -3600,6 +3717,8 @@ mod tests {
                     async move {
                         Ok(match method.as_str() {
                             "session.open" => json!({"sessionId":params["session"]["id"]}),
+                            "session.prompt" => json!({"accepted":true}),
+                            "session.updateConfig" if malformed => json!({"ok":"false"}),
                             "session.updateConfig" => return std::future::pending().await,
                             "session.close" => {
                                 closing.cancel();
@@ -3615,7 +3734,12 @@ mod tests {
             Duration::from_millis(500),
         );
         let (peer_b, _calls) = attach(&b, "local");
-        a.open(id).await?;
+        if running {
+            assert!(a.prompt(id, "A1", None, Default::default()).await?);
+            assert_eq!(statuses.try_recv()?, "running");
+        } else {
+            a.open(id).await?;
+        }
         let stale = json!({"type":"thinking_level_change","id":"cfg","parentId":null,"thinkingLevel":"high"}).to_string();
         let late_flush =
             || peer_a.request("event.jsonlAppend", json!({"sessionId":id,"lines":[stale]}));
@@ -3625,13 +3749,29 @@ mod tests {
             assert!(b.db.try_turn_lock(id)?.is_none());
             late_flush().await?;
             assert!(a.history.lines(id)?.is_empty());
+            if running {
+                assert_eq!(a.db.get(Sessions, id)?["status"], "running");
+            }
+            assert!(statuses.try_recv().is_err());
             confirm.cancel();
             Ok::<_, anyhow::Error>(())
         };
         let (result, checked) =
             tokio::join!(a.config(id, json!({"thinkingLevel":"high"})), check_close);
         checked?;
-        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        let error = result.unwrap_err();
+        if malformed {
+            assert_eq!(error.to_string(), "invalid session.updateConfig response");
+        } else {
+            assert!(error.is::<tokio::time::error::Elapsed>());
+        }
+        if running {
+            assert_eq!(a.db.get(Sessions, id)?["status"], "error");
+            assert_eq!(statuses.try_recv()?, "error");
+        } else {
+            assert_eq!(a.db.get(Sessions, id)?["status"], session["status"]);
+            assert!(statuses.try_recv().is_err());
+        }
         assert!(!a.bindings.lock().contains_key(id));
         assert!(b.prompt(id, "B1", None, Default::default()).await?);
         let b1 = json!({"type":"message","id":"B1","parentId":null,"message":{"role":"user","content":"B1"}}).to_string();

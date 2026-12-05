@@ -18,6 +18,18 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub type Handler = Arc<dyn Fn(String, Value) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
+/// An error reply from the remote handler, received for this request.
+#[derive(Debug)]
+pub(crate) struct RpcResponseError(String);
+
+impl std::fmt::Display for RpcResponseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RpcResponseError {}
+
 struct Inner {
     send: mpsc::Sender<Vec<u8>>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>,
@@ -111,15 +123,12 @@ impl Peer {
                 } else if let Some(id) = v["id"].as_str() {
                     let reply = inner.pending.lock().remove(id);
                     if let Some(tx) = reply {
-                        let r = if let Some(e) = v.get("error") {
-                            Err(anyhow!(
-                                "{}",
-                                e["message"].as_str().unwrap_or("runtime RPC error")
-                            ))
-                        } else {
-                            v.get("result")
-                                .cloned()
-                                .ok_or_else(|| anyhow!("invalid response"))
+                        let r = match (v.get("result"), v.get("error")) {
+                            (Some(result), None) => Ok(result.clone()),
+                            (None, Some(e)) if e["code"].is_i64() && e["message"].is_string() => {
+                                Err(RpcResponseError(e["message"].as_str().unwrap().into()).into())
+                            }
+                            _ => Err(anyhow!("invalid response")),
                         };
                         let _ = tx.send(r);
                     }

@@ -370,6 +370,9 @@ export function useMarisaStore(): MarisaStore {
   }, []);
 
   const refreshProjectData = useCallback(async (projectId: string) => {
+    if (activeProjectRef.current !== projectId) {
+      return;
+    }
     const seq = ++projectRefreshSeqRef.current;
     const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
     let releaseDeferred = false;

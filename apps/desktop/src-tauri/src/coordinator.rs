@@ -5,7 +5,7 @@ use crate::{
     memory::Memory,
     model_settings::{ModelSettings, CUSTOM_PREFIX},
     models::*,
-    rpc_peer::{Handler, Peer, RpcRemoteError},
+    rpc_peer::{Handler, Peer, RpcRemoteError, RpcUnsentError},
     session_store::SessionStore,
     sidecar,
     ssh::{self, Remote, SftpBrowser},
@@ -1885,17 +1885,30 @@ impl Core {
             };
             if let Err(error) = result {
                 if relaxing {
-                    if error.is::<RpcRemoteError>() {
+                    let unsent = error.is::<RpcUnsentError>();
+                    if unsent || error.is::<RpcRemoteError>() {
                         // Restore only this update's fields, preserving concurrent status changes.
                         let rollback = {
                             let _aborting = self.aborting.lock();
                             let _gate = self.input_gate.lock();
-                            self.db.restore_session_config(id, s, &changes)
+                            let result = self.db.restore_session_config(id, s, &changes);
+                            if unsent && result.is_ok() {
+                                // The runtime still has its previous policy and confirmation state.
+                                if let Some(b) = self.bindings.lock().get_mut(id) {
+                                    b.policy_unconfirmed = was_unconfirmed;
+                                }
+                            }
+                            result
                         };
                         if let Err(rollback_error) = rollback {
-                            self.isolate_session(id, n).await?;
-                            return Err(rollback_error
-                                .context(format!("Rolling back rejected config: {error:#}")));
+                            let failure = rollback_error
+                                .context(format!("Rolling back unapplied config: {error:#}"));
+                            if let Err(isolation_error) = self.isolate_session(id, n).await {
+                                return Err(failure.context(format!(
+                                    "Session isolation failed: {isolation_error:#}"
+                                )));
+                            }
+                            return Err(failure);
                         }
                     } else {
                         self.isolate_session(id, n).await?;

@@ -14,6 +14,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{mpsc, oneshot},
+    time::{timeout_at, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -29,6 +30,18 @@ impl std::fmt::Display for RpcRemoteError {
 }
 
 impl std::error::Error for RpcRemoteError {}
+
+/// The request never entered the writer channel and cannot reach the runtime.
+#[derive(Debug)]
+pub struct RpcUnsentError(pub(crate) String);
+
+impl std::fmt::Display for RpcUnsentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RpcUnsentError {}
 
 struct Inner {
     send: mpsc::Sender<Vec<u8>>,
@@ -167,23 +180,30 @@ impl Peer {
         self.0.cancel.cancel()
     }
     pub async fn request(&self, m: &str, p: Value) -> Result<Value> {
-        ensure!(self.alive(), "runtime disconnected");
+        let deadline = Instant::now() + self.0.request_timeout;
+        if !self.alive() {
+            return Err(RpcUnsentError("runtime disconnected".into()).into());
+        }
         let id = format!("host-{}", self.0.seq.fetch_add(1, Ordering::Relaxed));
+        let frame = encode_frame(&json!({"jsonrpc":"2.0","id":id,"method":m,"params":p}))
+            .map_err(|e| RpcUnsentError(e.to_string()))?;
         let (tx, rx) = oneshot::channel();
         self.0.pending.lock().insert(id.clone(), tx);
-        let _clean = Pending(&self.0, id.clone());
-        let request = async {
-            send(
-                &self.0,
-                json!({"jsonrpc":"2.0","id":id,"method":m,"params":p}),
-            )
-            .await?;
-            rx.await?
-        };
+        let _clean = Pending(&self.0, id);
         tokio::select! {
+            biased;
+            _ = self.0.cancel.cancelled() => return Err(RpcUnsentError("runtime disconnected".into()).into()),
+            r = timeout_at(deadline, self.0.send.send(frame)) => {
+                r.map_err(|_| RpcUnsentError("runtime RPC timed out".into()))?
+                    .map_err(|_| RpcUnsentError("runtime writer closed".into()))?;
+            }
+        }
+        // Once enqueued, a lost reply cannot tell us whether the runtime applied the request.
+        tokio::select! {
+            biased;
+            r = timeout_at(deadline, rx) => r.map_err(|_| anyhow!("runtime RPC timed out"))?
+                .map_err(|_| anyhow!("runtime disconnected"))?,
             _ = self.0.cancel.cancelled() => bail!("runtime disconnected"),
-            r = tokio::time::timeout(self.0.request_timeout, request) =>
-                r.map_err(|_| anyhow!("runtime RPC timed out"))?,
         }
     }
 }
@@ -193,9 +213,13 @@ impl Drop for Pending<'_> {
         self.0.pending.lock().remove(&self.1);
     }
 }
-async fn send(i: &Inner, v: Value) -> Result<()> {
-    let mut b = serde_json::to_vec(&v)?;
+fn encode_frame(v: &Value) -> serde_json::Result<Vec<u8>> {
+    let mut b = serde_json::to_vec(v)?;
     b.push(b'\n');
+    Ok(b)
+}
+async fn send(i: &Inner, v: Value) -> Result<()> {
+    let b = encode_frame(&v)?;
     tokio::select! {_=i.cancel.cancelled()=>bail!("runtime closed"),r=i.send.send(b)=>r.map_err(|_|anyhow!("runtime writer closed"))}
 }
 async fn read_frame<R: AsyncRead + Unpin>(r: &mut BufReader<R>, buf: &mut Vec<u8>) -> Result<bool> {
@@ -225,5 +249,42 @@ impl Peer {
             json!({"jsonrpc":"2.0","method":method,"params":params}),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_timeout_before_writer_enqueue_is_unsent() -> Result<()> {
+        let (send, mut writer) = mpsc::channel(1);
+        let peer = Peer(Arc::new(Inner {
+            send,
+            pending: Mutex::default(),
+            seq: AtomicU64::new(1),
+            request_timeout: Duration::from_millis(20),
+            cancel: CancellationToken::new(),
+        }));
+        let slot = peer.0.send.reserve().await.unwrap();
+        let error = peer.request("blocked", Value::Null).await.unwrap_err();
+        assert!(error.is::<RpcUnsentError>());
+        assert!(peer.0.pending.lock().is_empty());
+        drop(slot);
+        assert!(matches!(
+            writer.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let request = peer.request("sent", Value::Null);
+        tokio::pin!(request);
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let frame = writer.try_recv()?;
+        assert_eq!(serde_json::from_slice::<Value>(&frame)?["method"], "sent");
+        let error = request.await.unwrap_err();
+        assert!(!error.is::<RpcUnsentError>());
+        assert!(error.to_string().contains("timed out"));
+        assert!(peer.0.pending.lock().is_empty());
+        Ok(())
     }
 }

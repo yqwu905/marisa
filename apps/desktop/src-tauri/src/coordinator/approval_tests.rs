@@ -223,6 +223,65 @@ async fn failed_relaxation_requires_manual_review_until_reconfirmed() -> Result<
 }
 
 #[tokio::test]
+async fn disconnect_before_relaxation_enqueue_restores_config_on_reopen() -> Result<()> {
+    let f = Fixture::new(ApprovalMode::Ask, Duration::from_secs(2), true)?;
+    let core = &f.core;
+    let id = &f.root;
+    f.running(id).await?;
+    let node = core.live_node(id).unwrap();
+    let approval = core.callback(
+        &node.generation,
+        "host.approval.request",
+        approval_params(id, "pending", "ask_mode"),
+    );
+    tokio::pin!(approval);
+    assert!(futures_util::poll!(&mut approval).is_pending());
+    assert_eq!(core.approval_list()[0].id, "pending");
+
+    let before = core.db.get(Sessions, id)?;
+    let policy = core.lock(format!("approval-policy/{id}"));
+    let guard = policy.lock().await;
+    let update = core.config(
+        id,
+        json!({"approvalMode":"auto","model":"provider/new","thinkingLevel":"high"}),
+    );
+    tokio::pin!(update);
+    // config has selected the live node and is waiting to commit under the policy lock.
+    assert!(futures_util::poll!(&mut update).is_pending());
+    node.peer.close();
+    drop(guard);
+    let error = update.await.unwrap_err();
+    assert!(error.to_string().contains("runtime disconnected"));
+    assert!(!core.bindings.lock()[id].policy_unconfirmed);
+    assert!(!f
+        .history
+        .lock()
+        .iter()
+        .any(|(m, _)| m == "session.updateConfig"));
+    let restored = core.db.get(Sessions, id)?;
+    for key in [
+        "approvalMode",
+        "requestedApprovalMode",
+        "model",
+        "thinkingLevel",
+    ] {
+        assert_eq!(restored.get(key), before.get(key), "{key}");
+    }
+
+    // Mock nodes have no disconnect monitor. Run the same cleanup it dispatches.
+    core.stop_node("local").await?;
+    assert_eq!(approval.await?["approved"], false);
+    assert!(core.approval_list().is_empty());
+    assert!(!core.bindings.lock().contains_key(id));
+    let (_peer, mut calls) = attach(core, "local");
+    core.open(id).await?;
+    let (method, params) = calls.try_recv()?;
+    assert_eq!(method, "session.open");
+    assert_eq!(params["session"]["approvalMode"], "ask");
+    Ok(())
+}
+
+#[tokio::test]
 async fn unacknowledged_relaxation_keeps_the_commit_and_isolates_before_updating_children(
 ) -> Result<()> {
     for confirm_close in [true, false] {

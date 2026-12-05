@@ -78,7 +78,14 @@ impl ExpectedRole {
 
 pub struct TurnLock {
     session_id: String,
-    _file: File,
+    file: File,
+}
+impl Drop for TurnLock {
+    fn drop(&mut self) {
+        // A concurrent fork may briefly hold a duplicate descriptor until exec.
+        // Release at the end of this owner's turn even during that interval.
+        let _ = self.file.unlock();
+    }
 }
 impl TurnLock {
     pub fn session_id(&self) -> &str {
@@ -108,11 +115,11 @@ impl Table {
 }
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        let c = Connection::open(path)?;
+        let mut c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
-        c.execute_batch(r#"
- PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;
- BEGIN IMMEDIATE;
+        c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(r#"
  CREATE TABLE IF NOT EXISTS servers(id TEXT PRIMARY KEY, doc TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, doc TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS folders(id TEXT PRIMARY KEY,doc TEXT NOT NULL,
@@ -133,10 +140,9 @@ impl Db {
  CREATE TABLE IF NOT EXISTS task_sessions(task TEXT REFERENCES tasks(id) ON DELETE CASCADE,session TEXT REFERENCES sessions(id) ON DELETE CASCADE,PRIMARY KEY(task,session));
  CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY,task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,doc TEXT NOT NULL);
  CREATE TRIGGER IF NOT EXISTS unlink_task AFTER DELETE ON tasks BEGIN UPDATE sessions SET doc=json_set(doc,'$.linkedTaskId',NULL) WHERE doc->>'linkedTaskId'=old.id; END;
- PRAGMA user_version=1;
  UPDATE servers SET doc=json_set(doc,'$.status','disconnected') WHERE doc->>'status'!='disconnected';
- COMMIT;
  "#)?;
+        tx.commit()?;
         if let Err(e) = crate::token_usage::init(&c) {
             log::warn!("Could not initialize token usage index: {e:#}");
         }
@@ -185,7 +191,7 @@ impl Db {
         match file.try_lock() {
             Ok(()) => Ok(Some(TurnLock {
                 session_id: id.to_owned(),
-                _file: file,
+                file,
             })),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error.into()),
@@ -225,14 +231,15 @@ impl Db {
         status: &SessionStatus,
         read_only: bool,
         opening_idle: bool,
-    ) -> Result<bool> {
+    ) -> Result<Option<Value>> {
         let status = serde_json::to_value(status)?;
-        Ok(self.0.lock().execute(
+        let doc: Option<String> = self.0.lock().query_row(
             "UPDATE sessions SET doc=json_set(doc,'$.status',?2,'$.updatedAt',?3)
              WHERE id=?1 AND (COALESCE(doc->>'sessionKind','standard')='side_chat')=?4
-             AND (NOT ?5 OR doc->>'status' NOT IN ('starting','running','waiting_approval','waiting_input'))",
-            params![id, status.as_str(), now(), read_only, opening_idle],
-        )? != 0)
+             AND (NOT ?5 OR doc->>'status' NOT IN ('starting','running','waiting_approval','waiting_input')) RETURNING doc",
+            params![id, status.as_str(), now(), read_only, opening_idle], |r| r.get(0),
+        ).optional()?;
+        Ok(doc.map(|s| serde_json::from_str(&s)).transpose()?)
     }
     fn save<T: Serialize>(c: &Connection, t: Table, id: &str, doc: &T) -> Result<()> {
         c.execute(&format!("INSERT INTO {}(id,doc) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET doc=excluded.doc",t.name()),params![id,serde_json::to_string(doc)?])?;
@@ -423,6 +430,36 @@ impl Db {
         let saved = save_checked::<AgentSessionRecord>(&tx, Sessions, chat)?;
         tx.commit()?;
         Ok(saved)
+    }
+    pub fn restore_session_config(
+        &self,
+        id: &str,
+        previous: &Value,
+        changes: &Value,
+    ) -> Result<()> {
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut current = Self::read(&tx, Sessions, id)?;
+        let fields = current
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("expected session object"))?;
+        for key in changes
+            .as_object()
+            .ok_or_else(|| anyhow!("expected config object"))?
+            .keys()
+        {
+            match previous.get(key) {
+                Some(value) => {
+                    fields.insert(key.clone(), value.clone());
+                }
+                None => {
+                    fields.remove(key);
+                }
+            }
+        }
+        save_checked::<AgentSessionRecord>(&tx, Sessions, current)?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn project(
         &self,
@@ -753,16 +790,24 @@ impl Db {
     // Operational subtree for abort and subagent operations. The path guard
     // also terminates traversal if an older database contains a parent cycle.
     pub fn subtree(&self, id: &str) -> Result<Vec<String>> {
+        self.descendants(id, false)
+    }
+
+    pub fn policy_subtree(&self, id: &str) -> Result<Vec<String>> {
+        self.descendants(id, true)
+    }
+
+    fn descendants(&self, id: &str, include_side_chats: bool) -> Result<Vec<String>> {
         let c = self.0.lock();
         let mut stmt = c.prepare(
             "WITH RECURSIVE children(id,depth,path) AS (
             SELECT id,0,'/'||id||'/' FROM sessions WHERE id=?1 UNION ALL
             SELECT s.id,c.depth+1,c.path||s.id||'/' FROM sessions s JOIN children c ON s.parent=c.id
-            WHERE s.doc->>'scope'='subagent' AND instr(c.path,'/'||s.id||'/')=0)
+            WHERE (s.doc->>'scope'='subagent' OR (?2 AND s.doc->>'sessionKind'='side_chat')) AND instr(c.path,'/'||s.id||'/')=0)
             SELECT id FROM children ORDER BY depth DESC,id",
         )?;
         let ids = stmt
-            .query_map([id], |r| r.get(0))?
+            .query_map(params![id, include_side_chats], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(ids)
     }
@@ -846,6 +891,9 @@ impl Db {
         });
         if side_chat {
             v["sessionKind"] = json!("side_chat");
+        }
+        if parent.is_none() {
+            v["requestedApprovalMode"] = requested;
         }
         let session = save_checked::<AgentSessionRecord>(&c, Sessions, v)?;
         c.commit()?;

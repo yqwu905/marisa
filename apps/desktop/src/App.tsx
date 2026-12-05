@@ -11,15 +11,26 @@ import {
   Settings,
   X,
 } from "lucide-react";
-import type {
-  AgentSessionRecord,
-  GitDiffSummary,
-  ProjectFolder,
-  ProjectTask,
-  SidebarProjectMode,
-  ThemeMode,
-  UpdateState,
+import {
+  TAURI_EVENTS,
+  type AgentSessionRecord,
+  type GitDiffSummary,
+  type NotificationClickedEvent,
+  type ProjectFolder,
+  type ProjectTask,
+  type SidebarProjectMode,
+  type ThemeMode,
+  type UpdateState,
 } from "@marisa/shared";
+import { invokeCmd, listenEvent } from "./lib/tauri";
+import {
+  evaluateNotificationNavigation,
+  executeVerifiedNotificationNavigation,
+  getNotificationModalBlockCount,
+  isNewerNotificationClick,
+  shouldRetryFailedNotificationClick,
+  subscribeNotificationModalBlock,
+} from "./lib/notifications";
 import { useMarisaStore } from "./state/useMarisaStore";
 import { Sidebar } from "./components/Sidebar";
 import { SidebarResizeHandle } from "./components/SidebarResizeHandle";
@@ -32,7 +43,6 @@ import { SettingsView, type SettingsTabId } from "./components/SettingsView";
 import { TokenStatsPanel } from "./components/TokenStatsPanel";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateModal, type BlockedActiveWorkState } from "./components/UpdateModal";
-import { invokeCmd } from "./lib/tauri";
 import {
   folderCacheKey,
   isSideChatDetachedError,
@@ -43,6 +53,7 @@ import {
   mergeRestoredDraft,
   nextTerminalLabel,
   readStoredRightPanelState,
+  resolveNotificationSessionTarget,
   resolveTargetFolder,
   shouldShowRightPanel,
   sideChatDraftKey,
@@ -55,6 +66,7 @@ import {
   type TerminalInstance,
 } from "./lib/rightPanel";
 import { useSidebarWidths } from "./lib/sidebarLayout";
+import { collectDescendantSubagents } from "./lib/subagents";
 import { readStoredThemeMode, useResolvedTheme } from "./lib/theme";
 
 const LazyFileViewerTab = React.lazy(() => import("./components/FileViewerTab"));
@@ -68,6 +80,7 @@ export const App: React.FC = () => {
     () => readStoredRightPanelState()
   );
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
+  const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(null);
   const [manualFolderId, setManualFolderId] = useState<string | null>(null);
   const [filesRefreshNonce, setFilesRefreshNonce] = useState(0);
 
@@ -183,6 +196,205 @@ export const App: React.FC = () => {
   latestUpdateStateRef.current = store.updateState;
   const lastBlockedArtifactRef = useRef<string | null>(null);
   const downloadInstallIntentRef = useRef(0);
+  const [pendingNotificationClick, setPendingNotificationClick] =
+    useState<NotificationClickedEvent | null>(null);
+  const [notificationRetryNonce, setNotificationRetryNonce] = useState(0);
+  const [externalModalBlocks, setExternalModalBlocks] = useState(() =>
+    getNotificationModalBlockCount()
+  );
+  const handledNotificationClickIdRef = useRef<number | null>(null);
+  const pausedFailedClickRef = useRef<NotificationClickedEvent | null>(null);
+  const verifyingNotificationClickRef = useRef<NotificationClickedEvent | null>(
+    null
+  );
+  const sessionRevisionRef = useRef(0);
+  const notificationVerifySeqRef = useRef(0);
+  const modalBlockingNotification =
+    projectModalState !== null || updateModalOpen || externalModalBlocks > 0;
+  const notificationNavContextRef = useRef({
+    loading: store.loading,
+    modalBlocking: modalBlockingNotification,
+    projects: store.projects,
+    activeProjectId: store.activeProjectId,
+    projectDataLoading: store.projectDataLoading,
+    sessions: store.sessions,
+    sessionsByProject: store.sessionsByProject,
+    selectProjectSession: store.selectProjectSession,
+    fetchProjectSessions: store.fetchProjectSessions,
+  });
+  notificationNavContextRef.current = {
+    loading: store.loading,
+    modalBlocking: modalBlockingNotification,
+    projects: store.projects,
+    activeProjectId: store.activeProjectId,
+    projectDataLoading: store.projectDataLoading,
+    sessions: store.sessions,
+    sessionsByProject: store.sessionsByProject,
+    selectProjectSession: store.selectProjectSession,
+    fetchProjectSessions: store.fetchProjectSessions,
+  };
+
+  useEffect(() => subscribeNotificationModalBlock(setExternalModalBlocks), []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    const enqueueClick = (evt: NotificationClickedEvent | null) => {
+      if (disposed || !evt) return;
+      setPendingNotificationClick((prev) => {
+        if (
+          !isNewerNotificationClick(
+            evt,
+            handledNotificationClickIdRef.current,
+            prev
+          )
+        ) {
+          return prev;
+        }
+        // Supersede any in-flight verification for an older click immediately so
+        // it can never jump after a newer click is deferred or ignored.
+        notificationVerifySeqRef.current += 1;
+        verifyingNotificationClickRef.current = null;
+        pausedFailedClickRef.current = null;
+        return evt;
+      });
+    };
+
+    void listenEvent(TAURI_EVENTS.NOTIFICATION_CLICKED, enqueueClick)
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+        return invokeCmd("get_pending_notification_click", {})
+          .then(enqueueClick)
+          .catch(() => {});
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      verifyingNotificationClickRef.current = null;
+      notificationVerifySeqRef.current += 1;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    sessionRevisionRef.current += 1;
+    if (pausedFailedClickRef.current) {
+      pausedFailedClickRef.current = null;
+      setNotificationRetryNonce((n) => n + 1);
+    }
+  }, [store.sessions, store.sessionsByProject]);
+
+  useEffect(() => {
+    if (!pendingNotificationClick) return;
+    const click = pendingNotificationClick;
+    if (
+      verifyingNotificationClickRef.current === click ||
+      pausedFailedClickRef.current === click
+    ) {
+      return;
+    }
+
+    const ctx = notificationNavContextRef.current;
+    const decision = evaluateNotificationNavigation(click, ctx);
+    if (decision.kind === "defer") {
+      return;
+    }
+
+    const finalizeClick = () => {
+      if (click.id !== undefined) {
+        handledNotificationClickIdRef.current = Math.max(
+          handledNotificationClickIdRef.current ?? 0,
+          click.id
+        );
+        void invokeCmd("ack_notification_click", { id: click.id }).catch(
+          () => {}
+        );
+      }
+      setPendingNotificationClick((prev) => (prev === click ? null : prev));
+    };
+
+    if (decision.kind === "ignore") {
+      notificationVerifySeqRef.current += 1;
+      finalizeClick();
+      return;
+    }
+
+    verifyingNotificationClickRef.current = click;
+    const seq = ++notificationVerifySeqRef.current;
+    const startSessionRevision = sessionRevisionRef.current;
+    let verifiedSessions: AgentSessionRecord[] | null = null;
+    void executeVerifiedNotificationNavigation(decision, {
+      fetchProjectSessions: async (projectId) => {
+        const latest =
+          await notificationNavContextRef.current.fetchProjectSessions(
+            projectId
+          );
+        verifiedSessions = latest;
+        return latest;
+      },
+      selectProjectSession: (projectId, sessionId) => {
+        const navCtx = notificationNavContextRef.current;
+        const candidates =
+          verifiedSessions ??
+          navCtx.sessionsByProject[projectId] ??
+          navCtx.sessions;
+        const resolved = resolveNotificationSessionTarget(
+          candidates,
+          sessionId
+        );
+        navCtx.selectProjectSession(projectId, resolved.mainSessionId);
+        if (resolved.sideChatId) {
+          setActiveSideChatByMain((prev) => ({
+            ...prev,
+            [resolved.mainSessionId]: resolved.sideChatId!,
+          }));
+          setRightPanelState({ open: true, panel: "sidechat" });
+        }
+      },
+      openChatTab: () => setActiveTabId("chat"),
+      isCurrentRequest: () => notificationVerifySeqRef.current === seq,
+      isModalBlocking: () =>
+        notificationNavContextRef.current.modalBlocking ||
+        getNotificationModalBlockCount() > 0,
+    }).then((outcome) => {
+      if (verifyingNotificationClickRef.current === click) {
+        verifyingNotificationClickRef.current = null;
+      }
+      if (outcome === "navigated" || outcome === "ignored") {
+        finalizeClick();
+      } else if (outcome === "failed") {
+        if (
+          shouldRetryFailedNotificationClick(
+            startSessionRevision,
+            sessionRevisionRef.current
+          )
+        ) {
+          setNotificationRetryNonce((n) => n + 1);
+        } else {
+          // Keep the pending click in both memory and backend (unacked) until
+          // session data recovers or the WebView reloads.
+          pausedFailedClickRef.current = click;
+        }
+      } else if (
+        outcome === "deferred" &&
+        !notificationNavContextRef.current.modalBlocking &&
+        getNotificationModalBlockCount() === 0
+      ) {
+        setNotificationRetryNonce((n) => n + 1);
+      }
+    });
+  }, [
+    pendingNotificationClick,
+    notificationRetryNonce,
+    store.loading,
+    modalBlockingNotification,
+    store.projects,
+  ]);
 
   useEffect(() => {
     const status = store.updateState?.status;
@@ -297,9 +509,13 @@ export const App: React.FC = () => {
 
   const activeProject =
     store.projects.find((p) => p.id === store.activeProjectId) ?? null;
-  const activeProjectFolders = activeProject
-    ? store.folders.filter((f) => f.projectId === activeProject.id)
-    : [];
+  const activeProjectFolders = useMemo(
+    () =>
+      activeProject
+        ? store.folders.filter((f) => f.projectId === activeProject.id)
+        : [],
+    [activeProject, store.folders]
+  );
   const activeProjectSessions = activeProject
     ? store.sessions.filter((s) => s.projectId === activeProject.id)
     : [];
@@ -355,6 +571,77 @@ export const App: React.FC = () => {
       s.status === "waiting_approval" ||
       s.status === "waiting_input"
   );
+
+  const activeSessionSubagents = useMemo(
+    () =>
+      collectDescendantSubagents(
+        activeSession?.id ?? null,
+        store.subagentsByParent
+      ),
+    [activeSession?.id, store.subagentsByParent]
+  );
+  const subagentRunning = activeSessionSubagents.some(
+    (item) =>
+      item.run.subSession.status === "running" ||
+      item.run.subSession.status === "starting" ||
+      item.run.subSession.status === "waiting_approval" ||
+      item.run.subSession.status === "waiting_input"
+  );
+  const activeFolderMap = useMemo(
+    () => new Map(activeProjectFolders.map((f) => [f.id, f])),
+    [activeProjectFolders]
+  );
+  const serverMap = useMemo(
+    () => new Map(store.servers.map((s) => [s.id, s])),
+    [store.servers]
+  );
+  const selectedSubagentRun = useMemo(() => {
+    if (activeSessionSubagents.length === 0) return null;
+    if (selectedSubagentId) {
+      const matched = activeSessionSubagents.find(
+        (item) => item.run.subSession.id === selectedSubagentId
+      );
+      if (matched) return matched;
+    }
+    return activeSessionSubagents[0] ?? null;
+  }, [activeSessionSubagents, selectedSubagentId]);
+
+  useEffect(() => {
+    setSelectedSubagentId(null);
+    setRightPanelState((curr) =>
+      curr.panel === "subagent" ? { ...curr, panel: "tasks" } : curr
+    );
+  }, [activeSession?.id]);
+
+  useEffect(() => {
+    if (activeSessionSubagents.length === 0) {
+      setRightPanelState((curr) =>
+        curr.panel === "subagent" ? { ...curr, panel: "tasks" } : curr
+      );
+      if (selectedSubagentId !== null) setSelectedSubagentId(null);
+      return;
+    }
+    if (
+      selectedSubagentId &&
+      !activeSessionSubagents.some(
+        (item) => item.run.subSession.id === selectedSubagentId
+      )
+    ) {
+      setSelectedSubagentId(activeSessionSubagents[0].run.subSession.id);
+    }
+  }, [activeSessionSubagents, selectedSubagentId]);
+
+  const handleSelectSubagent = (subSessionId: string) => {
+    setSelectedSubagentId(subSessionId);
+    if (
+      activeTabId === "tasks" ||
+      activeTabId === "settings" ||
+      activeTabId === "token-stats"
+    ) {
+      setActiveTabId("chat");
+    }
+    setRightPanelState({ open: true, panel: "subagent" });
+  };
 
   const recentSessions = useMemo(() => {
     const all = Object.values(store.sessionsByProject).flat();
@@ -1147,6 +1434,8 @@ export const App: React.FC = () => {
               sideChatCount={activeSideChats.length}
               sideChatRunning={sideChatRunning}
               memoryCount={store.memoryFiles.length}
+              subagentCount={activeSessionSubagents.length}
+              subagentRunning={subagentRunning}
               onSelectPanel={handleSelectRightPanel}
             />
           </div>
@@ -1168,6 +1457,7 @@ export const App: React.FC = () => {
                   todosBySession={store.todosBySession}
                   todoCompletedHiddenBySession={store.todoCompletedHiddenBySession}
                   sessionStats={activeSessionStats}
+                  sessionStatsBySession={store.sessionStatsBySession}
                   sessionStatsLoading={
                     activeSession
                       ? store.sessionStatsStateBySession[activeSession.id]
@@ -1185,12 +1475,13 @@ export const App: React.FC = () => {
                       ? store.liveSpeedBySession[activeSession.id] ?? null
                       : null
                   }
-                  subagentRuns={
-                    activeSession
-                      ? store.subagentsByParent[activeSession.id] ?? []
-                      : []
+                  liveSpeedBySession={store.liveSpeedBySession}
+                  subagentRuns={activeSessionSubagents}
+                  selectedSubagentId={
+                    showRightDrawer && rightPanelState.panel === "subagent"
+                      ? selectedSubagentRun?.run.subSession.id ?? null
+                      : null
                   }
-                  subagentsByParent={store.subagentsByParent}
                   pendingQuestions={store.pendingQuestions}
                   pendingApprovals={store.pendingApprovals}
                   folders={activeProjectFolders}
@@ -1205,11 +1496,7 @@ export const App: React.FC = () => {
                   onUpdateConfig={store.updateSessionConfig}
                   onRespondQuestion={store.respondQuestion}
                   onRespondApproval={store.respondApproval}
-                  onLoadSessionMessages={store.loadSessionMessages}
-                  onLoadSessionTodos={store.loadSessionTodos}
-                  onPauseSubagent={store.pauseSubagent}
-                  onResumeSubagent={store.resumeSubagent}
-                  onSteerSubagent={store.steerSubagent}
+                  onSelectSubagent={handleSelectSubagent}
                   onRetrySessionStats={(sid) =>
                     void store.loadSessionTokenStats(sid)
                   }
@@ -1330,7 +1617,7 @@ export const App: React.FC = () => {
               })}
             </div>
 
-            {/* Right Resizable Panel (T3 Code 6-view shell; kept mounted for terminal PTY persistence) */}
+            {/* Right Resizable Panel (T3 Code workbench shell; kept mounted for terminal PTY persistence) */}
             {showRightDrawer && (
               <SidebarResizeHandle
                 side="right"
@@ -1431,6 +1718,22 @@ export const App: React.FC = () => {
               onDeleteSideChat={handleDeleteSideChat}
               onPromoteSideChat={handlePromoteSideChat}
               onLoadSessionMessages={store.loadSessionMessages}
+              subagentRuns={activeSessionSubagents}
+              selectedSubagentRun={selectedSubagentRun}
+              todosBySession={store.todosBySession}
+              sessionStatsBySession={store.sessionStatsBySession}
+              pendingQuestions={store.pendingQuestions}
+              pendingApprovals={store.pendingApprovals}
+              folderMap={activeFolderMap}
+              serverMap={serverMap}
+              onSelectSubagent={handleSelectSubagent}
+              onLoadSessionTodos={store.loadSessionTodos}
+              onLoadSessionTokenStats={store.loadSessionTokenStats}
+              onSendSubagentPrompt={store.sendPrompt}
+              onPauseSubagent={store.pauseSubagent}
+              onResumeSubagent={store.resumeSubagent}
+              onRespondQuestion={store.respondQuestion}
+              onRespondApproval={store.respondApproval}
             />
             </aside>
           </div>

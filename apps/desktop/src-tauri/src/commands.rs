@@ -3,6 +3,7 @@ use crate::{
     db::{field, ExpectedRole, Table::*},
     files,
     models::*,
+    notifications::{NotificationClick, PendingNotificationClick},
 };
 use anyhow::Context;
 use serde::Serialize;
@@ -32,12 +33,26 @@ fn take<T: serde::de::DeserializeOwned>(v: Value) -> Reply<T> {
     Ok(serde_json::from_value(v)?)
 }
 #[tauri::command]
+pub fn get_pending_notification_click(
+    c: App<'_>,
+    pending: State<'_, PendingNotificationClick>,
+) -> Reply<Option<NotificationClick>> {
+    Ok(pending.peek(&c.db))
+}
+#[tauri::command]
+pub fn ack_notification_click(
+    pending: State<'_, PendingNotificationClick>,
+    id: u64,
+) -> Reply<bool> {
+    Ok(pending.ack(id))
+}
+#[tauri::command]
 pub async fn get_settings(c: App<'_>) -> Reply<AppSettings> {
     Ok(c.settings.lock().clone())
 }
 #[tauri::command]
 pub async fn update_settings(c: App<'_>, settings: Value) -> Reply<AppSettings> {
-    Ok(c.update_settings(&settings)?)
+    Ok(c.save_runtime_settings(&settings).await?)
 }
 #[tauri::command]
 pub async fn list_models(c: App<'_>) -> Reply<Vec<ModelCatalogItem>> {

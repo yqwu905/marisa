@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowUpCircle,
   CheckCircle2,
@@ -28,6 +28,18 @@ import { ApprovalModePicker } from "./OptionPicker";
 import { ModelSettingsPanel } from "./ModelSettingsPanel";
 import { SshServersPanel } from "./SshServersPanel";
 import type { ModelOption } from "../lib/modelOptions";
+import {
+  beginPendingInstantPatch,
+  extractGeneralDraft,
+  finishPendingInstantPatch,
+  hasUnsavedGeneralDraft,
+  hasUnsavedUpdateDraft,
+  mergeGeneralDraftOnSettingsChange,
+  resolveInstantValue,
+  type GeneralSettingsDraft,
+  type InstantSettingsPatch,
+  type PendingInstantMap,
+} from "../lib/settingsDraft";
 
 export type SettingsTabId = "general" | "models" | "ssh";
 
@@ -84,47 +96,84 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDiscoverSshConfig,
   onImportSshConfig,
 }) => {
-  const [form, setForm] = useState<AppSettings>({ ...settings });
+  const [form, setForm] = useState<GeneralSettingsDraft>(() =>
+    extractGeneralDraft(settings)
+  );
+  const [pendingInstant, setPendingInstant] = useState<PendingInstantMap>({});
+  const prevSettingsRef = useRef<AppSettings>(settings);
+  const instantSeqRef = useRef(0);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
   const [checking, setChecking] = useState(false);
 
   useEffect(() => {
-    setForm({ ...settings });
+    const prev = prevSettingsRef.current;
+    prevSettingsRef.current = settings;
+    setForm((draft) => mergeGeneralDraftOnSettingsChange(draft, prev, settings));
   }, [settings]);
 
-  const hasUnsavedGeneral =
-    form.defaultApprovalMode !== settings.defaultApprovalMode ||
-    (form.smartApprovalModel ?? null) !== (settings.smartApprovalModel ?? null) ||
-    form.defaultUpstreamProxyMode !== settings.defaultUpstreamProxyMode ||
-    (form.defaultUpstreamProxyUrl ?? "") !==
-      (settings.defaultUpstreamProxyUrl ?? "") ||
-    form.sidecarIdleTimeoutSec !== settings.sidecarIdleTimeoutSec ||
-    form.autoCheckUpdates !== settings.autoCheckUpdates ||
-    form.includePrereleaseUpdates !== settings.includePrereleaseUpdates;
+  const hasUnsavedGeneral = hasUnsavedGeneralDraft(form, settings);
+  const hasUnsavedUpdateConfig = hasUnsavedUpdateDraft(form, settings);
 
-  const hasUnsavedUpdateConfig =
-    form.defaultUpstreamProxyMode !== settings.defaultUpstreamProxyMode ||
-    (form.defaultUpstreamProxyUrl ?? "") !==
-      (settings.defaultUpstreamProxyUrl ?? "") ||
-    form.autoCheckUpdates !== settings.autoCheckUpdates ||
-    form.includePrereleaseUpdates !== settings.includePrereleaseUpdates;
+  const effectiveThemeMode = resolveInstantValue(
+    settings,
+    pendingInstant,
+    "themeMode",
+    "dark"
+  );
+  const effectiveSidebarProjectMode = resolveInstantValue(
+    settings,
+    pendingInstant,
+    "sidebarProjectMode",
+    "all"
+  );
+  const effectiveNotifyOnApproval = resolveInstantValue(
+    settings,
+    pendingInstant,
+    "notifyOnApproval",
+    true
+  );
+  const effectiveNotifyOnCompletion = resolveInstantValue(
+    settings,
+    pendingInstant,
+    "notifyOnCompletion",
+    true
+  );
 
   const handleSaveGeneral = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setSavedNotice(false);
     try {
-      await onSaveSettings(form);
+      await onSaveSettings({
+        defaultApprovalMode: form.defaultApprovalMode,
+        smartApprovalModel: form.smartApprovalModel,
+        defaultUpstreamProxyMode: form.defaultUpstreamProxyMode,
+        defaultUpstreamProxyUrl: form.defaultUpstreamProxyUrl,
+        sidecarIdleTimeoutSec: form.sidecarIdleTimeoutSec,
+        autoCheckUpdates: form.autoCheckUpdates,
+        includePrereleaseUpdates: form.includePrereleaseUpdates,
+      });
+      setSaveFailed(false);
       setSavedNotice(true);
+    } catch {
+      setSaveFailed(true);
     } finally {
       setSaving(false);
     }
   };
 
-  const handleInstantPatch = async (patch: Partial<AppSettings>) => {
-    setForm((prev) => ({ ...prev, ...patch }));
-    await onSaveSettings(patch);
+  const handleInstantPatch = async (patch: InstantSettingsPatch) => {
+    const seq = ++instantSeqRef.current;
+    setPendingInstant((prev) => beginPendingInstantPatch(prev, patch, seq));
+    try {
+      await onSaveSettings(patch);
+    } catch {
+      // Error banner is handled by store.updateSettings; finally reverts optimistic state
+    } finally {
+      setPendingInstant((prev) => finishPendingInstantPatch(prev, patch, seq));
+    }
   };
 
   const handleManualCheck = async () => {
@@ -224,7 +273,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               void handleInstantPatch({ themeMode: mode })
                             }
                             className={`rounded-[6px] px-3 py-1 text-[12px] font-medium transition ${
-                              form.themeMode === mode
+                              effectiveThemeMode === mode
                                 ? "bg-[var(--surface)] text-[var(--fg)] shadow-[var(--shadow-card)]"
                                 : "text-[var(--fg-3)] hover:text-[var(--fg)]"
                             }`}
@@ -253,7 +302,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               void handleInstantPatch({ sidebarProjectMode: mode })
                             }
                             className={`rounded-[6px] px-3 py-1 text-[12px] font-medium transition ${
-                              form.sidebarProjectMode === mode
+                              effectiveSidebarProjectMode === mode
                                 ? "bg-[var(--surface)] text-[var(--fg)] shadow-[var(--shadow-card)]"
                                 : "text-[var(--fg-3)] hover:text-[var(--fg)]"
                             }`}
@@ -262,6 +311,50 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           </button>
                         ))}
                       </div>
+                    </div>
+                  </div>
+                </section>
+
+                {/* Desktop Notifications */}
+                <section className="space-y-2">
+                  <h3 className="px-0.5 text-[12px] font-semibold text-[var(--fg-3)]">
+                    桌面通知
+                  </h3>
+                  <div className="divide-y divide-[var(--border)] overflow-hidden rounded-[10px] border border-[var(--border-card)] bg-[var(--surface)] shadow-[var(--shadow-card)]">
+                    <div className="flex items-center justify-between gap-4 px-4 py-3">
+                      <span className="text-[13px] font-medium text-[var(--fg)]">
+                        审批与确认
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label="审批与确认"
+                        aria-checked={effectiveNotifyOnApproval}
+                        onClick={() =>
+                          void handleInstantPatch({
+                            notifyOnApproval: !effectiveNotifyOnApproval,
+                          })
+                        }
+                        className="orca-switch"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-4 px-4 py-3">
+                      <span className="text-[13px] font-medium text-[var(--fg)]">
+                        对话完成
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label="对话完成"
+                        aria-checked={effectiveNotifyOnCompletion}
+                        onClick={() =>
+                          void handleInstantPatch({
+                            notifyOnCompletion: !effectiveNotifyOnCompletion,
+                          })
+                        }
+                        className="orca-switch"
+                      />
                     </div>
                   </div>
                 </section>
@@ -505,7 +598,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
               <button
                 type="submit"
-                disabled={saving || !hasUnsavedGeneral}
+                disabled={saving || (!hasUnsavedGeneral && !saveFailed)}
                 className="orca-btn-primary h-8 px-4 text-[12.5px]"
               >
                 {saving ? "保存中…" : "保存"}

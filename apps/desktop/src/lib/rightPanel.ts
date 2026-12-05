@@ -6,7 +6,8 @@ export type RightPanelId =
   | "files"
   | "diff"
   | "sidechat"
-  | "memory";
+  | "memory"
+  | "subagent";
 
 export const RIGHT_PANEL_IDS: readonly RightPanelId[] = [
   "tasks",
@@ -142,6 +143,17 @@ export function isSideChatDetachedError(error: unknown): boolean {
   );
 }
 
+export function resolveNotificationSessionTarget(
+  sessions: readonly AgentSessionRecord[],
+  sessionId: string
+): { mainSessionId: string; sideChatId: string | null } {
+  const target = sessions.find((s) => s.id === sessionId);
+  if (target && isSideChatSession(target) && target.parentSessionId) {
+    return { mainSessionId: target.parentSessionId, sideChatId: target.id };
+  }
+  return { mainSessionId: sessionId, sideChatId: null };
+}
+
 export function folderCacheKey(
   folder: Pick<
     ProjectFolder,
@@ -257,7 +269,9 @@ export function writeStoredRightPanelState(
   if (!target) return;
   try {
     target.setItem(RIGHT_PANEL_STORAGE_KEYS.open, String(state.open));
-    target.setItem(RIGHT_PANEL_STORAGE_KEYS.active, state.panel);
+    const persistedPanel =
+      state.panel === "subagent" ? "tasks" : state.panel;
+    target.setItem(RIGHT_PANEL_STORAGE_KEYS.active, persistedPanel);
   } catch {
     // Ignore storage quota / private mode failures
   }

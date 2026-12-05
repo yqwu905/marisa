@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   PROJECT_COORDINATOR_FOLDER_KEY,
+  TAURI_EVENTS,
   type AgentSessionRecord,
   type AppSettings,
   type ApprovalRequest,
@@ -71,6 +72,22 @@ export async function invokeCmd<K extends keyof TauriCommandMap>(
   return mockInvoke(command, args);
 }
 
+const mockEventListeners = new Map<
+  keyof TauriEventPayloadMap,
+  Set<(payload: never) => void>
+>();
+
+function emitMockEvent<K extends keyof TauriEventPayloadMap>(
+  eventName: K,
+  payload: TauriEventPayloadMap[K]
+): void {
+  const listeners = mockEventListeners.get(eventName);
+  if (!listeners) return;
+  for (const handler of [...listeners]) {
+    (handler as (payload: TauriEventPayloadMap[K]) => void)(payload);
+  }
+}
+
 export async function listenEvent<K extends keyof TauriEventPayloadMap>(
   eventName: K,
   handler: (payload: TauriEventPayloadMap[K]) => void
@@ -80,7 +97,19 @@ export async function listenEvent<K extends keyof TauriEventPayloadMap>(
       handler(event.payload);
     });
   }
-  return () => {};
+  let listeners = mockEventListeners.get(eventName);
+  if (!listeners) {
+    listeners = new Set();
+    mockEventListeners.set(eventName, listeners);
+  }
+  const fn = handler as (payload: never) => void;
+  listeners.add(fn);
+  return () => {
+    listeners?.delete(fn);
+    if (listeners && listeners.size === 0) {
+      mockEventListeners.delete(eventName);
+    }
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +252,8 @@ const mockState: {
     includePrereleaseUpdates: false,
     themeMode: "dark",
     sidebarProjectMode: "all",
+    notifyOnApproval: true,
+    notifyOnCompletion: true,
   },
   servers: [
     {
@@ -603,6 +634,10 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       };
       return { ...mockState.settings } as TauriCommandMap[K]["result"];
     }
+    case "get_pending_notification_click":
+      return null as TauriCommandMap[K]["result"];
+    case "ack_notification_click":
+      return true as TauriCommandMap[K]["result"];
     case "get_model_settings":
       return mockState.modelSettings as TauriCommandMap[K]["result"];
     case "save_model_settings": {
@@ -1480,7 +1515,128 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       if (a.model !== undefined) s.model = a.model as string | null;
       if (a.thinkingLevel !== undefined) s.thinkingLevel = a.thinkingLevel as string | null;
       if (a.approvalMode !== undefined) {
-        s.approvalMode = a.approvalMode as AgentSessionRecord["approvalMode"];
+        const rank: Record<AgentSessionRecord["approvalMode"], number> = {
+          auto: 0,
+          smart: 1,
+          ask: 2,
+        };
+        const stricter = (
+          x: AgentSessionRecord["approvalMode"],
+          y: AgentSessionRecord["approvalMode"]
+        ) => (rank[x] >= rank[y] ? x : y);
+        const hostFloor = (nodeHost: string): AgentSessionRecord["approvalMode"] => {
+          if (nodeHost === "local") return "auto";
+          return (
+            mockState.servers.find((srv) => srv.id === nodeHost)?.defaultApprovalMode ??
+            "auto"
+          );
+        };
+        const effective = (
+          target: AgentSessionRecord,
+          requested: AgentSessionRecord["approvalMode"]
+        ): AgentSessionRecord["approvalMode"] => {
+          let mode = stricter(requested, hostFloor(target.nodeHost));
+          let pid = target.parentSessionId;
+          const seen = new Set<string>([target.id]);
+          while (pid && !seen.has(pid)) {
+            seen.add(pid);
+            const parent = mockState.sessions.find((x) => x.id === pid);
+            if (!parent) break;
+            mode = stricter(mode, stricter(parent.approvalMode, hostFloor(parent.nodeHost)));
+            pid = parent.parentSessionId;
+          }
+          return mode;
+        };
+        const rootOf = (target: AgentSessionRecord): string => {
+          let curr: AgentSessionRecord | undefined = target;
+          const seen = new Set<string>([target.id]);
+          while (curr?.parentSessionId && !seen.has(curr.parentSessionId)) {
+            seen.add(curr.parentSessionId);
+            const next = mockState.sessions.find((x) => x.id === curr!.parentSessionId);
+            if (!next) break;
+            curr = next;
+          }
+          return curr?.id ?? target.id;
+        };
+        const applyApproval = (
+          target: AgentSessionRecord,
+          requested: AgentSessionRecord["approvalMode"]
+        ) => {
+          const prevMode = target.approvalMode;
+          const prevStatus = target.status;
+          target.approvalMode = effective(target, requested);
+          let resolvedApprovals: ApprovalRequest[] = [];
+          if (target.approvalMode === "auto") {
+            resolvedApprovals = mockState.approvals.filter(
+              (req) => req.sessionId === target.id
+            );
+            if (resolvedApprovals.length > 0) {
+              mockState.approvals = mockState.approvals.filter(
+                (req) => req.sessionId !== target.id
+              );
+              if (target.status === "waiting_approval") {
+                target.status = "running";
+              }
+            }
+          }
+          const rootSessionId = rootOf(target);
+          for (const req of resolvedApprovals) {
+            emitMockEvent(TAURI_EVENTS.SESSION_STREAM, {
+              sessionId: target.id,
+              rootSessionId,
+              timestamp: nowIso(),
+              payload: {
+                kind: "approval_resolved",
+                requestId: req.id,
+                approved: true,
+                reason: "Approval policy switched to auto",
+              },
+            });
+          }
+          if (target.status !== prevStatus) {
+            emitMockEvent(TAURI_EVENTS.SESSION_STREAM, {
+              sessionId: target.id,
+              rootSessionId,
+              timestamp: nowIso(),
+              payload: {
+                kind: "status_changed",
+                status: target.status,
+              },
+            });
+          }
+          if (
+            target.parentSessionId &&
+            (target.approvalMode !== prevMode || target.status !== prevStatus)
+          ) {
+            const folderAlias =
+              mockState.folders.find((f) => f.id === target.folderId)?.alias ?? "folder";
+            emitMockEvent(TAURI_EVENTS.SESSION_STREAM, {
+              sessionId: target.parentSessionId,
+              rootSessionId,
+              timestamp: nowIso(),
+              payload: {
+                kind: "subagent_updated",
+                subSession: { ...target },
+                folderAlias,
+              },
+            });
+          }
+        };
+        const directRequested = a.approvalMode as AgentSessionRecord["approvalMode"];
+        s.requestedApprovalMode = directRequested;
+        applyApproval(s, directRequested);
+        const queue = [s.id];
+        const visited = new Set<string>([s.id]);
+        while (queue.length > 0) {
+          const parentId = queue.shift()!;
+          for (const child of mockState.sessions) {
+            if (child.parentSessionId === parentId && !visited.has(child.id)) {
+              visited.add(child.id);
+              applyApproval(child, child.requestedApprovalMode ?? "auto");
+              queue.push(child.id);
+            }
+          }
+        }
       }
       return { ...s } as TauriCommandMap[K]["result"];
     }

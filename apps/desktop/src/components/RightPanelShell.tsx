@@ -11,6 +11,10 @@ import {
 } from "lucide-react";
 import type {
   AgentSessionRecord,
+  ApprovalDecision,
+  ApprovalRequest,
+  AskUserQuestionRequest,
+  AskUserQuestionResponse,
   ChatMessageView,
   CreateTaskInput,
   GitDiffSummary,
@@ -18,12 +22,15 @@ import type {
   Project,
   ProjectFolder,
   ProjectTask,
+  SessionTodoState,
+  SessionTokenStats,
   SshServer,
   UpdateTaskInput,
 } from "@marisa/shared";
 import type { LiveStreamingSpeed } from "../state/useMarisaStore";
 import type { ModelOption } from "../lib/modelOptions";
 import type { RightPanelId, TerminalInstance } from "../lib/rightPanel";
+import type { FlattenedSubagentRun } from "../lib/subagents";
 import { OptionPicker } from "./OptionPicker";
 import { TaskBoardPanel } from "./TaskBoardPanel";
 import { MemoryPanel } from "./MemoryPanel";
@@ -31,6 +38,7 @@ import { FileTreePanel } from "./FileTreePanel";
 import { TerminalDockPanel } from "./TerminalDockPanel";
 import { GitDiffPanel } from "./GitDiffPanel";
 import { SideChatPanel } from "./SideChatPanel";
+import { SubagentDetailPanel } from "./SubagentDetailPanel";
 
 const PANEL_TITLES: Record<RightPanelId, string> = {
   tasks: "任务",
@@ -39,6 +47,7 @@ const PANEL_TITLES: Record<RightPanelId, string> = {
   diff: "Git Diff",
   sidechat: "Side Chat",
   memory: "Memory",
+  subagent: "子 Agent",
 };
 
 interface RightPanelShellProps {
@@ -119,6 +128,37 @@ interface RightPanelShellProps {
   onDeleteSideChat: (sessionId: string) => Promise<void>;
   onPromoteSideChat: (sessionId: string) => Promise<void>;
   onLoadSessionMessages: (sessionId: string) => Promise<void>;
+
+  // Subagent detail
+  subagentRuns: FlattenedSubagentRun[];
+  selectedSubagentRun: FlattenedSubagentRun | null;
+  todosBySession: Record<string, SessionTodoState>;
+  sessionStatsBySession: Record<string, SessionTokenStats>;
+  pendingQuestions: AskUserQuestionRequest[];
+  pendingApprovals: ApprovalRequest[];
+  folderMap: ReadonlyMap<string, ProjectFolder>;
+  serverMap: ReadonlyMap<string, SshServer>;
+  onSelectSubagent: (subSessionId: string) => void;
+  onLoadSessionTodos: (sessionId: string) => Promise<void>;
+  onLoadSessionTokenStats: (
+    sessionId: string
+  ) => Promise<SessionTokenStats | null>;
+  onSendSubagentPrompt: (
+    sessionId: string,
+    text: string,
+    streamingBehavior?: "steer" | "followUp"
+  ) => Promise<void>;
+  onPauseSubagent: (sessionId: string) => Promise<AgentSessionRecord>;
+  onResumeSubagent: (
+    sessionId: string,
+    opts?: {
+      prompt?: string | null;
+      model?: string | null;
+      thinkingLevel?: string | null;
+    }
+  ) => Promise<AgentSessionRecord>;
+  onRespondQuestion: (response: AskUserQuestionResponse) => Promise<void>;
+  onRespondApproval: (decision: ApprovalDecision) => Promise<void>;
 }
 
 export const RightPanelShell: React.FC<RightPanelShellProps> = ({
@@ -176,6 +216,22 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
   onDeleteSideChat,
   onPromoteSideChat,
   onLoadSessionMessages,
+  subagentRuns,
+  selectedSubagentRun,
+  todosBySession,
+  sessionStatsBySession,
+  pendingQuestions,
+  pendingApprovals,
+  folderMap,
+  serverMap,
+  onSelectSubagent,
+  onLoadSessionTodos,
+  onLoadSessionTokenStats,
+  onSendSubagentPrompt,
+  onPauseSubagent,
+  onResumeSubagent,
+  onRespondQuestion,
+  onRespondApproval,
 }) => {
   const serverById = useMemo(
     () => new Map(servers.map((s) => [s.id, s])),
@@ -513,6 +569,33 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
             </div>
           )}
         </div>
+
+        {/* Subagent Detail */}
+        {activePanel === "subagent" && selectedSubagentRun && (
+          <div className="flex h-full min-h-0 flex-col">
+            <SubagentDetailPanel
+              runs={subagentRuns}
+              selectedRun={selectedSubagentRun}
+              messagesBySession={messagesBySession}
+              todosBySession={todosBySession}
+              sessionStatsBySession={sessionStatsBySession}
+              liveSpeedBySession={liveSpeedBySession}
+              pendingQuestions={pendingQuestions}
+              pendingApprovals={pendingApprovals}
+              folderMap={folderMap}
+              serverMap={serverMap}
+              onSelectSubagent={onSelectSubagent}
+              onLoadMessages={onLoadSessionMessages}
+              onLoadTodos={onLoadSessionTodos}
+              onLoadTokenStats={onLoadSessionTokenStats}
+              onSendPrompt={onSendSubagentPrompt}
+              onPauseSubagent={onPauseSubagent}
+              onResumeSubagent={onResumeSubagent}
+              onRespondQuestion={onRespondQuestion}
+              onRespondApproval={onRespondApproval}
+            />
+          </div>
+        )}
       </div>
     </div>
   );

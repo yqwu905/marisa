@@ -1,6 +1,7 @@
 import React from "react";
 import {
   BookOpen,
+  Bot,
   FolderTree,
   GitBranch,
   ListChecks,
@@ -19,6 +20,8 @@ interface RightPanelTriggerBarProps {
   sideChatCount: number;
   sideChatRunning: boolean;
   memoryCount: number;
+  subagentCount?: number;
+  subagentRunning?: boolean;
   onSelectPanel: (panel: RightPanelId) => void;
 }
 
@@ -32,6 +35,8 @@ export const RightPanelTriggerBar: React.FC<RightPanelTriggerBarProps> = ({
   sideChatCount,
   sideChatRunning,
   memoryCount,
+  subagentCount = 0,
+  subagentRunning = false,
   onSelectPanel,
 }) => {
   const items: Array<{
@@ -101,6 +106,22 @@ export const RightPanelTriggerBar: React.FC<RightPanelTriggerBarProps> = ({
           </span>
         ) : undefined,
     },
+    ...(subagentCount > 0
+      ? [
+          {
+            id: "subagent" as const,
+            title: "子 Agent",
+            icon: <Bot className="h-3.5 w-3.5 shrink-0" />,
+            badge: subagentRunning ? (
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--working)] animate-pulse" />
+            ) : (
+              <span className="font-mono-code rounded-full bg-[var(--surface-2)] px-1 text-[10px] leading-[15px] text-[var(--fg-3)]">
+                {subagentCount}
+              </span>
+            ),
+          },
+        ]
+      : []),
   ];
 
   return (

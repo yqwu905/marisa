@@ -13,6 +13,7 @@ import {
   nextTerminalLabel,
   parseBtwCommand,
   readStoredRightPanelState,
+  resolveNotificationSessionTarget,
   resolveTargetFolder,
   RIGHT_PANEL_STORAGE_KEYS,
   shouldShowRightPanel,
@@ -169,6 +170,19 @@ describe("rightPanel helpers", () => {
     } as Pick<AgentSessionRecord, "scope" | "sessionKind">;
     expect(isStandardSession(sub)).toBe(false);
     expect(isSideChatSession(sub)).toBe(false);
+  });
+
+  it("routes notification clicks for a Side Chat to its parent session and Side Chat tab", () => {
+    const main = session({ id: "main-1", sessionKind: "standard", parentSessionId: null });
+    const sc = session({ id: "sc-1", sessionKind: "side_chat", parentSessionId: "main-1" });
+    expect(resolveNotificationSessionTarget([main, sc], "sc-1")).toEqual({
+      mainSessionId: "main-1",
+      sideChatId: "sc-1",
+    });
+    expect(resolveNotificationSessionTarget([main, sc], "main-1")).toEqual({
+      mainSessionId: "main-1",
+      sideChatId: null,
+    });
   });
 
   it("preserves promoted sessionKind and parentSessionId against stale snapshots", () => {

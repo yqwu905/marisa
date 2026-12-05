@@ -55,10 +55,14 @@ fn session(
             project: id(project).into(),
             active_turn: None,
             latest_turn: 0,
+            policy_unconfirmed: false,
+            smart_approval_model_gen: 1,
             busy: false,
             turn_lock: None,
             prompt_admission: Weak::new(),
             closing: false,
+            notification_turn: None,
+            deferred_abort_notification: None,
         },
     );
     Ok(s)
@@ -582,6 +586,7 @@ fn backfill_skips_unreadable_sessions_failed_inserts_and_malformed_lines() -> Re
         dir.path().into(),
         "0.1.1".into(),
         Arc::new(|_, _| Ok(())),
+        None,
     )?;
     let stats = global(&core, json!({}))?;
     assert_eq!(

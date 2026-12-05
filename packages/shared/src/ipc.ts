@@ -55,7 +55,14 @@ export const TAURI_EVENTS = {
   TERMINAL_CLOSED: "marisa://terminal-closed",
   UPDATE_STATUS: "marisa://update-status",
   TOKEN_USAGE_UPDATED: "marisa://token-usage-updated",
+  NOTIFICATION_CLICKED: "marisa://notification-clicked",
 } as const;
+
+export interface NotificationClickedEvent {
+  id?: number;
+  projectId: string;
+  sessionId: string;
+}
 
 export interface TokenUsageUpdatedEvent {
   sessionId: string;
@@ -94,6 +101,14 @@ export interface TauriCommandMap {
   // Settings & Models
   get_settings: { args: Record<string, never>; result: AppSettings };
   update_settings: { args: { settings: Partial<AppSettings> }; result: AppSettings };
+  get_pending_notification_click: {
+    args: Record<string, never>;
+    result: NotificationClickedEvent | null;
+  };
+  ack_notification_click: {
+    args: { id: number };
+    result: boolean;
+  };
   get_model_settings: { args: Record<string, never>; result: ModelSettings };
   save_model_settings: { args: { input: SaveModelSettingsInput }; result: ModelSettings };
   discover_provider_models: { args: { input: DiscoverModelsInput }; result: CustomModel[] };
@@ -259,4 +274,5 @@ export type TauriEventPayloadMap = {
   [TAURI_EVENTS.TERMINAL_CLOSED]: TerminalClosedEvent;
   [TAURI_EVENTS.UPDATE_STATUS]: UpdateState;
   [TAURI_EVENTS.TOKEN_USAGE_UPDATED]: TokenUsageUpdatedEvent;
+  [TAURI_EVENTS.NOTIFICATION_CLICKED]: NotificationClickedEvent;
 };

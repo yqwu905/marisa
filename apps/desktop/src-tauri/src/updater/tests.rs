@@ -325,6 +325,7 @@ impl Fixture {
             root.path().into(),
             "0.1.0".into(),
             callback.clone(),
+            None,
         )
         .unwrap();
         Arc::get_mut(&mut core).unwrap().updater = Updater::with_source(
@@ -1265,7 +1266,7 @@ fn main() -> io::Result<()> {
             held.lock()?;
             let mut request = String::new();
             io::stdin().read_line(&mut request)?;
-            println!(r#"{{"jsonrpc":"2.0","id":"host-1","result":{{"mode":"local-sidecar","agentTools":true,"turnIds":true,"codexLogin":true}}}}"#);
+            println!(r#"{{"jsonrpc":"2.0","id":"host-1","result":{{"mode":"local-sidecar","agentTools":true,"turnIds":true,"codexLogin":true,"approvalRecheck":true}}}}"#);
             io::copy(&mut io::stdin(), &mut io::sink())?;
             if Path::new("unresponsive").exists() {
                 thread::sleep(Duration::from_secs(30));
@@ -1322,7 +1323,13 @@ async fn inherited_installer_guard_rejects_old_and_delays_target_after_core_exit
     let launch = |version: &'static str| {
         let root = root.clone();
         tokio::task::spawn_blocking(move || {
-            Core::new_with_version(root.clone(), root, version.into(), Arc::new(|_, _| Ok(())))
+            Core::new_with_version(
+                root.clone(),
+                root,
+                version.into(),
+                Arc::new(|_, _| Ok(())),
+                None,
+            )
         })
     };
     let old = tokio::time::timeout(Duration::from_secs(2), launch("0.1.0")).await??;

@@ -7,10 +7,11 @@ import {
   createAgentSession, createBashToolDefinition, createEditToolDefinition, createFindToolDefinition,
   createGrepToolDefinition, createLsToolDefinition, createReadToolDefinition, createWriteToolDefinition,
   DefaultResourceLoader, defineTool, getAgentDir, ModelRuntime,
-  SessionManager, SettingsManager, type AgentSession, type FileEntry,
+  SessionManager, SettingsManager, type AgentSession, type AgentSessionEvent, type FileEntry, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 // Pi 1.8 does not re-export the resolver that its SDK uses for new sessions.
 import { findInitialModel } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/model-resolver.js";
+import type { TSchema } from "typebox";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { MessageTokenUsage, RuntimeRpcMethods, SessionEventPayload } from "@marisa/shared";
 import { ApprovalPolicy, modelClassifier } from "./approval.js";
@@ -66,6 +67,8 @@ interface Live {
   params: Open;
   approval: ApprovalPolicy;
   questions: Questions;
+  beginPrompt(): (error?: string) => void;
+  reportPromptError(message: string): void;
   flush(): void;
   emit(payload: SessionEventPayload): void;
 }
@@ -92,7 +95,7 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, sideChat: true, customModels: true, agentTools: true, turnIds: true, codexLogin: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, turnIds: true, sideChat: true, approvalRecheck: true, codexLogin: mode === "local-sidecar" }),
       "runtime.codexLogin": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "Sign-in is available on the desktop only");
         return this.codexLogin.handle(p);
@@ -103,6 +106,10 @@ export class SessionHub {
       "session.steer": p => this.withSession(p.sessionId, async live => this.queue(live, p.text, "steer")),
       "session.followUp": p => this.withSession(p.sessionId, async live => this.queue(live, p.text, "followUp")),
       "session.abort": p => this.withSession(p.sessionId, async ({ pi }) => {
+        if (pi.isIdle && !pi.agent.state.isStreaming &&
+            !pi.agent.hasQueuedMessages() && pi.pendingMessageCount === 0) {
+          return { aborted: false };
+        }
         pi.clearQueue();
         await pi.abort();
         return { aborted: true };
@@ -268,13 +275,23 @@ export class SessionHub {
       payload: payload.kind === "status_changed" && turnId !== undefined ? { ...payload, turnId } : payload,
     });
     const coordinator = session.scope === "project";
+    let pi: AgentSession | undefined;
+    const approval = new ApprovalPolicy(this.host, { sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
+      modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn, session.approvalMode);
+    const guarded = <Params extends TSchema, Details, State>(tool: ToolDefinition<Params, Details, State>) => defineTool({
+      ...tool,
+      async execute(id, input, signal, update, ctx) {
+        return approval.executeGuarded(id, signal, { name: tool.name, args: input },
+          () => tool.execute(id, input, signal, update, ctx));
+      },
+    });
     const readOnly = params.readOnly === true;
     const nativeTools = coordinator ? [] : [
       defineTool(createReadToolDefinition(cwd, { autoResizeImages: settings.getImageAutoResize() })),
       ...(readOnly ? [] : [
-        defineTool(createWriteToolDefinition(cwd)),
-        defineTool(createEditToolDefinition(cwd)),
-        defineTool(createBashToolDefinition(cwd, remote ? { spawnHook: bashProxyHook(proxyConfig) } : {
+        guarded(createWriteToolDefinition(cwd)),
+        guarded(createEditToolDefinition(cwd)),
+        guarded(createBashToolDefinition(cwd, remote ? { spawnHook: bashProxyHook(proxyConfig) } : {
           commandPrefix: settings.getShellCommandPrefix(), shellPath: settings.getShellPath(),
         })),
       ]),
@@ -288,9 +305,6 @@ export class SessionHub {
     if (!readOnly) tools.push(questions.tool(this.host, {
       sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
     }, currentTurn));
-    let pi: AgentSession | undefined;
-    const approval = new ApprovalPolicy(this.host, { sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
-      modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn);
     let sidePromptBase: string | undefined;
     const sideSystemPrompt = (base: string) => params.mainSessionContext
       ? base + "\n\nMain conversation transcript (reference only)\n" + params.mainSessionContext
@@ -320,7 +334,7 @@ export class SessionHub {
           sidePromptBase = base;
           return { systemPrompt: sideSystemPrompt(base) };
         });
-        extension.on("tool_call", (call, ctx) => approval.check(session.approvalMode, call, ctx.signal));
+        extension.on("tool_call", (call, ctx) => approval.check(call, ctx.signal));
       }],
     });
     await loader.reload();
@@ -351,22 +365,50 @@ export class SessionHub {
       if (names.some(name => !active.has(name)) || active.size !== names.length) throw new Error("Pi tool registration mismatch");
       const translate = eventTranslator(emit, message => assistantEntryIds.get(message),
         (message, messageId, usage) => pendingTimings.set(message, { messageId, usage }));
-      const live = { pi, params, approval, questions, flush, emit, acceptingQueue: false };
+      let promptFinished: ((error?: string) => void) | undefined;
+      let pendingSettlement: Extract<AgentSessionEvent, { type: "agent_settled" }> | undefined;
+      const settle = (event: NonNullable<typeof pendingSettlement>) => {
+        translate(event);
+        turnId = undefined;
+      };
+      // Pi normally emits agent_settled before the owning prompt resolves or rejects.
+      // Preparation after admission can also fail before Pi enters its finally block.
+      const reportPromptError = (message: string) => translate({ type: "prompt_error", message });
+      const beginPrompt = () => {
+        if (pendingSettlement) promptFinished?.();
+        const finish = (error?: string) => {
+          if (promptFinished !== finish) return;
+          promptFinished = undefined;
+          const event = pendingSettlement;
+          pendingSettlement = undefined;
+          if (!event && this.closing.has(session.id)) return;
+          if (error !== undefined) reportPromptError(error);
+          settle(event ?? { type: "agent_settled", aborted: false });
+        };
+        promptFinished = finish;
+        return finish;
+      };
+      const live = { pi, params, approval, questions, flush, emit, beginPrompt, reportPromptError, acceptingQueue: false };
       pi.subscribe(event => {
         // Pi drains its queues before agent_end and may run post-turn handlers
         // before isIdle changes. Input arriving in that interval needs a resume.
         if (event.type === "agent_start") {
+          if (pendingSettlement) promptFinished?.();
           turnId = ++this.lastTurnId;
           live.acceptingQueue = true;
         }
         if (event.type === "agent_end") live.acceptingQueue = false;
+        if (event.type === "tool_execution_end") approval.clearPrepared(event.toolCallId);
+        if (event.type === "agent_end" || event.type === "agent_settled") approval.clearPrepared();
         flush();
         if (event.type === "tool_execution_end" && event.isError && event.toolName === "ask_user_question") {
           const result = questions.validationResult(event.toolCallId);
           if (result) return translate({ ...event, result, isError: false });
         }
-        translate(event);
-        if (event.type === "agent_settled") turnId = undefined;
+        if (event.type === "agent_settled") {
+          if (promptFinished) pendingSettlement = event;
+          else if (turnId !== undefined) settle(event);
+        } else translate(event);
       });
       if (!this.closing.has(session.id)) {
         flush();
@@ -414,11 +456,18 @@ export class SessionHub {
     if (p.effectiveThinkingLevel !== undefined) params.effectiveThinkingLevel = p.effectiveThinkingLevel;
   }
 
+  private updateApprovalModel(live: Live, model: Open["smartApprovalModel"]) {
+    if (model === undefined || model === live.params.smartApprovalModel) return;
+    live.params.smartApprovalModel = model;
+    live.approval.restartClassifiers();
+  }
+
   private async prompt(live: Live, p: Methods["session.prompt"]["params"]) {
     if (typeof p.text !== "string") throw new RpcError(-32602, "Expected prompt text");
     if (p.streamingBehavior !== undefined && p.streamingBehavior !== "steer" && p.streamingBehavior !== "followUp") {
       throw new RpcError(-32602, "Invalid streaming behavior");
     }
+    this.updateApprovalModel(live, p.smartApprovalModel);
     if (p.streamingBehavior && live.params.session.scope === "subagent") {
       return this.queue(live, p.text, p.streamingBehavior);
     }
@@ -427,19 +476,26 @@ export class SessionHub {
       await this.applyTurnSettings(live, p);
     }
     if (p.mainSessionContext !== undefined) live.params.mainSessionContext = p.mainSessionContext;
-    if (p.smartApprovalModel !== undefined) live.params.smartApprovalModel = p.smartApprovalModel;
     return new Promise<{ accepted: boolean }>((resolve, reject) => {
       let accepted = false;
       const accept = () => { accepted = true; resolve({ accepted: true }); };
-      void live.pi.prompt(p.text, { streamingBehavior: p.streamingBehavior, source: "rpc", preflightResult: accept })
-        .then(accept, error => {
+      let finish: ((error?: string) => void) | undefined;
+      void live.pi.prompt(p.text, { streamingBehavior: p.streamingBehavior, source: "rpc", preflightResult: disposition => {
+        if (disposition === "started") finish = live.beginPrompt();
+        accept();
+      } })
+        .then(() => { finish?.(); accept(); }, error => {
+          const message = error instanceof Error ? error.message : String(error);
+          if (finish) finish(message);
+          else if (accepted) live.reportPromptError(message);
+          else live.emit({ kind: "error", message });
           if (!accepted) reject(error);
-          live.emit({ kind: "error", message: error instanceof Error ? error.message : String(error) });
         }).finally(live.flush);
     });
   }
 
-  private async update({ pi, params, flush }: Live, p: Update) {
+  private async update(live: Live, p: Update) {
+    const { pi, params, approval, flush } = live;
     thinkingLevel(p.thinkingLevel);
     if (p.approvalMode !== undefined && !["ask", "smart", "auto"].includes(p.approvalMode)) throw new RpcError(-32602, "Invalid approval mode");
     if (p.customModelGateway !== undefined) syncCustomModels(pi.modelRuntime, p.customModelGateway);
@@ -461,9 +517,13 @@ export class SessionHub {
         pi.setThinkingLevel(level ?? pi.settingsManager.getDefaultThinkingLevel() ?? "medium");
       }
     }
-    if (p.approvalMode) params.session.approvalMode = p.approvalMode;
-    if (p.smartApprovalModel !== undefined) params.smartApprovalModel = p.smartApprovalModel;
     flush();
+    this.updateApprovalModel(live, p.smartApprovalModel);
+    // An explicit RPC rejection must leave the previous approval policy in force.
+    if (p.approvalMode) {
+      params.session.approvalMode = p.approvalMode;
+      approval.setMode(p.approvalMode);
+    }
     return { ok: true };
   }
 

@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import type { CodexLoginStatus, SubscriptionCli } from "@marisa/shared";
 import { invokeCmd } from "../lib/tauri";
+import { acquireNotificationModalBlock } from "../lib/notifications";
 
 const TerminalTab = lazy(() => import("./TerminalTab"));
 const button = "orca-btn-ghost h-8 px-2.5 text-[12px]";
@@ -122,8 +123,12 @@ export function SubscriptionTerminal({ provider, onClose }: { provider: Subscrip
   const title = provider === "claude" ? "Claude Code" : "Google Antigravity";
   useEffect(() => {
     const element = dialog.current;
+    const releaseModalBlock = acquireNotificationModalBlock();
     element?.showModal();
-    return () => { element?.close(); };
+    return () => {
+      releaseModalBlock();
+      element?.close();
+    };
   }, []);
 
   return (

@@ -6,6 +6,10 @@ impl Core {
         input: &CreateSideChatInput,
     ) -> Result<AgentSessionRecord> {
         let _permit = self.admit_work().await?;
+        let _tree = self
+            .policy_tree(&input.parent_session_id)?
+            .read_owned()
+            .await;
         let chat = {
             // Reserve before a cascade takes its snapshot, or after it has deleted the parent.
             let _deletion = self.deletion_lock.lock().await;
@@ -40,8 +44,9 @@ impl Core {
         title: Option<String>,
     ) -> Result<AgentSessionRecord> {
         let _permit = self.admit_work().await?;
-        let _deletion = self.deletion_lock.lock().await;
         let turn = Arc::new(self.db.try_turn_lock(id)?.context("Side Chat is busy")?);
+        let _tree = self.policy_tree(id)?.write_owned().await;
+        let _deletion = self.deletion_lock.lock().await;
         let prompt = self.lock(format!("prompt/{id}"));
         let _prompt = prompt.lock().await;
         let session = self.lock(format!("session/{id}"));

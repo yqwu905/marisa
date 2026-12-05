@@ -911,7 +911,7 @@ fn local_folder_paths_keep_windows_drive_roots_absolute() -> Result<()> {
 }
 
 #[test]
-fn settings_theme_and_sidebar_mode_default_and_persist() -> Result<()> {
+fn settings_theme_sidebar_and_notifications_default_and_persist() -> Result<()> {
     let legacy = json!({
         "defaultModel": "anthropic/claude-sonnet-4-5",
         "defaultApprovalMode": "smart",
@@ -925,6 +925,7 @@ fn settings_theme_and_sidebar_mode_default_and_persist() -> Result<()> {
     let parsed: AppSettings = serde_json::from_value(legacy)?;
     assert_eq!(parsed.theme_mode, ThemeMode::Dark);
     assert_eq!(parsed.sidebar_project_mode, SidebarProjectMode::All);
+    assert!(parsed.notify_on_approval && parsed.notify_on_completion);
 
     let root = tempdir()?;
     let app_dir = root.path().join("app");
@@ -936,19 +937,24 @@ fn settings_theme_and_sidebar_mode_default_and_persist() -> Result<()> {
     let initial = core.settings.lock().clone();
     assert_eq!(initial.theme_mode, ThemeMode::Dark);
     assert_eq!(initial.sidebar_project_mode, SidebarProjectMode::All);
+    assert!(initial.notify_on_approval && initial.notify_on_completion);
 
     let updated = core.update_settings(&json!({
         "themeMode": "light",
-        "sidebarProjectMode": "single"
+        "sidebarProjectMode": "single",
+        "notifyOnApproval": false,
+        "notifyOnCompletion": false
     }))?;
     assert_eq!(updated.theme_mode, ThemeMode::Light);
     assert_eq!(updated.sidebar_project_mode, SidebarProjectMode::Single);
+    assert!(!updated.notify_on_approval && !updated.notify_on_completion);
 
     drop(core);
     let reopened = coordinator::Core::new(app_dir, Path::new(".").into(), Arc::new(|_, _| Ok(())))?;
     let persisted = reopened.settings.lock().clone();
     assert_eq!(persisted.theme_mode, ThemeMode::Light);
     assert_eq!(persisted.sidebar_project_mode, SidebarProjectMode::Single);
+    assert!(!persisted.notify_on_approval && !persisted.notify_on_completion);
     Ok(())
 }
 

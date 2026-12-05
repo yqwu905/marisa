@@ -288,6 +288,7 @@ export interface AgentSessionRecord {
   model: string | null;
   thinkingLevel: string | null;
   approvalMode: ApprovalMode;
+  requestedApprovalMode?: ApprovalMode;
   status: SessionStatus;
   /** "local" or an SshServer.id */
   nodeHost: string;
@@ -397,9 +398,11 @@ export interface ApprovalRequest {
 }
 
 export interface ApprovalDecision {
+  approvedByUser?: boolean;
   requestId: string;
   approved: boolean;
   reason?: string | null;
+  recheck?: boolean;
 }
 
 export interface ChatToolCallView {
@@ -535,8 +538,16 @@ export interface ChatMessageView {
   timestamp: string;
 }
 
+export type TurnOutcome = "completed" | "failed" | "aborted";
+
 export type SessionEventPayload =
-  | { kind: "status_changed"; status: SessionStatus; turnId?: number; detail?: string | null }
+  | {
+      kind: "status_changed";
+      status: SessionStatus;
+      turnId?: number;
+      detail?: string | null;
+      outcome?: TurnOutcome;
+    }
   | { kind: "message_start"; messageId: string; role: "user" | "assistant" }
   | { kind: "text_delta"; messageId: string; delta: string }
   | { kind: "thinking_delta"; messageId: string; delta: string }
@@ -729,6 +740,8 @@ export interface AppSettings {
   includePrereleaseUpdates: boolean;
   themeMode: ThemeMode;
   sidebarProjectMode: SidebarProjectMode;
+  notifyOnApproval: boolean;
+  notifyOnCompletion: boolean;
 }
 
 export type UpdateStatus =

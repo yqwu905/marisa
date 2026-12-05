@@ -9,6 +9,7 @@ mod git;
 mod memory;
 mod model_settings;
 mod models;
+mod notifications;
 mod proxy;
 mod rpc_peer;
 mod session_store;
@@ -25,6 +26,13 @@ use tauri::{Emitter, Manager};
 type Events = Arc<dyn Fn(&str, serde_json::Value) -> anyhow::Result<()> + Send + Sync>;
 pub fn run() {
     tauri::Builder::default()
+        .manage(notifications::PendingNotificationClick::default())
+        .plugin(tauri_plugin_notification::init())
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
+                notifications::clear_attention(window);
+            }
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             let root = dirs::home_dir()
@@ -38,6 +46,7 @@ pub fn run() {
                     handle.emit(event, p)?;
                     Ok(())
                 }),
+                Some(notifications::desktop_notifier(app.handle().clone())),
             )?;
             let reaper = core.clone();
             tauri::async_runtime::spawn(async move {
@@ -45,9 +54,12 @@ pub fn run() {
                 reaper.start_update_checker();
             });
             app.manage(core);
+            notifications::register_clicks(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::get_pending_notification_click,
+            commands::ack_notification_click,
             commands::get_settings,
             commands::update_settings,
             commands::get_update_state,

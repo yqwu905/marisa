@@ -91,7 +91,7 @@ async fn spawn_candidates(
         }
     }
     anyhow::bail!(
-        "Install an updated local marisa-agent with agentTools, turnIds and codexLogin support. Attempts: {}",
+        "Install an updated local marisa-agent with agentTools, turnIds, approvalRecheck and codexLogin support. Attempts: {}",
         failures.join(", ")
     )
 }
@@ -151,19 +151,24 @@ async fn start(
     )
     .await;
     let error = match health {
-        Ok(Ok(r)) if r["mode"] == "local-sidecar" && r["agentTools"] == true && r["turnIds"] == true && r["codexLogin"] == true => None,
-        Ok(Ok(r)) if r["mode"] == "local-sidecar" => Some("Update the local marisa-agent binary to a version with agentTools, turnIds and codexLogin support and reconnect"),
-        _ => Some("local sidecar failed runtime.ping"),
+        Ok(Ok(r)) if r["mode"] == "local-sidecar" => {
+            if r["agentTools"] == true
+                && r["turnIds"] == true
+                && r["codexLogin"] == true
+                && r["approvalRecheck"] == true
+            {
+                return Ok((guard.0.take().unwrap(), exited));
+            }
+            "Update the local marisa-agent binary to a version with agentTools, turnIds, approvalRecheck and codexLogin support and reconnect"
+        }
+        _ => "local sidecar failed runtime.ping",
     };
-    if let Some(error) = error {
-        drop(guard);
-        exited
-            .wait_for(|done| *done)
-            .await
-            .context("Could not confirm failed sidecar exit")?;
-        anyhow::bail!(error)
-    }
-    Ok((guard.0.take().unwrap(), exited))
+    drop(guard);
+    exited
+        .wait_for(|done| *done)
+        .await
+        .context("Could not confirm failed sidecar exit")?;
+    anyhow::bail!(error)
 }
 
 #[cfg(all(test, unix))]
@@ -182,7 +187,10 @@ mod tests {
         let packaged = root.path().join("agents").join(&name);
         for (path, compatible) in [(&cached, false), (&packaged, true)] {
             std::fs::create_dir_all(path.parent().unwrap())?;
-            let reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"turnIds":true,"codexLogin":compatible}});
+            let mut reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"turnIds":true,"codexLogin":true}});
+            if compatible {
+                reply["result"]["approvalRecheck"] = json!(true);
+            }
             std::fs::write(
                 path,
                 format!("#!/bin/sh\nread -r ping\necho '{reply}'\ncat >/dev/null\n"),

@@ -39,6 +39,10 @@ import { invokeCmd, isTauriRuntime, listenEvent } from "../lib/tauri";
 import { buildModelOptions, EMPTY_MODEL_SETTINGS, type ModelOption } from "../lib/modelOptions";
 import { estimateTokensFromText } from "../lib/tokenFormat";
 import {
+  collectAncestorSessionIds,
+  collectDescendantSubagents,
+} from "../lib/subagents";
+import {
   beginPendingSnapshot,
   beginSessionSnapshot,
   captureStatusSeq,
@@ -310,6 +314,7 @@ export function useMarisaStore(): MarisaStore {
   const commitBoundReleasesRef = useRef(createCommitBoundReleaseQueue());
   const speedTrackersRef = useRef<Record<string, StreamSpeedTracker>>({});
   const sessionStatsLoadedRef = useRef<Set<string>>(new Set());
+  const sessionStatsAttemptedRef = useRef<Set<string>>(new Set());
 
   const scheduleCommitBoundRelease = useCallback((release: () => void) => {
     const targetGen = ++snapshotCommitGenRef.current;
@@ -775,6 +780,7 @@ export function useMarisaStore(): MarisaStore {
     statsEpochGuardRef.current.invalidateMany(removed);
     for (const sid of removed) {
       sessionStatsLoadedRef.current.delete(sid);
+      sessionStatsAttemptedRef.current.delete(sid);
       delete speedTrackersRef.current[sid];
     }
     setSessionStatsBySession((prev) => {
@@ -942,6 +948,21 @@ export function useMarisaStore(): MarisaStore {
       void loadSessionTokenStats(activeSessionId);
     }
   }, [activeSessionId, loadSessionMessages, loadSessionTodos, loadSessionTokenStats]);
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const descendants = collectDescendantSubagents(activeSessionId, subagentsByParent);
+    for (const { run } of descendants) {
+      const subId = run.subSession.id;
+      if (
+        !sessionStatsLoadedRef.current.has(subId) &&
+        !sessionStatsAttemptedRef.current.has(subId)
+      ) {
+        sessionStatsAttemptedRef.current.add(subId);
+        void loadSessionTokenStats(subId);
+      }
+    }
+  }, [activeSessionId, subagentsByParent, loadSessionTokenStats]);
 
   // Subscribe to real-time Tauri push events
   useEffect(() => {
@@ -1611,12 +1632,22 @@ export function useMarisaStore(): MarisaStore {
           const targets = new Set<string>();
           if (activeId && (evt.sessionId === activeId || evt.rootSessionId === activeId)) {
             targets.add(activeId);
+            targets.add(evt.sessionId);
           }
           if (sessionStatsLoadedRef.current.has(evt.sessionId)) {
             targets.add(evt.sessionId);
           }
           if (sessionStatsLoadedRef.current.has(evt.rootSessionId)) {
             targets.add(evt.rootSessionId);
+          }
+          for (const ancestorId of collectAncestorSessionIds(
+            evt.sessionId,
+            sessionsRef.current,
+            subagentsByParentRef.current
+          )) {
+            if (sessionStatsLoadedRef.current.has(ancestorId)) {
+              targets.add(ancestorId);
+            }
           }
           for (const targetId of targets) {
             void loadSessionTokenStats(targetId);

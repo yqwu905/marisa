@@ -33,6 +33,7 @@ import type {
   SshServer,
   SshServerInput,
 } from "@marisa/shared";
+import { ApprovalModePicker } from "./OptionPicker";
 
 export interface SshServersPanelProps {
   servers: SshServer[];
@@ -1071,23 +1072,20 @@ export const SshServersPanel: React.FC<SshServersPanelProps> = ({
                               <option value="custom">自定义</option>
                             </select>
                           </label>
-                          <label className="space-y-1">
-                            <span className="text-[11px] text-[var(--fg-3)]">默认审批</span>
-                            <select
+                          <div className="space-y-1">
+                            <span className="block text-[11px] text-[var(--fg-3)]">默认审批</span>
+                            <ApprovalModePicker
                               value={importDefaults.defaultApprovalMode}
-                              onChange={(e) =>
+                              label="默认审批"
+                              className="h-8 w-full text-[12px]"
+                              onChange={(defaultApprovalMode) =>
                                 setImportDefaults({
                                   ...importDefaults,
-                                  defaultApprovalMode: e.target.value as ApprovalMode,
+                                  defaultApprovalMode,
                                 })
                               }
-                              className="orca-input h-8 w-full pl-2 pr-7 text-[12px]"
-                            >
-                              <option value="smart">模型智能审批</option>
-                              <option value="ask">人工审批</option>
-                              <option value="auto">自动执行</option>
-                            </select>
-                          </label>
+                            />
+                          </div>
                           {importDefaults.upstreamProxyMode === "custom" ? (
                             <label className="space-y-1">
                               <span className="text-[11px] text-[var(--fg-3)]">代理 URL</span>
@@ -1360,23 +1358,24 @@ export const SshServersPanel: React.FC<SshServersPanelProps> = ({
                         <option value="custom">自定义</option>
                       </select>
                     </label>
-                    <label className="space-y-1 text-[12px]">
-                      <span className="text-[var(--fg-3)]">默认审批</span>
-                      <select
-                        value={form.defaultApprovalMode}
-                        onChange={(e) =>
+                    <div className="space-y-1 text-[12px]">
+                      <span className="block text-[var(--fg-3)]">默认审批</span>
+                      <ApprovalModePicker
+                        value={
+                          form.defaultApprovalMode ??
+                          settings?.defaultApprovalMode ??
+                          "smart"
+                        }
+                        label="默认审批"
+                        className="h-8 w-full text-[12.5px]"
+                        onChange={(defaultApprovalMode) =>
                           setForm({
                             ...form,
-                            defaultApprovalMode: e.target.value as ApprovalMode,
+                            defaultApprovalMode,
                           })
                         }
-                        className="orca-input h-8 w-full pl-2.5 pr-7 text-[12.5px]"
-                      >
-                        <option value="smart">模型智能审批</option>
-                        <option value="ask">人工审批</option>
-                        <option value="auto">自动执行</option>
-                      </select>
-                    </label>
+                      />
+                    </div>
                   </div>
 
                   {form.upstreamProxyMode === "custom" && (

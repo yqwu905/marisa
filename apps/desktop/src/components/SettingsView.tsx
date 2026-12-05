@@ -10,7 +10,6 @@ import {
 } from "lucide-react";
 import type {
   AppSettings,
-  ApprovalMode,
   ImportSshServersResult,
   ModelCatalogItem,
   ModelSettings,
@@ -25,6 +24,7 @@ import type {
   UpdateState,
 } from "@marisa/shared";
 import { ModelPicker } from "./ModelPicker";
+import { ApprovalModePicker } from "./OptionPicker";
 import { ModelSettingsPanel } from "./ModelSettingsPanel";
 import { SshServersPanel } from "./SshServersPanel";
 import type { ModelOption } from "../lib/modelOptions";
@@ -288,21 +288,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <span className="text-[13px] font-medium text-[var(--fg)]">
                         默认审批模式
                       </span>
-                      <select
-                        value={form.defaultApprovalMode}
-                        onChange={(e) => {
-                          setSavedNotice(false);
-                          setForm({
-                            ...form,
-                            defaultApprovalMode: e.target.value as ApprovalMode,
-                          });
-                        }}
-                        className="orca-input h-8 w-52 pl-2.5 pr-7 text-[12.5px]"
-                      >
-                        <option value="smart">模型智能审批</option>
-                        <option value="auto">自动执行</option>
-                        <option value="ask">人工审批</option>
-                      </select>
+                      <div className="w-52">
+                        <ApprovalModePicker
+                          value={form.defaultApprovalMode}
+                          label="默认审批模式"
+                          className="h-8 w-full text-[12.5px]"
+                          onChange={(defaultApprovalMode) => {
+                            setSavedNotice(false);
+                            setForm({
+                              ...form,
+                              defaultApprovalMode,
+                            });
+                          }}
+                        />
+                      </div>
                     </div>
 
                     <div className="flex items-center justify-between gap-4 px-4 py-3">

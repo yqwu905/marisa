@@ -24,6 +24,7 @@ import type {
 import { SshPathAutocompleteInput } from "./SshPathAutocompleteInput";
 
 import { ModelPicker } from "./ModelPicker";
+import { ApprovalModePicker } from "./OptionPicker";
 import type { ModelOption } from "../lib/modelOptions";
 
 interface ProjectModalProps {
@@ -384,20 +385,15 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                   className="orca-input h-8 w-full px-2.5 text-[12.5px]"
                 />
               </label>
-              <label className="space-y-1 text-[12px]">
-                <span className="text-[var(--fg-3)]">默认审批</span>
-                <select
+              <div className="space-y-1 text-[12px]">
+                <span className="block text-[var(--fg-3)]">默认审批</span>
+                <ApprovalModePicker
                   value={defaultApprovalMode}
-                  onChange={(e) =>
-                    setDefaultApprovalMode(e.target.value as ApprovalMode)
-                  }
-                  className="orca-input h-8 w-full pl-2.5 pr-7 text-[12.5px]"
-                >
-                  <option value="smart">模型智能审批</option>
-                  <option value="auto">自动执行</option>
-                  <option value="ask">人工审批</option>
-                </select>
-              </label>
+                  onChange={setDefaultApprovalMode}
+                  label="默认审批"
+                  className="h-8 w-full text-[12.5px]"
+                />
+              </div>
             </div>
 
             <div className="space-y-1 text-[12px]">

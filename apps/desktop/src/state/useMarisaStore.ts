@@ -40,6 +40,10 @@ import { buildModelOptions, EMPTY_MODEL_SETTINGS, type ModelOption } from "../li
 import { createSerializedSettingsUpdater } from "../lib/settingsDraft";
 import { estimateTokensFromText } from "../lib/tokenFormat";
 import {
+  collectAncestorSessionIds,
+  collectDescendantSubagents,
+} from "../lib/subagents";
+import {
   beginPendingSnapshot,
   beginSessionSnapshot,
   captureStatusSeq,
@@ -51,6 +55,7 @@ import {
   createKeyedSerialQueue,
   createPendingReconcileTracker,
   createSessionStatusTracker,
+  createSettingsSyncTracker,
   endPendingSnapshot,
   endSessionSnapshot,
   isSessionDeleted,
@@ -301,7 +306,9 @@ export function useMarisaStore(): MarisaStore {
   const streamEpochGuardRef = useRef(createInFlightEpochGuard());
   const todoEpochGuardRef = useRef(createInFlightEpochGuard());
   const statsEpochGuardRef = useRef(createInFlightEpochGuard());
+  const sessionSnapshotEpochRef = useRef(createInFlightEpochGuard());
   const configQueueRef = useRef(createKeyedSerialQueue());
+  const settingsSyncTrackerRef = useRef(createSettingsSyncTracker());
   const refreshAllSeqRef = useRef(0);
   const questionTrackerRef = useRef(createPendingReconcileTracker());
   const approvalTrackerRef = useRef(createPendingReconcileTracker());
@@ -309,6 +316,7 @@ export function useMarisaStore(): MarisaStore {
   const commitBoundReleasesRef = useRef(createCommitBoundReleaseQueue());
   const speedTrackersRef = useRef<Record<string, StreamSpeedTracker>>({});
   const sessionStatsLoadedRef = useRef<Set<string>>(new Set());
+  const sessionStatsAttemptedRef = useRef<Set<string>>(new Set());
 
   const scheduleCommitBoundRelease = useCallback((release: () => void) => {
     const targetGen = ++snapshotCommitGenRef.current;
@@ -353,6 +361,7 @@ export function useMarisaStore(): MarisaStore {
 
   const refreshProjectData = useCallback(async (projectId: string) => {
     const seq = ++projectRefreshSeqRef.current;
+    const sessionEpoch = sessionSnapshotEpochRef.current.begin(projectId, true);
     const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
     let releaseDeferred = false;
     setProjectDataError(null);
@@ -413,7 +422,10 @@ export function useMarisaStore(): MarisaStore {
       }
 
       const sess = sessRes.status === "fulfilled" ? sessRes.value : [];
-      if (sessRes.status === "fulfilled") {
+      const applySessionsSnapshot =
+        sessRes.status === "fulfilled" &&
+        sessionSnapshotEpochRef.current.isCurrent(projectId, sessionEpoch);
+      if (applySessionsSnapshot) {
         setSessions((prev) =>
           reconcileSessionSnapshot(
             statusTrackerRef.current,
@@ -441,7 +453,7 @@ export function useMarisaStore(): MarisaStore {
             ),
           };
         });
-      } else {
+      } else if (sessRes.status === "rejected") {
         errors.push(
           sessRes.reason instanceof Error
             ? sessRes.reason.message
@@ -460,7 +472,7 @@ export function useMarisaStore(): MarisaStore {
       }
 
       // Reconstruct subagent index from persisted child sessions (supports arbitrary nesting depth)
-      if (sessRes.status === "fulfilled") {
+      if (applySessionsSnapshot) {
         const folderAliasById = new Map(
           reconcileFolderSnapshot(statusTrackerRef.current, flds).map((f) => [
             f.id,
@@ -491,6 +503,7 @@ export function useMarisaStore(): MarisaStore {
         endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
       });
     } finally {
+      sessionSnapshotEpochRef.current.end(projectId);
       if (!releaseDeferred) {
         endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
       }
@@ -505,6 +518,9 @@ export function useMarisaStore(): MarisaStore {
         return;
       }
       const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
+      const epochs = new Map(
+        projs.map((p) => [p.id, sessionSnapshotEpochRef.current.begin(p.id, false)])
+      );
       let releaseDeferred = false;
       try {
         const entries = await Promise.all(
@@ -535,17 +551,27 @@ export function useMarisaStore(): MarisaStore {
           }
           return next;
         });
+        const applySessionsByProject = new Map(
+          entries.map((e) => [
+            e.projectId,
+            e.sessions !== null &&
+              sessionSnapshotEpochRef.current.isCurrent(
+                e.projectId,
+                epochs.get(e.projectId)!
+              ),
+          ])
+        );
         setSessionsByProject((prev) => {
           const next: Record<string, AgentSessionRecord[]> = {};
           for (const e of entries) {
             if (statusTrackerRef.current.deletedSeqByProject.has(e.projectId)) {
               continue;
             }
-            if (e.sessions) {
+            if (applySessionsByProject.get(e.projectId)) {
               next[e.projectId] = reconcileSessionSnapshot(
                 statusTrackerRef.current,
                 prev[e.projectId] ?? [],
-                e.sessions,
+                e.sessions!,
                 e.projectId,
                 statusSnap.startSeq
               );
@@ -560,6 +586,9 @@ export function useMarisaStore(): MarisaStore {
           endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
         });
       } finally {
+        for (const pid of epochs.keys()) {
+          sessionSnapshotEpochRef.current.end(pid);
+        }
         if (!releaseDeferred) {
           endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
         }
@@ -583,6 +612,7 @@ export function useMarisaStore(): MarisaStore {
 
   const fetchProjectSessions = useCallback(
     async (projectId: string): Promise<AgentSessionRecord[]> => {
+      const sessionEpoch = sessionSnapshotEpochRef.current.begin(projectId, false);
       const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
       let releaseDeferred = false;
       try {
@@ -597,45 +627,48 @@ export function useMarisaStore(): MarisaStore {
           projectId,
           statusSnap.startSeq
         );
-        sessionsByProjectRef.current = {
-          ...sessionsByProjectRef.current,
-          [projectId]: reconciled,
-        };
-        setSessionsByProject((prev) => {
-          if (statusTrackerRef.current.deletedSeqByProject.has(projectId)) {
-            if (!(projectId in prev)) return prev;
-            const next = { ...prev };
-            delete next[projectId];
-            return next;
-          }
-          return {
-            ...prev,
-            [projectId]: reconcileSessionSnapshot(
-              statusTrackerRef.current,
-              prev[projectId] ?? [],
-              sess,
-              projectId,
-              statusSnap.startSeq
-            ),
+        if (sessionSnapshotEpochRef.current.isCurrent(projectId, sessionEpoch)) {
+          sessionsByProjectRef.current = {
+            ...sessionsByProjectRef.current,
+            [projectId]: reconciled,
           };
-        });
-        if (activeProjectRef.current === projectId) {
-          setSessions((prev) =>
-            reconcileSessionSnapshot(
-              statusTrackerRef.current,
-              prev,
-              sess,
-              projectId,
-              statusSnap.startSeq
-            )
-          );
+          setSessionsByProject((prev) => {
+            if (statusTrackerRef.current.deletedSeqByProject.has(projectId)) {
+              if (!(projectId in prev)) return prev;
+              const next = { ...prev };
+              delete next[projectId];
+              return next;
+            }
+            return {
+              ...prev,
+              [projectId]: reconcileSessionSnapshot(
+                statusTrackerRef.current,
+                prev[projectId] ?? [],
+                sess,
+                projectId,
+                statusSnap.startSeq
+              ),
+            };
+          });
+          if (activeProjectRef.current === projectId) {
+            setSessions((prev) =>
+              reconcileSessionSnapshot(
+                statusTrackerRef.current,
+                prev,
+                sess,
+                projectId,
+                statusSnap.startSeq
+              )
+            );
+          }
+          releaseDeferred = true;
+          scheduleCommitBoundRelease(() => {
+            endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
+          });
         }
-        releaseDeferred = true;
-        scheduleCommitBoundRelease(() => {
-          endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
-        });
         return reconciled;
       } finally {
+        sessionSnapshotEpochRef.current.end(projectId);
         if (!releaseDeferred) {
           endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
         }
@@ -646,6 +679,7 @@ export function useMarisaStore(): MarisaStore {
 
   const refreshAll = useCallback(async () => {
     const refreshSeq = ++refreshAllSeqRef.current;
+    const settingsRead = settingsSyncTrackerRef.current.beginRead();
     const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
     const approvalSnap = beginPendingSnapshot(approvalTrackerRef.current);
     const questionSnap = beginPendingSnapshot(questionTrackerRef.current);
@@ -666,7 +700,9 @@ export function useMarisaStore(): MarisaStore {
         return;
       }
       const liveProjects = reconcileProjectSnapshot(statusTrackerRef.current, projs);
-      setSettings(cfg);
+      if (settingsSyncTrackerRef.current.canApplyRead(settingsRead)) {
+        setSettings(cfg);
+      }
       setBuiltinModels(mdls);
       setModelSettings(modelCfg);
       setServers(srvs);
@@ -815,6 +851,7 @@ export function useMarisaStore(): MarisaStore {
     statsEpochGuardRef.current.invalidateMany(removed);
     for (const sid of removed) {
       sessionStatsLoadedRef.current.delete(sid);
+      sessionStatsAttemptedRef.current.delete(sid);
       delete speedTrackersRef.current[sid];
     }
     setSessionStatsBySession((prev) => {
@@ -982,6 +1019,21 @@ export function useMarisaStore(): MarisaStore {
       void loadSessionTokenStats(activeSessionId);
     }
   }, [activeSessionId, loadSessionMessages, loadSessionTodos, loadSessionTokenStats]);
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const descendants = collectDescendantSubagents(activeSessionId, subagentsByParent);
+    for (const { run } of descendants) {
+      const subId = run.subSession.id;
+      if (
+        !sessionStatsLoadedRef.current.has(subId) &&
+        !sessionStatsAttemptedRef.current.has(subId)
+      ) {
+        sessionStatsAttemptedRef.current.add(subId);
+        void loadSessionTokenStats(subId);
+      }
+    }
+  }, [activeSessionId, subagentsByParent, loadSessionTokenStats]);
 
   // Subscribe to real-time Tauri push events
   useEffect(() => {
@@ -1651,12 +1703,22 @@ export function useMarisaStore(): MarisaStore {
           const targets = new Set<string>();
           if (activeId && (evt.sessionId === activeId || evt.rootSessionId === activeId)) {
             targets.add(activeId);
+            targets.add(evt.sessionId);
           }
           if (sessionStatsLoadedRef.current.has(evt.sessionId)) {
             targets.add(evt.sessionId);
           }
           if (sessionStatsLoadedRef.current.has(evt.rootSessionId)) {
             targets.add(evt.rootSessionId);
+          }
+          for (const ancestorId of collectAncestorSessionIds(
+            evt.sessionId,
+            sessionsRef.current,
+            subagentsByParentRef.current
+          )) {
+            if (sessionStatsLoadedRef.current.has(ancestorId)) {
+              targets.add(ancestorId);
+            }
           }
           for (const targetId of targets) {
             void loadSessionTokenStats(targetId);
@@ -1680,8 +1742,54 @@ export function useMarisaStore(): MarisaStore {
   >(null);
   if (serializedUpdateSettingsRef.current === null) {
     serializedUpdateSettingsRef.current = createSerializedSettingsUpdater(
-      (patch) => invokeCmd("update_settings", { settings: patch }),
-      (updated) => setSettings(updated)
+      async (patch) => {
+        const tracker = settingsSyncTrackerRef.current;
+        const seq = tracker.beginWrite();
+        let writeEnded = false;
+        const finishWrite = (failed: boolean) => {
+          if (!writeEnded) {
+            writeEnded = true;
+            if (failed) {
+              tracker.failWrite(seq);
+            } else {
+              tracker.endWrite();
+            }
+          }
+        };
+        try {
+          const updated = await invokeCmd("update_settings", { settings: patch });
+          finishWrite(false);
+          if (tracker.tryApplyWrite(seq)) {
+            setSettings(updated);
+            return updated;
+          }
+          // Concurrent or out-of-order completion: reconcile from authoritative persisted settings.
+          const readSnap = tracker.beginRead();
+          const latest = await invokeCmd("get_settings", {}).catch(() => null);
+          if (latest && tracker.canApplyRead(readSnap)) {
+            setSettings((prev) =>
+              prev && JSON.stringify(prev) === JSON.stringify(latest) ? prev : latest
+            );
+            return latest;
+          }
+          return updated;
+        } catch (err) {
+          finishWrite(true);
+          // Reconcile persisted settings (e.g., saved to disk before live agent sync failed)
+          // without replacing state when nothing changed on disk.
+          const readSnap = tracker.beginRead();
+          const latest = await invokeCmd("get_settings", {}).catch(() => null);
+          if (latest && tracker.canApplyRead(readSnap)) {
+            setSettings((prev) =>
+              prev && JSON.stringify(prev) === JSON.stringify(latest) ? prev : latest
+            );
+          }
+          throw err;
+        } finally {
+          finishWrite(true);
+        }
+      },
+      () => {}
     );
   }
 
@@ -2172,6 +2280,7 @@ export function useMarisaStore(): MarisaStore {
               model: updated.model,
               thinkingLevel: updated.thinkingLevel,
               approvalMode: updated.approvalMode,
+              requestedApprovalMode: updated.requestedApprovalMode,
             }
           : {}),
         updatedAt: updated.updatedAt,
@@ -2234,10 +2343,91 @@ export function useMarisaStore(): MarisaStore {
       wrapErr(() =>
         configQueueRef.current.enqueue(sessionId, async () => {
           const startSeq = captureStatusSeq(statusTrackerRef.current);
-          const updated = await invokeCmd("update_session_config", {
-            sessionId,
-            ...patch,
-          });
+          let updated: AgentSessionRecord;
+          try {
+            updated = await invokeCmd("update_session_config", {
+              sessionId,
+              ...patch,
+            });
+          } catch (err) {
+            const targetProjectId =
+              sessionsRef.current.find((s) => s.id === sessionId)?.projectId ??
+              Object.entries(sessionsByProjectRef.current).find(([, list]) =>
+                list.some((s) => s.id === sessionId)
+              )?.[0] ??
+              activeProjectRef.current;
+            if (targetProjectId && !statusTrackerRef.current.deletedSeqByProject.has(targetProjectId)) {
+              const sessionEpoch = sessionSnapshotEpochRef.current.begin(targetProjectId, true);
+              const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
+              let releaseDeferred = false;
+              try {
+                const sess = await invokeCmd("list_sessions", { projectId: targetProjectId });
+                if (sessionSnapshotEpochRef.current.isCurrent(targetProjectId, sessionEpoch)) {
+                  if (activeProjectRef.current === targetProjectId) {
+                    setSessions((prev) =>
+                      reconcileSessionSnapshot(
+                        statusTrackerRef.current,
+                        prev,
+                        sess,
+                        targetProjectId,
+                        statusSnap.startSeq
+                      )
+                    );
+                    const folderAliasById = new Map(
+                      (foldersByProjectRef.current[targetProjectId] ?? []).map((f) => [
+                        f.id,
+                        f.alias,
+                      ])
+                    );
+                    setSubagentsByParent((prev) =>
+                      reconcileSubagentsByParentSnapshot(
+                        statusTrackerRef.current,
+                        prev,
+                        sess,
+                        folderAliasById,
+                        targetProjectId,
+                        statusSnap.startSeq,
+                        isSessionActiveStatus,
+                        (subSession, folderAlias, completed) => ({
+                          subSession,
+                          folderAlias,
+                          prompt: subSession.title,
+                          completed,
+                        })
+                      )
+                    );
+                  }
+                  setSessionsByProject((prev) => {
+                    if (statusTrackerRef.current.deletedSeqByProject.has(targetProjectId)) {
+                      return prev;
+                    }
+                    return {
+                      ...prev,
+                      [targetProjectId]: reconcileSessionSnapshot(
+                        statusTrackerRef.current,
+                        prev[targetProjectId] ?? [],
+                        sess,
+                        targetProjectId,
+                        statusSnap.startSeq
+                      ),
+                    };
+                  });
+                  releaseDeferred = true;
+                  scheduleCommitBoundRelease(() => {
+                    endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
+                  });
+                }
+              } catch {
+                // Keep the original config error as the surfaced failure.
+              } finally {
+                sessionSnapshotEpochRef.current.end(targetProjectId);
+                if (!releaseDeferred) {
+                  endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
+                }
+              }
+            }
+            throw err;
+          }
           if (isSessionRecordDeleted(statusTrackerRef.current, updated)) {
             return;
           }
@@ -2261,7 +2451,7 @@ export function useMarisaStore(): MarisaStore {
           });
         })
       ),
-    [syncSessionProjection, wrapErr]
+    [scheduleCommitBoundRelease, syncSessionProjection, wrapErr]
   );
 
   const respondQuestion = useCallback(

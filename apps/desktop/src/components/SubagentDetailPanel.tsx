@@ -1,0 +1,770 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  CornerDownLeft,
+  Laptop,
+  Loader2,
+  Pause,
+  Play,
+  Server,
+  Wrench,
+  Zap,
+} from "lucide-react";
+import type {
+  AgentSessionRecord,
+  ApprovalDecision,
+  ApprovalRequest,
+  AskUserQuestionRequest,
+  AskUserQuestionResponse,
+  ChatMessageView,
+  ProjectFolder,
+  SessionTodoState,
+  SessionTokenStats,
+  SshServer,
+} from "@marisa/shared";
+import type { LiveStreamingSpeed } from "../state/useMarisaStore";
+import {
+  isSubagentActiveStatus,
+  resolveSubagentName,
+  resolveSubagentTokenUsage,
+  resolveSubagentWorkspace,
+  subagentStatusMeta,
+  type FlattenedSubagentRun,
+} from "../lib/subagents";
+import {
+  formatCostUsd,
+  formatDurationMs,
+  formatTokenCount,
+  formatTokenExact,
+  formatTokenSpeed,
+} from "../lib/tokenFormat";
+import { DiffViewer, LightweightMarkdown } from "../lib/markdown";
+import { ApprovalCard } from "./ApprovalCard";
+import {
+  AskUserQuestionCard,
+  AskUserQuestionResultCard,
+} from "./AskUserQuestionCard";
+import { OptionPicker } from "./OptionPicker";
+import { SubagentToolCallPill } from "./SubagentCard";
+import { SubagentStatusIcon } from "./SubagentFloatingWindow";
+import { MiniTodoStrip, TodoToolCallPill } from "./TodoDock";
+import { ToolCallIntent } from "./ToolCallIntent";
+
+export interface SubagentDetailPanelProps {
+  runs: FlattenedSubagentRun[];
+  selectedRun: FlattenedSubagentRun;
+  messagesBySession: Record<string, ChatMessageView[]>;
+  todosBySession: Record<string, SessionTodoState>;
+  sessionStatsBySession: Record<string, SessionTokenStats>;
+  liveSpeedBySession: Record<string, LiveStreamingSpeed>;
+  pendingQuestions: AskUserQuestionRequest[];
+  pendingApprovals: ApprovalRequest[];
+  folderMap: ReadonlyMap<string, ProjectFolder>;
+  serverMap: ReadonlyMap<string, SshServer>;
+  onSelectSubagent: (subSessionId: string) => void;
+  onLoadMessages: (sessionId: string) => Promise<void>;
+  onLoadTodos: (sessionId: string) => Promise<void>;
+  onLoadTokenStats: (sessionId: string) => Promise<SessionTokenStats | null>;
+  onSendPrompt: (
+    sessionId: string,
+    text: string,
+    streamingBehavior?: "steer" | "followUp"
+  ) => Promise<void>;
+  onPauseSubagent: (sessionId: string) => Promise<AgentSessionRecord>;
+  onResumeSubagent: (
+    sessionId: string,
+    opts?: {
+      prompt?: string | null;
+      model?: string | null;
+      thinkingLevel?: string | null;
+    }
+  ) => Promise<AgentSessionRecord>;
+  onRespondQuestion: (response: AskUserQuestionResponse) => Promise<void>;
+  onRespondApproval: (decision: ApprovalDecision) => Promise<void>;
+}
+
+export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
+  runs,
+  selectedRun,
+  messagesBySession,
+  todosBySession,
+  sessionStatsBySession,
+  liveSpeedBySession,
+  pendingQuestions,
+  pendingApprovals,
+  folderMap,
+  serverMap,
+  onSelectSubagent,
+  onLoadMessages,
+  onLoadTodos,
+  onLoadTokenStats,
+  onSendPrompt,
+  onPauseSubagent,
+  onResumeSubagent,
+  onRespondQuestion,
+  onRespondApproval,
+}) => {
+  const { run } = selectedRun;
+  const { subSession, isError, summary } = run;
+  const subId = subSession.id;
+
+  const [draftsBySession, setDraftsBySession] = useState<
+    Record<string, string>
+  >({});
+  const [busyAction, setBusyAction] = useState(false);
+  const [openThinkingIds, setOpenThinkingIds] = useState<
+    Record<string, boolean>
+  >({});
+  const fetchedMessagesRef = useRef<Set<string>>(new Set());
+  const fetchedTodosRef = useRef<Set<string>>(new Set());
+  const fetchedStatsRef = useRef<Set<string>>(new Set());
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const messages = messagesBySession[subId] ?? [];
+  const todoState = todosBySession[subId];
+  const sessionStats = sessionStatsBySession[subId] ?? null;
+  const liveSpeed = liveSpeedBySession[subId] ?? null;
+
+  const status = subSession.status;
+  const isActive = isSubagentActiveStatus(status);
+  const canSteer =
+    status === "running" ||
+    status === "waiting_approval" ||
+    status === "waiting_input";
+  const isPaused = status === "paused";
+  const isClosed = status === "closed";
+
+  useEffect(() => {
+    if (!fetchedMessagesRef.current.has(subId)) {
+      fetchedMessagesRef.current.add(subId);
+      void onLoadMessages(subId).catch(() => {});
+    }
+    if (!todoState && !fetchedTodosRef.current.has(subId)) {
+      fetchedTodosRef.current.add(subId);
+      void onLoadTodos(subId).catch(() => {});
+    }
+    if (!sessionStats && !fetchedStatsRef.current.has(subId)) {
+      fetchedStatsRef.current.add(subId);
+      void onLoadTokenStats(subId).catch(() => {});
+    }
+  }, [
+    onLoadMessages,
+    onLoadTodos,
+    onLoadTokenStats,
+    sessionStats,
+    subId,
+    todoState,
+  ]);
+
+  const subQuestions = useMemo(
+    () => pendingQuestions.filter((q) => q.sessionId === subId),
+    [pendingQuestions, subId]
+  );
+  const subApprovals = useMemo(
+    () => pendingApprovals.filter((a) => a.sessionId === subId),
+    [pendingApprovals, subId]
+  );
+  const knownSubagentIds = useMemo(
+    () => new Set(runs.map((item) => item.run.subSession.id)),
+    [runs]
+  );
+  const childRuns = useMemo(
+    () => runs.filter((item) => item.parentSessionId === subId),
+    [runs, subId]
+  );
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [subId, messages.length, subApprovals.length, subQuestions.length]);
+
+  const input = draftsBySession[subId] ?? "";
+  const setInput = (value: string) => {
+    setDraftsBySession((prev) => ({ ...prev, [subId]: value }));
+  };
+
+  const name = resolveSubagentName(run);
+  const meta = subagentStatusMeta(status, isError);
+  const workspace = resolveSubagentWorkspace(run, folderMap, serverMap);
+  const tokenUsage = resolveSubagentTokenUsage(
+    subId,
+    sessionStatsBySession,
+    messagesBySession,
+    liveSpeedBySession
+  );
+  const shortModel = subSession.model
+    ? subSession.model.split("/").pop() ?? subSession.model
+    : null;
+  const speedValue =
+    liveSpeed?.outputTokensPerSec ?? sessionStats?.avgOutputTokensPerSec ?? null;
+
+  const pendingSteers = useMemo(() => {
+    if (!run.steers || run.steers.length === 0) return [];
+    const userMessageTexts = new Set(
+      messages.filter((m) => m.role === "user").map((m) => m.content.trim())
+    );
+    return run.steers.filter((entry) => !userMessageTexts.has(entry.text.trim()));
+  }, [messages, run.steers]);
+
+  const pickerOptions = useMemo(
+    () =>
+      runs.map((item) => {
+        const label = resolveSubagentName(item.run);
+        const prefix = item.depth > 0 ? `${"· ".repeat(Math.min(item.depth, 3))}` : "";
+        return {
+          value: item.run.subSession.id,
+          label: `${prefix}${label}`,
+          title: label,
+          icon: (
+            <SubagentStatusIcon
+              status={item.run.subSession.status}
+              isError={item.run.isError}
+              className="h-3.5 w-3.5 shrink-0"
+            />
+          ),
+        };
+      }),
+    [runs]
+  );
+
+  const handleSubmit = async (streamingBehavior?: "steer" | "followUp") => {
+    const trimmed = input.trim();
+    if (!trimmed || busyAction || isClosed) return;
+    if (isActive && !canSteer) return;
+    setBusyAction(true);
+    setInput("");
+    try {
+      await onSendPrompt(subId, trimmed, streamingBehavior);
+    } catch {
+      setInput(trimmed);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handlePause = async () => {
+    if (busyAction || !isActive) return;
+    setBusyAction(true);
+    try {
+      await onPauseSubagent(subId);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleResumeDefault = async () => {
+    if (busyAction || isActive || isClosed) return;
+    setBusyAction(true);
+    try {
+      await onResumeSubagent(subId);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  return (
+    <div className="flex h-full min-h-0 flex-col bg-[var(--bg-drawer)]">
+      {/* Header */}
+      <div className="shrink-0 space-y-2 border-b border-[var(--border)] px-3 py-2.5">
+        <div className="flex items-center justify-between gap-2">
+          {runs.length > 1 ? (
+            <OptionPicker
+              variant="composer"
+              options={pickerOptions}
+              value={subId}
+              label="子 Agent"
+              menuMinWidth={200}
+              className="h-7 min-w-0 flex-1"
+              onChange={onSelectSubagent}
+            />
+          ) : (
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <SubagentStatusIcon status={status} isError={isError} />
+              <span
+                className="truncate text-[13px] font-semibold text-[var(--fg)]"
+                title={name}
+              >
+                {name}
+              </span>
+            </div>
+          )}
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span
+              className={`rounded-[5px] px-1.5 py-0.5 text-[10.5px] font-medium ${meta.badgeClass}`}
+            >
+              {meta.label}
+            </span>
+            {isActive ? (
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() => void handlePause()}
+                title="暂停"
+                className="orca-btn-ghost h-6.5 px-2 text-[11.5px]"
+              >
+                <Pause className="h-3 w-3" />
+                暂停
+              </button>
+            ) : isPaused ? (
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() => void handleResumeDefault()}
+                title="继续"
+                className="orca-btn-primary h-6.5 px-2 text-[11.5px]"
+              >
+                <Play className="h-3 w-3" />
+                继续
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--fg-2)]">
+          <span
+            className="font-mono-code inline-flex max-w-full items-center gap-1 rounded-[5px] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5"
+            title={workspace.tooltip}
+          >
+            {workspace.isRemote ? (
+              <Server className="h-3 w-3 shrink-0 text-[var(--info)]" />
+            ) : (
+              <Laptop className="h-3 w-3 shrink-0 text-[var(--success)]" />
+            )}
+            <span className="truncate">{workspace.label}</span>
+          </span>
+
+          {shortModel && (
+            <span
+              className="font-mono-code truncate rounded-[5px] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 text-[var(--fg-2)]"
+              title={subSession.model ?? undefined}
+            >
+              {shortModel}
+            </span>
+          )}
+
+          <span
+            className="font-mono-code inline-flex items-center gap-1 rounded-[5px] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 text-[var(--fg-2)]"
+            title={`入 ${formatTokenExact(tokenUsage.inputTokens)} · 出 ${formatTokenExact(tokenUsage.outputTokens)}`}
+          >
+            <span>
+              {tokenUsage.estimated ? "~" : ""}
+              {formatTokenCount(tokenUsage.totalTokens)} tok
+            </span>
+            {speedValue != null && (
+              <span className="inline-flex items-center gap-0.5 text-[var(--success-text)]">
+                <Zap className="h-2.5 w-2.5" />
+                {formatTokenSpeed(speedValue, Boolean(liveSpeed?.estimated))}
+              </span>
+            )}
+          </span>
+        </div>
+
+        {workspace.path && (
+          <div
+            className="font-mono-code truncate text-[11px] text-[var(--fg-3)]"
+            title={workspace.path}
+          >
+            {workspace.path}
+          </div>
+        )}
+      </div>
+
+      {/* Scrollable Content */}
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3">
+        <MiniTodoStrip todoState={todoState} />
+
+        {messages.length === 0 ? (
+          <div className="py-4 text-[12.5px] text-[var(--fg-3)]">
+            {isActive ? (
+              <span className="inline-flex items-center gap-1.5">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--working)]" />
+                运行中
+              </span>
+            ) : summary ? (
+              <LightweightMarkdown content={summary} className="text-[12.5px]" />
+            ) : (
+              <span>无记录</span>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {messages.map((msg) => {
+              const showThinking = Boolean(openThinkingIds[msg.id]);
+
+              if (msg.role === "user") {
+                return (
+                  <div key={msg.id} className="flex justify-end">
+                    <div className="max-w-[90%] rounded-[11px] border border-[var(--border-card)] bg-[var(--user-bubble)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--fg)]">
+                      <LightweightMarkdown
+                        content={msg.content}
+                        className="text-[12.5px]"
+                      />
+                    </div>
+                  </div>
+                );
+              }
+
+              if (msg.role === "system") {
+                return (
+                  <div
+                    key={msg.id}
+                    className="rounded-[8px] border border-[var(--danger)]/30 bg-[var(--danger-bg)] px-2.5 py-2 text-[12px] text-[var(--danger)]"
+                  >
+                    <LightweightMarkdown
+                      content={msg.content}
+                      className="text-[12px]"
+                    />
+                  </div>
+                );
+              }
+
+              return (
+                <div key={msg.id} className="flex flex-col gap-2">
+                  {msg.thinking && (
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenThinkingIds((prev) => ({
+                            ...prev,
+                            [msg.id]: !prev[msg.id],
+                          }))
+                        }
+                        className="inline-flex items-center gap-1 text-[11.5px] text-[var(--fg-3)] transition hover:text-[var(--fg-2)]"
+                      >
+                        <span>思考过程</span>
+                        {showThinking ? (
+                          <ChevronDown className="h-3 w-3" />
+                        ) : (
+                          <ChevronRight className="h-3 w-3" />
+                        )}
+                      </button>
+                      {showThinking && (
+                        <pre className="mt-1 whitespace-pre-wrap rounded-[8px] border border-[var(--border)] bg-[var(--code-bg)] p-2.5 text-[11.5px] leading-relaxed text-[var(--fg-3)]">
+                          {msg.thinking}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+
+                  {msg.toolCalls && msg.toolCalls.length > 0 && (
+                    <div className="space-y-1.5">
+                      {msg.toolCalls.map((tc) => {
+                        if (tc.toolName === "todo") {
+                          return (
+                            <TodoToolCallPill
+                              key={tc.toolCallId}
+                              toolCall={tc}
+                            />
+                          );
+                        }
+                        if (tc.toolName === "ask_user_question") {
+                          return (
+                            <AskUserQuestionResultCard
+                              key={tc.toolCallId}
+                              toolCall={tc}
+                            />
+                          );
+                        }
+                        if (tc.toolName === "subagent") {
+                          return (
+                            <SubagentToolCallPill
+                              key={tc.toolCallId}
+                              toolCall={tc}
+                              knownSubagentIds={knownSubagentIds}
+                              onSelectSubagent={onSelectSubagent}
+                            />
+                          );
+                        }
+                        return (
+                          <div
+                            key={tc.toolCallId}
+                            className="rounded-[8px] border border-[var(--border-card)] bg-[var(--surface)] p-2"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span className="font-mono-code inline-flex shrink-0 items-center gap-1 font-medium text-[var(--fg)]">
+                                  <Wrench className="h-3 w-3 text-[var(--fg-3)]" />
+                                  {tc.toolName}
+                                </span>
+                                <ToolCallIntent intent={tc.intent} />
+                              </div>
+                              <span
+                                className={`shrink-0 text-[11px] font-medium ${
+                                  tc.status === "running"
+                                    ? "text-[var(--working)]"
+                                    : tc.isError
+                                    ? "text-[var(--danger)]"
+                                    : "text-[var(--success-text)]"
+                                }`}
+                              >
+                                {tc.status === "running"
+                                  ? "运行中"
+                                  : tc.isError
+                                  ? "失败"
+                                  : "完成"}
+                              </span>
+                            </div>
+
+                            {tc.args && Object.keys(tc.args).length > 0 && (
+                              <pre className="font-mono-code mt-1.5 max-h-20 overflow-auto rounded-[6px] bg-[var(--code-bg)] px-2 py-1 text-[11px] text-[var(--fg-3)]">
+                                {JSON.stringify(tc.args)}
+                              </pre>
+                            )}
+
+                            {tc.diff && (
+                              <div className="mt-1.5">
+                                <DiffViewer diff={tc.diff} />
+                              </div>
+                            )}
+
+                            {!tc.diff && tc.output && (
+                              <pre className="font-mono-code mt-1.5 max-h-36 overflow-auto rounded-[6px] bg-[var(--code-bg)] p-2 text-[11px] text-[var(--fg-2)]">
+                                {tc.output}
+                              </pre>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {msg.content && (
+                    <LightweightMarkdown
+                      content={msg.content}
+                      className="text-[12.5px]"
+                    />
+                  )}
+
+                  {msg.usage && (
+                    <div className="font-mono-code flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-[var(--fg-3)]">
+                      <span
+                        title={`入 ${formatTokenExact(msg.usage.inputTokens)} / 出 ${formatTokenExact(msg.usage.outputTokens)}`}
+                      >
+                        入 {formatTokenCount(msg.usage.inputTokens)} · 出{" "}
+                        {formatTokenCount(msg.usage.outputTokens)}
+                      </span>
+                      {msg.usage.outputTokensPerSec != null && (
+                        <span className="inline-flex items-center gap-0.5 text-[var(--success-text)]">
+                          <Zap className="h-2.5 w-2.5" />
+                          {formatTokenSpeed(msg.usage.outputTokensPerSec)}
+                        </span>
+                      )}
+                      {msg.usage.durationMs != null && (
+                        <span>{formatDurationMs(msg.usage.durationMs)}</span>
+                      )}
+                      {msg.usage.costUsd > 0 && (
+                        <span>{formatCostUsd(msg.usage.costUsd)}</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {pendingSteers.length > 0 && (
+          <div className="space-y-1.5">
+            {pendingSteers.map((entry, idx) => (
+              <div
+                key={`${entry.timestamp}-${idx}`}
+                className="rounded-[7px] border border-[var(--border)] border-l-2 border-l-[var(--working)] bg-[var(--surface)] px-2.5 py-1.5 text-[12px]"
+              >
+                <div className="mb-0.5 flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--warning-text)]">
+                  <CornerDownLeft className="h-3 w-3" />
+                  插队
+                </div>
+                <div className="text-[var(--fg-2)]">{entry.text}</div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {childRuns.length > 0 && (
+          <div className="space-y-1.5 pt-1">
+            <div className="text-[11px] font-medium text-[var(--fg-3)]">
+              子 Agent ({childRuns.length})
+            </div>
+            <div className="space-y-1">
+              {childRuns.map(({ run: child }) => {
+                const childMeta = subagentStatusMeta(
+                  child.subSession.status,
+                  child.isError
+                );
+                const childWorkspace = resolveSubagentWorkspace(
+                  child,
+                  folderMap,
+                  serverMap
+                );
+                const childTokens = resolveSubagentTokenUsage(
+                  child.subSession.id,
+                  sessionStatsBySession,
+                  messagesBySession,
+                  liveSpeedBySession
+                );
+                return (
+                  <button
+                    key={child.subSession.id}
+                    type="button"
+                    onClick={() => onSelectSubagent(child.subSession.id)}
+                    className="flex w-full flex-col gap-0.5 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-left transition hover:border-[var(--border-strong)]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <SubagentStatusIcon
+                          status={child.subSession.status}
+                          isError={child.isError}
+                        />
+                        <span className="truncate text-[12px] font-medium text-[var(--fg)]">
+                          {resolveSubagentName(child)}
+                        </span>
+                      </span>
+                      <span
+                        className={`shrink-0 rounded-[4px] px-1.5 py-0.5 text-[10px] font-medium ${childMeta.badgeClass}`}
+                      >
+                        {childMeta.label}
+                      </span>
+                    </div>
+                    <div className="font-mono-code flex items-center justify-between gap-2 pl-5 text-[10.5px] text-[var(--fg-3)]">
+                      <span className="truncate">{childWorkspace.label}</span>
+                      <span className="shrink-0">
+                        {formatTokenCount(childTokens.totalTokens)} tok
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {subQuestions.length > 0 && (
+          <div className="space-y-2">
+            {subQuestions.map((req) => (
+              <AskUserQuestionCard
+                key={req.id}
+                request={req}
+                serverName={
+                  req.nodeHost !== "local"
+                    ? serverMap.get(req.nodeHost)?.name
+                    : undefined
+                }
+                onRespond={onRespondQuestion}
+              />
+            ))}
+          </div>
+        )}
+
+        {subApprovals.length > 0 && (
+          <div className="space-y-2">
+            {subApprovals.map((req) => (
+              <ApprovalCard
+                key={req.id}
+                request={req}
+                serverName={
+                  req.nodeHost !== "local"
+                    ? serverMap.get(req.nodeHost)?.name
+                    : undefined
+                }
+                onDecide={onRespondApproval}
+              />
+            ))}
+          </div>
+        )}
+
+        <div ref={bottomRef} />
+      </div>
+
+      {/* Follow-up Composer */}
+      <div className="shrink-0 border-t border-[var(--border)] bg-[var(--bg-drawer)] p-2.5">
+        <div className="rounded-[11px] border border-[var(--border-strong)] bg-[var(--surface)] p-2 shadow-[var(--shadow-card)] transition focus-within:border-[var(--fg-3)]">
+          <textarea
+            rows={2}
+            value={input}
+            disabled={busyAction || isClosed || (isActive && !canSteer)}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                if (isActive) {
+                  if (canSteer) void handleSubmit("steer");
+                } else {
+                  void handleSubmit();
+                }
+              }
+            }}
+            placeholder={
+              isClosed
+                ? "已关闭"
+                : isActive
+                ? canSteer
+                  ? "追问或插队…"
+                  : "启动中…"
+                : "发起追问…"
+            }
+            className="w-full resize-none bg-transparent px-1 py-0.5 text-[12.5px] leading-relaxed text-[var(--fg)] placeholder-[var(--fg-4)] outline-none disabled:opacity-50"
+          />
+
+          <div className="mt-1.5 flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-[var(--fg-3)]">
+              {status === "waiting_approval" ? (
+                <span className="inline-flex items-center gap-1 text-[var(--warning-text)]">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  待审批
+                </span>
+              ) : status === "waiting_input" ? (
+                <span className="inline-flex items-center gap-1 text-[var(--warning-text)]">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  待确认
+                </span>
+              ) : isActive ? (
+                <span className="inline-flex items-center gap-1 text-[var(--fg-2)]">
+                  <Loader2 className="h-3 w-3 animate-spin text-[var(--working)]" />
+                  <span>{status === "starting" ? "启动中" : "运行中"}</span>
+                </span>
+              ) : null}
+            </div>
+
+            <div className="ml-auto flex items-center gap-1.5">
+              {isActive ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={busyAction || !canSteer || !input.trim()}
+                    onClick={() => void handleSubmit("steer")}
+                    className="orca-btn-ghost h-7 px-2 text-[11.5px]"
+                  >
+                    <CornerDownLeft className="h-3 w-3" />
+                    插队
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyAction || !canSteer || !input.trim()}
+                    onClick={() => void handleSubmit("followUp")}
+                    className="orca-btn-ghost h-7 px-2 text-[11.5px]"
+                  >
+                    追问
+                  </button>
+                </>
+              ) : !isClosed ? (
+                <button
+                  type="button"
+                  disabled={busyAction || !input.trim()}
+                  onClick={() => void handleSubmit()}
+                  title="追问"
+                  aria-label="追问"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[var(--primary)] text-[var(--primary-fg)] transition hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  <ArrowUp className="h-3.5 w-3.5" />
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

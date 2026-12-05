@@ -52,7 +52,7 @@ pub async fn get_settings(c: App<'_>) -> Reply<AppSettings> {
 }
 #[tauri::command]
 pub async fn update_settings(c: App<'_>, settings: Value) -> Reply<AppSettings> {
-    Ok(c.update_settings(&settings)?)
+    Ok(c.save_runtime_settings(&settings).await?)
 }
 #[tauri::command]
 pub async fn list_models(c: App<'_>) -> Reply<Vec<ModelCatalogItem>> {

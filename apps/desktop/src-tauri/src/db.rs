@@ -53,11 +53,11 @@ impl Table {
 }
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        let c = Connection::open(path)?;
+        let mut c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
-        c.execute_batch(r#"
- PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;
- BEGIN IMMEDIATE;
+        c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(r#"
  CREATE TABLE IF NOT EXISTS servers(id TEXT PRIMARY KEY, doc TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, doc TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS folders(id TEXT PRIMARY KEY,doc TEXT NOT NULL,
@@ -78,11 +78,10 @@ impl Db {
  CREATE TABLE IF NOT EXISTS task_sessions(task TEXT REFERENCES tasks(id) ON DELETE CASCADE,session TEXT REFERENCES sessions(id) ON DELETE CASCADE,PRIMARY KEY(task,session));
  CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY,task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,doc TEXT NOT NULL);
  CREATE TRIGGER IF NOT EXISTS unlink_task AFTER DELETE ON tasks BEGIN UPDATE sessions SET doc=json_set(doc,'$.linkedTaskId',NULL) WHERE doc->>'linkedTaskId'=old.id; END;
- PRAGMA user_version=1;
  UPDATE servers SET doc=json_set(doc,'$.status','disconnected') WHERE doc->>'status'!='disconnected';
  UPDATE sessions SET doc=json_set(doc,'$.status','idle') WHERE doc->>'status' IN ('starting','running','waiting_approval','waiting_input');
- COMMIT;
  "#)?;
+        tx.commit()?;
         if let Err(e) = crate::token_usage::init(&c) {
             log::warn!("Could not initialize token usage index: {e:#}");
         }
@@ -231,6 +230,34 @@ impl Db {
         let c = self.0.lock();
         let v = patch(Self::read(&c, t, id)?, &p, keys)?;
         save_checked::<T>(&c, t, v)
+    }
+    pub fn restore_session_config(
+        &self,
+        id: &str,
+        previous: &Value,
+        changes: &Value,
+    ) -> Result<()> {
+        let c = self.0.lock();
+        let mut current = Self::read(&c, Sessions, id)?;
+        let fields = current
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("expected session object"))?;
+        for key in changes
+            .as_object()
+            .ok_or_else(|| anyhow!("expected config object"))?
+            .keys()
+        {
+            match previous.get(key) {
+                Some(value) => {
+                    fields.insert(key.clone(), value.clone());
+                }
+                None => {
+                    fields.remove(key);
+                }
+            }
+        }
+        save_checked::<AgentSessionRecord>(&c, Sessions, current)?;
+        Ok(())
     }
     pub fn project(
         &self,
@@ -579,7 +606,7 @@ impl Db {
             .as_ref()
             .and_then(|f| f["sshServerId"].as_str())
             .unwrap_or("local");
-        let v = json!({
+        let mut v = json!({
             "id": id(),
             "projectId": project,
             "scope": scope,
@@ -594,6 +621,9 @@ impl Db {
             "nodeHost": host,
             "createdAt": now(),
         });
+        if parent.is_none() {
+            v["requestedApprovalMode"] = requested;
+        }
         let session = save_checked::<AgentSessionRecord>(&c, Sessions, v)?;
         c.commit()?;
         Ok(session)

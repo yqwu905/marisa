@@ -245,6 +245,7 @@ export interface AgentSessionRecord {
   model: string | null;
   thinkingLevel: string | null;
   approvalMode: ApprovalMode;
+  requestedApprovalMode?: ApprovalMode;
   status: SessionStatus;
   /** "local" or an SshServer.id */
   nodeHost: string;
@@ -354,9 +355,11 @@ export interface ApprovalRequest {
 }
 
 export interface ApprovalDecision {
+  approvedByUser?: boolean;
   requestId: string;
   approved: boolean;
   reason?: string | null;
+  recheck?: boolean;
 }
 
 export interface ChatToolCallView {

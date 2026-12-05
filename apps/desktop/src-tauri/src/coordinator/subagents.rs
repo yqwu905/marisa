@@ -111,18 +111,11 @@ impl Core {
         };
         ensure!(!prompt.trim().is_empty(), "prompt is empty");
         let mut config = json!({});
-        if let Some(id) = existing {
-            let child = self.db.get(Sessions, id)?;
+        if existing.is_some() {
             for key in ["model", "thinkingLevel"] {
                 if let Some(value) = p[key].as_str() {
                     config[key] = json!(value);
                 }
-            }
-            let floor = self
-                .db
-                .effective_mode(field(&child, "nodeHost")?, &parent["approvalMode"])?;
-            if serde_json::from_value::<ApprovalMode>(child["approvalMode"].clone())? < floor {
-                config["approvalMode"] = json!(floor);
             }
         }
         let permit = self.admit_work().await?;

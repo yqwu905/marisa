@@ -176,7 +176,9 @@ async fn approval_and_question_target_the_root_session_and_respect_settings() ->
         assert!(core.approve(ApprovalDecision {
             request_id: id,
             approved: true,
-            reason: None
+            approved_by_user: None,
+            recheck: None,
+            reason: None,
         })?);
         assert_eq!(call.await?["approved"], true);
     }

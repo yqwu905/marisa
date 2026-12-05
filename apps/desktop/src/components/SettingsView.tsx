@@ -104,6 +104,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const instantSeqRef = useRef(0);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
   const [checking, setChecking] = useState(false);
 
   useEffect(() => {
@@ -145,10 +146,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setSaving(true);
     setSavedNotice(false);
     try {
-      await onSaveSettings(form);
+      await onSaveSettings({
+        defaultApprovalMode: form.defaultApprovalMode,
+        smartApprovalModel: form.smartApprovalModel,
+        defaultUpstreamProxyMode: form.defaultUpstreamProxyMode,
+        defaultUpstreamProxyUrl: form.defaultUpstreamProxyUrl,
+        sidecarIdleTimeoutSec: form.sidecarIdleTimeoutSec,
+        autoCheckUpdates: form.autoCheckUpdates,
+        includePrereleaseUpdates: form.includePrereleaseUpdates,
+      });
+      setSaveFailed(false);
       setSavedNotice(true);
     } catch {
-      // Error banner is handled by store.updateSettings
+      setSaveFailed(true);
     } finally {
       setSaving(false);
     }
@@ -588,7 +598,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
               <button
                 type="submit"
-                disabled={saving || !hasUnsavedGeneral}
+                disabled={saving || (!hasUnsavedGeneral && !saveFailed)}
                 className="orca-btn-primary h-8 px-4 text-[12.5px]"
               >
                 {saving ? "保存中…" : "保存"}

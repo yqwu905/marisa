@@ -42,6 +42,7 @@ struct Observed {
     temporary_upload: Option<String>,
     cleaned_upload: bool,
     launches: usize,
+    session_calls: Vec<String>,
     ports: Vec<u32>,
     agent: Option<ChannelId>,
     terminated: bool,
@@ -353,15 +354,25 @@ impl server::Handler for Host {
                 };
                 let stream = self.channels.remove(&id).unwrap().into_stream();
                 let (r, w) = tokio::io::split(stream);
+                let observed = self.observed.clone();
                 let p = rpc_peer::Peer::spawn(
                     r,
                     w,
-                    Arc::new(move |m, _| {
+                    Arc::new(move |m, params| {
+                        if m.starts_with("session.") {
+                            observed.lock().session_calls.push(m.clone());
+                        }
                         async move {
                             ensure!(!fail_ping, "agent startup error");
-                            ensure!(m == "runtime.ping", "unknown mock method");
-                            let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true});
-                            if !legacy { result["agentTools"] = json!(true); result["turnIds"] = json!(true); }
+                            match m.as_str() {
+                                "session.open" => return Ok(json!({"sessionId":params["session"]["id"]})),
+                                "session.abort" => return Ok(json!({"aborted":true})),
+                                "session.close" => return Ok(json!({"closed":true})),
+                                "runtime.ping" => {}
+                                _ => anyhow::bail!("unknown mock method {m}"),
+                            }
+                            let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true,"agentTools":true,"turnIds":true});
+                            if !legacy { result["approvalRecheck"] = json!(true); }
                             Ok(result)
                         }.boxed()
                     }),
@@ -851,48 +862,86 @@ async fn directory_browser_reuses_sftp_without_deploying_and_reconnects_after_in
     }).await?
 }
 
-#[tokio::test]
-async fn directory_browser_timeout_closes_its_channel_without_closing_the_agent_sftp() -> Result<()>
-{
-    tokio::time::timeout(Duration::from_secs(25), async {
-        let root = tempfile::tempdir()?;
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
-        let state = Arc::new(Mutex::new(Observed {
-            installed: true,
-            ..Observed::default()
-        }));
-        let key: PrivateKey =
-            Ed25519Keypair::from(Ed25519PrivateKey::from_bytes(&rand::random())).into();
-        let host = Host {
-            identity: key.public_key().clone(),
-            observed: state.clone(),
-            channels: HashMap::new(),
-            sftp_channels: HashMap::new(),
-            pty: None,
-        };
-        let server = tokio::spawn(async move {
-            // Only the Agent connection is accepted. Browsing must reuse its transport.
-            let (stream, _) = listener.accept().await?;
-            let config = Arc::new(server::Config {
-                keys: vec![key],
-                ..Default::default()
-            });
-            server::run_stream(config, stream, host).await?.await
+async fn unproxied_ssh_server(
+    core: &coordinator::Core,
+) -> Result<(String, Shared, tokio::task::JoinHandle<Result<()>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let state = Arc::new(Mutex::new(Observed {
+        installed: true,
+        ..Observed::default()
+    }));
+    let key: PrivateKey =
+        Ed25519Keypair::from(Ed25519PrivateKey::from_bytes(&rand::random())).into();
+    let host = Host {
+        identity: key.public_key().clone(),
+        observed: state.clone(),
+        channels: HashMap::new(),
+        sftp_channels: HashMap::new(),
+        pty: None,
+    };
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let config = Arc::new(server::Config {
+            keys: vec![key],
+            ..Default::default()
         });
+        server::run_stream(config, stream, host).await?.await
+    });
+    let row = core
+        .save_server(
+            None,
+            json!({"name":"unproxied SSH","host":"127.0.0.1","port":port,"username":"tester",
+                "authMethod":"password","secret":"test-only","proxyEnabled":false,"defaultApprovalMode":"auto"}),
+        )
+        .await?;
+    let id = row["id"].as_str().unwrap();
+    Ok((id.to_owned(), state, server))
+}
+
+#[tokio::test]
+async fn invalid_custom_model_does_not_relax_or_isolate_an_ssh_session() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let root = tempfile::tempdir()?;
         let core = coordinator::Core::new(
             root.path().into(),
             root.path().into(),
             Arc::new(|_, _| Ok(())),
         )?;
-        let row = core
-            .save_server(
-                None,
-                json!({"name":"stalled browser","host":"127.0.0.1","port":port,"username":"tester",
-                    "authMethod":"password","secret":"test-only","proxyEnabled":false}),
-            )
-            .await?;
-        let id = row["id"].as_str().unwrap();
+        let (host, state, server) = unproxied_ssh_server(&core).await?;
+        let project = core.db.project(None, &json!({"name":"P"}), &models::ApprovalMode::Ask)?;
+        let folder = core.db.folder(None, &json!({"projectId":project["id"],"alias":"ssh","locationType":"ssh","sshServerId":host,"path":"/work"}))?;
+        let session = core.db.session(
+            &json!({"projectId":project["id"],"scope":"folder","folderId":folder["id"],"model":"provider/original"}),
+            None,
+        )?;
+        let id = db::field(&session, "id")?;
+        core.open(id).await?;
+        let before = core.db.get(db::Table::Sessions, id)?;
+        assert_eq!(before["approvalMode"], "ask");
+        let error = core.config(id, json!({"approvalMode":"auto","model":"marisa-custom-test/m"})).await.unwrap_err();
+        assert!(error.to_string().contains("开启代理"), "{error:#}");
+        assert_eq!(core.db.get(db::Table::Sessions, id)?, before);
+        core.open(id).await?;
+        assert_eq!(state.lock().session_calls, ["session.open"]);
+        core.shutdown().await;
+        check_fixture_disconnect(server.await?)?;
+        Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn directory_browser_timeout_closes_its_channel_without_closing_the_agent_sftp() -> Result<()>
+{
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let root = tempfile::tempdir()?;
+        let core = coordinator::Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let (host, state, server) = unproxied_ssh_server(&core).await?;
+        let id = host.as_str();
         let node = core.node(id, false).await?;
         let remote = node.remote.as_deref().unwrap();
         core.complete_ssh_directory(id, "/", None).await?;

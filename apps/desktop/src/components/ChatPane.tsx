@@ -217,7 +217,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   if (!session) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-6 bg-[var(--bg)] p-8">
+      <div className="flex min-w-0 flex-1 flex-col items-center justify-center gap-6 bg-[var(--bg)] p-8">
         <div className="flex flex-col items-center gap-3">
           <div className="flex h-12 w-12 items-center justify-center rounded-[12px] border border-[var(--border-strong)] bg-[var(--surface-2)] text-[20px] font-bold tracking-tight text-[var(--fg)] shadow-[var(--shadow-card)]">
             M
@@ -339,7 +339,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col bg-[var(--bg)]">
+    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg)]">
       {/* Slim Contextual Meta Header */}
       <div className="shrink-0 border-b border-[var(--border)] bg-[var(--bg)]">
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2">

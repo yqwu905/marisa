@@ -333,3 +333,10 @@
   background-color: var(--info-bg);
   color: var(--info);
 }
+
+html.is-resizing-col,
+html.is-resizing-col * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}

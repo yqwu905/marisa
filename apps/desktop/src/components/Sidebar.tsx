@@ -34,7 +34,10 @@ import type {
   UpdateState,
 } from "@marisa/shared";
 
+import { SIDEBAR_WIDTH_BOUNDS } from "../lib/sidebarLayout";
+
 interface SidebarProps {
+  width?: number;
   projects: Project[];
   activeProjectId: string | null;
   sidebarProjectMode: SidebarProjectMode;
@@ -91,6 +94,7 @@ function shortModelLabel(model: string | null): string | null {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
+  width = SIDEBAR_WIDTH_BOUNDS.left.default,
   projects,
   activeProjectId,
   sidebarProjectMode,
@@ -482,7 +486,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     projects.find((p) => p.id === activeProjectId) ?? null;
 
   return (
-    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--sidebar)] select-none xl:w-[272px]">
+    <aside
+      style={{ width }}
+      className="flex h-full min-w-0 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--sidebar)] select-none"
+    >
       {/* Top Bar */}
       <div className="flex h-10 shrink-0 items-center justify-between px-3">
         <button

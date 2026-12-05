@@ -22,6 +22,7 @@ import type {
 } from "@marisa/shared";
 import { useMarisaStore } from "./state/useMarisaStore";
 import { Sidebar } from "./components/Sidebar";
+import { SidebarResizeHandle } from "./components/SidebarResizeHandle";
 import { ChatPane } from "./components/ChatPane";
 import { TaskBoardPanel } from "./components/TaskBoardPanel";
 import { MemoryPanel } from "./components/MemoryPanel";
@@ -30,6 +31,7 @@ import { SettingsView, type SettingsTabId } from "./components/SettingsView";
 import { TokenStatsPanel } from "./components/TokenStatsPanel";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateModal, type BlockedActiveWorkState } from "./components/UpdateModal";
+import { useSidebarWidths } from "./lib/sidebarLayout";
 import { readStoredThemeMode, useResolvedTheme } from "./lib/theme";
 
 const LazyFilePreviewTab = React.lazy(() => import("./components/FilePreviewTab"));
@@ -381,6 +383,7 @@ export const App: React.FC = () => {
   const showTasksBoard = activeTabId === "tasks";
   const showChat = !activeAuxTab && !showTokenStats && !showSettings && !showTasksBoard;
   const showRightDrawer = rightDrawerOpen && Boolean(activeProject) && showChat;
+  const sidebarLayout = useSidebarWidths(showRightDrawer);
 
   const modalProject =
     projectModalState?.mode === "edit"
@@ -398,6 +401,7 @@ export const App: React.FC = () => {
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left Sidebar */}
         <Sidebar
+          width={sidebarLayout.widths.left}
           projects={store.projects}
           activeProjectId={store.activeProjectId}
           sidebarProjectMode={sidebarProjectMode}
@@ -450,6 +454,19 @@ export const App: React.FC = () => {
           onDeleteSession={(id) => void store.deleteSession(id)}
           onOpenFilePreview={openFilePreview}
           onOpenTerminal={openTerminal}
+        />
+
+        <SidebarResizeHandle
+          side="left"
+          width={sidebarLayout.widths.left}
+          minWidth={sidebarLayout.bounds.left.min}
+          maxWidth={sidebarLayout.bounds.left.max}
+          onResizeStart={sidebarLayout.startResize}
+          onResizeDrag={sidebarLayout.dragResize}
+          onResizeEnd={sidebarLayout.endResize}
+          onStep={sidebarLayout.stepSidebarWidth}
+          onSetWidth={sidebarLayout.setSidebarWidth}
+          onReset={sidebarLayout.resetSidebarWidth}
         />
 
         {/* Center Main Column */}
@@ -646,7 +663,7 @@ export const App: React.FC = () => {
           <div className="flex min-h-0 flex-1 overflow-hidden">
             <div className="flex min-h-0 min-w-0 flex-1">
               {/* Chat / Home View */}
-              <div className={showChat ? "flex min-h-0 flex-1" : "hidden"}>
+              <div className={showChat ? "flex min-h-0 min-w-0 flex-1" : "hidden"}>
                 <ChatPane
                   session={activeSession}
                   recentSessions={recentSessions}
@@ -723,7 +740,7 @@ export const App: React.FC = () => {
 
               {/* Dedicated Full-Page Kanban Tasks View */}
               {showTasksBoard && (
-                <div className="flex min-h-0 flex-1">
+                <div className="flex min-h-0 min-w-0 flex-1">
                   {activeProject ? (
                     <TaskBoardPanel
                       variant="kanban"
@@ -749,7 +766,7 @@ export const App: React.FC = () => {
 
               {/* Unified Full-Page Settings View */}
               {showSettings && store.settings && (
-                <div className="flex min-h-0 flex-1">
+                <div className="flex min-h-0 min-w-0 flex-1">
                   <SettingsView
                     activeTab={settingsSubTab}
                     onChangeTab={setSettingsSubTab}
@@ -781,7 +798,7 @@ export const App: React.FC = () => {
 
               {/* Token Stats Tab */}
               {tokenStatsTabOpen && (
-                <div className={showTokenStats ? "flex min-h-0 flex-1" : "hidden"}>
+                <div className={showTokenStats ? "flex min-h-0 min-w-0 flex-1" : "hidden"}>
                   <TokenStatsPanel
                     visible={showTokenStats}
                     initialProjectFilter={tokenStatsFilterSeed}
@@ -797,7 +814,7 @@ export const App: React.FC = () => {
                 return (
                   <div
                     key={tab.id}
-                    className={visible ? "flex min-h-0 flex-1" : "hidden"}
+                    className={visible ? "flex min-h-0 min-w-0 flex-1" : "hidden"}
                   >
                     <Suspense
                       fallback={
@@ -819,63 +836,80 @@ export const App: React.FC = () => {
 
             {/* Right Collapsible Sidebar: Status-Grouped Tasks & Memory */}
             {showRightDrawer && activeProject && (
-              <aside className="flex h-full w-72 shrink-0 flex-col border-l border-[var(--border)] bg-[var(--bg-drawer)] xl:w-80">
-                <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border)] px-2.5">
-                  <div className="inline-flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setRightTab("tasks")}
-                      className={`rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition ${
-                        rightTab === "tasks"
-                          ? "bg-[var(--surface-2)] text-[var(--fg)]"
-                          : "text-[var(--fg-3)] hover:text-[var(--fg)]"
-                      }`}
-                    >
-                      任务 ({activeProjectTasks.length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRightTab("memory")}
-                      className={`rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition ${
-                        rightTab === "memory"
-                          ? "bg-[var(--surface-2)] text-[var(--fg)]"
-                          : "text-[var(--fg-3)] hover:text-[var(--fg)]"
-                      }`}
-                    >
-                      Memory ({store.memoryFiles.length})
-                    </button>
+              <>
+                <SidebarResizeHandle
+                  side="right"
+                  width={sidebarLayout.widths.right}
+                  minWidth={sidebarLayout.bounds.right.min}
+                  maxWidth={sidebarLayout.bounds.right.max}
+                  onResizeStart={sidebarLayout.startResize}
+                  onResizeDrag={sidebarLayout.dragResize}
+                  onResizeEnd={sidebarLayout.endResize}
+                  onStep={sidebarLayout.stepSidebarWidth}
+                  onSetWidth={sidebarLayout.setSidebarWidth}
+                  onReset={sidebarLayout.resetSidebarWidth}
+                />
+                <aside
+                  style={{ width: sidebarLayout.widths.right }}
+                  className="flex h-full min-w-0 shrink-0 flex-col border-l border-[var(--border)] bg-[var(--bg-drawer)]"
+                >
+                  <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border)] px-2.5">
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setRightTab("tasks")}
+                        className={`rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition ${
+                          rightTab === "tasks"
+                            ? "bg-[var(--surface-2)] text-[var(--fg)]"
+                            : "text-[var(--fg-3)] hover:text-[var(--fg)]"
+                        }`}
+                      >
+                        任务 ({activeProjectTasks.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRightTab("memory")}
+                        className={`rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition ${
+                          rightTab === "memory"
+                            ? "bg-[var(--surface-2)] text-[var(--fg)]"
+                            : "text-[var(--fg-3)] hover:text-[var(--fg)]"
+                        }`}
+                      >
+                        Memory ({store.memoryFiles.length})
+                      </button>
+                    </div>
                   </div>
-                </div>
 
-                <div className="min-h-0 flex-1">
-                  {rightTab === "tasks" ? (
-                    <TaskBoardPanel
-                      variant="drawer"
-                      projectId={activeProject.id}
-                      tasks={activeProjectTasks}
-                      folders={activeProjectFolders}
-                      focusedTaskId={focusedTaskId}
-                      onSelectTask={setFocusedTaskId}
-                      onCreateTask={store.createTask}
-                      onUpdateTask={store.updateTask}
-                      onDeleteTask={store.deleteTask}
-                      onLaunchTaskSession={(t, fid) =>
-                        void handleLaunchTaskSession(t, fid)
-                      }
-                      onOpenFullBoard={() => setActiveTabId("tasks")}
-                    />
-                  ) : (
-                    <MemoryPanel
-                      key={activeProject.id}
-                      projectId={activeProject.id}
-                      files={store.memoryFiles}
-                      onReadFile={store.readMemoryFile}
-                      onWriteFile={store.writeMemoryFile}
-                      onDeleteFile={store.deleteMemoryFile}
-                    />
-                  )}
-                </div>
-              </aside>
+                  <div className="min-h-0 flex-1">
+                    {rightTab === "tasks" ? (
+                      <TaskBoardPanel
+                        variant="drawer"
+                        projectId={activeProject.id}
+                        tasks={activeProjectTasks}
+                        folders={activeProjectFolders}
+                        focusedTaskId={focusedTaskId}
+                        onSelectTask={setFocusedTaskId}
+                        onCreateTask={store.createTask}
+                        onUpdateTask={store.updateTask}
+                        onDeleteTask={store.deleteTask}
+                        onLaunchTaskSession={(t, fid) =>
+                          void handleLaunchTaskSession(t, fid)
+                        }
+                        onOpenFullBoard={() => setActiveTabId("tasks")}
+                      />
+                    ) : (
+                      <MemoryPanel
+                        key={activeProject.id}
+                        projectId={activeProject.id}
+                        files={store.memoryFiles}
+                        onReadFile={store.readMemoryFile}
+                        onWriteFile={store.writeMemoryFile}
+                        onDeleteFile={store.deleteMemoryFile}
+                      />
+                    )}
+                  </div>
+                </aside>
+              </>
             )}
           </div>
         </main>

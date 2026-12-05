@@ -25,6 +25,39 @@ it("correlates thinking and text, converts cumulative tool output to deltas and 
   ]);
 });
 
+it("settles with the last assistant result, compaction failure, or cancellation", () => {
+  const events: SessionEventPayload[] = [];
+  const translate = eventTranslator(e => events.push(e));
+  const end = (stopReason: string, errorMessage?: string) => translate({ type: "message_end",
+    message: { role: "assistant", content: [], stopReason, errorMessage } } as unknown as AgentSessionEvent);
+  const compactError = () => translate({ type: "compaction_end", errorMessage: "compaction failed" } as AgentSessionEvent);
+  const settle = (expected: object) => {
+    translate({ type: "agent_settled", aborted: false });
+    expect(events.at(-1)).toEqual({ kind: "status_changed", status: "idle", ...expected });
+  };
+
+  translate({ type: "agent_start" });
+  end("error", "provider failed");
+  settle({ outcome: "failed", detail: "provider failed" });
+  translate({ type: "agent_start" });
+  settle({ outcome: "completed" });
+  translate({ type: "agent_start" });
+  end("error");
+  settle({ outcome: "failed", detail: "Model request failed" });
+  translate({ type: "agent_start" });
+  end("error", "transient");
+  compactError();
+  translate({ type: "prompt_error", message: "accepted prompt failed" });
+  end("stop");
+  settle({ outcome: "completed" });
+  translate({ type: "agent_start" });
+  compactError();
+  settle({ outcome: "failed", detail: "compaction failed" });
+  translate({ type: "agent_start" });
+  end("aborted");
+  settle({ outcome: "aborted" });
+});
+
 it("measures the first output delta, throttles provider counts, and keeps reasoning within output", () => {
   let now = 1000;
   const clock = vi.spyOn(performance, "now").mockImplementation(() => now);

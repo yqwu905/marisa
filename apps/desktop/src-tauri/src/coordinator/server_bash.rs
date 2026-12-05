@@ -618,6 +618,8 @@ mod tests {
                 policy_unconfirmed: false,
                 smart_approval_model_gen: 0,
                 closing: false,
+                notification_turn: None,
+                deferred_abort_notification: None,
             },
         );
         let resolve = |mut args: Value| {

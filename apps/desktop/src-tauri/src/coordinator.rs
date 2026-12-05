@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod notification_tests;
 mod server_bash;
 mod subagents;
 use crate::{
@@ -6,6 +8,7 @@ use crate::{
     memory::Memory,
     model_settings::{ModelSettings, CUSTOM_PREFIX},
     models::*,
+    notifications::{self, DesktopNotification, Notify},
     rpc_peer::{Handler, Peer, RpcRemoteError, RpcUnsentError},
     session_store::SessionStore,
     sidecar,
@@ -38,6 +41,12 @@ pub struct Node {
     generation: String,
     local_model_gateway: OnceCell<(String, String)>,
 }
+#[derive(Clone, Copy)]
+enum NodeStop {
+    Requested,
+    Disconnected,
+}
+
 struct Binding {
     generation: String,
     project: String,
@@ -47,6 +56,16 @@ struct Binding {
     policy_unconfirmed: bool,
     smart_approval_model_gen: u64,
     closing: bool,
+    notification_turn: Option<NotificationTurn>,
+    deferred_abort_notification: Option<DeferredAbortNotification>,
+}
+struct DeferredAbortNotification {
+    notification: DesktopNotification,
+    explicit_outcome: bool,
+}
+#[derive(Default)]
+struct NotificationTurn {
+    error: Option<String>,
 }
 struct PendingQuestion {
     turn_id: u64,
@@ -102,6 +121,7 @@ pub struct Core {
     pub(crate) root: PathBuf,
     resources: PathBuf,
     events: Events,
+    notify: Option<Notify>,
     nodes: Mutex<HashMap<String, Arc<Node>>>,
     sftp_browsers: Mutex<SftpBrowserCache>,
     sftp_admission: RwLock<()>,
@@ -129,6 +149,8 @@ pub fn defaults() -> AppSettings {
         include_prerelease_updates: false,
         theme_mode: default_theme_mode(),
         sidebar_project_mode: default_sidebar_project_mode(),
+        notify_on_approval: true,
+        notify_on_completion: true,
     }
 }
 enum ImportCheck<'a> {
@@ -252,6 +274,7 @@ impl Core {
             resources,
             env!("CARGO_PKG_VERSION").to_string(),
             events,
+            None,
         )
     }
     pub fn new_with_version(
@@ -259,6 +282,7 @@ impl Core {
         resources: PathBuf,
         version: String,
         events: Events,
+        notify: Option<Notify>,
     ) -> Result<Arc<Self>> {
         credentials::private_dir(&root)?;
         let instance_lock = crate::updater::register_instance(&root, &version)?;
@@ -296,6 +320,7 @@ impl Core {
             root,
             resources,
             events,
+            notify,
             nodes: Default::default(),
             sftp_browsers: Default::default(),
             sftp_admission: Default::default(),
@@ -314,6 +339,11 @@ impl Core {
     }
     pub fn events(&self) -> Events {
         self.events.clone()
+    }
+    fn notify(&self, notification: Option<DesktopNotification>) {
+        if let (Some(notify), Some(notification)) = (&self.notify, notification) {
+            notify(notification);
+        }
     }
     pub fn update_settings(&self, patch: &Value) -> Result<AppSettings> {
         Ok(self.save_settings(patch)?.0)
@@ -334,6 +364,8 @@ impl Core {
                 "includePrereleaseUpdates",
                 "themeMode",
                 "sidebarProjectMode",
+                "notifyOnApproval",
+                "notifyOnCompletion",
             ],
         )?;
         let next: AppSettings = serde_json::from_value(v)?;
@@ -427,7 +459,12 @@ impl Core {
             {
                 return Ok(n);
             }
-            self.stop_node(host).await?;
+            let reason = if force {
+                NodeStop::Requested
+            } else {
+                NodeStop::Disconnected
+            };
+            self.stop_node(host, reason).await?;
         }
         let generation = db::id();
         let handler = self.handler(generation.clone());
@@ -487,9 +524,18 @@ impl Core {
         };
         let n = Arc::new(node);
         self.nodes.lock().insert(host.into(), n.clone());
+        self.watch_node_disconnect(host, &n);
+        Ok(n)
+    }
+
+    fn watch_node_disconnect(
+        self: &Arc<Self>,
+        host: &str,
+        node: &Node,
+    ) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
-        let closed = n.peer.closed();
-        let gen = n.generation.clone();
+        let closed = node.peer.closed();
+        let gen = node.generation.clone();
         let h = host.to_owned();
         tokio::spawn(async move {
             closed.cancelled().await;
@@ -498,7 +544,7 @@ impl Core {
                 let _g = lock.lock().await;
                 let current = c.nodes.lock().get(&h).is_some_and(|n| n.generation == gen);
                 if current {
-                    let _ = c.stop_node(&h).await;
+                    let _ = c.stop_node(&h, NodeStop::Disconnected).await;
                     if h != "local" {
                         let _ = c.server_state(
                             &h,
@@ -507,8 +553,7 @@ impl Core {
                     }
                 }
             }
-        });
-        Ok(n)
+        })
     }
     pub async fn complete_ssh_directory(
         &self,
@@ -670,16 +715,26 @@ impl Core {
                     })
                     && c.last_local.lock().elapsed().as_secs() >= timeout;
                 if reap {
-                    let _ = c.stop_node("local").await;
+                    let _ = c.stop_node("local", NodeStop::Requested).await;
                 }
             }
         });
     }
-    async fn stop_node(&self, host: &str) -> Result<()> {
+    async fn stop_node(&self, host: &str, reason: NodeStop) -> Result<()> {
         self.close_sftp_browser(host).await;
         let n = self.nodes.lock().get(host).cloned();
         if let Some(n) = n {
             n.peer.close();
+            let detail = match reason {
+                NodeStop::Requested => None,
+                NodeStop::Disconnected if host == "local" => Some("本地 Agent 进程意外退出"),
+                NodeStop::Disconnected => Some("SSH 连接已断开"),
+            };
+            for notification in self.release_node_bindings(&n.generation, detail) {
+                if !self.exiting.load(Ordering::SeqCst) {
+                    self.notify(Some(notification));
+                }
+            }
             if let Some(mut exited) = n.exited.clone() {
                 tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|done| *done))
                     .await
@@ -687,28 +742,51 @@ impl Core {
                     .context("Could not confirm local sidecar exit")?;
             }
             self.nodes.lock().remove(host);
-            let ids: Vec<_> = self
-                .bindings
-                .lock()
-                .iter()
-                .filter(|(_, b)| b.generation == n.generation)
-                .map(|(s, _)| s.clone())
-                .collect();
-            for id in ids {
-                self.release(&id);
-                if self
-                    .db
-                    .get(Sessions, &id)
-                    .is_ok_and(|s| s["status"] != "paused")
-                {
-                    let _ = self.set_status(&id, "idle");
-                }
-            }
             if let Some(r) = &n.remote {
                 r.close().await;
             }
         }
         Ok(())
+    }
+    fn release_node_bindings(
+        &self,
+        generation: &str,
+        disconnect_detail: Option<&str>,
+    ) -> Vec<DesktopNotification> {
+        let _events = self.notification_gate.lock();
+        let _gate = self.input_gate.lock();
+        let notify =
+            !self.exiting.load(Ordering::SeqCst) && self.settings.lock().notify_on_completion;
+        let ids: Vec<_> = self
+            .bindings
+            .lock()
+            .iter()
+            .filter(|(_, binding)| binding.generation == generation)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut notifications = Vec::new();
+        for id in ids {
+            let binding = self.release_locked(&id);
+            let session = self.db.get(Sessions, &id);
+            if let (true, Some(b)) = (notify, binding) {
+                if let Some(deferred) = b.deferred_abort_notification.filter(|d| d.explicit_outcome)
+                {
+                    notifications.push(deferred.notification);
+                } else if let (Some(detail), true, Ok(session)) = (
+                    disconnect_detail,
+                    !b.closing && b.notification_turn.is_some(),
+                    &session,
+                ) {
+                    notifications.extend(DesktopNotification::settled(session, true, Some(detail)));
+                }
+            }
+            if let Ok(session) = session {
+                if session["status"] != "paused" {
+                    let _ = self.set_status_locked(&id, "idle");
+                }
+            }
+        }
+        notifications
     }
     fn ssh_servers(&self) -> Result<Vec<SshServer>> {
         self.db
@@ -866,7 +944,7 @@ impl Core {
                 .iter()
                 .any(|key| old[key] != saved[key]);
             if invalidate && self.nodes.lock().contains_key(id) {
-                self.stop_node(id).await?;
+                self.stop_node(id, NodeStop::Requested).await?;
                 return Ok(Some(self.server_state(
                     id,
                     json!({"status":"disconnected","lastError":null}),
@@ -965,7 +1043,7 @@ impl Core {
         {
             bail!("remove server folders before deleting this server");
         }
-        self.stop_node(id).await?;
+        self.stop_node(id, NodeStop::Requested).await?;
         self.server_state(id, json!({"status":"disconnected","lastError":null}))?;
         let _g = self.credentials_gate.lock();
         let removed = self.db.delete(Servers, id)?;
@@ -975,7 +1053,7 @@ impl Core {
     pub async fn disconnect(&self, id: &str) -> Result<Value> {
         let lock = self.lock(format!("node/{id}"));
         let _g = lock.lock().await;
-        self.stop_node(id).await?;
+        self.stop_node(id, NodeStop::Requested).await?;
         self.server_state(id, json!({"status":"disconnected","lastError":null}))
     }
     pub fn ensure_accepting_work(&self) -> Result<()> {
@@ -1071,7 +1149,7 @@ impl Core {
         {
             let local = self.lock("node/local".into());
             let _local = local.lock().await;
-            self.stop_node("local").await?;
+            self.stop_node("local", NodeStop::Requested).await?;
             let tracked = std::mem::take(&mut *self.local_sidecar_exits.lock());
             for mut exited in tracked {
                 if !*exited.borrow() {
@@ -1086,19 +1164,23 @@ impl Core {
         for h in hosts {
             let lock = self.lock(format!("node/{h}"));
             let _lifecycle = lock.lock().await;
-            self.stop_node(&h).await?;
+            self.stop_node(&h, NodeStop::Requested).await?;
         }
         Ok(())
     }
     fn release(&self, id: &str) {
         let _events = self.notification_gate.lock();
         let _gate = self.input_gate.lock();
-        self.bindings.lock().remove(id);
+        self.release_locked(id);
+    }
+    fn release_locked(&self, id: &str) -> Option<Binding> {
+        let binding = self.bindings.lock().remove(id);
         self.pending_timings.lock().remove(id);
         self.cancel_pending_locked(id, "Session closed or disconnected");
         if let Some(t) = self.turns.lock().remove(id) {
             let _ = t.reply.send(("Session closed".into(), true));
         }
+        binding
     }
     fn cancel_pending(&self, id: &str, reason: &str) {
         let _gate = self.input_gate.lock();
@@ -1466,6 +1548,8 @@ impl Core {
                 policy_unconfirmed: false,
                 smart_approval_model_gen: 0,
                 closing: false,
+                notification_turn: None,
+                deferred_abort_notification: None,
             },
         );
         let (smart_model, model_gen) = self.approval_model_snapshot();
@@ -1519,6 +1603,7 @@ impl Core {
                 "idle" | "paused" | "closed" | "error" => {
                     b.busy = false;
                     b.active_turn = None;
+                    b.notification_turn = None;
                 }
                 _ => {}
             }
@@ -1582,6 +1667,7 @@ impl Core {
         let (smart_model, model_gen) = self.approval_model_snapshot();
         let already_running = {
             let _pausing = self.pausing.lock();
+            let _aborting = self.aborting.lock();
             let _gate = self.input_gate.lock();
             ensure!(!stop.is_cancelled(), "Delegation aborted");
             let bindings = self.bindings.lock();
@@ -1593,6 +1679,12 @@ impl Core {
             if !already_running {
                 drop(bindings);
                 self.set_status_locked(id, "running")?;
+                if session["scope"] != "subagent" {
+                    if let Some(binding) = self.bindings.lock().get_mut(id) {
+                        binding.deferred_abort_notification = None;
+                        binding.notification_turn = Some(NotificationTurn::default());
+                    }
+                }
             }
             already_running
         };
@@ -1606,9 +1698,39 @@ impl Core {
         if accepted {
             self.confirm_model(id, &n, model_gen);
         }
-        if !accepted && !already_running {
-            self.set_status(id, "error")?;
-        }
+        let notification = if !accepted && !already_running {
+            let aborting = self.aborting.lock();
+            let _gate = self.input_gate.lock();
+            let mut bindings = self.bindings.lock();
+            // Node teardown settles disconnected turns with the connection error.
+            if let Some(binding) = bindings
+                .get_mut(id)
+                .filter(|b| n.peer.alive() && b.generation == n.generation)
+            {
+                let turn = binding.notification_turn.take();
+                drop(bindings);
+                self.set_status_locked(id, "error")?;
+                if self.settings.lock().notify_on_completion {
+                    let notification = turn.and_then(|turn| {
+                        let rpc_error = r.as_ref().err().map(ToString::to_string);
+                        DesktopNotification::settled(
+                            &session,
+                            true,
+                            turn.error.as_deref().or(rpc_error.as_deref()),
+                        )
+                    });
+                    self.defer_during_abort(id, &aborting, notification, false)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        drop(_acceptance);
+        self.notify(notification);
         r?;
         Ok(accepted)
     }
@@ -1650,12 +1772,32 @@ impl Core {
                     .and_then(|v| {
                         let aborted = v["aborted"] == true;
                         let _gate = self.input_gate.lock();
-                        if aborted && self.bindings.lock().get(sid).is_some_and(|b| b.busy) {
-                            self.set_status_locked(sid, "idle")?;
+                        if aborted {
+                            let busy = self.bindings.lock().get_mut(sid).is_some_and(|b| {
+                                b.notification_turn = None;
+                                b.deferred_abort_notification
+                                    .take_if(|deferred| !deferred.explicit_outcome);
+                                b.busy
+                            });
+                            if busy {
+                                self.set_status_locked(sid, "idle")?;
+                            }
                         }
                         Ok(aborted)
                     })
                     .with_context(|| format!("abort {sid}"));
+            }
+            // Preserve the active turn while its disconnected node is still awaiting
+            // `release_node_bindings`, so unexpected drops still emit a failure notice.
+            let _gate = self.input_gate.lock();
+            let nodes = self.nodes.lock();
+            if let Some(binding) = self.bindings.lock().get_mut(sid) {
+                let pending_disconnect = nodes
+                    .values()
+                    .any(|n| n.generation == binding.generation && !n.peer.alive());
+                if !pending_disconnect {
+                    binding.notification_turn = None;
+                }
             }
             Ok(false)
         }))
@@ -2585,12 +2727,38 @@ impl Core {
                 }
                 return Ok(Value::Null);
             }
-            if self.db.get(Sessions, id)?["status"] != "paused" {
-                self.apply_runtime_status(&event)?;
-            }
+            let notification = if self.db.get(Sessions, id)?["status"] != "paused" {
+                self.apply_runtime_status(&event)?
+            } else {
+                None
+            };
+            drop(pausing);
+            drop(_events);
+            self.notify(notification);
             return Ok(Value::Null);
         }
         self.emit("marisa://session-stream", serde_json::to_value(&event)?)?;
+        let set_notification_error = |error| {
+            if let Some(turn) = self
+                .bindings
+                .lock()
+                .get_mut(id)
+                .and_then(|b| b.notification_turn.as_mut())
+            {
+                turn.error = error;
+            }
+        };
+        match &event.payload {
+            SessionEventPayload::Error { message } => {
+                set_notification_error(Some(notifications::compact(message, 100)))
+            }
+            // Legacy runtimes omit the outcome. A retry supersedes the previous attempt's error.
+            SessionEventPayload::MessageStart {
+                role: SessionEventPayloadRole::Assistant,
+                ..
+            } => set_notification_error(None),
+            _ => {}
+        }
         let mut turns = self.turns.lock();
         if let Some(t) = turns.get_mut(id) {
             match kind {
@@ -2609,20 +2777,27 @@ impl Core {
         Ok(Value::Null)
     }
     // Serialize both normal settlement and replay after a failed pause with input cards.
-    fn apply_runtime_status(&self, event: &SessionStreamEvent) -> Result<()> {
+    fn apply_runtime_status(
+        &self,
+        event: &SessionStreamEvent,
+    ) -> Result<Option<DesktopNotification>> {
         let SessionEventPayload::StatusChanged {
-            status, turn_id, ..
+            status,
+            turn_id,
+            detail,
+            outcome,
         } = &event.payload
         else {
             unreachable!()
         };
         let id = &event.session_id;
+        let aborting = self.aborting.lock();
         let _gate = self.input_gate.lock();
         if let Some(b) = self.bindings.lock().get_mut(id) {
             if *status == SessionStatus::Running {
                 let new_turn = turn_id.context("Running event missing turnId")?;
                 if b.closing || new_turn <= b.latest_turn {
-                    return Ok(());
+                    return Ok(None);
                 }
                 b.latest_turn = new_turn;
                 b.active_turn = Some(new_turn);
@@ -2633,10 +2808,10 @@ impl Core {
                     turn.error = None;
                 }
             } else if turn_id.is_some() && *turn_id != b.active_turn {
-                return Ok(());
+                return Ok(None);
             }
         }
-        self.db.update::<AgentSessionRecord>(
+        let session = self.db.update::<AgentSessionRecord>(
             Sessions,
             id,
             json!({"status":status}),
@@ -2649,10 +2824,15 @@ impl Core {
                 | SessionStatus::Closed
                 | SessionStatus::Paused
         );
+        let mut finished = None;
         if let Some(b) = self.bindings.lock().get_mut(id) {
             b.busy = !settled;
             if settled {
                 b.active_turn = None;
+                finished = b.notification_turn.take();
+            } else if *status == SessionStatus::Running && session["scope"] != "subagent" {
+                b.deferred_abort_notification = None;
+                b.notification_turn = Some(NotificationTurn::default());
             }
             b.closing |= *status == SessionStatus::Closed;
         }
@@ -2671,7 +2851,44 @@ impl Core {
                 let _ = t.reply.send((error.unwrap_or(t.last), failed));
             }
         }
-        self.emit("marisa://session-stream", serde_json::to_value(event)?)
+        self.emit("marisa://session-stream", serde_json::to_value(event)?)?;
+        if matches!(status, SessionStatus::Idle | SessionStatus::Error)
+            && *outcome != Some(TurnOutcome::Aborted)
+            && self.settings.lock().notify_on_completion
+        {
+            let notification = finished.and_then(|turn| {
+                DesktopNotification::settled(
+                    &session,
+                    *status == SessionStatus::Error
+                        || *outcome == Some(TurnOutcome::Failed)
+                        || (outcome.is_none() && turn.error.is_some()),
+                    detail.as_deref().or(turn.error.as_deref()),
+                )
+            });
+            return Ok(self.defer_during_abort(id, &aborting, notification, outcome.is_some()));
+        }
+        Ok(None)
+    }
+
+    fn defer_during_abort(
+        &self,
+        id: &str,
+        aborting: &HashMap<String, usize>,
+        notification: Option<DesktopNotification>,
+        explicit_outcome: bool,
+    ) -> Option<DesktopNotification> {
+        let notification = notification?;
+        if aborting.contains_key(id) {
+            if let Some(binding) = self.bindings.lock().get_mut(id) {
+                binding.deferred_abort_notification = Some(DeferredAbortNotification {
+                    notification,
+                    explicit_outcome,
+                });
+            }
+            None
+        } else {
+            Some(notification)
+        }
     }
 
     async fn callback(self: &Arc<Self>, gen: &str, m: &str, mut p: Value) -> Result<Value> {
@@ -2725,13 +2942,17 @@ impl Core {
                     return Err(e);
                 }
             }
+            let enabled = self.settings.lock().notify_on_approval;
+            if enabled {
+                self.notify(DesktopNotification::question(&s, &q));
+            }
             return Ok(json!(result.await.context("question cancelled")?));
         }
         if m == "host.approval.request" {
             let mut a: ApprovalRequest = serde_json::from_value(p["request"].clone())?;
             a.root_session_id = self.db.root_session_id(&a.session_id)?;
             let (tx, rx) = oneshot::channel();
-            {
+            let s = {
                 let policy = self.lock(format!("approval-policy/{}", a.session_id));
                 let _policy = policy.lock().await;
                 let aborting = self.aborting.lock();
@@ -2784,6 +3005,11 @@ impl Core {
                     self.restore_input_status(&a.session_id, turn_id)?;
                     return Err(error);
                 }
+                s
+            };
+            let enabled = self.settings.lock().notify_on_approval;
+            if enabled {
+                self.notify(DesktopNotification::approval(&s, &a));
             }
             return Ok(serde_json::to_value(
                 rx.await.context("approval cancelled")?,
@@ -3002,9 +3228,20 @@ impl Drop for AbortGuard<'_> {
         let mut aborting = self.core.aborting.lock();
         let count = aborting.get_mut(self.id).unwrap();
         *count -= 1;
-        if *count == 0 {
-            aborting.remove(self.id);
+        if *count != 0 {
+            return;
         }
+        aborting.remove(self.id);
+        // Only the last guard can claim a notification, atomically with reopening admission.
+        let deferred = self
+            .core
+            .bindings
+            .lock()
+            .get_mut(self.id)
+            .and_then(|b| b.deferred_abort_notification.take())
+            .map(|deferred| deferred.notification);
+        drop(aborting);
+        self.core.notify(deferred);
     }
 }
 struct TurnGuard {
@@ -3027,12 +3264,33 @@ pub(super) mod tests {
         core: &Arc<Core>,
         host: &str,
     ) -> (Peer, mpsc::UnboundedReceiver<(String, Value)>) {
+        attach_with_abort(core, host, || Ok(true))
+    }
+
+    pub(super) fn attach_with_abort(
+        core: &Arc<Core>,
+        host: &str,
+        abort_reply: impl Fn() -> std::result::Result<bool, &'static str> + Send + Sync + 'static,
+    ) -> (Peer, mpsc::UnboundedReceiver<(String, Value)>) {
+        attach_with_abort_reply(core, host, move || std::future::ready(abort_reply()))
+    }
+
+    pub(super) fn attach_with_abort_reply<F>(
+        core: &Arc<Core>,
+        host: &str,
+        abort_reply: impl Fn() -> F + Send + Sync + 'static,
+    ) -> (Peer, mpsc::UnboundedReceiver<(String, Value)>)
+    where
+        F: std::future::Future<Output = std::result::Result<bool, &'static str>> + Send,
+    {
         let (tx, rx) = mpsc::unbounded_channel();
+        let abort_reply = Arc::new(abort_reply);
         let peer = attach_with_timeout(
             core,
             host,
             Arc::new(move |m, p| {
                 let tx = tx.clone();
+                let abort_reply = abort_reply.clone();
                 async move {
                     tx.send((m.clone(), p.clone()))?;
                     Ok(match m.as_str() {
@@ -3040,7 +3298,9 @@ pub(super) mod tests {
                         "session.prompt" | "session.steer" => json!({"accepted":true}),
                         "session.followUp" => json!({"accepted":false}),
                         "session.close" => json!({"closed":true}),
-                        "session.abort" => json!({"aborted":true}),
+                        "session.abort" => {
+                            json!({"aborted":abort_reply().await.map_err(anyhow::Error::msg)?})
+                        }
                         "session.updateConfig" => json!({"ok":true}),
                         _ => bail!("unexpected RPC {m}"),
                     })
@@ -3051,7 +3311,7 @@ pub(super) mod tests {
         );
         (peer, rx)
     }
-    fn attach_with(core: &Arc<Core>, host: &str, handler: Handler) -> Peer {
+    pub(super) fn attach_with(core: &Arc<Core>, host: &str, handler: Handler) -> Peer {
         attach_with_timeout(core, host, handler, Duration::from_secs(120))
     }
 

@@ -516,8 +516,16 @@ export interface ChatMessageView {
   timestamp: string;
 }
 
+export type TurnOutcome = "completed" | "failed" | "aborted";
+
 export type SessionEventPayload =
-  | { kind: "status_changed"; status: SessionStatus; turnId?: number; detail?: string | null }
+  | {
+      kind: "status_changed";
+      status: SessionStatus;
+      turnId?: number;
+      detail?: string | null;
+      outcome?: TurnOutcome;
+    }
   | { kind: "message_start"; messageId: string; role: "user" | "assistant" }
   | { kind: "text_delta"; messageId: string; delta: string }
   | { kind: "thinking_delta"; messageId: string; delta: string }
@@ -710,6 +718,8 @@ export interface AppSettings {
   includePrereleaseUpdates: boolean;
   themeMode: ThemeMode;
   sidebarProjectMode: SidebarProjectMode;
+  notifyOnApproval: boolean;
+  notifyOnCompletion: boolean;
 }
 
 export type UpdateStatus =

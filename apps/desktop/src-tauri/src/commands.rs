@@ -3,6 +3,7 @@ use crate::{
     db::{field, Table::*},
     files,
     models::*,
+    notifications::{NotificationClick, PendingNotificationClick},
 };
 use anyhow::Context;
 use serde::Serialize;
@@ -30,6 +31,20 @@ impl Serialize for Error {
 type Reply<T> = Result<T, Error>;
 fn take<T: serde::de::DeserializeOwned>(v: Value) -> Reply<T> {
     Ok(serde_json::from_value(v)?)
+}
+#[tauri::command]
+pub fn get_pending_notification_click(
+    c: App<'_>,
+    pending: State<'_, PendingNotificationClick>,
+) -> Reply<Option<NotificationClick>> {
+    Ok(pending.peek(&c.db))
+}
+#[tauri::command]
+pub fn ack_notification_click(
+    pending: State<'_, PendingNotificationClick>,
+    id: u64,
+) -> Reply<bool> {
+    Ok(pending.ack(id))
 }
 #[tauri::command]
 pub async fn get_settings(c: App<'_>) -> Reply<AppSettings> {

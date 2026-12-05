@@ -332,7 +332,7 @@ impl Core {
         let mut pausing = self.pausing.lock();
         if let Some(Some(event)) = pausing.remove(id) {
             if result.is_err() {
-                self.apply_runtime_status(&event)?;
+                let _ = self.apply_runtime_status(&event)?;
             }
         }
         result

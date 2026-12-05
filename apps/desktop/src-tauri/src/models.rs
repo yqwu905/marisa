@@ -816,6 +816,13 @@ pub enum SessionEventPayloadRole {
     #[serde(rename = "assistant")]
     Assistant,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Completed,
+    Failed,
+    Aborted,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(tag = "kind", rename_all_fields = "camelCase")]
@@ -823,6 +830,8 @@ pub enum SessionEventPayload {
     #[serde(rename = "status_changed")]
     StatusChanged {
         status: SessionStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<TurnOutcome>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1036,6 +1045,13 @@ pub struct AppSettings {
     pub theme_mode: ThemeMode,
     #[serde(default = "default_sidebar_project_mode")]
     pub sidebar_project_mode: SidebarProjectMode,
+    #[serde(default = "default_true")]
+    pub notify_on_approval: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_completion: bool,
+}
+fn default_true() -> bool {
+    true
 }
 pub fn default_auto_check_updates() -> bool {
     true

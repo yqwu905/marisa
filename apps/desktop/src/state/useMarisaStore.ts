@@ -37,6 +37,7 @@ import {
 } from "@marisa/shared";
 import { invokeCmd, isTauriRuntime, listenEvent } from "../lib/tauri";
 import { buildModelOptions, EMPTY_MODEL_SETTINGS, type ModelOption } from "../lib/modelOptions";
+import { createSerializedSettingsUpdater } from "../lib/settingsDraft";
 import { estimateTokensFromText } from "../lib/tokenFormat";
 import {
   collectAncestorSessionIds,
@@ -153,6 +154,7 @@ export interface MarisaStore {
   // Actions
   refreshAll: () => Promise<void>;
   refreshProjectData: (projectId: string) => Promise<void>;
+  fetchProjectSessions: (projectId: string) => Promise<AgentSessionRecord[]>;
   refreshModels: () => Promise<void>;
   saveModelSettings: (input: SaveModelSettingsInput) => Promise<ModelSettings>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
@@ -565,15 +567,17 @@ export function useMarisaStore(): MarisaStore {
             if (statusTrackerRef.current.deletedSeqByProject.has(e.projectId)) {
               continue;
             }
-            next[e.projectId] = applySessionsByProject.get(e.projectId)
-              ? reconcileSessionSnapshot(
-                  statusTrackerRef.current,
-                  prev[e.projectId] ?? [],
-                  e.sessions!,
-                  e.projectId,
-                  statusSnap.startSeq
-                )
-              : prev[e.projectId] ?? [];
+            if (applySessionsByProject.get(e.projectId)) {
+              next[e.projectId] = reconcileSessionSnapshot(
+                statusTrackerRef.current,
+                prev[e.projectId] ?? [],
+                e.sessions!,
+                e.projectId,
+                statusSnap.startSeq
+              );
+            } else if (prev[e.projectId] !== undefined) {
+              next[e.projectId] = prev[e.projectId];
+            }
           }
           return next;
         });
@@ -604,6 +608,73 @@ export function useMarisaStore(): MarisaStore {
       setActiveSessionId(sessionId);
     },
     []
+  );
+
+  const fetchProjectSessions = useCallback(
+    async (projectId: string): Promise<AgentSessionRecord[]> => {
+      const sessionEpoch = sessionSnapshotEpochRef.current.begin(projectId, false);
+      const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
+      let releaseDeferred = false;
+      try {
+        const sess = await invokeCmd("list_sessions", { projectId });
+        if (statusTrackerRef.current.deletedSeqByProject.has(projectId)) {
+          return [];
+        }
+        const reconciled = reconcileSessionSnapshot(
+          statusTrackerRef.current,
+          sessionsByProjectRef.current[projectId] ?? [],
+          sess,
+          projectId,
+          statusSnap.startSeq
+        );
+        if (sessionSnapshotEpochRef.current.isCurrent(projectId, sessionEpoch)) {
+          sessionsByProjectRef.current = {
+            ...sessionsByProjectRef.current,
+            [projectId]: reconciled,
+          };
+          setSessionsByProject((prev) => {
+            if (statusTrackerRef.current.deletedSeqByProject.has(projectId)) {
+              if (!(projectId in prev)) return prev;
+              const next = { ...prev };
+              delete next[projectId];
+              return next;
+            }
+            return {
+              ...prev,
+              [projectId]: reconcileSessionSnapshot(
+                statusTrackerRef.current,
+                prev[projectId] ?? [],
+                sess,
+                projectId,
+                statusSnap.startSeq
+              ),
+            };
+          });
+          if (activeProjectRef.current === projectId) {
+            setSessions((prev) =>
+              reconcileSessionSnapshot(
+                statusTrackerRef.current,
+                prev,
+                sess,
+                projectId,
+                statusSnap.startSeq
+              )
+            );
+          }
+          releaseDeferred = true;
+          scheduleCommitBoundRelease(() => {
+            endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
+          });
+        }
+        return reconciled;
+      } finally {
+        sessionSnapshotEpochRef.current.end(projectId);
+        if (!releaseDeferred) {
+          endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
+        }
+      }
+    },
+    [scheduleCommitBoundRelease]
   );
 
   const refreshAll = useCallback(async () => {
@@ -1666,9 +1737,12 @@ export function useMarisaStore(): MarisaStore {
   }, [applyUpdateState, loadSessionTokenStats]);
 
   // Mutation wrappers
-  const updateSettings = useCallback(
-    (patch: Partial<AppSettings>) =>
-      wrapErr(async () => {
+  const serializedUpdateSettingsRef = useRef<
+    ((patch: Partial<AppSettings>) => Promise<AppSettings>) | null
+  >(null);
+  if (serializedUpdateSettingsRef.current === null) {
+    serializedUpdateSettingsRef.current = createSerializedSettingsUpdater(
+      async (patch) => {
         const tracker = settingsSyncTrackerRef.current;
         const seq = tracker.beginWrite();
         let writeEnded = false;
@@ -1687,16 +1761,18 @@ export function useMarisaStore(): MarisaStore {
           finishWrite(false);
           if (tracker.tryApplyWrite(seq)) {
             setSettings(updated);
-          } else {
-            // Concurrent or out-of-order completion: reconcile from authoritative persisted settings.
-            const readSnap = tracker.beginRead();
-            const latest = await invokeCmd("get_settings", {}).catch(() => null);
-            if (latest && tracker.canApplyRead(readSnap)) {
-              setSettings((prev) =>
-                prev && JSON.stringify(prev) === JSON.stringify(latest) ? prev : latest
-              );
-            }
+            return updated;
           }
+          // Concurrent or out-of-order completion: reconcile from authoritative persisted settings.
+          const readSnap = tracker.beginRead();
+          const latest = await invokeCmd("get_settings", {}).catch(() => null);
+          if (latest && tracker.canApplyRead(readSnap)) {
+            setSettings((prev) =>
+              prev && JSON.stringify(prev) === JSON.stringify(latest) ? prev : latest
+            );
+            return latest;
+          }
+          return updated;
         } catch (err) {
           finishWrite(true);
           // Reconcile persisted settings (e.g., saved to disk before live agent sync failed)
@@ -1712,6 +1788,15 @@ export function useMarisaStore(): MarisaStore {
         } finally {
           finishWrite(true);
         }
+      },
+      () => {}
+    );
+  }
+
+  const updateSettings = useCallback(
+    (patch: Partial<AppSettings>) =>
+      wrapErr(async () => {
+        await serializedUpdateSettingsRef.current!(patch);
       }),
     [wrapErr]
   );
@@ -2515,6 +2600,7 @@ export function useMarisaStore(): MarisaStore {
     updateState,
     refreshAll,
     refreshProjectData,
+    fetchProjectSessions,
     updateSettings,
     refreshModels,
     saveModelSettings,

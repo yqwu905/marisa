@@ -269,7 +269,7 @@ async fn disconnect_before_relaxation_enqueue_restores_config_on_reopen() -> Res
     }
 
     // Mock nodes have no disconnect monitor. Run the same cleanup it dispatches.
-    core.stop_node("local").await?;
+    core.stop_node("local", NodeStop::Disconnected).await?;
     assert_eq!(approval.await?["approved"], false);
     assert!(core.approval_list().is_empty());
     assert!(!core.bindings.lock().contains_key(id));

@@ -56,7 +56,7 @@ import { ModelPicker } from "./ModelPicker";
 import { ApprovalModePicker, OptionPicker } from "./OptionPicker";
 import type { ModelOption } from "../lib/modelOptions";
 import { effortLabel, resolveSelectedThinkingLevel } from "../lib/picker";
-import { parseBtwCommand } from "../lib/rightPanel";
+import { mergeRestoredDraft, parseBtwCommand } from "../lib/rightPanel";
 
 interface ChatPaneProps {
   session: AgentSessionRecord | null;
@@ -84,7 +84,7 @@ interface ChatPaneProps {
     text: string,
     streamingBehavior?: "steer" | "followUp"
   ) => Promise<void>;
-  onSendBtw?: (text: string) => Promise<void>;
+  onSendBtw?: (text: string) => Promise<boolean | void>;
   onAbort: (sessionId: string) => Promise<void>;
   onUpdateConfig: (
     sessionId: string,
@@ -311,7 +311,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       setSending(true);
       setInput("");
       try {
-        await onSendBtw(btw.prompt);
+        const handled = await onSendBtw(btw.prompt);
+        if (handled === false) {
+          setInput((curr) => mergeRestoredDraft(curr, text));
+        }
+      } catch {
+        setInput((curr) => mergeRestoredDraft(curr, text));
       } finally {
         setSending(false);
       }
@@ -321,6 +326,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     setInput("");
     try {
       await onSendPrompt(session.id, text, streamingBehavior);
+    } catch {
+      setInput((curr) => mergeRestoredDraft(curr, text));
     } finally {
       setSending(false);
     }

@@ -317,16 +317,53 @@ async fn colon_and_leading_dash_are_literal_git_filenames() -> Result<()> {
         .diff
         .contains("-before\n+after"));
     for hazard in [
-        "C:relative",
-        "d:/file",
         "/absolute",
-        "\\root",
-        "sub\\file",
         "./file",
         "sub/../file",
+        "a//b",
+        "sub/",
+        "a\0b",
         "",
     ] {
-        assert!(validated_path(hazard).is_err(), "{hazard:?}");
+        assert!(validated_path(hazard, false).is_err(), "{hazard:?}");
+    }
+    for path in ["C:relative", "d:/file", r"\root", r"sub\file"] {
+        assert!(validated_path(path, true).is_err());
+        assert!(validated_path(path, false).is_ok());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn posix_colon_and_backslash_paths_in_untracked_and_tracked_diffs() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let f = folder(tmp.path());
+    let repo = Repository::new(&f, None);
+    git(tmp.path(), &["init"]);
+    let names = ["a:b.txt", r"a\b.txt"];
+    for tracked in [false, true] {
+        for name in names {
+            fs::write(
+                tmp.path().join(name),
+                if tracked { "after\n" } else { "before\n" },
+            )?;
+        }
+        let summary = repo.summary().await?;
+        for name in names {
+            let entry = summary.files.iter().find(|f| f.path == name).unwrap();
+            assert_eq!((entry.additions, entry.deletions), (1, u64::from(tracked)));
+            let patch = repo.file_diff(name, None).await?;
+            assert!(patch.diff.contains(if tracked {
+                "-before\n+after\n"
+            } else {
+                "+before\n"
+            }));
+        }
+        if !tracked {
+            git(tmp.path(), &["add", "."]);
+            git(tmp.path(), &["commit", "-m", "base"]);
+        }
     }
     Ok(())
 }

@@ -181,12 +181,18 @@ impl Core {
                 !self.turns.lock().contains_key(id),
                 "subagent already working"
             );
+            let turn_lock = Arc::new(
+                self.db
+                    .try_turn_lock(id)?
+                    .context("subagent already working")?,
+            );
             let (tx, rx) = oneshot::channel();
             let stop = CancellationToken::new();
             let (ready, receiver) = watch::channel(false);
             self.turns.lock().insert(
                 id.into(),
                 Turn {
+                    turn_lock: turn_lock.clone(),
                     stop: stop.clone(),
                     ready: receiver,
                     ended: false,
@@ -210,7 +216,7 @@ impl Core {
             } else {
                 self.stream(parent,json!({"kind":"subagent_spawned","subSession":child,"folderAlias":alias,"prompt":prompt}))?;
             }
-            (child, alias, lock, stop, ready, rx, cleanup)
+            (child, alias, (lock, turn_lock), stop, ready, rx, cleanup)
         };
         let id = field(&child, "id")?.to_owned();
         let scheduled =

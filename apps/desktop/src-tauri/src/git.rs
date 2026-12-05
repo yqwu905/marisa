@@ -60,7 +60,7 @@ struct Change {
     untracked: bool,
 }
 
-struct UntrackedFile {
+pub(crate) struct UntrackedFile {
     counts: Counts,
     mode: &'static str,
     prefix: Vec<u8>,
@@ -70,7 +70,7 @@ struct UntrackedFile {
 impl UntrackedFile {
     // Inspect the entire stream for exact stats and binary detection. Only the
     // requested patch prefix and at most one incomplete UTF-8 character survive a read.
-    async fn inspect(
+    pub(crate) async fn inspect(
         mut file: impl AsyncRead + Unpin,
         mode: &'static str,
         limit: usize,
@@ -212,15 +212,13 @@ fn complete(out: ExecOutput) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-fn validated_path(path: &str) -> Result<()> {
+fn validated_path(path: &str, windows: bool) -> Result<()> {
     let drive_prefix =
         matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
     ensure!(
-        !path.is_empty()
-            && !path.starts_with('/')
-            && !path.contains(['\\', '\0'])
-            && !drive_prefix
-            && !path.split('/').any(|p| matches!(p, "." | "..")),
+        !path.contains('\0')
+            && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            && !(windows && (drive_prefix || path.contains('\\'))),
         "invalid Git diff path"
     );
     Ok(())
@@ -431,24 +429,18 @@ impl<'a> Repository<'a> {
     }
 
     async fn untracked_file(&self, path: &str, limit: usize) -> Result<UntrackedFile> {
-        tokio::time::timeout(TIMEOUT, self.read_untracked(path, limit))
+        validated_path(path, cfg!(windows) && self.remote.is_none())?;
+        if let Some(remote) = self.remote {
+            return remote
+                .read_contained_regular(&self.folder.path, path, limit, TIMEOUT)
+                .await;
+        }
+        tokio::time::timeout(TIMEOUT, self.read_local_untracked(path, limit))
             .await
             .context("Untracked file read timed out")?
     }
 
-    async fn read_untracked(&self, path: &str, limit: usize) -> Result<UntrackedFile> {
-        validated_path(path)?;
-        if let Some(remote) = self.remote {
-            let (bytes, executable) = remote
-                .read_contained_regular(&self.folder.path, path, GIT_READ_LIMIT, TIMEOUT)
-                .await?;
-            return UntrackedFile::inspect(
-                bytes.as_slice(),
-                if executable { "100755" } else { "100644" },
-                limit,
-            )
-            .await;
-        }
+    async fn read_local_untracked(&self, path: &str, limit: usize) -> Result<UntrackedFile> {
         let relative = std::path::Path::new(path);
         let dir =
             cap_std::fs::Dir::open_ambient_dir(&self.folder.path, cap_std::ambient_authority())?;
@@ -563,7 +555,7 @@ impl<'a> Repository<'a> {
     }
 
     pub async fn file_diff(&self, path: &str, limit: Option<usize>) -> Result<GitFileDiff> {
-        validated_path(path)?;
+        validated_path(path, cfg!(windows) && self.remote.is_none())?;
         let limit = limit.unwrap_or(256 * 1024).min(1024 * 1024);
         let change = self
             .changes()

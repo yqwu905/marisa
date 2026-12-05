@@ -53,6 +53,8 @@ fn session(
             active_turn: None,
             latest_turn: 0,
             busy: false,
+            turn_lock: None,
+            prompt_admission: Weak::new(),
             closing: false,
         },
     );

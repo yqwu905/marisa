@@ -34,15 +34,18 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateModal, type BlockedActiveWorkState } from "./components/UpdateModal";
 import { invokeCmd } from "./lib/tauri";
 import {
+  clearDraftIfUnchanged,
   folderCacheKey,
   isSideChatSession,
   isStandardSession,
   makeDiffPopoutId,
   makeFilePopoutId,
+  mergeRestoredDraft,
   nextTerminalLabel,
   readStoredRightPanelState,
   resolveTargetFolder,
   shouldShowRightPanel,
+  sideChatDraftKey,
   toggleRightPanelState,
   writeStoredRightPanelState,
   type CenterPopoutTab,
@@ -75,6 +78,38 @@ export const App: React.FC = () => {
   const [activeSideChatByMain, setActiveSideChatByMain] = useState<
     Record<string, string>
   >({});
+  const [sideChatDraftsByKey, setSideChatDraftsByKey] = useState<
+    Map<string, string>
+  >(() => new Map());
+
+  const setSideChatDraft = useCallback((key: string, value: string) => {
+    if (!key) return;
+    setSideChatDraftsByKey((prev) => {
+      const next = new Map(prev);
+      if (value) next.set(key, value);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+
+  const clearSubmittedSideChatDraft = useCallback(
+    (key: string, expectedRaw: string) => {
+      if (!key) return;
+      setSideChatDraftsByKey((prev) =>
+        clearDraftIfUnchanged(prev, key, expectedRaw)
+      );
+    },
+    []
+  );
+
+  const restoreSideChatDraft = useCallback((key: string, failedText: string) => {
+    if (!key || !failedText) return;
+    setSideChatDraftsByKey((prev) => {
+      const next = new Map(prev);
+      next.set(key, mergeRestoredDraft(prev.get(key), failedText));
+      return next;
+    });
+  }, []);
 
   const [gitState, setGitState] = useState<{
     folderKey: string;
@@ -553,8 +588,10 @@ export const App: React.FC = () => {
     });
   };
 
-  const handleSendBtwFromMainChat = async (promptText: string) => {
-    if (!activeSession) return;
+  const handleSendBtwFromMainChat = async (
+    promptText: string
+  ): Promise<boolean> => {
+    if (!activeSession) return false;
     if (
       activeTabId === "tasks" ||
       activeTabId === "settings" ||
@@ -562,36 +599,48 @@ export const App: React.FC = () => {
     ) {
       setActiveTabId("chat");
     }
+    const mainId = activeSession.id;
     const rec = await handleCreateSideChat();
-    if (rec && promptText) {
-      await store.sendPrompt(rec.id, promptText, undefined, {
-        expectedSessionKind: "side_chat",
-        expectedParentSessionId: activeSession.id,
-      });
+    if (!rec) return false;
+    if (promptText) {
+      try {
+        await store.sendPrompt(rec.id, promptText, undefined, {
+          expectedSessionKind: "side_chat",
+          expectedParentSessionId: mainId,
+        });
+      } catch {
+        restoreSideChatDraft(sideChatDraftKey(mainId, rec.id), promptText);
+        return true;
+      }
     }
+    return true;
   };
 
   const handleDeleteSideChat = async (sideChatId: string) => {
+    const mainId = activeSession?.id ?? null;
     await store.deleteSession(sideChatId);
-    if (activeSession) {
+    if (mainId) {
+      setSideChatDraft(sideChatDraftKey(mainId, sideChatId), "");
       setActiveSideChatByMain((prev) => {
-        if (prev[activeSession.id] !== sideChatId) return prev;
+        if (prev[mainId] !== sideChatId) return prev;
         const remaining = activeSideChats.filter((s) => s.id !== sideChatId);
         const next = { ...prev };
-        if (remaining[0]) next[activeSession.id] = remaining[0].id;
-        else delete next[activeSession.id];
+        if (remaining[0]) next[mainId] = remaining[0].id;
+        else delete next[mainId];
         return next;
       });
     }
   };
 
   const handlePromoteSideChat = async (sideChatId: string) => {
+    const mainId = activeSession?.id ?? null;
     await store.promoteSideChat(sideChatId);
-    if (activeSession) {
+    if (mainId) {
+      setSideChatDraft(sideChatDraftKey(mainId, sideChatId), "");
       setActiveSideChatByMain((prev) => {
-        if (prev[activeSession.id] !== sideChatId) return prev;
+        if (prev[mainId] !== sideChatId) return prev;
         const next = { ...prev };
-        delete next[activeSession.id];
+        delete next[mainId];
         return next;
       });
     }
@@ -1276,6 +1325,10 @@ export const App: React.FC = () => {
               mainSession={activeSession}
               sideChats={activeSideChats}
               activeSideChatId={activeSideChatId}
+              sideChatDraftsByKey={sideChatDraftsByKey}
+              onChangeSideChatDraft={setSideChatDraft}
+              onClearSubmittedSideChatDraft={clearSubmittedSideChatDraft}
+              onRestoreSideChatDraft={restoreSideChatDraft}
               messagesBySession={store.messagesBySession}
               liveSpeedBySession={store.liveSpeedBySession}
               models={store.models}

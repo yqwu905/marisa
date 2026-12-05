@@ -1,5 +1,5 @@
 //! Single LF reader and writer per transport. Requests may call back into the same peer.
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -169,7 +169,7 @@ impl Peer {
         tokio::select! {
             _ = self.0.cancel.cancelled() => bail!("runtime disconnected"),
             r = tokio::time::timeout(self.0.request_timeout, request) =>
-                r.map_err(|_| anyhow!("runtime RPC timed out"))?,
+                r.context("runtime RPC timed out")?,
         }
     }
 }

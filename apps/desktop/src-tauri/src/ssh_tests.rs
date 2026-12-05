@@ -52,6 +52,8 @@ struct Observed {
     stalled_listing: Option<usize>,
     disconnected: usize,
     exec_requests: usize,
+    #[cfg(unix)]
+    next_file_read: Option<&'static str>,
     fail_next_listing: bool,
     link_stats: Vec<String>,
 }
@@ -307,8 +309,13 @@ impl server::Handler for Host {
         let output = match raw {
             #[cfg(unix)]
             c if c.starts_with("LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 git ")
-                || c.starts_with("python3 -I -c ") =>
+                || c.starts_with("sh -c ") =>
             {
+                let c = if c.starts_with("sh -c ") {
+                    self.observed.lock().next_file_read.take().unwrap_or(c)
+                } else {
+                    c
+                };
                 let output = tokio::process::Command::new("sh")
                     .args(["-c", c])
                     .output()
@@ -495,6 +502,7 @@ async fn check_remote_untracked_files(
     remote: &ssh::Remote,
     folder: &models::ProjectFolder,
     root: &std::path::Path,
+    state: &Shared,
 ) -> Result<()> {
     use std::{
         fs,
@@ -547,26 +555,161 @@ async fn check_remote_untracked_files(
             Duration::from_secs(5),
         )
         .await
-        .unwrap_err()
+        .err()
+        .unwrap()
         .to_string();
     assert!(error.contains("Contained file read failed") && !error.contains(secret));
     let timeout = Duration::from_secs(5);
-    for (path, limit, diagnostic) in [
-        ("docs", 1024, "expected a regular file"),
-        (name, 12, "exceeds the remote read limit"),
-    ] {
-        let error = remote
-            .read_contained_regular(&folder.path, path, limit, timeout)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains(diagnostic), "{error}");
-    }
-    assert_eq!(
-        remote
-            .read_contained_regular(&folder.path, name, 13, timeout)
-            .await?,
-        (b"first\nsecond\n".to_vec(), true)
+    let error = remote
+        .read_contained_regular(&folder.path, "docs", 1024, timeout)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("expected a regular file"),
+        "{error}"
     );
+
+    // The helper has already emitted a valid header and some file data when the read fails.
+    state.lock().next_file_read = Some(r"printf '100644\npartial text\n'; exit 23");
+    let err = repo.file_diff(name, None).await.unwrap_err();
+    assert!(err.to_string().contains("23"), "{err}");
+    state.lock().next_file_read = Some(r"printf '100644\n\000binary'; exit 23");
+    assert!(repo.file_diff(name, None).await?.is_binary);
+    state.lock().next_file_read = Some(r"printf '\000binary\n'; exit 23");
+    assert!(repo.file_diff(name, None).await.is_err());
+
+    let paths = ["a:b.txt", r"a\b.txt"];
+    for tracked in [false, true] {
+        for path in paths {
+            fs::write(
+                repo_path.join(path),
+                if tracked { "after\n" } else { "before\n" },
+            )?;
+        }
+        let summary = repo.summary().await?;
+        for path in paths {
+            let entry = summary.files.iter().find(|f| f.path == path).unwrap();
+            assert_eq!((entry.additions, entry.deletions), (1, u64::from(tracked)));
+            let patch = repo.file_diff(path, None).await?;
+            assert!(patch.diff.contains(if tracked {
+                "-before\n+after"
+            } else {
+                "+before"
+            }));
+        }
+        if !tracked {
+            ensure!(tokio::process::Command::new("git")
+                .current_dir(&repo_path)
+                .args(["add", "--", paths[0], paths[1]])
+                .status()
+                .await?
+                .success());
+            ensure!(tokio::process::Command::new("git")
+                .current_dir(&repo_path)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false",
+                    "commit",
+                    "-qm",
+                    "base"
+                ])
+                .status()
+                .await?
+                .success());
+        }
+    }
+    let line = "x".repeat(1023) + "\n";
+    let lines = 17 * 1024;
+    fs::write(repo_path.join("large"), line.repeat(lines))?;
+    let summary = repo.summary().await?;
+    assert_eq!(
+        summary
+            .files
+            .iter()
+            .find(|f| f.path == "large")
+            .unwrap()
+            .additions,
+        lines as u64
+    );
+    let diff = repo.file_diff("large", Some(4096)).await?;
+    assert!(diff.truncated && diff.diff.len() == 4096);
+    assert!(diff
+        .diff
+        .contains(&format!("@@ -0,0 +1,{lines} @@\n+{line}")));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn contained_read_interpreters_agree_on_literal_paths_modes_and_symlinks() -> Result<()> {
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+        process::Command,
+    };
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(root.join("sub"))?;
+    let cases = [
+        ("sub/a:b.txt", 0o644, "100644\ntext"),
+        (r"sub/a\b.txt", 0o755, "100755\ntext"),
+    ];
+    for (name, mode, _) in cases {
+        fs::write(root.join(name), "text")?;
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode))?;
+    }
+    symlink("sub", root.join("ancestor"))?;
+    symlink("sub/a:b.txt", root.join("leaf"))?;
+    for interpreter in ["python3", "perl", "python"] {
+        let bin = tmp.path().join(interpreter);
+        fs::create_dir(&bin)?;
+        // On macOS /usr/bin/python3 is an xcrun shim whose behavior depends on argv[0].
+        let which = if interpreter == "perl" {
+            Command::new("sh")
+                .args(["-c", "command -v perl"])
+                .output()?
+        } else {
+            Command::new("python3")
+                .args(["-c", "import sys; print(sys.executable)"])
+                .output()?
+        };
+        ensure!(which.status.success(), "test requires {interpreter}");
+        symlink(
+            std::str::from_utf8(&which.stdout)?.trim(),
+            bin.join(interpreter),
+        )?;
+        symlink("/bin/sh", bin.join("sh"))?;
+        let run = |name| {
+            Command::new("/bin/sh")
+                .env("PATH", &bin)
+                .args([
+                    "-c",
+                    &ssh::contained_read_command(root.to_str().unwrap(), name),
+                ])
+                .output()
+        };
+        for (name, _, expected) in cases {
+            let out = run(name)?;
+            assert!(
+                out.status.success(),
+                "{interpreter}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stdout, expected.as_bytes());
+        }
+        for name in ["leaf", "ancestor/a:b.txt", "sub"] {
+            let out = run(name)?;
+            assert!(
+                !out.status.success() && out.stdout.is_empty(),
+                "{interpreter} {name}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -780,7 +923,7 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
     )?;
     #[cfg(unix)]
     if fault == SetupFault::None && method == "key" {
-        check_remote_untracked_files(remote, &folder, root.path()).await?;
+        check_remote_untracked_files(remote, &folder, root.path(), &state).await?;
     }
     let terms = terminal::Terminals::default();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

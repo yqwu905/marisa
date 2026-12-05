@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { AgentSessionRecord, FileEntry, ProjectFolder } from "@marisa/shared";
 import {
+  clearDraftIfUnchanged,
   deriveSideChatTitle,
   folderCacheKey,
   isSideChatSession,
   isStandardSession,
   makeDiffPopoutId,
   makeFilePopoutId,
+  mergeRestoredDraft,
   nextTerminalLabel,
   parseBtwCommand,
   readStoredRightPanelState,
@@ -239,6 +241,39 @@ describe("rightPanel helpers", () => {
     expect(merged[0].parentSessionId).toBeNull();
   });
 
+  it("keeps a promoted Side Chat visible even when prev cache still holds the deleted former parent link", () => {
+    const tracker = createSessionStatusTracker();
+    const staleCachedSideChat = session({
+      id: "sc-1",
+      sessionKind: "side_chat",
+      parentSessionId: "main-1",
+      title: "Side Chat",
+    });
+    const freshPromoted = session({
+      id: "sc-1",
+      sessionKind: "standard",
+      parentSessionId: null,
+      title: "Promoted Elsewhere",
+    });
+
+    // Former parent was deleted locally; cache still has stale side_chat link
+    recordSessionsDeleted(tracker, ["main-1"]);
+    const lease = beginSessionSnapshot(tracker);
+    // Fresh snapshot from backend already reflects promotion (parentSessionId: null)
+    const merged = reconcileSessionSnapshot(
+      tracker,
+      [staleCachedSideChat],
+      [freshPromoted],
+      "proj-1",
+      lease.startSeq
+    );
+    endSessionSnapshot(tracker, lease.token);
+
+    expect(merged.map((s) => s.id)).toEqual(["sc-1"]);
+    expect(merged[0].sessionKind).toBe("standard");
+    expect(merged[0].parentSessionId).toBeNull();
+  });
+
   it("handles prototype-named directories safely in file tree filtering", () => {
     const map = new Map<string, FileEntry[]>();
     const ctorDir: FileEntry = {
@@ -279,6 +314,34 @@ describe("rightPanel helpers", () => {
     expect(sideChatDraftKey("main-1", "sc-1")).not.toBe(
       sideChatDraftKey("main-2", "sc-1")
     );
+  });
+
+  it("restores failed drafts without overwriting newer typed text", () => {
+    expect(mergeRestoredDraft(undefined, "first prompt")).toBe("first prompt");
+    expect(mergeRestoredDraft("   ", "first prompt")).toBe("first prompt");
+    expect(mergeRestoredDraft("first prompt", "first prompt")).toBe(
+      "first prompt"
+    );
+    expect(mergeRestoredDraft("newer draft", "first prompt")).toBe(
+      "first prompt\nnewer draft"
+    );
+
+    const drafts = new Map<string, string>([
+      ["new:main-1", "original"],
+      ["side:main-1:sc-1", "edited while creating"],
+    ]);
+    const clearedOriginal = clearDraftIfUnchanged(
+      drafts,
+      "new:main-1",
+      "original"
+    );
+    expect(clearedOriginal.has("new:main-1")).toBe(false);
+    const preservedEdited = clearDraftIfUnchanged(
+      drafts,
+      "side:main-1:sc-1",
+      "original"
+    );
+    expect(preservedEdited.get("side:main-1:sc-1")).toBe("edited while creating");
   });
 
   it("assigns monotonic reusable terminal labels per folder", () => {

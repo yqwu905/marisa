@@ -97,6 +97,8 @@ struct Binding {
     generation: String,
     project: String,
     busy: bool,
+    turn_lock: Option<Arc<std::fs::File>>,
+    prompt_admission: Weak<std::fs::File>,
     active_turn: Option<u64>,
     latest_turn: u64,
     closing: bool,
@@ -112,6 +114,7 @@ struct PendingApproval {
     reply: oneshot::Sender<ApprovalDecision>,
 }
 struct Turn {
+    turn_lock: Arc<std::fs::File>,
     ready: watch::Receiver<bool>,
     ended: bool,
     stop: CancellationToken,
@@ -765,11 +768,20 @@ impl Core {
                 .map(|(s, _)| s.clone())
                 .collect();
             for id in ids {
+                // Keep the original lock through disconnect cleanup, or take it
+                // temporarily if this was only an idle binding.
+                let turn_lock = self
+                    .bindings
+                    .lock()
+                    .get(&id)
+                    .and_then(|b| b.turn_lock.clone())
+                    .or_else(|| self.db.try_turn_lock(&id).ok().flatten().map(Arc::new));
                 self.release(&id);
-                if self
-                    .db
-                    .get(Sessions, &id)
-                    .is_ok_and(|s| s["status"] != "paused")
+                if turn_lock.is_some()
+                    && self
+                        .db
+                        .get(Sessions, &id)
+                        .is_ok_and(|s| s["status"] != "paused")
                 {
                     let _ = self.set_status(&id, "idle");
                 }
@@ -1573,6 +1585,8 @@ impl Core {
                 generation: node.generation.clone(),
                 project: project.into(),
                 busy: false,
+                turn_lock: None,
+                prompt_admission: Weak::new(),
                 active_turn: None,
                 latest_turn: 0,
                 closing: false,
@@ -1635,6 +1649,7 @@ impl Core {
                 "idle" | "paused" | "closed" | "error" => {
                     b.busy = false;
                     b.active_turn = None;
+                    b.turn_lock = None;
                 }
                 _ => {}
             }
@@ -1692,6 +1707,18 @@ impl Core {
             _ = stop.cancelled() => bail!("Delegation aborted"),
             guard = serial.lock() => guard
         };
+        // A steer/follow-up shares this runtime's existing turn. Pin the same lock
+        // through admission even if a terminal event arrives while opening.
+        let existing = self
+            .bindings
+            .lock()
+            .get(id)
+            .and_then(|b| b.turn_lock.clone());
+        let existing = existing.or_else(|| self.turns.lock().get(id).map(|t| t.turn_lock.clone()));
+        let turn_lock = match existing {
+            Some(lock) => lock,
+            None => Arc::new(self.db.try_turn_lock(id)?.context("Session is busy")?),
+        };
         let n = self.open_admitted(id, &expected, stop).await?;
         ensure!(
             expected
@@ -1723,15 +1750,23 @@ impl Core {
             let _pausing = self.pausing.lock();
             let _gate = self.input_gate.lock();
             ensure!(!stop.is_cancelled(), "Delegation aborted");
-            let bindings = self.bindings.lock();
+            let mut bindings = self.bindings.lock();
             let binding = bindings
-                .get(id)
+                .get_mut(id)
                 .filter(|b| b.generation == n.generation && b.read_only == n.read_only)
                 .context("session disconnected")?;
             let already_running = binding.busy;
+            binding.prompt_admission = Arc::downgrade(&turn_lock);
+            binding.turn_lock = Some(turn_lock.clone());
+            drop(bindings);
             if !already_running {
-                drop(bindings);
-                self.set_status_locked_for_role(id, "running", &expected)?;
+                if let Err(error) = self.set_status_locked_for_role(id, "running", &expected) {
+                    if let Some(b) = self.bindings.lock().get_mut(id) {
+                        b.turn_lock = None;
+                        b.busy = false;
+                    }
+                    return Err(error);
+                }
             } else {
                 expected.check(&self.db.get(Sessions, id)?)?;
             }
@@ -1748,6 +1783,21 @@ impl Core {
         let r = n.peer.request("session.prompt", p).await;
         let accepted = r.as_ref().is_ok_and(|r| r["accepted"] == true);
         if !accepted && !already_running {
+            // A lost admission reply can leave the runtime working. Confirm that
+            // it closed this session before publishing a terminal state.
+            if r.as_ref()
+                .is_err_and(|e| e.is::<tokio::time::error::Elapsed>())
+                || r.as_ref().is_ok_and(|v| !v["accepted"].is_boolean())
+            {
+                let closed = n
+                    .peer
+                    .request("session.close", json!({"sessionId":id}))
+                    .await;
+                if !closed.as_ref().is_ok_and(|v| v["closed"].is_boolean()) {
+                    n.peer.close();
+                }
+                self.release(id);
+            }
             self.set_status(id, "error")?;
         }
         r?;
@@ -1896,13 +1946,24 @@ impl Core {
         self.delete_cascade(Sessions, id).await
     }
 
-    fn restore_preserved_sessions(&self, ids: &[String]) {
-        for id in ids {
+    fn restore_preserved_sessions<'a>(&self, ids: impl IntoIterator<Item = &'a (String, bool)>) {
+        for (id, read_only) in ids {
+            // A different instance may already be using the preserved session.
+            let Ok(Some(_lock)) = self.db.try_turn_lock(id) else {
+                continue;
+            };
             if self.db.get(Sessions, id).is_ok_and(|s| {
-                matches!(
-                    s["status"].as_str(),
-                    Some("closed" | "running" | "starting" | "waiting_input" | "waiting_approval")
-                )
+                (s["sessionKind"] == "side_chat") == *read_only
+                    && matches!(
+                        s["status"].as_str(),
+                        Some(
+                            "closed"
+                                | "running"
+                                | "starting"
+                                | "waiting_input"
+                                | "waiting_approval"
+                        )
+                    )
             }) {
                 if let Err(error) = self.set_status(id, "idle") {
                     log::warn!("Could not restore preserved session status {id}: {error}");
@@ -1941,6 +2002,7 @@ impl Core {
             let _cleanup = cleanup.lock().await;
             if let Some(b) = self.bindings.lock().get_mut(child) {
                 b.closing = true;
+                closed.push((child.clone(), b.read_only));
             }
             self.cancel_pending(child, "Session closing");
             if let Some(n) = self.live_node(child) {
@@ -1955,23 +2017,28 @@ impl Core {
                 {
                     n.peer.close();
                     self.release(child);
-                    closed.push(child.clone());
                     self.restore_preserved_sessions(&closed);
                     return Err(e);
                 }
             }
             self.release(child);
-            closed.push(child.clone());
         }
         // SQLite applies all foreign-key cascades atomically in this single DELETE.
-        let deleted = match self.db.delete(table, id) {
+        let (deleted, deleted_session_ids) = match self.db.delete_cascade(table, id) {
             Ok(deleted) => deleted,
             Err(e) => {
                 self.restore_preserved_sessions(&closed);
                 return Err(e);
             }
         };
-        for child in &ids {
+        let removed: HashSet<_> = deleted_session_ids.iter().collect();
+        self.restore_preserved_sessions(closed.iter().filter(|(id, _)| !removed.contains(id)));
+        for child in &deleted_session_ids {
+            if let Err(error) = std::fs::remove_file(self.db.turn_lock_path(child)?) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("Could not remove deleted session lock {child}: {error}");
+                }
+            }
             if let Err(error) = self.history.remove(child) {
                 log::warn!("Could not remove deleted session history {child}: {error}");
             }
@@ -1984,7 +2051,7 @@ impl Core {
         drop(gates);
         Ok(DeleteCascadeResult {
             deleted,
-            deleted_session_ids: ids,
+            deleted_session_ids,
         })
     }
     pub fn approval_list(&self) -> Vec<ApprovalRequest> {
@@ -2229,30 +2296,44 @@ impl Core {
         };
         let id = &event.session_id;
         let _gate = self.input_gate.lock();
-        if let Some(b) = self.bindings.lock().get_mut(id) {
-            if *status == SessionStatus::Running {
-                let new_turn = turn_id.context("Running event missing turnId")?;
-                if b.closing || new_turn <= b.latest_turn {
-                    return Ok(());
-                }
-                b.latest_turn = new_turn;
-                b.active_turn = Some(new_turn);
-                if let Some(turn) = self.turns.lock().get_mut(id) {
-                    turn.ended = false;
-                    turn.assistant = None;
-                    turn.last.clear();
-                    turn.error = None;
-                }
-            } else if turn_id.is_some() && *turn_id != b.active_turn {
+        let mut bindings = self.bindings.lock();
+        let Some(b) = bindings.get_mut(id) else {
+            return Ok(());
+        };
+        if *status == SessionStatus::Running {
+            let new_turn = turn_id.context("Running event missing turnId")?;
+            if b.closing || new_turn <= b.latest_turn {
                 return Ok(());
             }
+            // The previous turn can settle while a new prompt is still in flight.
+            // Bind its running notification to the lock pinned by that admission.
+            if b.turn_lock.is_none() {
+                b.turn_lock = Some(match b.prompt_admission.upgrade() {
+                    Some(lock) => lock,
+                    None => Arc::new(self.db.try_turn_lock(id)?.context("Session is busy")?),
+                });
+            }
+            b.latest_turn = new_turn;
+            b.active_turn = Some(new_turn);
+            if let Some(turn) = self.turns.lock().get_mut(id) {
+                turn.ended = false;
+                turn.assistant = None;
+                turn.last.clear();
+                turn.error = None;
+            }
+        } else if turn_id.is_some() && *turn_id != b.active_turn {
+            return Ok(());
         }
-        self.db.update::<AgentSessionRecord>(
-            Sessions,
-            id,
-            json!({"status":status}),
-            &["status"],
-        )?;
+        let opening_idle =
+            *status == SessionStatus::Idle && turn_id.is_none() && b.turn_lock.is_none();
+        if !self
+            .db
+            .runtime_status(id, status, b.read_only, opening_idle)?
+        {
+            // The stale peer must stop if it started a turn under its old role.
+            ensure!(*status != SessionStatus::Running, "Session role changed");
+            return Ok(());
+        }
         let settled = matches!(
             status,
             SessionStatus::Idle
@@ -2260,13 +2341,13 @@ impl Core {
                 | SessionStatus::Closed
                 | SessionStatus::Paused
         );
-        if let Some(b) = self.bindings.lock().get_mut(id) {
-            b.busy = !settled;
-            if settled {
-                b.active_turn = None;
-            }
-            b.closing |= *status == SessionStatus::Closed;
+        b.busy = !settled;
+        if settled {
+            b.active_turn = None;
+            b.turn_lock = None;
         }
+        b.closing |= *status == SessionStatus::Closed;
+        drop(bindings);
         if *status == SessionStatus::Closed {
             self.pending_timings.lock().remove(id);
         }
@@ -2853,6 +2934,224 @@ mod tests {
             assert!(writes.try_recv().is_err() && reads.try_recv().is_err());
             assert_eq!(other.get(Sessions, id)?["status"], "idle");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_side_chat_turn_excludes_other_instances_until_settlement() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let open = || {
+            Core::new(
+                root.path().into(),
+                root.path().into(),
+                Arc::new(|_, _| Ok(())),
+            )
+        };
+        let owner = open()?;
+        let (_runtime, _requests) = attach_role(&owner, "local", true);
+        let project = owner
+            .db
+            .project(None, &json!({"name":"p"}), &ApprovalMode::Auto)?;
+        let parent = owner
+            .db
+            .session(&json!({"scope":"project","projectId":project["id"]}), None)?;
+        let chat = owner
+            .create_side_chat(&serde_json::from_value(
+                json!({"parentSessionId":parent["id"]}),
+            )?)
+            .await?;
+        let id = &chat.id;
+        assert!(
+            owner
+                .prompt(id, "question", None, Default::default())
+                .await?
+        );
+        let event = |core: &Core, status: &str, turn: Option<u64>| {
+            let generation = core.live_node(id).unwrap().generation.clone();
+            core.incoming(&generation, "event.session", json!({"sessionId":id,"rootSessionId":parent["id"],
+                "timestamp":"now","payload":{"kind":"status_changed","status":status,"turnId":turn}}))
+        };
+        event(&owner, "running", Some(1))?;
+        let other = open()?;
+        assert_eq!(other.db.get(Sessions, id)?["status"], "running");
+        let (_second_runtime, _requests) = attach_role(&other, "local", true);
+        other.open(id).await?;
+        event(&other, "idle", None)?;
+        assert_eq!(other.db.get(Sessions, id)?["status"], "running");
+        assert_eq!(
+            other
+                .promote_side_chat(id, None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "Side Chat is busy"
+        );
+        // Even a stale SQLite status cannot grant permission to promote or start another turn.
+        other.db.update::<AgentSessionRecord>(
+            Sessions,
+            id,
+            json!({"status":"idle"}),
+            &["status"],
+        )?;
+        assert_eq!(
+            other
+                .promote_side_chat(id, None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "Side Chat is busy"
+        );
+        assert!(other
+            .prompt(id, "another", None, Default::default())
+            .await
+            .is_err());
+        event(&owner, "idle", Some(1))?;
+        assert!(other
+            .promote_side_chat(id, None)
+            .await?
+            .parent_session_id
+            .is_none());
+        assert!(other.db.turn_lock_path(id)?.is_file());
+        other.delete_session(id).await?;
+        assert!(!other.db.turn_lock_path(id)?.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_prompt_reply_keeps_turn_lock_until_close_is_confirmed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let other = Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let closing = CancellationToken::new();
+        let confirm = CancellationToken::new();
+        let _runtime = attach_role_with_timeout(
+            &core,
+            "local",
+            true,
+            Arc::new({
+                let closing = closing.clone();
+                let confirm = confirm.clone();
+                move |method, params| {
+                    let closing = closing.clone();
+                    let confirm = confirm.clone();
+                    async move {
+                        Ok(match method.as_str() {
+                            "runtime.ping" => json!({"sideChat":true}),
+                            "session.open" => json!({"sessionId":params["session"]["id"]}),
+                            "session.prompt" => return std::future::pending().await,
+                            "session.close" => {
+                                closing.cancel();
+                                confirm.cancelled().await;
+                                json!({"closed":true})
+                            }
+                            _ => bail!("unexpected RPC {method}"),
+                        })
+                    }
+                    .boxed()
+                }
+            }),
+            Duration::from_millis(250),
+        );
+        let project = core
+            .db
+            .project(None, &json!({"name":"p"}), &ApprovalMode::Auto)?;
+        let parent = core
+            .db
+            .session(&json!({"scope":"project","projectId":project["id"]}), None)?;
+        let chat = core
+            .create_side_chat(&serde_json::from_value(
+                json!({"parentSessionId":parent["id"]}),
+            )?)
+            .await?;
+        let prompt = core.prompt(&chat.id, "question", None, Default::default());
+        let promotion = async {
+            tokio::time::timeout(Duration::from_secs(3), closing.cancelled()).await?;
+            assert_eq!(
+                other
+                    .promote_side_chat(&chat.id, None)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "Side Chat is busy"
+            );
+            confirm.cancel();
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, checked) = tokio::join!(prompt, promotion);
+        checked?;
+        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        assert!(other
+            .promote_side_chat(&chat.id, None)
+            .await?
+            .parent_session_id
+            .is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cascade_preserves_chat_promoted_after_close_snapshot() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let other = Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let (_runtime, _requests) = attach_role(&core, "local", true);
+        let project = core
+            .db
+            .project(None, &json!({"name":"p"}), &ApprovalMode::Auto)?;
+        let parent = core
+            .db
+            .session(&json!({"scope":"project","projectId":project["id"]}), None)?;
+        let pid = field(&parent, "id")?;
+        let chat = core
+            .create_side_chat(&serde_json::from_value(json!({"parentSessionId":pid}))?)
+            .await?;
+        let id = &chat.id;
+        let history = vec![
+            json!({"type":"message","message":{"role":"user","content":"survives"}}).to_string(),
+        ];
+        core.history.append(id, &history)?;
+        let close = core.lock(format!("session/{id}"));
+        let guard = close.lock().await;
+        let deletion = core.delete_session(pid);
+        tokio::pin!(deletion);
+        assert!(futures_util::poll!(deletion.as_mut()).is_pending());
+        assert!(core.aborting.lock().contains_key(id));
+        other
+            .promote_side_chat(id, Some("Independent".into()))
+            .await?;
+        // A late close from the old read-only runtime must preserve the new role's status.
+        let gen = core.live_node(id).unwrap().generation.clone();
+        core.incoming(
+            &gen,
+            "event.session",
+            json!({"sessionId":id,"rootSessionId":pid,
+            "timestamp":"now","payload":{"kind":"status_changed","status":"closed"}}),
+        )?;
+        drop(guard);
+        let result = deletion.await?;
+        assert!(result.deleted);
+        assert_eq!(result.deleted_session_ids, [pid]);
+        let preserved = other.db.get(Sessions, id)?;
+        assert!(preserved["parentSessionId"].is_null());
+        assert_eq!(preserved["title"], "Independent");
+        assert_eq!(preserved["status"], "idle");
+        assert_eq!(other.history.lines(id)?, history);
+        assert!(other.db.turn_lock_path(id)?.is_file());
         Ok(())
     }
 

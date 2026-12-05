@@ -88,6 +88,39 @@ export function deriveSideChatTitle(prompt: string): string {
   return `${chars.slice(0, 32).join("")}…`;
 }
 
+export function sideChatDraftKey(
+  mainSessionId: string | null | undefined,
+  sideChatId: string | null | undefined
+): string {
+  if (!mainSessionId) return "";
+  return sideChatId
+    ? `side:${mainSessionId}:${sideChatId}`
+    : `new:${mainSessionId}`;
+}
+
+export function mergeRestoredDraft(
+  currentDraft: string | undefined,
+  failedText: string
+): string {
+  const existing = currentDraft ?? "";
+  if (!existing.trim()) return failedText;
+  if (existing.trim() === failedText.trim()) return existing;
+  return `${failedText}\n${existing}`;
+}
+
+export function clearDraftIfUnchanged(
+  drafts: Map<string, string>,
+  key: string,
+  expectedRaw: string
+): Map<string, string> {
+  if (!key) return drafts;
+  const current = drafts.get(key) ?? "";
+  if (current !== expectedRaw) return drafts;
+  const next = new Map(drafts);
+  next.delete(key);
+  return next;
+}
+
 export function folderCacheKey(
   folder: Pick<
     ProjectFolder,

@@ -3,7 +3,10 @@ use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{
+    fs::{File, TryLockError},
+    path::{Path, PathBuf},
+};
 
 use crate::models::*;
 
@@ -30,7 +33,7 @@ pub fn patch(mut record: Value, changes: &Value, allowed: &[&str]) -> Result<Val
     Ok(record)
 }
 pub const MAX_SUBAGENT_DEPTH: usize = 3;
-pub struct Db(pub(crate) Mutex<Connection>);
+pub struct Db(pub(crate) Mutex<Connection>, PathBuf);
 #[derive(Clone, Copy)]
 pub enum Table {
     Servers,
@@ -80,7 +83,6 @@ impl Db {
  CREATE TRIGGER IF NOT EXISTS unlink_task AFTER DELETE ON tasks BEGIN UPDATE sessions SET doc=json_set(doc,'$.linkedTaskId',NULL) WHERE doc->>'linkedTaskId'=old.id; END;
  PRAGMA user_version=1;
  UPDATE servers SET doc=json_set(doc,'$.status','disconnected') WHERE doc->>'status'!='disconnected';
- UPDATE sessions SET doc=json_set(doc,'$.status','idle') WHERE doc->>'status' IN ('starting','running','waiting_approval','waiting_input');
  COMMIT;
  "#)?;
         if let Err(e) = crate::token_usage::init(&c) {
@@ -93,7 +95,72 @@ impl Db {
                 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
             |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase())),
         )?;
-        Ok(Self(Mutex::new(c)))
+        let dir = path.with_extension("turn-locks");
+        crate::credentials::private_dir(&dir)?;
+        let db = Self(Mutex::new(c), dir);
+        {
+            let mut connection = db.0.lock();
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut query = tx.prepare("SELECT id FROM sessions WHERE doc->>'status' IN ('starting','running','waiting_approval','waiting_input')")?;
+            let active = query
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            drop(query);
+            for id in active {
+                if let Some(_lock) = db.lock_file(&id)? {
+                    tx.execute(
+                        "UPDATE sessions SET doc=json_set(doc,'$.status','idle') WHERE id=?1",
+                        [&id],
+                    )?;
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(db)
+    }
+
+    pub(super) fn turn_lock_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.1.join(crate::credentials::component(id)?))
+    }
+
+    fn lock_file(&self, id: &str) -> Result<Option<File>> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.turn_lock_path(id)?)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    pub fn try_turn_lock(&self, id: &str) -> Result<Option<File>> {
+        // Serialize file creation with deletion so a late prompt cannot recreate a deleted lock.
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::read(&tx, Sessions, id)?;
+        let lock = self.lock_file(id)?;
+        tx.commit()?;
+        Ok(lock)
+    }
+
+    pub fn runtime_status(
+        &self,
+        id: &str,
+        status: &SessionStatus,
+        read_only: bool,
+        opening_idle: bool,
+    ) -> Result<bool> {
+        let status = serde_json::to_value(status)?;
+        Ok(self.0.lock().execute(
+            "UPDATE sessions SET doc=json_set(doc,'$.status',?2,'$.updatedAt',?3)
+             WHERE id=?1 AND (COALESCE(doc->>'sessionKind','standard')='side_chat')=?4
+             AND (NOT ?5 OR doc->>'status' NOT IN ('starting','running','waiting_approval','waiting_input'))",
+            params![id, status.as_str(), now(), read_only, opening_idle],
+        )? != 0)
     }
     fn save<T: Serialize>(c: &Connection, t: Table, id: &str, doc: &T) -> Result<()> {
         c.execute(&format!("INSERT INTO {}(id,doc) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET doc=excluded.doc",t.name()),params![id,serde_json::to_string(doc)?])?;
@@ -546,6 +613,19 @@ impl Db {
     }
 
     pub fn cascade_sessions(&self, table: Table, id: &str) -> Result<Vec<String>> {
+        Self::cascade_sessions_in(&self.0.lock(), table, id)
+    }
+
+    pub fn delete_cascade(&self, table: Table, id: &str) -> Result<(bool, Vec<String>)> {
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids = Self::cascade_sessions_in(&tx, table, id)?;
+        let deleted = tx.execute(&format!("DELETE FROM {} WHERE id=?1", table.name()), [id])? != 0;
+        tx.commit()?;
+        Ok((deleted, ids))
+    }
+
+    fn cascade_sessions_in(c: &Connection, table: Table, id: &str) -> Result<Vec<String>> {
         let column = match table {
             Projects => "project",
             Folders => "folder",
@@ -554,7 +634,7 @@ impl Db {
         };
         // UNION deduplicates overlapping trees, including cross-folder descendants.
         strings(
-            &self.0.lock(),
+            c,
             &format!(
                 "WITH RECURSIVE removed(id) AS (
             SELECT id FROM sessions WHERE {column}=?1 UNION

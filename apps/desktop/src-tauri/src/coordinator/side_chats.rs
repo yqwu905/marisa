@@ -36,6 +36,7 @@ impl Core {
     ) -> Result<AgentSessionRecord> {
         let _permit = self.admit_work().await?;
         let _deletion = self.deletion_lock.lock().await;
+        let _turn = self.db.try_turn_lock(id)?.context("Side Chat is busy")?;
         let prompt = self.lock(format!("prompt/{id}"));
         let _prompt = prompt.lock().await;
         let session = self.lock(format!("session/{id}"));

@@ -18,21 +18,20 @@ import { ToolCallIntent } from "./ToolCallIntent";
 import { ModelPicker } from "./ModelPicker";
 import { OptionPicker } from "./OptionPicker";
 import { effortLabel, resolveSelectedThinkingLevel } from "../lib/picker";
+import { sideChatDraftKey } from "../lib/rightPanel";
+
+export { sideChatDraftKey };
 
 const THINKING_LEVELS = ["off", "low", "medium", "high"];
-
-export function sideChatDraftKey(
-  mainSessionId: string | null | undefined,
-  sideChatId: string | null | undefined
-): string {
-  if (!mainSessionId) return "";
-  return sideChatId ? `side:${mainSessionId}:${sideChatId}` : `new:${mainSessionId}`;
-}
 
 interface SideChatPanelProps {
   mainSession: AgentSessionRecord | null;
   sideChats: AgentSessionRecord[];
   activeSideChatId: string | null;
+  draftsByKey: Map<string, string>;
+  onChangeDraft: (key: string, value: string) => void;
+  onClearSubmittedDraft: (key: string, expectedRaw: string) => void;
+  onRestoreDraft: (key: string, failedText: string) => void;
   messagesBySession: Record<string, ChatMessageView[]>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
   models: ModelOption[];
@@ -58,6 +57,10 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   mainSession,
   sideChats,
   activeSideChatId,
+  draftsByKey,
+  onChangeDraft,
+  onClearSubmittedDraft,
+  onRestoreDraft,
   messagesBySession,
   liveSpeedBySession,
   models,
@@ -71,10 +74,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   onDeleteSideChat,
   onLoadSessionMessages,
 }) => {
-  const [draftsByKey, setDraftsByKey] = useState<Map<string, string>>(
-    () => new Map()
-  );
-  const [sendingKey, setSendingKey] = useState<string | null>(null);
+  const [sendingKeys, setSendingKeys] = useState<Set<string>>(() => new Set());
   const [openThinkingIds, setOpenThinkingIds] = useState<Set<string>>(
     () => new Set()
   );
@@ -92,13 +92,13 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
 
   const draftKey = sideChatDraftKey(mainSession?.id, activeSideChat?.id);
   const input = draftKey ? draftsByKey.get(draftKey) ?? "" : "";
-  const sending = Boolean(draftKey && sendingKey === draftKey);
+  const sending = Boolean(draftKey && sendingKeys.has(draftKey));
 
-  const setInputForKey = (key: string, value: string) => {
+  const markSending = (key: string, active: boolean) => {
     if (!key) return;
-    setDraftsByKey((prev) => {
-      const next = new Map(prev);
-      if (value) next.set(key, value);
+    setSendingKeys((prev) => {
+      const next = new Set(prev);
+      if (active) next.add(key);
       else next.delete(key);
       return next;
     });
@@ -157,26 +157,32 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   );
 
   const handleSubmit = async (streamingBehavior?: "steer" | "followUp") => {
-    const text = input.trim();
+    const rawInput = input;
+    const text = rawInput.trim();
     const submitKey = draftKey;
     if (!text || !submitKey || sending) return;
-    setSendingKey(submitKey);
+    markSending(submitKey, true);
     let targetSideChatId = activeSideChat?.id ?? null;
+    let targetKey = submitKey;
     try {
       if (!targetSideChatId) {
         const created = await onCreateSideChat();
         if (!created) return;
         targetSideChatId = created.id;
+        targetKey = sideChatDraftKey(mainSession.id, targetSideChatId);
+        markSending(targetKey, true);
       }
-      const targetKey = sideChatDraftKey(mainSession.id, targetSideChatId);
-      setInputForKey(submitKey, "");
+      onClearSubmittedDraft(submitKey, rawInput);
       try {
         await onSendSidePrompt(text, targetSideChatId, streamingBehavior);
       } catch {
-        setInputForKey(targetKey, text);
+        onRestoreDraft(targetKey, text);
       }
     } finally {
-      setSendingKey((curr) => (curr === submitKey ? null : curr));
+      markSending(submitKey, false);
+      if (targetKey !== submitKey) {
+        markSending(targetKey, false);
+      }
     }
   };
 
@@ -208,7 +214,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    setInputForKey(sideChatDraftKey(mainSession.id, sc.id), "");
+                    onChangeDraft(sideChatDraftKey(mainSession.id, sc.id), "");
                     void onDeleteSideChat(sc.id);
                   }}
                   title="删除"
@@ -364,7 +370,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
           <textarea
             rows={2}
             value={input}
-            onChange={(e) => setInputForKey(draftKey, e.target.value)}
+            onChange={(e) => onChangeDraft(draftKey, e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();

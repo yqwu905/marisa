@@ -556,10 +556,19 @@ export function reconcileSessionSnapshot(
   const mergedSnapshot = snapshot.map((snap) =>
     mergeSessionRecordWithLive(tracker, snap, prevById.get(snap.id), startSeq)
   );
-  const excluded = collectDeletedIdsInRecords(tracker, [
-    ...mergedSnapshot,
-    ...prev,
-  ]);
+  // Deduplicate by session id so a fresh promoted snapshot record supersedes any stale
+  // cached row that still points at a deleted former parent.
+  const authoritativeById = new Map<string, AgentSessionRecord>();
+  for (const live of prev) {
+    authoritativeById.set(live.id, live);
+  }
+  for (const rec of mergedSnapshot) {
+    authoritativeById.set(rec.id, rec);
+  }
+  const excluded = collectDeletedIdsInRecords(
+    tracker,
+    Array.from(authoritativeById.values())
+  );
   const seen = new Set<string>();
   const result: AgentSessionRecord[] = [];
 

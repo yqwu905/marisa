@@ -335,11 +335,18 @@ it.each([
   ["/srv/app", "echo hi > safe 2> $(choose)", true],
   ["/srv/app", "echo hi > `choose`", true],
   ["/srv/app", "echo hi \\\\\n/etc/passwd", true],
+  ["/srv/app", "# don't panic\necho hi > \\\n/tmp/pwned", true],
+  ["/srv/app", '# "unclosed\necho hi > \\\n/tmp/pwned', true],
+  ["/srv/app", "# don't\necho hi > /tmp/pwned\necho 'done'", true],
+  ["/srv/app", "# comment \\\necho hi > /tmp/pwned", true],
+  ["/srv/app", "echo $'don\\'t' > \\\n/tmp/pwned", true],
+  ["/srv/app", "echo $'don\\'t' > /tmp/pwned && echo 'done'", true],
 ] as const)("escalates redirection or sensitive cwd %s %s (lexical %s)", (cwd, command, lexical) => {
   expect(obviousRisk({ ...tool, input: { command } }, cwd, lexical)).toBeTruthy();
 });
 
-it.each(["echo hi > out.log", "echo hi > \\\n out.log", 'echo hi 1>> "test run/out.log"', "echo hi >&2 2>&1 3>&-",
+it.each(["echo hi > out.log", "echo hi > \\\n out.log", "# don't\necho hi > \\\n out.log",
+  'echo hi 1>> "test run/out.log"', "echo hi >&2 2>&1 3>&-",
   "echo hi &> file", "echo hi >| file"])("leaves routine workspace command to the classifier: %s", command => {
   expect(obviousRisk({ ...tool, input: { command } }, "/srv/app", true)).toBeUndefined();
 });
@@ -399,6 +406,39 @@ it("re-prompts across successive target edits (A -> B -> C) without dispatching 
       // Simulate a second edit arriving before the replacement approval finishes dispatch.
       target.cwd = "/srv/c";
       target.targetFingerprint = "C";
+    }
+    return { requestId: params.request.id, approved: true, approvedByUser: true };
+  });
+  const policy = new ApprovalPolicy({ call: calls } as unknown as HostClient, context, allow, () => 3, "smart");
+  await expect(policy.check(action)).resolves.toBeUndefined();
+  target.cwd = "/srv/b";
+  target.targetFingerprint = "B";
+  const run = vi.fn(async () => "done");
+  await policy.executeGuarded("tc", undefined, { name: action.toolName, args: action.input }, run);
+  const approvals = calls.mock.calls.filter(([method]) => method === "host.approval.request");
+  expect(approvals.map(([, p]) => p.request.targetFingerprint)).toEqual(["A", "B", "C"]);
+  expect(run).toHaveBeenCalledOnce();
+  expect(run).toHaveBeenCalledWith(expect.objectContaining({ target: expect.objectContaining({ cwd: "/srv/c", targetFingerprint: "C" }), approvedByUser: true }));
+});
+
+it("recovers via host recheck when a target edit lands before replacement card registration", async () => {
+  const action = { ...tool, toolName: "server_bash", input: { serverIdOrName: "Build", command: "pwd" } };
+  const target = { nodeHost: "remote", cwd: "/srv/a", effectiveApprovalMode: "ask", targetFingerprint: "A" };
+  let targetReads = 0;
+  const calls = vi.fn(async (method, params) => {
+    if (method === "host.server.bashTarget") {
+      targetReads++;
+      if (targetReads === 3) {
+        // Return B to the runtime, then immediately advance the host to C before card registration.
+        const snapshot = { ...target };
+        target.cwd = "/srv/c";
+        target.targetFingerprint = "C";
+        return snapshot;
+      }
+      return { ...target };
+    }
+    if (params.request.targetFingerprint !== target.targetFingerprint) {
+      return { requestId: params.request.id, approved: false, recheck: true };
     }
     return { requestId: params.request.id, approved: true, approvedByUser: true };
   });

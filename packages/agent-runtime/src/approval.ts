@@ -71,11 +71,12 @@ function sensitiveCwd(cwd: string, lexical: boolean) {
   } catch { return true; }
 }
 
-// Remove Bash line continuations (\<newline>) outside single quotes while preserving
-// escaped backslashes (\\<newline> stays a literal backslash followed by a newline).
-function stripLineContinuations(src: string): string {
+// Remove Bash comments and line continuations (\<newline>) outside single quotes,
+// preserving escaped backslashes (\\<newline>) and ANSI-C escapes ($'...').
+function normalizeShell(src: string): string {
   let out = "";
-  let quote: "" | "'" | '"' = "";
+  let quote: "" | "'" | '"' | "$'" = "";
+  let wordStart = true;
   for (let i = 0; i < src.length; i++) {
     const ch = src[i];
     if (quote === "'") {
@@ -83,29 +84,54 @@ function stripLineContinuations(src: string): string {
       if (ch === "'") quote = "";
       continue;
     }
+    if (quote === "$'") {
+      out += ch;
+      if (ch === "\\" && i + 1 < src.length) out += src[++i];
+      else if (ch === "'") quote = "";
+      continue;
+    }
+    if (!quote && wordStart && ch === "#") {
+      while (i < src.length && src[i] !== "\n") i++;
+      if (i < src.length) out += "\n";
+      wordStart = true;
+      continue;
+    }
     if (ch === "\\") {
       if (src[i + 1] === "\n") { i++; continue; }
       if (src[i + 1] === "\r" && src[i + 2] === "\n") { i += 2; continue; }
       out += ch;
       if (i + 1 < src.length) out += src[++i];
+      if (!quote) wordStart = false;
+      continue;
+    }
+    if (!quote && ch === "$" && src[i + 1] === "'") {
+      out += "$'";
+      i++;
+      quote = "$'";
+      wordStart = false;
       continue;
     }
     out += ch;
     if (ch === quote) quote = "";
-    else if (!quote && (ch === "'" || ch === '"')) quote = ch;
+    else if (!quote && (ch === "'" || ch === '"')) {
+      quote = ch;
+      wordStart = false;
+    } else if (!quote) {
+      wordStart = /[\s;&|<>()]/.test(ch);
+    }
   }
   return out;
 }
 
 // Read whole shell words before removing quotes, including adjacent quoted fragments.
 function* outputTargets(command: string) {
-  const tokens = /(?:[^\s'"\\;&|<>()>]+|'[^']*'|"(?:(?:\\.)|[^"\\])*"|\\.)+|&>>?|>>|>\||>&|>|[^\s]/gs;
+  const tokens = /(?:\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:(?:\\.)|[^"\\])*"|\\.|[^\s'"\\;&|<>()>$]+|\$(?!'))+|&>>?|>>|>\||>&|>|[^\s]/gs;
   let output = "";
   for (const [word] of command.matchAll(tokens)) {
     if (output) {
       if (!(output === ">&" && /^(?:\d+|-)$/.test(word))) {
-        yield word.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/gs,
-          (_match, single, double, escaped) => single ?? double?.replace(/\\(["\\$\x60])/g, "$1") ?? escaped);
+        yield word.replace(/\$'(?:\\.|[^'\\])*'|'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/gs,
+          (match, single, double, escaped) => single ?? double?.replace(/\\(["\\$\x60])/g, "$1") ?? escaped ?? match);
       }
       output = "";
     } else if ([">", ">>", ">|", ">&", "&>", "&>>"].includes(word)) output = word;
@@ -120,7 +146,7 @@ export function obviousRisk(call: ToolCall, cwd: string, lexical = false): strin
   }
   lexical ||= cwd === "~" || cwd.startsWith("~/");
   if (sensitiveCwd(cwd, lexical)) return "Command targets a sensitive working directory.";
-  const raw = stripLineContinuations(String(call.input.command));
+  const raw = normalizeShell(String(call.input.command));
   const command = raw.replace(/['"]/g, "");
   if (/\brm\s+(?:--?[^\s]+\s+)+\/+(?:\*|\s|[;&|]|$)/.test(command) ||
       /\bmkfs(?:\.|\s|$)|\bdd\s+[^;&|]*\bof=\/dev\/|:\s*\(\s*\)\s*\{\s*:\s*\|\s*:/.test(command)) {

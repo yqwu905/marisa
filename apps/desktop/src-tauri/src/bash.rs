@@ -1,75 +1,40 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::VecDeque;
+use std::process::Stdio;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(unix)]
-use std::process::Stdio;
 #[cfg(unix)]
 use tokio::{io::AsyncReadExt, process::Command};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
-#[cfg(any(windows, test))]
-fn windows_quote_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"')) {
-        return arg.to_owned();
-    }
-    let mut quoted = String::with_capacity(arg.len() + 2);
-    quoted.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else if ch == '"' {
-            for _ in 0..(backslashes * 2 + 1) {
-                quoted.push('\\');
-            }
-            quoted.push('"');
-            backslashes = 0;
-        } else {
-            for _ in 0..backslashes {
-                quoted.push('\\');
-            }
-            quoted.push(ch);
-            backslashes = 0;
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        quoted.push('\\');
-    }
-    quoted.push('"');
-    quoted
-}
-
 #[cfg(windows)]
 mod win {
     use super::*;
     use std::{
-        fs::OpenOptions,
         io::{self, Read},
-        mem::size_of,
-        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        ptr::{null, null_mut},
+        mem::{offset_of, size_of},
+        os::windows::{
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            process::CommandExt,
+        },
+        ptr::null,
     };
     use windows_sys::Win32::{
-        Foundation::{
-            CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
-        },
-        Security::SECURITY_ATTRIBUTES,
+        Foundation::{CloseHandle, ERROR_BAD_LENGTH, HANDLE, INVALID_HANDLE_VALUE},
         System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD,
+                THREADENTRY32,
+            },
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
                 SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
-            Pipes::CreatePipe,
             Threading::{
-                CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-                InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
-                UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
-                CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
-                LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+                OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+                THREAD_SUSPEND_RESUME,
             },
         },
     };
@@ -83,7 +48,8 @@ mod win {
         fn new() -> Result<Self> {
             let job = unsafe { CreateJobObjectW(null(), null()) };
             if job.is_null() {
-                return Err(io::Error::last_os_error()).context("Could not create Windows Job Object");
+                return Err(io::Error::last_os_error())
+                    .context("Could not create Windows Job Object");
             }
             let guard = Self(job);
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -103,8 +69,8 @@ mod win {
             Ok(guard)
         }
 
-        fn assign(&self, process: &OwnedHandle) -> Result<()> {
-            let ok = unsafe { AssignProcessToJobObject(self.0, process.as_raw_handle()) };
+        fn assign(&self, child: &std::process::Child) -> Result<()> {
+            let ok = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle()) };
             if ok == 0 {
                 return Err(io::Error::last_os_error())
                     .context("Could not assign bash process to Windows Job Object");
@@ -127,58 +93,55 @@ mod win {
         }
     }
 
-    struct AttrList {
-        _storage: Vec<u64>,
-        ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
-    }
-
-    impl AttrList {
-        fn with_handles(handles: &mut [HANDLE]) -> Result<Self> {
-            let mut bytes = 0usize;
-            unsafe {
-                InitializeProcThreadAttributeList(null_mut(), 1, 0, &raw mut bytes);
+    fn resume_suspended_process(pid: u32) -> Result<()> {
+        const MIN_THREAD_ENTRY: u32 =
+            (offset_of!(THREADENTRY32, th32OwnerProcessID) + size_of::<u32>()) as u32;
+        let mut snapshot = None;
+        for _ in 0..16 {
+            let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+            if handle != INVALID_HANDLE_VALUE {
+                snapshot = Some(unsafe { OwnedHandle::from_raw_handle(handle) });
+                break;
             }
-            ensure!(bytes > 0, "Could not size process attribute list");
-            let mut storage = vec![0u64; bytes.div_ceil(size_of::<u64>())];
-            let ptr = storage.as_mut_ptr().cast();
-            let ok = unsafe { InitializeProcThreadAttributeList(ptr, 1, 0, &raw mut bytes) };
-            if ok == 0 {
-                return Err(io::Error::last_os_error())
-                    .context("Could not initialize process attribute list");
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_BAD_LENGTH as i32) {
+                std::thread::yield_now();
+                continue;
             }
-            let guard = Self {
-                _storage: storage,
-                ptr,
-            };
-            let ok = unsafe {
-                UpdateProcThreadAttribute(
-                    guard.ptr,
-                    0,
-                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                    handles.as_mut_ptr().cast(),
-                    std::mem::size_of_val(handles),
-                    null_mut(),
-                    null(),
-                )
-            };
-            if ok == 0 {
-                return Err(io::Error::last_os_error())
-                    .context("Could not restrict inherited process handles");
-            }
-            Ok(guard)
+            return Err(err).context("Could not snapshot threads to resume bash");
         }
-    }
-
-    impl Drop for AttrList {
-        fn drop(&mut self) {
-            unsafe {
-                DeleteProcThreadAttributeList(self.ptr);
+        let snapshot = snapshot.context("Could not snapshot threads to resume bash")?;
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut ok = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) };
+        let mut resumed = 0usize;
+        while ok != 0 {
+            if entry.dwSize >= MIN_THREAD_ENTRY && entry.th32OwnerProcessID == pid {
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                if thread.is_null() {
+                    return Err(io::Error::last_os_error())
+                        .context("Could not open bash main thread");
+                }
+                let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+                if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+                    return Err(io::Error::last_os_error())
+                        .context("Could not resume bash main thread");
+                }
+                resumed += 1;
             }
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            ok = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) };
         }
+        ensure!(resumed > 0, "Could not locate bash main thread");
+        Ok(())
     }
 
-    fn to_wide(value: &str) -> Vec<u16> {
-        value.encode_utf16().chain(std::iter::once(0)).collect()
+    enum Launch {
+        Running(std::process::Child),
+        TimedOut(Option<std::process::Child>),
+        Failed(anyhow::Error, Option<std::process::Child>),
     }
 
     pub(super) async fn exec_windows<G>(
@@ -189,98 +152,74 @@ mod win {
         authorize: impl FnOnce() -> Result<G>,
     ) -> Result<BashOutput> {
         let job = ProcessJob::new()?;
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: null_mut(),
-            bInheritHandle: 1,
-        };
-        let mut read_raw: HANDLE = null_mut();
-        let mut write_raw: HANDLE = null_mut();
-        if unsafe { CreatePipe(&raw mut read_raw, &raw mut write_raw, &raw const sa, 0) } == 0 {
-            return Err(io::Error::last_os_error()).context("Could not create bash output pipe");
-        }
-        let read_handle = unsafe { OwnedHandle::from_raw_handle(read_raw) };
-        let write_handle = unsafe { OwnedHandle::from_raw_handle(write_raw) };
-        if unsafe { SetHandleInformation(read_handle.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0
-        {
-            return Err(io::Error::last_os_error())
-                .context("Could not clear inherit flag on bash output reader");
-        }
-        let nul = OpenOptions::new()
-            .read(true)
-            .open("NUL")
-            .context("Could not open NUL stdin")?;
-        if unsafe {
-            SetHandleInformation(nul.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
-        } == 0
-        {
-            return Err(io::Error::last_os_error()).context("Could not make NUL stdin inheritable");
-        }
-        let mut inherit = [nul.as_raw_handle(), write_handle.as_raw_handle()];
-        let attr_list = AttrList::with_handles(&mut inherit)?;
-        let mut si = STARTUPINFOEXW::default();
-        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        si.StartupInfo.hStdInput = nul.as_raw_handle();
-        si.StartupInfo.hStdOutput = write_handle.as_raw_handle();
-        si.StartupInfo.hStdError = write_handle.as_raw_handle();
-        si.lpAttributeList = attr_list.ptr;
+        // std::io::pipe() creates non-inheritable handles; std::process::Command
+        // serializes inheritable duplication behind its process-wide spawn lock
+        // and searches PATH without including the desktop process's working dir.
+        let (mut reader, writer) = std::io::pipe().context("Could not create bash output pipe")?;
+        let mut cmd = std::process::Command::new("bash");
+        cmd.args(["-c", command])
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(
+                writer
+                    .try_clone()
+                    .context("Could not duplicate bash output pipe")?,
+            ))
+            .stderr(Stdio::from(writer))
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
 
-        let mut cmdline = to_wide(&format!("bash -c {}", windows_quote_arg(command)));
-        let cwd_wide = to_wide(cwd);
-        let mut pi = PROCESS_INFORMATION::default();
-        let (process, thread) = {
+        let launch = {
             let _gate = authorize()?;
             if tokio::time::Instant::now() >= deadline {
+                Launch::TimedOut(None)
+            } else {
+                // Spawn suspended so the process joins the Job Object before its first
+                // instruction executes, while keeping the authorization gate held through
+                // Job assignment, deadline/cancel recheck, and thread resume.
+                match cmd.spawn().context("Could not start bash") {
+                    Err(error) => Launch::Failed(error, None),
+                    Ok(mut child) => {
+                        drop(cmd);
+                        if let Err(error) = job.assign(&child) {
+                            let _ = child.kill();
+                            Launch::Failed(error, Some(child))
+                        } else if tokio::time::Instant::now() >= deadline {
+                            job.terminate();
+                            Launch::TimedOut(Some(child))
+                        } else if stop.is_cancelled() {
+                            job.terminate();
+                            Launch::Failed(anyhow::anyhow!("Command aborted"), Some(child))
+                        } else if let Err(error) = resume_suspended_process(child.id()) {
+                            job.terminate();
+                            Launch::Failed(error, Some(child))
+                        } else {
+                            Launch::Running(child)
+                        }
+                    }
+                }
+            }
+        };
+        let mut child = match launch {
+            Launch::Running(child) => child,
+            Launch::TimedOut(child) => {
+                if let Some(mut child) = child {
+                    let _ = child.wait();
+                }
                 return Ok(OutputTail::default().finish(None, true));
             }
-            // Spawn suspended so the process joins the Job Object before its first
-            // instruction executes, preventing any descendant from escaping the job.
-            let ok = unsafe {
-                CreateProcessW(
-                    null(),
-                    cmdline.as_mut_ptr(),
-                    null(),
-                    null(),
-                    1,
-                    CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-                    null(),
-                    cwd_wide.as_ptr(),
-                    &raw const si.StartupInfo,
-                    &raw mut pi,
-                )
-            };
-            if ok == 0 {
-                return Err(io::Error::last_os_error()).context("Could not start bash");
+            Launch::Failed(error, child) => {
+                if let Some(mut child) = child {
+                    let _ = child.wait();
+                }
+                return Err(error);
             }
-            (
-                unsafe { OwnedHandle::from_raw_handle(pi.hProcess) },
-                unsafe { OwnedHandle::from_raw_handle(pi.hThread) },
-            )
         };
-        drop(attr_list);
-        drop(write_handle);
-        drop(nul);
-
-        if let Err(error) = job.assign(&process) {
-            unsafe {
-                TerminateProcess(process.as_raw_handle(), 1);
-            }
-            return Err(error);
-        }
-        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-            let error = io::Error::last_os_error();
-            job.terminate();
-            return Err(error).context("Could not resume bash process");
-        }
-        drop(thread);
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let reader_task = tokio::task::spawn_blocking(move || -> io::Result<Option<i64>> {
-            let mut file = std::fs::File::from(read_handle);
             let mut buf = [0u8; 8192];
             loop {
-                let count = file.read(&mut buf)?;
+                let count = reader.read(&mut buf)?;
                 if count == 0 {
                     break;
                 }
@@ -289,14 +228,8 @@ mod win {
                 }
             }
             drop(tx);
-            if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut code = 0u32;
-            if unsafe { GetExitCodeProcess(process.as_raw_handle(), &raw mut code) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Some(i64::from(code)))
+            let status = child.wait()?;
+            Ok(status.code().map(i64::from))
         });
 
         let mut tail = OutputTail::default();
@@ -449,16 +382,6 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::Instant;
-
-    #[test]
-    fn windows_argument_quoting_preserves_quotes_spaces_and_backslashes() {
-        assert_eq!(windows_quote_arg("pwd"), "pwd");
-        assert_eq!(windows_quote_arg(""), r#""""#);
-        assert_eq!(
-            windows_quote_arg(r#"printf "a b" C:\dir\"#),
-            r#""printf \"a b\" C:\dir\\""#
-        );
-    }
 
     #[cfg(unix)]
     #[tokio::test]

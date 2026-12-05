@@ -20,6 +20,11 @@ pub(super) struct BashScope {
     folder: Option<String>,
 }
 
+pub(super) enum ApprovalBashTarget {
+    Matched(BashScope, ServerBashTargetInfo),
+    Changed,
+}
+
 struct Receipt {
     scope: BashScope,
     cwd: String,
@@ -256,7 +261,7 @@ impl Core {
         session: &Value,
         request: &ApprovalRequest,
         deleting: &Option<(db::Table, String)>,
-    ) -> Result<(BashScope, ServerBashTargetInfo)> {
+    ) -> Result<ApprovalBashTarget> {
         self.require_local_bash_session(gen, session)?;
         let args = Value::Object(request.args.clone());
         ensure!(
@@ -267,14 +272,20 @@ impl Core {
             !request.tool_call_id.trim().is_empty(),
             "Missing toolCallId"
         );
+        let Some(expected) = request
+            .target_fingerprint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            bail!("Missing target fingerprint");
+        };
         let resolved = self.resolve_server_bash_target(session, &args)?;
         self.check_bash_container(deleting, field(session, "projectId")?, &resolved)?;
         let target = resolved.info;
-        ensure!(
-            request.target_fingerprint.as_ref() == Some(&target.target_fingerprint),
-            "Server bash target changed before approval; retry the command"
-        );
-        Ok((
+        if expected != target.target_fingerprint {
+            return Ok(ApprovalBashTarget::Changed);
+        }
+        Ok(ApprovalBashTarget::Matched(
             BashScope {
                 project: field(session, "projectId")?.into(),
                 node_host: target.node_host.clone(),
@@ -1078,6 +1089,57 @@ mod tests {
             before["targetFingerprint"],
             peer.request("host.server.bashTarget", by_host).await?["targetFingerprint"]
         );
+        // A stale targetFingerprint arriving at card registration returns recheck:true
+        // instead of failing the tool call, while a missing fingerprint stays an error.
+        let stale_card = peer
+            .request(
+                "host.approval.request",
+                json!({
+                    "turnId": 1,
+                    "request": {
+                        "id": "stale-before-register",
+                        "sessionId": sid,
+                        "rootSessionId": sid,
+                        "toolName": "server_bash",
+                        "toolCallId": "tc",
+                        "args": {"folderIdOrAlias": "work", "command": "pwd"},
+                        "cwd": "/one",
+                        "nodeHost": host,
+                        "targetFingerprint": "outdated-fingerprint",
+                        "source": "ask_mode",
+                        "createdAt": "2026-01-01T00:00:00Z"
+                    }
+                }),
+            )
+            .await?;
+        assert_eq!(
+            stale_card,
+            json!({"requestId": "stale-before-register", "approved": false, "recheck": true})
+        );
+        assert!(core.approval_list().is_empty());
+        assert!(peer
+            .request(
+                "host.approval.request",
+                json!({
+                    "turnId": 1,
+                    "request": {
+                        "id": "missing-fingerprint",
+                        "sessionId": sid,
+                        "rootSessionId": sid,
+                        "toolName": "server_bash",
+                        "toolCallId": "tc",
+                        "args": {"folderIdOrAlias": "work", "command": "pwd"},
+                        "cwd": "/two",
+                        "nodeHost": host,
+                        "source": "ask_mode",
+                        "createdAt": "2026-01-01T00:00:00Z"
+                    }
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Missing target fingerprint"));
         // An auto dispatch prepared before a session policy edit cannot use a smart floor.
         let target = peer
             .request("host.server.bashTarget", params.clone())

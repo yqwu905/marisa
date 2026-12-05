@@ -2488,12 +2488,19 @@ impl Core {
         }
         if d.approved && p.bash_scope.is_some() {
             let session = self.db.get(Sessions, &p.request.session_id)?;
-            if let Err(error) =
-                self.approval_bash_target(&p.generation, &session, &p.request, &deleting)
-            {
-                d.approved = false;
-                d.approved_by_user = None;
-                d.reason = Some(error.to_string());
+            match self.approval_bash_target(&p.generation, &session, &p.request, &deleting) {
+                Ok(server_bash::ApprovalBashTarget::Matched(_, _)) => {}
+                Ok(server_bash::ApprovalBashTarget::Changed) => {
+                    d.approved = false;
+                    d.approved_by_user = None;
+                    d.reason = None;
+                    d.recheck = Some(true);
+                }
+                Err(error) => {
+                    d.approved = false;
+                    d.approved_by_user = None;
+                    d.reason = Some(error.to_string());
+                }
             }
         }
         let p = pending.remove(&d.request_id).expect("pending approval");
@@ -2971,10 +2978,22 @@ impl Core {
                 );
                 ensure!(!pending.contains_key(&a.id), "duplicate approval");
                 let (bash_scope, mode) = if a.tool_name == "server_bash" {
-                    let (scope, target) = self.approval_bash_target(gen, &s, &a, &deleting)?;
-                    a.node_host = target.node_host;
-                    a.cwd = target.cwd;
-                    (Some(scope), target.effective_approval_mode)
+                    match self.approval_bash_target(gen, &s, &a, &deleting)? {
+                        server_bash::ApprovalBashTarget::Matched(scope, target) => {
+                            a.node_host = target.node_host;
+                            a.cwd = target.cwd;
+                            (Some(scope), target.effective_approval_mode)
+                        }
+                        server_bash::ApprovalBashTarget::Changed => {
+                            return Ok(json!(ApprovalDecision {
+                                request_id: a.id,
+                                approved: false,
+                                approved_by_user: None,
+                                reason: None,
+                                recheck: Some(true),
+                            }));
+                        }
+                    }
                 } else {
                     a.node_host = field(&s, "nodeHost")?.into();
                     (None, serde_json::from_value(s["approvalMode"].clone())?)

@@ -85,7 +85,19 @@ export function modelClassifier(runtime: ModelRuntime, selectModel: () => Model<
 export class ApprovalPolicy {
   private pending = new Map<string, (decision: ApprovalDecision) => void>();
 
-  constructor(private host: HostClient, private context: Context, private classify: Classifier, private currentTurn: () => number) {}
+  private classifiers = new Set<AbortController>();
+
+  constructor(private host: HostClient, private context: Context, private classify: Classifier, private currentTurn: () => number, private mode: ApprovalMode) {}
+
+  setMode(mode: ApprovalMode) {
+    if (this.mode === mode) return;
+    this.mode = mode;
+    this.restartClassifiers();
+  }
+
+  restartClassifiers() {
+    for (const controller of this.classifiers) controller.abort();
+  }
 
   resolve(decision: ApprovalDecision) {
     const finish = this.pending.get(decision.requestId);
@@ -94,50 +106,66 @@ export class ApprovalPolicy {
     return true;
   }
 
-  async check(mode: ApprovalMode, call: ToolCall, signal?: AbortSignal): Promise<ToolCallEventResult | undefined> {
-    if (!["bash", "write", "edit"].includes(call.toolName) || mode === "auto") return;
-    let riskSummary: string | null = null;
+  async check(call: ToolCall, signal?: AbortSignal): Promise<ToolCallEventResult | undefined> {
+    if (!["bash", "write", "edit"].includes(call.toolName)) return;
     try {
       const turnId = this.currentTurn();
       const { args, intent } = splitToolArguments(call.input);
       const action = { ...call, input: args };
-      if (mode === "smart") {
-        riskSummary = obviousRisk(action, this.context.cwd) ?? null;
-        if (!riskSummary) {
-          try {
-            const timeout = AbortSignal.timeout(15_000);
-            const judgeSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-            // Race the signal as well as passing it downstream: even a stalled adapter
-            // that ignores cancellation must yield the decision back to the host.
-            const verdict = await new Promise<Verdict>((resolve, reject) => {
-              const abort = () => reject(judgeSignal.reason);
-              if (judgeSignal.aborted) { abort(); return; }
-              judgeSignal.addEventListener("abort", abort, { once: true });
-              this.classify(action, this.context.cwd, judgeSignal).then(resolve, reject)
-                .finally(() => judgeSignal.removeEventListener("abort", abort));
-            });
-            judgeSignal.throwIfAborted();
-            if (verdict.decision === "allow") return;
-            riskSummary = verdict.reason;
-          } catch { riskSummary = "The approval model could not verify this action."; }
-        }
-      }
-      signal?.throwIfAborted();
-      const request: ApprovalRequest = { ...this.context, id: randomUUID(), toolName: call.toolName,
-        toolCallId: call.toolCallId, args, intent, createdAt: new Date().toISOString(),
-        source: mode === "ask" ? "ask_mode" : "smart_escalated", riskSummary };
-      const cancel = new AbortController();
-      const wait = signal ? AbortSignal.any([signal, cancel.signal]) : cancel.signal;
-      try {
-        const separate = new Promise<ApprovalDecision>(resolve => this.pending.set(request.id, resolve));
-        const decision = await Promise.race([separate, this.host.call("host.approval.request", { request, turnId }, wait)]);
+      while (true) {
         signal?.throwIfAborted();
-        if (decision.requestId !== request.id || decision.approved !== true) {
-          return { block: true, reason: decision.reason || "Approval denied" };
+        const mode = this.mode;
+        if (mode === "auto") return;
+        let riskSummary: string | null = null;
+        if (mode === "smart") {
+          riskSummary = obviousRisk(action, this.context.cwd) ?? null;
+          if (!riskSummary) {
+            const change = new AbortController();
+            this.classifiers.add(change);
+            try {
+              const timeout = AbortSignal.timeout(15_000);
+              const judgeSignal = AbortSignal.any(signal ? [change.signal, timeout, signal] : [change.signal, timeout]);
+              // Race the signal as well as passing it downstream: even a stalled adapter
+              // that ignores cancellation must yield the decision back to the host.
+              const verdict = await new Promise<Verdict>((resolve, reject) => {
+                const abort = () => reject(judgeSignal.reason);
+                if (judgeSignal.aborted) { abort(); return; }
+                judgeSignal.addEventListener("abort", abort, { once: true });
+                this.classify(action, this.context.cwd, judgeSignal).then(resolve, reject)
+                  .finally(() => judgeSignal.removeEventListener("abort", abort));
+              });
+              judgeSignal.throwIfAborted();
+              if (verdict.decision === "allow") return;
+              riskSummary = verdict.reason;
+            } catch {
+              signal?.throwIfAborted();
+              if (change.signal.aborted || this.mode !== mode) continue;
+              riskSummary = "The approval model could not verify this action.";
+            } finally {
+              this.classifiers.delete(change);
+            }
+          }
         }
-      } finally {
-        this.pending.delete(request.id);
-        cancel.abort();
+        signal?.throwIfAborted();
+        if (this.mode !== mode) continue;
+        const request: ApprovalRequest = { ...this.context, id: randomUUID(), toolName: call.toolName,
+          toolCallId: call.toolCallId, args, intent, createdAt: new Date().toISOString(),
+          source: mode === "ask" ? "ask_mode" : "smart_escalated", riskSummary };
+        const cancel = new AbortController();
+        const wait = signal ? AbortSignal.any([signal, cancel.signal]) : cancel.signal;
+        try {
+          const separate = new Promise<ApprovalDecision>(resolve => this.pending.set(request.id, resolve));
+          const decision = await Promise.race([separate, this.host.call("host.approval.request", { request, turnId }, wait)]);
+          signal?.throwIfAborted();
+          if (decision.requestId === request.id && decision.recheck === true) continue;
+          if (decision.requestId !== request.id || decision.approved !== true) {
+            return { block: true, reason: decision.reason || "Approval denied" };
+          }
+          return;
+        } finally {
+          this.pending.delete(request.id);
+          cancel.abort();
+        }
       }
     } catch {
       // Pi logs extension handler exceptions and continues; return an explicit denial.

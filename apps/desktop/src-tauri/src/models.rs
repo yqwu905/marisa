@@ -569,6 +569,8 @@ pub struct ApprovalRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalDecision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<bool>,
     pub request_id: String,
     pub approved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

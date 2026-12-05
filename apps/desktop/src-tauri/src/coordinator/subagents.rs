@@ -111,18 +111,11 @@ impl Core {
         };
         ensure!(!prompt.trim().is_empty(), "prompt is empty");
         let mut config = json!({});
-        if let Some(id) = existing {
-            let child = self.db.get(Sessions, id)?;
+        if existing.is_some() {
             for key in ["model", "thinkingLevel"] {
                 if let Some(value) = p[key].as_str() {
                     config[key] = json!(value);
                 }
-            }
-            let floor = self
-                .db
-                .effective_mode(field(&child, "nodeHost")?, &parent["approvalMode"])?;
-            if serde_json::from_value::<ApprovalMode>(child["approvalMode"].clone())? < floor {
-                config["approvalMode"] = json!(floor);
             }
         }
         let permit = self.admit_work().await?;
@@ -218,6 +211,12 @@ impl Core {
             let _turn = turn_lock;
             let _cleanup = cleanup;
             let run = async {
+                let child = core.db.get(Sessions, &id)?;
+                let inherit = json!("auto");
+                if json!(core.session_approval_mode(&child, &inherit)?) != child["approvalMode"] {
+                    // apply_config reads the live parent policy again under the child lock.
+                    config["approvalMode"] = inherit;
+                }
                 if config != json!({}) {
                     ensure!(!stop.is_cancelled(), "Subagent aborted");
                     core.config_unless_cancelled(&id, config, &stop).await?;

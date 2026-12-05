@@ -22,7 +22,7 @@ pub async fn spawn(
     resources: &Path,
     handler: Handler,
     on_started: impl FnMut(watch::Receiver<bool>),
-) -> Result<(Peer, watch::Receiver<bool>)> {
+) -> Result<(Peer, watch::Receiver<bool>, bool)> {
     spawn_candidates(
         root,
         resources,
@@ -39,7 +39,7 @@ async fn spawn_candidates(
     override_bin: Option<PathBuf>,
     handler: Handler,
     mut on_started: impl FnMut(watch::Receiver<bool>),
-) -> Result<(Peer, watch::Receiver<bool>)> {
+) -> Result<(Peer, watch::Receiver<bool>, bool)> {
     if let Some(bin) = override_bin {
         return start(Command::new(&bin), handler, &mut on_started)
             .await
@@ -100,7 +100,7 @@ async fn start(
     mut cmd: Command,
     handler: Handler,
     on_started: &mut impl FnMut(watch::Receiver<bool>),
-) -> Result<(Peer, watch::Receiver<bool>)> {
+) -> Result<(Peer, watch::Receiver<bool>, bool)> {
     #[cfg(windows)]
     {
         // The sidecar uses stdio pipes for RPC and needs no Windows console.
@@ -151,19 +151,24 @@ async fn start(
     )
     .await;
     let error = match health {
-        Ok(Ok(r)) if r["mode"] == "local-sidecar" && r["agentTools"] == true && r["turnIds"] == true && r["codexLogin"] == true => None,
-        Ok(Ok(r)) if r["mode"] == "local-sidecar" => Some("Update the local marisa-agent binary to a version with agentTools, turnIds and codexLogin support and reconnect"),
-        _ => Some("local sidecar failed runtime.ping"),
+        Ok(Ok(r)) if r["mode"] == "local-sidecar" => {
+            if r["agentTools"] == true && r["turnIds"] == true && r["codexLogin"] == true {
+                return Ok((
+                    guard.0.take().unwrap(),
+                    exited,
+                    r["approvalRecheck"] == true,
+                ));
+            }
+            "Update the local marisa-agent binary to a version with agentTools, turnIds and codexLogin support and reconnect"
+        }
+        _ => "local sidecar failed runtime.ping",
     };
-    if let Some(error) = error {
-        drop(guard);
-        exited
-            .wait_for(|done| *done)
-            .await
-            .context("Could not confirm failed sidecar exit")?;
-        anyhow::bail!(error)
-    }
-    Ok((guard.0.take().unwrap(), exited))
+    drop(guard);
+    exited
+        .wait_for(|done| *done)
+        .await
+        .context("Could not confirm failed sidecar exit")?;
+    anyhow::bail!(error)
 }
 
 #[cfg(all(test, unix))]
@@ -192,11 +197,12 @@ mod tests {
         let handler: Handler =
             std::sync::Arc::new(|_, _| async { anyhow::bail!("unexpected callback") }.boxed());
         let mut exits = Vec::new();
-        let (peer, mut exited) =
+        let (peer, mut exited, approval_recheck) =
             spawn_candidates(root.path(), root.path(), None, handler.clone(), |exit| {
                 exits.push(exit)
             })
             .await?;
+        assert!(!approval_recheck);
         assert_eq!(exits.len(), 2);
         assert!(*exits[0].borrow() && peer.alive());
         peer.close();

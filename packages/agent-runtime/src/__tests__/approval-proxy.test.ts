@@ -21,17 +21,24 @@ function policy(classify: Classifier = allow, approved = true) {
   const call = vi.fn(async (_method: string, { request }: { request: ApprovalRequest }) => ({
     requestId: request.id, approved, reason: "UI decision",
   }));
-  return { instance: new ApprovalPolicy({ call } as unknown as HostClient, context, classify, () => 1), call };
+  return { instance: new ApprovalPolicy({ call } as unknown as HostClient, context, classify, () => 1, "smart"), call };
 }
 it("always passes reads and auto mode; ask waits for the UI decision", async () => {
   const { instance, call } = policy(allow, false);
+  instance.setMode("ask");
   for (const name of ["read", "grep", "find", "ls", "server_list", "project_get", "folder_list", "folder_get", "task_list", "task_get",
-    "memory_list", "memory_read", "subagent", "todo", "ask_user_question"]) expect(await instance.check("ask", { ...tool, toolName: name })).toBeUndefined();
-  expect(await instance.check("auto", tool)).toBeUndefined();
+    "memory_list", "memory_read", "subagent", "todo", "ask_user_question"]) expect(await instance.check({ ...tool, toolName: name })).toBeUndefined();
+  instance.setMode("auto");
+  expect(await instance.check(tool)).toBeUndefined();
   expect(call).not.toHaveBeenCalled();
-  expect(await instance.check("ask", tool)).toEqual({ block: true, reason: "UI decision" });
+  instance.setMode("ask");
+  expect(await instance.check(tool)).toEqual({ block: true, reason: "UI decision" });
   expect(call.mock.calls[0][1].request).toMatchObject({ ...context, toolCallId: "tc", source: "ask_mode", riskSummary: null });
-  expect(await policy().instance.check("ask", tool)).toBeUndefined();
+  const approved = policy();
+  approved.instance.setMode("ask");
+  expect(await approved.instance.check(tool)).toBeUndefined();
+  call.mockResolvedValueOnce({ requestId: "unrelated", approved: true, reason: "invalid reply" });
+  expect(await instance.check(tool)).toMatchObject({ block: true });
 });
 it.each([
   ["bash", { command: "rm -rf /" }], ["bash", { command: "mkfs.ext4 /dev/disk" }],
@@ -41,7 +48,7 @@ it.each([
 ] as const)("short-circuits deterministic escalation for %s %o", async (toolName, input) => {
   const judge = vi.fn<Classifier>();
   const { instance, call } = policy(judge);
-  await instance.check("smart", { ...tool, toolName, input });
+  await instance.check({ ...tool, toolName, input });
   expect(judge).not.toHaveBeenCalled();
   expect(call.mock.calls[0][1].request).toMatchObject({ source: "smart_escalated", riskSummary: expect.any(String) });
 });
@@ -51,15 +58,72 @@ it("uses smart verdicts, escalates classifier failures and blocks callback failu
     .mockResolvedValueOnce({ decision: "escalate", reason: "sensitive" })
     .mockRejectedValueOnce(new Error("judge failed"));
   const { instance, call } = policy(judge);
-  await instance.check("smart", tool);
+  await instance.check(tool);
   expect(call).not.toHaveBeenCalled();
-  await instance.check("smart", tool);
+  await instance.check(tool);
   expect(call.mock.calls[0][1].request.riskSummary).toBe("sensitive");
-  await instance.check("smart", tool);
+  await instance.check(tool);
   expect(call.mock.calls[1][1].request.riskSummary).toContain("could not verify");
   call.mockRejectedValueOnce(new Error("disconnected"));
-  expect(await instance.check("ask", tool)).toMatchObject({ block: true });
+  instance.setMode("ask");
+  expect(await instance.check(tool)).toMatchObject({ block: true });
 });
+it.each(["ask", "auto"] as const)("interrupts every smart classifier when switching to %s", async mode => {
+  const judge = vi.fn<Classifier>(() => new Promise(() => {}));
+  const { instance, call } = policy(judge, false);
+  const checks = [instance.check(tool), instance.check({ ...tool, toolCallId: "other" })];
+  instance.setMode("smart");
+  expect(judge.mock.calls.every(([, , signal]) => !signal.aborted)).toBe(true);
+  instance.setMode(mode);
+  expect(judge.mock.calls).toHaveLength(2);
+  expect(judge.mock.calls.every(([, , signal]) => signal.aborted)).toBe(true);
+  const results = await Promise.all(checks);
+  if (mode === "auto") {
+    expect(results).toEqual([undefined, undefined]);
+    expect(call).not.toHaveBeenCalled();
+  } else {
+    expect(results.every(result => result?.block)).toBe(true);
+    expect(call.mock.calls.map(([, { request }]) => request.source)).toEqual(["ask_mode", "ask_mode"]);
+  }
+});
+
+it("discards a completed allow if the policy changes before the verdict is consumed", async () => {
+  const { instance, call } = policy(allow, false);
+  const checking = instance.check(tool);
+  instance.setMode("ask");
+  expect(await checking).toMatchObject({ block: true });
+  expect(call.mock.calls[0][1].request.source).toBe("ask_mode");
+});
+
+it("keeps turn cancellation authoritative during a switch to auto", async () => {
+  const { instance, call } = policy(() => new Promise(() => {}));
+  const turn = new AbortController();
+  const checking = instance.check(tool, turn.signal);
+  instance.setMode("auto");
+  turn.abort();
+  expect(await checking).toMatchObject({ block: true });
+  expect(call).not.toHaveBeenCalled();
+});
+
+it("rechecks a pending request with a fresh card and preserves the original tool and turn", async () => {
+  const requests: ApprovalRequest[] = [];
+  const call = vi.fn(async (_method: string, { request }: { request: ApprovalRequest }) => {
+    requests.push(request);
+    if (requests.length === 1) {
+      instance.setMode("smart");
+      return { requestId: request.id, approved: false, recheck: true };
+    }
+    return { requestId: request.id, approved: false, reason: "user denied" };
+  });
+  const judge = vi.fn<Classifier>(async () => ({ decision: "escalate", reason: "review" }));
+  const instance = new ApprovalPolicy({ call } as unknown as HostClient, context, judge, () => 7, "ask");
+  expect(await instance.check(tool)).toEqual({ block: true, reason: "user denied" });
+  expect(requests.map(r => r.source)).toEqual(["ask_mode", "smart_escalated"]);
+  expect(requests[0].id).not.toBe(requests[1].id);
+  expect(call.mock.calls.map(([, p]) => p)).toEqual(requests.map(request => ({ request, turnId: 7 })));
+  expect(requests[1].toolCallId).toBe(tool.toolCallId);
+});
+
 it("rejects non-strict model verdicts", async () => {
   const completeSimple = vi.fn(async () => ({ stopReason: "stop", content: [{ type: "text", text: '{"decision":"allow","reason":"ok","extra":1}' }] }));
   const judge = modelClassifier({ completeSimple } as unknown as ModelRuntime, () => ({ id: "judge" }) as never);
@@ -99,7 +163,7 @@ it.each(["length", "toolUse", "aborted", "error", "unexpected"])("escalates a va
   const completeSimple = async () => ({ stopReason, content: [{ type: "text", text: '{"decision":"allow","reason":"ok"}' }] });
   const judge = modelClassifier({ completeSimple } as unknown as ModelRuntime, () => ({ id: "judge" }) as never);
   const { instance, call } = policy(judge);
-  await instance.check("smart", tool);
+  await instance.check(tool);
   expect(call.mock.calls[0][1].request.source).toBe("smart_escalated");
 });
 it("resolves existing and future write targets against the real workspace", async () => {
@@ -114,13 +178,13 @@ it("resolves existing and future write targets against the real workspace", asyn
     await symlink(join(outside, "missing"), join(cwd, "dangling"));
     const { call } = policy();
     const judge = vi.fn<Classifier>(async () => ({ decision: "allow", reason: "safe" }));
-    const instance = new ApprovalPolicy({ call } as unknown as HostClient, { ...context, cwd }, judge, () => 1);
+    const instance = new ApprovalPolicy({ call } as unknown as HostClient, { ...context, cwd }, judge, () => 1, "smart");
     for (const path of ["linked-dir/new/child", "linked-file", "dangling"]) {
-      await instance.check("smart", { ...tool, toolName: "write", input: { path } });
+      await instance.check({ ...tool, toolName: "write", input: { path } });
       expect(call.mock.lastCall?.[1].request.source).toBe("smart_escalated");
     }
     expect(judge).not.toHaveBeenCalled();
-    await instance.check("smart", { ...tool, toolName: "write", input: { path: "new/child" } });
+    await instance.check({ ...tool, toolName: "write", input: { path: "new/child" } });
     expect(judge).toHaveBeenCalledOnce();
   } finally { await rm(tmp, { recursive: true, force: true }); }
 });
@@ -138,7 +202,7 @@ it("escalates on deadline even when the classifier ignores cancellation", async 
   const timer = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
   try {
     const { instance, call } = policy(() => new Promise(() => {}));
-    const checking = instance.check("smart", tool);
+    const checking = instance.check(tool);
     deadline.abort();
     await checking;
     expect(call.mock.calls[0][1].request.source).toBe("smart_escalated");
@@ -148,8 +212,8 @@ it("escalates on deadline even when the classifier ignores cancellation", async 
 it("accepts approval.resolve for the matching pending request and releases its callback", async () => {
   const call = vi.fn((_method: string, _params: { request: ApprovalRequest }, signal: AbortSignal) =>
     new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true })));
-  const policy = new ApprovalPolicy({ call } as unknown as HostClient, context, allow, () => 1);
-  const checking = policy.check("ask", tool);
+  const policy = new ApprovalPolicy({ call } as unknown as HostClient, context, allow, () => 1, "ask");
+  const checking = policy.check(tool);
   const id = call.mock.calls[0][1].request.id;
   expect(policy.resolve({ requestId: "unknown", approved: true })).toBe(false);
   expect(policy.resolve({ requestId: id, approved: false, reason: "Denied separately" })).toBe(true);

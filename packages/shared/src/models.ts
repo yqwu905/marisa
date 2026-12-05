@@ -357,6 +357,7 @@ export interface ApprovalDecision {
   requestId: string;
   approved: boolean;
   reason?: string | null;
+  recheck?: boolean;
 }
 
 export interface ChatToolCallView {

@@ -500,6 +500,61 @@ it("assigns a new turn to a folder follow-up crossing settlement and tags both i
   }
 });
 
+it("changes the model and mode of an in-flight classification over session RPC", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-live-policy-"));
+  const judges: string[] = [];
+  let prompted = false;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const message = JSON.parse(body);
+    if (body.includes("Review this proposed coding tool action")) {
+      judges.push(message.model);
+      return; // Keep classification pending until the runtime cancels the request.
+    }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(anthropicStream(prompted ? undefined : edit));
+    prompted = true;
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const rt = start("remote-agent", home, {}, false);
+  try {
+    const p = openParams("subagent");
+    p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.session.approvalMode = "smart";
+    p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
+      llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+    await writeFile(join(home, "sample.txt"), "before");
+    await rt.call("session.open", p);
+    await rt.call("session.prompt", { sessionId: "s", text: "edit" });
+    await vi.waitFor(() => expect(judges).toEqual([model]));
+    const next = "claude-opus-4-5";
+    await rt.call("session.updateConfig", { sessionId: "s", smartApprovalModel: "anthropic/" + next });
+    await vi.waitFor(() => expect(judges).toEqual([model, next]));
+    await rt.call("session.updateConfig", { sessionId: "s", smartApprovalModel: "anthropic/" + next });
+    await rt.call("session.prompt", { sessionId: "s", text: "follow", streamingBehavior: "followUp", smartApprovalModel: null });
+    await vi.waitFor(() => expect(judges).toEqual([model, next, model]));
+    await rt.call("session.updateConfig", { sessionId: "s", approvalMode: "ask" });
+    await vi.waitFor(() => expect(rt.approval?.source).toBe("ask_mode"));
+    expect(await readFile(join(home, "sample.txt"), "utf8")).toBe("before");
+    await rt.call("session.updateConfig", { sessionId: "s", approvalMode: "smart" });
+    await rt.call("approval.resolve", { requestId: rt.approval.id, approved: false, recheck: true });
+    await vi.waitFor(() => expect(judges).toEqual([model, next, model, model]));
+    await rt.call("session.updateConfig", { sessionId: "s", approvalMode: "auto" });
+    await rt.settled;
+    expect(await readFile(join(home, "sample.txt"), "utf8")).toBe("after");
+    expect(rt.inputTurns).toEqual([1]);
+  } finally {
+    if (rt.child.exitCode === null && !rt.child.signalCode) rt.child.kill("SIGKILL");
+    await rt.exited;
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 12000);
+
 it.each(["abort", "SIGINT", "SIGTERM", "EOF"] as const)("cancels an in-flight approval on %s", async action => {
   const home = await mkdtemp(join(tmpdir(), "marisa-cancel-"));
   const bodies: string[] = [];
@@ -748,7 +803,7 @@ it("runs a custom OpenAI-compatible model through the SSH agent gateway", async 
         thinkingLevels: ["off", "low"], defaultThinkingLevel: "low",
       }],
     }] };
-    expect(await rt.call("runtime.ping", {})).toMatchObject({ customModels: true, agentTools: true });
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ customModels: true, agentTools: true, approvalRecheck: true });
     expect(await rt.call("session.open", p)).toEqual({ sessionId: "s", model: p.session.model });
     await rt.call("session.prompt", { sessionId: "s", text: "Test the custom model" });
     await rt.settled;

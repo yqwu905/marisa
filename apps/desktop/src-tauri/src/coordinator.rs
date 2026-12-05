@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 pub struct Node {
     pub peer: Peer,
     pub remote: Option<Arc<Remote>>,
+    approval_recheck: bool,
     exited: Option<watch::Receiver<bool>>,
     generation: String,
     local_model_gateway: OnceCell<(String, String)>,
@@ -306,6 +307,10 @@ impl Core {
         self.events.clone()
     }
     pub fn update_settings(&self, patch: &Value) -> Result<AppSettings> {
+        Ok(self.save_settings(patch)?.0)
+    }
+
+    pub fn save_settings(&self, patch: &Value) -> Result<(AppSettings, bool)> {
         let mut s = self.settings.lock();
         let v = db::patch(
             serde_json::to_value(&*s)?,
@@ -333,8 +338,9 @@ impl Core {
         {
             self.updater.on_settings_updated(&next);
         }
+        let model_changed = s.smart_approval_model != next.smart_approval_model;
         *s = next;
-        Ok(s.clone())
+        Ok((s.clone(), model_changed))
     }
     fn lock(&self, key: String) -> Arc<AsyncMutex<()>> {
         let mut locks = self.locks.lock();
@@ -391,7 +397,7 @@ impl Core {
         let generation = db::id();
         let handler = self.handler(generation.clone());
         let node = if host == "local" {
-            let (peer, exited) =
+            let (peer, exited, approval_recheck) =
                 sidecar::spawn(&self.root, &self.resources, handler, |started_exit| {
                     let mut list = self.local_sidecar_exits.lock();
                     list.retain(|rx| !*rx.borrow());
@@ -400,6 +406,7 @@ impl Core {
                 .await?;
             Node {
                 peer,
+                approval_recheck,
                 exited: Some(exited),
                 remote: None,
                 generation,
@@ -437,6 +444,7 @@ impl Core {
             self.close_sftp_browser(host).await;
             self.server_state(host,json!({"status":"connected","os":r.os,"arch":r.arch,"deployedAgentVersion":r.version,"lastError":null}))?;
             Node {
+                approval_recheck: r.approval_recheck,
                 peer: r.peer.clone(),
                 remote: Some(Arc::new(r)),
                 exited: None,
@@ -1076,6 +1084,7 @@ impl Core {
         let mut pending = self.approvals.lock();
         for (rid, p) in pending.extract_if(|_, p| p.request.session_id == id) {
             let decision = ApprovalDecision {
+                recheck: None,
                 request_id: rid.clone(),
                 approved: false,
                 reason: Some(reason.into()),
@@ -1382,7 +1391,7 @@ impl Core {
             .run_until_cancelled(self.custom_model_gateway(&node, model))
             .await
             .context("Delegation aborted")??;
-        let params = json!({
+        let mut params = json!({
             "session": s,
             "rootSessionId": self.db.root_session_id(id)?,
             "cwd": folder.as_ref().and_then(|f|f["path"].as_str()),
@@ -1390,7 +1399,6 @@ impl Core {
             "initialJsonlLines": self.history.lines(id)?,
             "proxyConfig": proxy,
             "customModelGateway": custom_gateway,
-            "smartApprovalModel": self.settings.lock().smart_approval_model,
         });
         ensure!(!stop.is_cancelled(), "Delegation aborted");
         self.bindings.lock().insert(
@@ -1404,6 +1412,7 @@ impl Core {
                 closing: false,
             },
         );
+        params["smartApprovalModel"] = json!(self.settings.lock().smart_approval_model);
         let result = tokio::select! { biased;
             _ = stop.cancelled() => None,
             result = node.peer.request("session.open", params) => Some(result),
@@ -1601,6 +1610,55 @@ impl Core {
     async fn config_unless_cancelled(
         &self,
         id: &str,
+        p: Value,
+        stop: &CancellationToken,
+    ) -> Result<Value> {
+        let propagate = p.get("approvalMode").is_some();
+        let updated = self.apply_config(id, p, stop).await?;
+        if propagate {
+            let mut errors = Vec::new();
+            for child in self.db.subtree(id)?.into_iter().rev().filter(|s| s != id) {
+                // Auto is the least restrictive request. The latest parent and host
+                // policies below determine the child's actual inherited mode.
+                if let Err(error) = self
+                    .apply_config(&child, json!({"approvalMode":"auto"}), stop)
+                    .await
+                {
+                    if !self.db.subtree(&child)?.is_empty() {
+                        errors.push(format!("{child}: {error:#}"));
+                    }
+                }
+            }
+            ensure!(
+                errors.is_empty(),
+                "Could not update subagent policies: {}",
+                errors.join(", ")
+            );
+        }
+        Ok(updated)
+    }
+
+    fn session_approval_mode(&self, session: &Value, requested: &Value) -> Result<ApprovalMode> {
+        let mut mode = self
+            .db
+            .effective_mode(field(session, "nodeHost")?, requested)?;
+        if let Some(parent) = session["parentSessionId"].as_str() {
+            // Normally the direct parent already includes every ancestor's floor.
+            // A rejected RPC or an older database can leave an intermediate row stale.
+            for ancestor in self.db.lineage(parent)? {
+                let record = self.db.get(Sessions, &ancestor)?;
+                mode = mode.max(
+                    self.db
+                        .effective_mode(field(&record, "nodeHost")?, &record["approvalMode"])?,
+                );
+            }
+        }
+        Ok(mode)
+    }
+
+    async fn apply_config(
+        &self,
+        id: &str,
         mut p: Value,
         stop: &CancellationToken,
     ) -> Result<Value> {
@@ -1616,32 +1674,101 @@ impl Core {
             _ = stop.cancelled() => bail!("Delegation aborted"),
             guard = lifecycle.lock() => guard,
         };
-        if let Some(mode) = p.get_mut("approvalMode") {
-            let mut floor = self.db.effective_mode(host, mode)?;
-            if let Some(parent) = s["parentSessionId"].as_str() {
-                floor = floor.max(serde_json::from_value(
-                    self.db.get(Sessions, parent)?["approvalMode"].clone(),
-                )?);
-            }
-            *mode = json!(floor);
+        let mode = if let Some(requested) = p.get_mut("approvalMode") {
+            let mode = self.session_approval_mode(&s, requested)?;
+            *requested = json!(mode);
+            Some(mode)
+        } else {
+            None
+        };
+        let node = self.config_node(id);
+        // Admit approval callbacks only after the runtime and database agree.
+        let policy = self.lock(format!("approval-policy/{id}"));
+        let _policy = policy.lock().await;
+        if let Some(n) = &node {
+            self.send_config(n, &s, p.clone(), mode.is_some()).await?;
         }
-        if let Some(n) = self.live_node(id) {
-            let mut rpc = p.clone();
-            rpc["sessionId"] = json!(id);
-            let model = rpc.get("model").unwrap_or(&s["model"]);
-            rpc["customModelGateway"] = self.custom_model_gateway(&n, model).await?;
-            ensure!(
-                n.peer.request("session.updateConfig", rpc).await?["ok"] == true,
-                "config rejected"
-            );
-        }
-        self.db.update::<AgentSessionRecord>(
+
+        let aborting = self.aborting.lock();
+        let _gate = self.input_gate.lock();
+        let mut updated = self.db.update::<AgentSessionRecord>(
             Sessions,
             id,
             p,
             &["model", "thinkingLevel", "approvalMode"],
-        )
+        )?;
+        if let Some(mode) = mode {
+            let mut changed = updated["approvalMode"] != s["approvalMode"];
+            let recheck = node.is_some_and(|n| n.approval_recheck);
+            if !aborting.contains_key(id)
+                && updated["status"] != "paused"
+                && self.reconcile_approvals(id, &updated, &mode, recheck)?
+            {
+                updated = self.db.get(Sessions, id)?;
+                changed = true;
+            }
+            if let Some(pid) = updated["parentSessionId"].as_str().filter(|_| changed) {
+                let alias = self.folder(field(&updated, "folderId")?)?.alias;
+                self.stream(
+                    &self.db.get(Sessions, pid)?,
+                    json!({"kind":"subagent_updated","subSession":updated,"folderAlias":alias}),
+                )?;
+            }
+        }
+        Ok(updated)
     }
+
+    fn config_node(&self, id: &str) -> Option<Arc<Node>> {
+        if self.bindings.lock().get(id)?.closing {
+            return None;
+        }
+        self.live_node(id)
+    }
+
+    async fn send_config(
+        &self,
+        node: &Node,
+        session: &Value,
+        mut rpc: Value,
+        sync_approval_model: bool,
+    ) -> Result<()> {
+        let model = rpc.get("model").unwrap_or(&session["model"]);
+        rpc["customModelGateway"] = self.custom_model_gateway(node, model).await?;
+        if sync_approval_model {
+            rpc["smartApprovalModel"] = json!(self.settings.lock().smart_approval_model);
+        }
+        rpc["sessionId"] = session["id"].clone();
+        ensure!(
+            node.peer.request("session.updateConfig", rpc).await?["ok"] == true,
+            "config rejected"
+        );
+        Ok(())
+    }
+
+    pub async fn sync_smart_approval_model(&self) {
+        let ids: Vec<_> = self.bindings.lock().keys().cloned().collect();
+        futures_util::future::join_all(ids.into_iter().map(|id| async move {
+            // Prompt admission also sends smartApprovalModel. Order that snapshot
+            // and the settings update so a queued prompt cannot restore an old model.
+            let prompt = self.lock(format!("prompt/{id}"));
+            let _prompt = prompt.lock().await;
+            let session = self.lock(format!("session/{id}"));
+            let _session = session.lock().await;
+            let result = async {
+                let Some(node) = self.config_node(&id) else {
+                    return Ok(());
+                };
+                let s = self.db.get(Sessions, &id)?;
+                self.send_config(&node, &s, json!({}), true).await
+            }
+            .await;
+            if let Err(error) = result {
+                log::warn!("Could not sync smart approval model for {id}: {error:#}");
+            }
+        }))
+        .await;
+    }
+
     pub async fn delete_project(&self, id: &str) -> Result<DeleteCascadeResult> {
         self.delete_cascade(Projects, id).await
     }
@@ -1803,19 +1930,82 @@ impl Core {
         }
         Ok(p.reply.send(response).is_ok())
     }
-    pub fn approve(&self, d: ApprovalDecision) -> Result<bool> {
+    pub fn approve(&self, mut d: ApprovalDecision) -> Result<bool> {
+        d.recheck = None;
         let aborting = self.aborting.lock();
         let _gate = self.input_gate.lock();
         let Some(p) = self.approvals.lock().remove(&d.request_id) else {
             return Ok(false);
         };
         let s = self.db.get(Sessions, &p.request.session_id)?;
-        let sent = p.reply.send(d.clone()).is_ok();
-        self.stream(&s,json!({"kind":"approval_resolved","requestId":d.request_id,"approved":d.approved,"reason":d.reason}))?;
-        if !aborting.contains_key(&p.request.session_id) {
-            self.restore_input_status(&p.request.session_id, p.turn_id)?;
+        let turn = p.turn_id;
+        let result = self.resolve_approval(p, d, &s);
+        let id = field(&s, "id")?;
+        if !aborting.contains_key(id) {
+            self.restore_input_status(id, turn)?;
         }
+        result
+    }
+
+    fn policy_decision(
+        request: &ApprovalRequest,
+        mode: &ApprovalMode,
+        recheck: bool,
+    ) -> Option<ApprovalDecision> {
+        let (approved, reason, recheck) = match mode {
+            ApprovalMode::Auto => (true, Some("Approval policy switched to auto".into()), None),
+            ApprovalMode::Smart if recheck && request.source == ApprovalRequestSource::AskMode => {
+                (false, None, Some(true))
+            }
+            _ => return None,
+        };
+        Some(ApprovalDecision {
+            request_id: request.id.clone(),
+            approved,
+            reason,
+            recheck,
+        })
+    }
+
+    // Caller holds input_gate, and has removed this request from the pending map.
+    fn resolve_approval(&self, p: PendingApproval, d: ApprovalDecision, s: &Value) -> Result<bool> {
+        let event = json!({"kind":"approval_resolved","requestId":d.request_id,"approved":d.approved,"reason":d.reason});
+        let sent = p.reply.send(d).is_ok();
+        self.stream(s, event)?;
         Ok(sent)
+    }
+
+    // The input gate keeps manual responses, settlement and new cards out of this batch.
+    fn reconcile_approvals(
+        &self,
+        id: &str,
+        s: &Value,
+        mode: &ApprovalMode,
+        recheck: bool,
+    ) -> Result<bool> {
+        let decisions: Vec<_> = self
+            .approvals
+            .lock()
+            .values()
+            .filter(|p| p.request.session_id == id)
+            .filter_map(|p| Self::policy_decision(&p.request, mode, recheck))
+            .collect();
+        let mut turn = None;
+        for decision in decisions {
+            let p = self
+                .approvals
+                .lock()
+                .remove(&decision.request_id)
+                .expect("pending request");
+            turn = Some(p.turn_id);
+            if let Err(error) = self.resolve_approval(p, decision, s) {
+                log::warn!("Could not emit approval resolution for {id}: {error:#}");
+            }
+        }
+        if let Some(turn) = turn {
+            self.restore_input_status(id, turn)?;
+        }
+        Ok(turn.is_some())
     }
     pub fn task(&self, id: Option<&str>, p: &Value, session: Option<&str>) -> Result<Value> {
         let task = self.db.task(id, p, session)?;
@@ -2095,18 +2285,27 @@ impl Core {
             let s = self.owned(gen, &a.session_id)?;
             a.root_session_id = self.db.root_session_id(&a.session_id)?;
             a.node_host = field(&s, "nodeHost")?.into();
+            let recheck = self
+                .nodes
+                .lock()
+                .get(&a.node_host)
+                .is_some_and(|n| n.generation == gen && n.approval_recheck);
             let (tx, rx) = oneshot::channel();
             {
+                let policy = self.lock(format!("approval-policy/{}", a.session_id));
+                let _policy = policy.lock().await;
                 let aborting = self.aborting.lock();
                 let _gate = self.input_gate.lock();
-                ensure!(
-                    self.db.get(Sessions, &a.session_id)?["status"] != "paused",
-                    "Session paused"
-                );
+                let s = self.db.get(Sessions, &a.session_id)?;
+                ensure!(s["status"] != "paused", "Session paused");
                 ensure!(!aborting.contains_key(&a.session_id), "Session aborting");
                 let mut pending = self.approvals.lock();
                 let turn_id = self.input_turn(gen, &a.session_id, p["turnId"].as_u64())?;
                 ensure!(!pending.contains_key(&a.id), "duplicate approval");
+                let mode = serde_json::from_value(s["approvalMode"].clone())?;
+                if let Some(d) = Self::policy_decision(&a, &mode, recheck) {
+                    return Ok(json!(d));
+                }
                 pending.insert(
                     a.id.clone(),
                     PendingApproval {
@@ -2363,8 +2562,16 @@ mod tests {
     use tokio::sync::mpsc;
     // Exercise both directions of a real byte stream while the runtimes are deterministic.
     fn attach(core: &Arc<Core>, host: &str) -> (Peer, mpsc::UnboundedReceiver<(String, Value)>) {
+        attach_with_recheck(core, host, true)
+    }
+
+    fn attach_with_recheck(
+        core: &Arc<Core>,
+        host: &str,
+        approval_recheck: bool,
+    ) -> (Peer, mpsc::UnboundedReceiver<(String, Value)>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let peer = attach_with(
+        let peer = attach_node(
             core,
             host,
             Arc::new(move |m, p| {
@@ -2383,6 +2590,8 @@ mod tests {
                 }
                 .boxed()
             }),
+            Duration::from_secs(120),
+            approval_recheck,
         );
         (peer, rx)
     }
@@ -2396,6 +2605,16 @@ mod tests {
         handler: Handler,
         timeout: Duration,
     ) -> Peer {
+        attach_node(core, host, handler, timeout, true)
+    }
+
+    fn attach_node(
+        core: &Arc<Core>,
+        host: &str,
+        handler: Handler,
+        timeout: Duration,
+        approval_recheck: bool,
+    ) -> Peer {
         let (desktop, runtime) = tokio::io::duplex(131072);
         let (r, w) = tokio::io::split(desktop);
         let generation = db::id();
@@ -2403,6 +2622,7 @@ mod tests {
         core.nodes.lock().insert(
             host.into(),
             Arc::new(Node {
+                approval_recheck,
                 exited: None,
                 remote: None,
                 generation,
@@ -2412,6 +2632,342 @@ mod tests {
         );
         let (r, w) = tokio::io::split(runtime);
         Peer::spawn(r, w, handler)
+    }
+
+    fn approval_params(session: &str, id: &str, source: &str) -> Value {
+        json!({"turnId":1, "request":{"sessionId":session,"id":id,"rootSessionId":session,
+            "toolCallId":"call","toolName":"edit","args":{},"cwd":"/work","nodeHost":"local",
+            "source":source,"createdAt":"now"}})
+    }
+
+    #[tokio::test]
+    async fn live_policy_reconciles_existing_and_late_requests_by_node_capability() -> Result<()> {
+        for recheck in [true, false] {
+            let tmp = tempfile::tempdir()?;
+            let (events, mut ui) = mpsc::unbounded_channel();
+            let core = Core::new(
+                tmp.path().into(),
+                tmp.path().into(),
+                Arc::new(move |_, p| Ok(events.send(p)?)),
+            )?;
+            let project = core
+                .db
+                .project(None, &json!({"name":"p"}), &ApprovalMode::Ask)?;
+            let parent = core
+                .db
+                .session(&json!({"scope":"project","projectId":project["id"]}), None)?;
+            let pid = field(&parent, "id")?;
+            let folder = core.db.folder(None, &json!({"projectId":project["id"],"locationType":"local","alias":"work","path":tmp.path()}))?;
+            let child = core.db.session(
+                &json!({"projectId":project["id"],"scope":"subagent","folderId":folder["id"]}),
+                Some(pid),
+            )?;
+            let id = field(&child, "id")?;
+            let (peer, _rpc) = attach_with_recheck(&core, "local", recheck);
+            core.open(id).await?;
+            peer.notify("event.session", json!({"sessionId":id,"rootSessionId":pid,"timestamp":"now","payload":{"kind":"status_changed","status":"running","turnId":1}})).await?;
+            let request = |rid, source| {
+                let peer = peer.clone();
+                let params = approval_params(id, rid, source);
+                tokio::spawn(async move { peer.request("host.approval.request", params).await })
+            };
+            let ask = request("ask", "ask_mode");
+            let escalated = request("escalated", "smart_escalated");
+            let mut required = 0;
+            while required < 2 {
+                let event = ui.recv().await.context("events closed")?;
+                required += usize::from(event["payload"]["kind"] == "approval_required");
+            }
+            {
+                let _abort = AbortGuard::enter(&core, id);
+                core.config(pid, json!({"approvalMode":"auto"})).await?;
+                assert_eq!(core.approval_list().len(), 2);
+                assert_eq!(core.db.get(Sessions, id)?["status"], "waiting_approval");
+            }
+            core.config(pid, json!({"approvalMode":"ask"})).await?;
+            assert_eq!(core.approval_list().len(), 2);
+            core.config(pid, json!({"approvalMode":"smart"})).await?;
+            if recheck {
+                assert_eq!(
+                    ask.await??,
+                    json!({"requestId":"ask","approved":false,"recheck":true})
+                );
+                assert_eq!(
+                    request("late-ask", "ask_mode").await??,
+                    json!({"requestId":"late-ask","approved":false,"recheck":true})
+                );
+            } else {
+                assert_eq!(core.approval_list().len(), 2);
+                assert!(core.approve(ApprovalDecision {
+                    request_id: "ask".into(),
+                    approved: false,
+                    reason: Some("denied".into()),
+                    recheck: Some(true)
+                })?);
+                assert_eq!(
+                    ask.await??,
+                    json!({"requestId":"ask","approved":false,"reason":"denied"})
+                );
+            }
+            assert_eq!(core.approval_list()[0].id, "escalated");
+            assert_eq!(core.db.get(Sessions, id)?["status"], "waiting_approval");
+            core.config(pid, json!({"approvalMode":"auto"})).await?;
+            let auto = |rid| json!({"requestId":rid,"approved":true,"reason":"Approval policy switched to auto"});
+            assert_eq!(escalated.await??, auto("escalated"));
+            assert_eq!(request("late", "smart_escalated").await??, auto("late"));
+            assert!(core.approval_list().is_empty());
+            assert_eq!(core.db.get(Sessions, id)?["status"], "running");
+            let mut resolved = Vec::new();
+            let mut updated = false;
+            while let Ok(event) = ui.try_recv() {
+                let payload = &event["payload"];
+                assert_ne!(payload["kind"], "approval_required");
+                if payload["kind"] == "approval_resolved" {
+                    resolved.push(field(payload, "requestId")?.to_owned());
+                }
+                if payload["kind"] == "subagent_updated"
+                    && payload["subSession"]["approvalMode"] == "auto"
+                    && payload["subSession"]["status"] == "running"
+                {
+                    assert_eq!(event["sessionId"], pid);
+                    assert_eq!(payload["folderAlias"], "work");
+                    updated = true;
+                }
+            }
+            assert_eq!(resolved, ["ask", "escalated"]);
+            assert!(updated);
+            let abort = AbortGuard::enter(&core, id);
+            assert!(request("aborting", "ask_mode").await?.is_err());
+            drop(abort);
+            let mut stale = approval_params(id, "stale", "ask_mode");
+            stale["turnId"] = json!(0);
+            assert!(peer.request("host.approval.request", stale).await.is_err());
+            core.set_status(id, "paused")?;
+            assert!(request("paused", "ask_mode").await?.is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resumed_child_uses_parent_policy_at_admission() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let project = core
+            .db
+            .project(None, &json!({"name":"p"}), &ApprovalMode::Auto)?;
+        let parent = core
+            .db
+            .session(&json!({"scope":"project","projectId":project["id"]}), None)?;
+        let pid = field(&parent, "id")?;
+        let folder = core.db.folder(None, &json!({"projectId":project["id"],"locationType":"local","alias":"work","path":tmp.path()}))?;
+        let child = core.db.session(
+            &json!({"projectId":project["id"],"scope":"subagent","folderId":folder["id"]}),
+            Some(pid),
+        )?;
+        let id = field(&child, "id")?;
+        let (_runtime, mut calls) = attach(&core, "local");
+        // Simulate a session saved by an older desktop without propagation.
+        core.db.update::<AgentSessionRecord>(
+            Sessions,
+            pid,
+            json!({"approvalMode":"ask"}),
+            &["approvalMode"],
+        )?;
+        core.set_status(id, "paused")?;
+        let gate = core.work_admission.write().await;
+        let options = json!({});
+        let resume = core.resume_subagent(id, &options);
+        tokio::pin!(resume);
+        assert!(futures_util::poll!(&mut resume).is_pending());
+        core.config(pid, json!({"approvalMode":"auto"})).await?;
+        drop(gate);
+        resume.await?;
+        let (method, params) = calls.recv().await.context("runtime closed")?;
+        assert_eq!(method, "session.open");
+        assert_eq!(params["session"]["approvalMode"], "auto");
+        let mut ready = core.turns.lock()[id].ready.clone();
+        ready.wait_for(|v| *v).await?;
+        core.abort(id).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn approval_arriving_before_policy_rpc_ack_uses_committed_mode() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let project = core
+            .db
+            .project(None, &json!({"name":"p"}), &ApprovalMode::Auto)?;
+        let s = core
+            .db
+            .session(&json!({"scope":"project","projectId":project["id"]}), None)?;
+        let id = field(&s, "id")?;
+        let entered = CancellationToken::new();
+        let release = CancellationToken::new();
+        let peer = attach_with(
+            &core,
+            "local",
+            Arc::new({
+                let entered = entered.clone();
+                let release = release.clone();
+                move |m, p| {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        match m.as_str() {
+                            "session.open" => Ok(json!({"sessionId":p["session"]["id"]})),
+                            "session.updateConfig" => {
+                                entered.cancel();
+                                release.cancelled().await;
+                                Ok(json!({"ok":true}))
+                            }
+                            _ => bail!("unexpected RPC {m}"),
+                        }
+                    }
+                    .boxed()
+                }
+            }),
+        );
+        let node = core.open(id).await?;
+        core.incoming(&node.generation, "event.session", json!({"sessionId":id,"rootSessionId":id,"timestamp":"now","payload":{"kind":"status_changed","status":"running","turnId":1}}))?;
+        let switch = core.config(id, json!({"approvalMode":"ask"}));
+        tokio::pin!(switch);
+        tokio::select! { _ = entered.cancelled() => {}, result = &mut switch => panic!("early config {result:?}") };
+        let approval = core.callback(
+            &node.generation,
+            "host.approval.request",
+            approval_params(id, "during", "ask_mode"),
+        );
+        tokio::pin!(approval);
+        assert!(futures_util::poll!(&mut approval).is_pending());
+        release.cancel();
+        switch.await?;
+        assert!(futures_util::poll!(&mut approval).is_pending());
+        assert_eq!(core.approval_list()[0].id, "during");
+        assert!(core.approve(ApprovalDecision {
+            request_id: "during".into(),
+            approved: false,
+            reason: None,
+            recheck: None
+        })?);
+        assert_eq!(
+            approval.await?,
+            json!({"requestId":"during","approved":false})
+        );
+        drop(peer);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn policy_propagates_through_failed_parents_and_respects_each_ssh_floor() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let project = core
+            .db
+            .project(None, &json!({"name":"p"}), &ApprovalMode::Auto)?;
+        let root = core
+            .db
+            .session(&json!({"projectId":project["id"],"scope":"project"}), None)?;
+        let root = field(&root, "id")?;
+        core.db.server("remote",false,&json!({"name":"r","host":"r","authMethod":"key","username":"u","defaultApprovalMode":"smart"}),false,&defaults())?;
+        let remote = core.db.folder(None,&json!({"projectId":project["id"],"alias":"r","locationType":"ssh","sshServerId":"remote","path":"/r"}))?;
+        let local = core.db.folder(None,&json!({"projectId":project["id"],"alias":"l","locationType":"local","path":tmp.path()}))?;
+        let child = |parent, folder: &Value| -> Result<String> {
+            let s = core.db.session(
+                &json!({"projectId":project["id"],"scope":"subagent","folderId":folder["id"]}),
+                Some(parent),
+            )?;
+            Ok(field(&s, "id")?.into())
+        };
+        let remote_id = child(root, &remote)?;
+        let leaf_id = child(&remote_id, &local)?;
+        let sibling_id = child(root, &local)?;
+        let offline = child(&sibling_id, &local)?;
+        let (_local, mut calls) = attach(&core, "local");
+        let _remote = attach_with(
+            &core,
+            "remote",
+            Arc::new(|m, p| {
+                async move {
+                    match m.as_str() {
+                        "session.open" => Ok(json!({"sessionId":p["session"]["id"]})),
+                        "session.updateConfig"
+                            if p["approvalMode"] == "ask" || p.get("approvalMode").is_none() =>
+                        {
+                            bail!("test config failure")
+                        }
+                        "session.updateConfig" => Ok(json!({"ok":true})),
+                        _ => bail!("unexpected RPC {m}"),
+                    }
+                }
+                .boxed()
+            }),
+        );
+        for id in [root, &remote_id, &leaf_id, &sibling_id] {
+            core.open(id).await?;
+        }
+        let (_, changed) =
+            core.save_settings(&json!({"smartApprovalModel":"marisa-custom-test/judge"}))?;
+        assert!(changed);
+        assert!(
+            !core
+                .save_settings(&json!({"smartApprovalModel":"marisa-custom-test/judge"}))?
+                .1
+        );
+        let error = core
+            .config(root, json!({"approvalMode":"ask"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(&remote_id));
+        assert!(error.to_string().contains("test config failure"));
+        for id in [root, &leaf_id, &sibling_id, &offline] {
+            assert_eq!(core.db.get(Sessions, id)?["approvalMode"], "ask");
+        }
+        core.config(root, json!({"approvalMode":"auto"})).await?;
+        for (id, mode) in [
+            (root, "auto"),
+            (&remote_id, "smart"),
+            (&leaf_id, "smart"),
+            (&sibling_id, "auto"),
+            (&offline, "auto"),
+        ] {
+            assert_eq!(core.db.get(Sessions, id)?["approvalMode"], mode);
+        }
+        let mut updates = Vec::new();
+        while let Ok((m, p)) = calls.try_recv() {
+            if m == "session.updateConfig" {
+                assert_eq!(p["smartApprovalModel"], "marisa-custom-test/judge");
+                assert!(p.get("customModelGateway").is_some());
+                updates.push((p["sessionId"].clone(), p["approvalMode"].clone()));
+            }
+        }
+        assert!(updates.contains(&(json!(leaf_id), json!("ask"))));
+        assert!(updates.contains(&(json!(leaf_id), json!("smart"))));
+        core.bindings.lock().get_mut(&sibling_id).unwrap().closing = true;
+        core.update_settings(&json!({"smartApprovalModel":null}))?;
+        core.sync_smart_approval_model().await;
+        let mut synced = Vec::new();
+        while let Ok((m, p)) = calls.try_recv() {
+            assert_eq!(m, "session.updateConfig");
+            assert_eq!(p.get("smartApprovalModel"), Some(&Value::Null));
+            assert!(p.get("approvalMode").is_none());
+            synced.push(field(&p, "sessionId")?.to_owned());
+        }
+        assert_eq!(synced.len(), 2);
+        assert!(synced.contains(&root.to_string()) && synced.contains(&leaf_id));
+        Ok(())
     }
 
     #[tokio::test]
@@ -3398,6 +3954,7 @@ mod tests {
             }
         }
         assert!(core.approve(ApprovalDecision {
+            recheck: None,
             request_id: "approval".into(),
             approved: true,
             reason: None
@@ -3624,6 +4181,7 @@ mod tests {
                 // The delegated turn, busy binding and approval all belong to the same child.
                 assert_eq!(core.active_work_count(), 1);
                 core.approve(ApprovalDecision {
+                    recheck: None,
                     request_id: "approval".into(),
                     approved: true,
                     reason: None,
@@ -4635,6 +5193,7 @@ mod tests {
                         )?)
                     } else {
                         core.approve(ApprovalDecision {
+                            recheck: None,
                             request_id: "next".into(),
                             approved: true,
                             reason: None,

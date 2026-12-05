@@ -82,7 +82,7 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, turnIds: true, codexLogin: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar" }),
       "runtime.codexLogin": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "Sign-in is available on the desktop only");
         return this.codexLogin.handle(p);
@@ -270,7 +270,7 @@ export class SessionHub {
     }, currentTurn)];
     let pi: AgentSession | undefined;
     const approval = new ApprovalPolicy(this.host, { sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
-      modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn);
+      modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn, session.approvalMode);
     const loader = new DefaultResourceLoader({
       cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
       additionalSkillPaths: session.scope !== "project" && existsSync(skillDir) ? [skillDir] : [],
@@ -291,7 +291,7 @@ export class SessionHub {
           if (message.isError && result) return { message: { ...message, ...result, isError: false } };
         });
         extension.on("before_agent_start", e => ({ systemPrompt: orientation(session.scope, context) + "\n\n" + e.systemPrompt }));
-        extension.on("tool_call", (call, ctx) => approval.check(session.approvalMode, call, ctx.signal));
+        extension.on("tool_call", (call, ctx) => approval.check(call, ctx.signal));
       }],
     });
     await loader.reload();
@@ -345,11 +345,18 @@ export class SessionHub {
     return { accepted: true };
   }
 
+  private updateApprovalModel(live: Live, model: Open["smartApprovalModel"]) {
+    if (model === undefined || model === live.params.smartApprovalModel) return;
+    live.params.smartApprovalModel = model;
+    if (live.params.session.approvalMode === "smart") live.approval.restartClassifiers();
+  }
+
   private async prompt(live: Live, p: Methods["session.prompt"]["params"]) {
     if (typeof p.text !== "string") throw new RpcError(-32602, "Expected prompt text");
     if (p.streamingBehavior !== undefined && p.streamingBehavior !== "steer" && p.streamingBehavior !== "followUp") {
       throw new RpcError(-32602, "Invalid streaming behavior");
     }
+    this.updateApprovalModel(live, p.smartApprovalModel);
     if (p.streamingBehavior && live.params.session.scope === "subagent") {
       return this.queue(live, p.text, p.streamingBehavior);
     }
@@ -368,7 +375,6 @@ export class SessionHub {
         pi.setThinkingLevel(thinkingLevel(params.session.thinkingLevel) ?? customThinkingLevel(runtime, current) ?? "off");
       }
     }
-    if (p.smartApprovalModel !== undefined) live.params.smartApprovalModel = p.smartApprovalModel;
     return new Promise<{ accepted: boolean }>((resolve, reject) => {
       let accepted = false;
       const accept = () => { accepted = true; resolve({ accepted: true }); };
@@ -380,7 +386,8 @@ export class SessionHub {
     });
   }
 
-  private async update({ pi, params, flush }: Live, p: Update) {
+  private async update(live: Live, p: Update) {
+    const { pi, params, approval, flush } = live;
     thinkingLevel(p.thinkingLevel);
     if (p.approvalMode !== undefined && !["ask", "smart", "auto"].includes(p.approvalMode)) throw new RpcError(-32602, "Invalid approval mode");
     if (p.customModelGateway !== undefined) syncCustomModels(pi.modelRuntime, p.customModelGateway);
@@ -397,8 +404,11 @@ export class SessionHub {
         pi.setThinkingLevel(level ?? pi.settingsManager.getDefaultThinkingLevel() ?? "medium");
       }
     }
-    if (p.approvalMode) params.session.approvalMode = p.approvalMode;
-    if (p.smartApprovalModel !== undefined) params.smartApprovalModel = p.smartApprovalModel;
+    if (p.approvalMode) {
+      params.session.approvalMode = p.approvalMode;
+      approval.setMode(p.approvalMode);
+    }
+    this.updateApprovalModel(live, p.smartApprovalModel);
     flush();
     return { ok: true };
   }

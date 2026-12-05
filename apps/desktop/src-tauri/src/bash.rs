@@ -8,6 +8,80 @@ use tokio::{io::AsyncReadExt, process::Command};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
+#[cfg(any(windows, test))]
+fn is_wsl_or_store_bash(path: &std::path::Path, system_root: Option<&str>) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if normalized.contains("\\windowsapps\\") {
+        return true;
+    }
+    let root = system_root
+        .filter(|s| !s.is_empty())
+        .unwrap_or(r"C:\Windows")
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    normalized == format!(r"{root}\system32\bash.exe")
+        || normalized == format!(r"{root}\sysnative\bash.exe")
+}
+
+#[cfg(any(windows, test))]
+fn select_windows_bash(
+    program_files: &[Option<std::path::PathBuf>],
+    path_dirs: &[std::path::PathBuf],
+    system_root: Option<&str>,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> std::path::PathBuf {
+    for root in program_files.iter().flatten() {
+        let candidate = root.join("Git").join("bin").join("bash.exe");
+        if exists(&candidate) {
+            return candidate;
+        }
+    }
+    let mut fallback: Option<std::path::PathBuf> = None;
+    for dir in path_dirs {
+        let candidate = dir.join("bash.exe");
+        if exists(&candidate) {
+            if !is_wsl_or_store_bash(&candidate, system_root) {
+                return candidate;
+            }
+            if fallback.is_none() {
+                fallback = Some(candidate);
+            }
+        }
+        let git = dir.join("git.exe");
+        if exists(&git) {
+            if let Some(parent) = dir.parent() {
+                let candidate = parent.join("bin").join("bash.exe");
+                if exists(&candidate) && !is_wsl_or_store_bash(&candidate, system_root) {
+                    return candidate;
+                }
+            }
+        }
+    }
+    fallback.unwrap_or_else(|| std::path::PathBuf::from("bash"))
+}
+
+#[cfg(windows)]
+fn resolve_windows_bash() -> std::path::PathBuf {
+    let program_files = [
+        std::env::var_os("ProgramFiles").map(std::path::PathBuf::from),
+        std::env::var_os("ProgramFiles(x86)").map(std::path::PathBuf::from),
+    ];
+    let path_dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    let system_root = std::env::var("SystemRoot").ok();
+    select_windows_bash(
+        &program_files,
+        &path_dirs,
+        system_root.as_deref(),
+        std::path::Path::is_file,
+    )
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
@@ -160,7 +234,7 @@ mod win {
         // serializes inheritable duplication behind its process-wide spawn lock
         // and searches PATH without including the desktop process's working dir.
         let (mut reader, writer) = std::io::pipe().context("Could not create bash output pipe")?;
-        let mut cmd = std::process::Command::new("bash");
+        let mut cmd = std::process::Command::new(resolve_windows_bash());
         cmd.args(["-c", command])
             .current_dir(cwd)
             .stdin(Stdio::null())
@@ -434,28 +508,62 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn windows_bash_prefers_git_bash_over_wsl_stub() {
+        use std::path::PathBuf;
+        let system32 = PathBuf::from("C:/Windows/System32");
+        let wsl = system32.join("bash.exe");
+        let program_files = PathBuf::from("C:/Program Files");
+        let git_bash = program_files.join("Git").join("bin").join("bash.exe");
+        let picked = select_windows_bash(
+            &[Some(program_files), None],
+            std::slice::from_ref(&system32),
+            Some(r"C:\Windows"),
+            |p| p == git_bash.as_path() || p == wsl.as_path(),
+        );
+        assert_eq!(picked, git_bash);
+
+        let custom_cmd = PathBuf::from("D:/Tools/Git/cmd");
+        let custom_git = custom_cmd.join("git.exe");
+        let custom_bash = PathBuf::from("D:/Tools/Git").join("bin").join("bash.exe");
+        let picked_from_git = select_windows_bash(
+            &[None, None],
+            &[system32, custom_cmd],
+            Some(r"C:\Windows"),
+            |p| p == wsl.as_path() || p == custom_git.as_path() || p == custom_bash.as_path(),
+        );
+        assert_eq!(picked_from_git, custom_bash);
+    }
+
     #[tokio::test]
     async fn local_timeout_and_abort_kill_descendants_holding_output_open() -> Result<()> {
         let root = tempfile::tempdir()?;
         let dir = root.path().to_str().unwrap();
+        let (timeout_ms, sleep_secs, wait_started_secs, settle_ms) = if cfg!(windows) {
+            (1800, "4", 6, 4500)
+        } else {
+            (250, "0.7", 3, 800)
+        };
         for (abort, wait_for_child) in [(false, true), (true, true), (false, false), (true, false)]
         {
             let stop = CancellationToken::new();
             let timeout = if abort {
                 Duration::from_secs(10)
             } else {
-                Duration::from_millis(250)
+                Duration::from_millis(timeout_ms)
             };
             let script = if wait_for_child {
-                "printf ready; (sleep 0.7; touch survived) & echo $! > started; wait"
+                format!(
+                    "printf ready; (sleep {sleep_secs}; touch survived) & echo $! > started; wait"
+                )
             } else {
                 // Bash exits immediately while the background descendant keeps stdout open.
-                "printf ready; (sleep 0.7; touch survived) & echo $! > started"
+                format!("printf ready; (sleep {sleep_secs}; touch survived) & echo $! > started")
             };
-            let run = exec_local(script, dir, Instant::now() + timeout, &stop, || Ok(()));
+            let run = exec_local(&script, dir, Instant::now() + timeout, &stop, || Ok(()));
             let cancel = async {
                 if abort {
-                    tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::time::timeout(Duration::from_secs(wait_started_secs), async {
                         while !root.path().join("started").exists() {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
@@ -471,12 +579,15 @@ mod tests {
                 assert_eq!(result.unwrap_err().to_string(), "Command aborted");
             } else {
                 let output = result?;
-                assert!(output.timed_out && output.exit_code.is_none());
+                assert!(
+                    output.timed_out && output.exit_code.is_none(),
+                    "expected timeout for wait_for_child={wait_for_child}, got {output:?}"
+                );
                 assert_eq!(output.output, "ready");
             }
             std::fs::remove_file(root.path().join("started"))?;
         }
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
         assert!(!root.path().join("survived").exists());
         Ok(())
     }

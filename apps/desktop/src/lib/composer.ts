@@ -145,6 +145,12 @@ export type ComposerSlashOption =
     }
   | {
       key: string;
+      kind: "recap";
+      command: string;
+      label: string;
+    }
+  | {
+      key: string;
       kind: "skill";
       command: string;
       label: string;
@@ -152,6 +158,21 @@ export type ComposerSlashOption =
       scopeLabel: string;
       skill: SkillCatalogItem;
     };
+
+export function parseRecapCommand(input: string): {
+  isRecap: boolean;
+  hint: string;
+} {
+  const trimmed = input.trim();
+  const match = /^\/recap(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (!match) {
+    return { isRecap: false, hint: "" };
+  }
+  return {
+    isRecap: true,
+    hint: (match[1] ?? "").trim(),
+  };
+}
 
 export interface ParsedUserMessage {
   skill: { name: string; location: string } | null;
@@ -751,10 +772,12 @@ export function buildSlashOptions({
   query,
   skills,
   allowBtw,
+  allowRecap = false,
 }: {
   query: string;
   skills: readonly SkillCatalogItem[];
   allowBtw: boolean;
+  allowRecap?: boolean;
 }): ComposerSlashOption[] {
   const q = query.trim();
   const normalizedSkillQuery = q.toLowerCase().startsWith("skill:")
@@ -773,6 +796,21 @@ export function buildSlashOptions({
           kind: "btw",
           command: "/btw",
           label: "/btw",
+        },
+      });
+    }
+  }
+
+  if (allowRecap) {
+    const recapScore = scoreFuzzyMatch("recap", q);
+    if (!q || recapScore >= 0) {
+      scored.push({
+        score: q ? recapScore + 20 : 1190,
+        option: {
+          key: "cmd:recap",
+          kind: "recap",
+          command: "/recap",
+          label: "/recap",
         },
       });
     }

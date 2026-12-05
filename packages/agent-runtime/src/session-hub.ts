@@ -22,6 +22,7 @@ import {
 } from "./proxy-hooks.js";
 import { RpcError, RpcTransport, isRecord } from "./rpc-transport.js";
 import { eventTranslator } from "./session-events.js";
+import { generateSessionTitle } from "./session-title.js";
 import { Questions } from "./tools/ask-user-question.js";
 import { todoTool } from "./tools/todo.js";
 import { replayFromBranch } from "./tools/todo-state.js";
@@ -101,12 +102,13 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, serverBash: true, sideChat: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, serverBash: true, sideChat: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar" }),
       "runtime.codexLogin": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "Sign-in is available on the desktop only");
         return this.codexLogin.handle(p);
       },
       "runtime.listModels": async () => ({ models: await this.models() }),
+      "runtime.generateSessionTitle": p => this.generateTitle(p),
       "session.open": p => this.open(p),
       "session.prompt": p => this.withSession(p.sessionId, live => this.prompt(live, p)),
       "session.steer": (p: QueueInput) => this.withSession(p.sessionId, async live => this.queue(live, p.text, "steer", p.turnId)),
@@ -170,6 +172,23 @@ export class SessionHub {
     return runtime.getModels().filter(model => !model.provider.startsWith(CUSTOM_PROVIDER_PREFIX)).map(({ provider, id, name }) => ({
       provider, id, name, fullId: provider + "/" + id, hasAuth: runtime.hasConfiguredAuth(provider),
     }));
+  }
+
+  private async generateTitle(p: Methods["runtime.generateSessionTitle"]["params"]) {
+    if (this.mode !== "local-sidecar") {
+      throw new RpcError(-32601, "Session title generation is available on the desktop only");
+    }
+    const runtime = await this.runtime();
+    if (p.customModelGateway !== undefined) {
+      syncCustomModels(runtime, p.customModelGateway ?? null);
+    }
+    const settings = SettingsManager.create(this.agentDir, this.agentDir, { projectTrusted: false });
+    const model = modelByName(runtime, p.model, false) ?? await resolveDefaultModel(runtime, settings);
+    if (!model) {
+      throw new RpcError(-32602, "No available model to generate session title");
+    }
+    const title = await generateSessionTitle(runtime, model, p);
+    return { title };
   }
 
   private async open(p: Open) {

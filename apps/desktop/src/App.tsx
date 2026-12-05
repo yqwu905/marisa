@@ -1110,10 +1110,6 @@ export const App: React.FC = () => {
     await store.createSession({
       projectId: target.id,
       scope: "project",
-      title: `项目协调 · ${new Date().toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      })}`,
       model: target.defaultModel,
       approvalMode: target.defaultApprovalMode,
     });
@@ -1133,10 +1129,6 @@ export const App: React.FC = () => {
       projectId: target.id,
       scope: "folder",
       folderId: folder.id,
-      title: `${folder.alias} · ${new Date().toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      })}`,
       model: target.defaultModel,
       approvalMode: srv?.defaultApprovalMode ?? target.defaultApprovalMode,
     });
@@ -1243,6 +1235,7 @@ export const App: React.FC = () => {
           sessions={activeProjectSessions}
           sessionsByProject={store.sessionsByProject}
           activeSessionId={store.activeSessionId}
+          recappingTitleBySession={store.recappingTitleBySession}
           pendingQuestions={store.pendingQuestions}
           pendingApprovals={store.pendingApprovals}
           onSelectSession={(projectId, sessionId) => {
@@ -1255,6 +1248,9 @@ export const App: React.FC = () => {
           onCreateFolderSession={(projectId, f) =>
             void handleCreateFolderSession(projectId, f)
           }
+          onRenameSession={async (id, title) => {
+            await store.renameSession(id, title);
+          }}
           onDeleteSession={(id) => void store.deleteSession(id)}
           onOpenFilePreview={openFilePreview}
           onOpenTerminal={openTerminal}
@@ -1503,6 +1499,11 @@ export const App: React.FC = () => {
                       : null
                   }
                   liveSpeedBySession={store.liveSpeedBySession}
+                  recappingTitle={
+                    activeSession
+                      ? Boolean(store.recappingTitleBySession[activeSession.id])
+                      : false
+                  }
                   subagentRuns={activeSessionSubagents}
                   selectedSubagentId={
                     showRightDrawer && rightPanelState.panel === "subagent"
@@ -1519,6 +1520,8 @@ export const App: React.FC = () => {
                   projectModel={activeProject?.defaultModel ?? null}
                   onSendPrompt={store.sendPrompt}
                   onSendBtw={handleSendBtwFromMainChat}
+                  onRenameSession={store.renameSession}
+                  onRecapTitle={store.recapSessionTitle}
                   onSearchPaths={store.searchProjectPaths}
                   onListSkills={store.listSkills}
                   onAbort={store.abortSession}

@@ -373,6 +373,7 @@ export interface SessionStatusTracker {
   activeSnapshots: Map<number, number>;
   lastStatusSeqBySession: Map<string, number>;
   lastConfigSeqBySession: Map<string, number>;
+  lastTitleSeqBySession: Map<string, number>;
   deletedSeqBySession: Map<string, number>;
   deletedSeqByFolder: Map<string, number>;
   deletedSeqByProject: Map<string, number>;
@@ -385,6 +386,7 @@ export function createSessionStatusTracker(): SessionStatusTracker {
     activeSnapshots: new Map(),
     lastStatusSeqBySession: new Map(),
     lastConfigSeqBySession: new Map(),
+    lastTitleSeqBySession: new Map(),
     deletedSeqBySession: new Map(),
     deletedSeqByFolder: new Map(),
     deletedSeqByProject: new Map(),
@@ -414,6 +416,7 @@ export function endSessionSnapshot(
   pruneSeqMap(tracker.deletedSeqByProject, tracker.activeSnapshots, tracker.seq);
   pruneSeqMap(tracker.lastStatusSeqBySession, tracker.activeSnapshots, tracker.seq);
   pruneSeqMap(tracker.lastConfigSeqBySession, tracker.activeSnapshots, tracker.seq);
+  pruneSeqMap(tracker.lastTitleSeqBySession, tracker.activeSnapshots, tracker.seq);
 }
 
 export function isSessionDeleted(
@@ -463,6 +466,16 @@ export function recordSessionConfigEvent(
   return next;
 }
 
+export function recordSessionTitleEvent(
+  tracker: SessionStatusTracker,
+  sessionId: string
+): number {
+  const next = ++tracker.seq;
+  tracker.lastTitleSeqBySession.set(sessionId, next);
+  pruneSeqMap(tracker.lastTitleSeqBySession, tracker.activeSnapshots, next);
+  return next;
+}
+
 export function recordSessionsDeleted(
   tracker: SessionStatusTracker,
   sessionIds: Iterable<string>,
@@ -473,6 +486,7 @@ export function recordSessionsDeleted(
     if (!sid) continue;
     tracker.lastStatusSeqBySession.set(sid, next);
     tracker.lastConfigSeqBySession.set(sid, next);
+    tracker.lastTitleSeqBySession.set(sid, next);
     tracker.deletedSeqBySession.set(sid, next);
   }
   if (options?.folderId) {
@@ -486,6 +500,7 @@ export function recordSessionsDeleted(
   pruneSeqMap(tracker.deletedSeqByProject, tracker.activeSnapshots, next);
   pruneSeqMap(tracker.lastStatusSeqBySession, tracker.activeSnapshots, next);
   pruneSeqMap(tracker.lastConfigSeqBySession, tracker.activeSnapshots, next);
+  pruneSeqMap(tracker.lastTitleSeqBySession, tracker.activeSnapshots, next);
   return next;
 }
 
@@ -540,15 +555,24 @@ function mergeSessionRecordWithLive(
     (tracker.lastStatusSeqBySession.get(snap.id) ?? 0) > startSeq;
   const keepLiveConfig =
     (tracker.lastConfigSeqBySession.get(snap.id) ?? 0) > startSeq;
-  if (!keepLiveStatus && !keepLiveConfig) return snap;
+  const keepLiveTitle =
+    (tracker.lastTitleSeqBySession.get(snap.id) ?? 0) > startSeq;
+  if (!keepLiveStatus && !keepLiveConfig && !keepLiveTitle) return snap;
   return {
     ...snap,
     ...(keepLiveStatus
       ? {
           status: live.status,
           title: live.title,
+          titleSource: live.titleSource,
           sessionKind: live.sessionKind,
           parentSessionId: live.parentSessionId,
+        }
+      : {}),
+    ...(keepLiveTitle
+      ? {
+          title: live.title,
+          titleSource: live.titleSource,
         }
       : {}),
     ...(keepLiveConfig

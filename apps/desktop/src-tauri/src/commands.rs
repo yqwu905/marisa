@@ -349,6 +349,22 @@ pub async fn abort_session(c: App<'_>, session_id: String) -> Reply<bool> {
     Ok(c.abort(&session_id).await?)
 }
 #[tauri::command]
+pub async fn rename_session(
+    c: App<'_>,
+    session_id: String,
+    title: String,
+) -> Reply<AgentSessionRecord> {
+    Ok(c.rename_session(&session_id, &title)?)
+}
+#[tauri::command]
+pub async fn recap_session_title(
+    c: App<'_>,
+    session_id: String,
+    hint: Option<String>,
+) -> Reply<AgentSessionRecord> {
+    Ok(c.recap_session_title(&session_id, hint.as_deref()).await?)
+}
+#[tauri::command]
 pub async fn update_session_config(
     c: App<'_>,
     session_id: String,

@@ -207,6 +207,14 @@ export interface TauriCommandMap {
     result: boolean;
   };
   abort_session: { args: { sessionId: string }; result: boolean };
+  rename_session: {
+    args: { sessionId: string; title: string };
+    result: AgentSessionRecord;
+  };
+  recap_session_title: {
+    args: { sessionId: string; hint?: string | null };
+    result: AgentSessionRecord;
+  };
   update_session_config: {
     args: {
       sessionId: string;

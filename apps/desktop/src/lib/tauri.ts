@@ -1321,6 +1321,10 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const folder = input.folderId
         ? mockState.folders.find((f) => f.id === input.folderId)
         : null;
+      const explicitTitle =
+        typeof input.title === "string" && input.title.trim()
+          ? input.title.trim()
+          : null;
       const rec: AgentSessionRecord = {
         id: `sess-${Date.now()}`,
         projectId: String(input.projectId),
@@ -1328,9 +1332,8 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         folderId: (input.folderId as string | null) ?? null,
         parentSessionId: null,
         linkedTaskId: (input.linkedTaskId as string | null) ?? null,
-        title:
-          (input.title as string) ||
-          (folder ? `${folder.alias} 会话` : "项目协调主会话"),
+        title: explicitTitle ?? "新会话",
+        titleSource: explicitTitle ? "user" : "default",
         model: (input.model as string | null) ?? "anthropic/claude-sonnet-4-5",
         thinkingLevel: (input.thinkingLevel as string | null) ?? "medium",
         approvalMode: (input.approvalMode as AgentSessionRecord["approvalMode"]) ?? "smart",
@@ -1542,6 +1545,34 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     }
     case "abort_session":
       return true as TauriCommandMap[K]["result"];
+    case "rename_session": {
+      const sessionId = String(a.sessionId);
+      const nextTitle = String(a.title ?? "").replace(/\s+/g, " ").trim();
+      if (!nextTitle) throw new Error("会话名称不能为空");
+      const s = mockState.sessions.find((x) => x.id === sessionId);
+      if (!s) throw new Error("Session not found");
+      s.title = Array.from(nextTitle).slice(0, 120).join("");
+      s.titleSource = "user";
+      s.updatedAt = nowIso();
+      return { ...s } as TauriCommandMap[K]["result"];
+    }
+    case "recap_session_title": {
+      const sessionId = String(a.sessionId);
+      const s = mockState.sessions.find((x) => x.id === sessionId);
+      if (!s) throw new Error("Session not found");
+      const msgs = mockState.messages[sessionId] ?? [];
+      const firstUser = msgs.find((m) => m.role === "user" && m.content.trim());
+      if (!firstUser) {
+        throw new Error("当前会话还没有对话内容，无法重新命名");
+      }
+      const hint = typeof a.hint === "string" ? a.hint.trim() : "";
+      const basis = (hint || firstUser.content).replace(/\s+/g, " ").trim();
+      const chars = Array.from(basis);
+      s.title = chars.length > 24 ? chars.slice(0, 24).join("") : basis;
+      s.titleSource = "auto";
+      s.updatedAt = nowIso();
+      return { ...s } as TauriCommandMap[K]["result"];
+    }
     case "update_session_config": {
       const sessionId = String(a.sessionId);
       const s = mockState.sessions.find((x) => x.id === sessionId);

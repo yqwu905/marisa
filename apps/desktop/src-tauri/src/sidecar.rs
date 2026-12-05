@@ -22,7 +22,7 @@ pub async fn spawn(
     resources: &Path,
     handler: Handler,
     on_started: impl FnMut(watch::Receiver<bool>),
-) -> Result<(Peer, watch::Receiver<bool>)> {
+) -> Result<(Peer, watch::Receiver<bool>, bool)> {
     spawn_candidates(
         root,
         resources,
@@ -39,7 +39,7 @@ async fn spawn_candidates(
     override_bin: Option<PathBuf>,
     handler: Handler,
     mut on_started: impl FnMut(watch::Receiver<bool>),
-) -> Result<(Peer, watch::Receiver<bool>)> {
+) -> Result<(Peer, watch::Receiver<bool>, bool)> {
     if let Some(bin) = override_bin {
         return start(Command::new(&bin), handler, &mut on_started)
             .await
@@ -100,7 +100,7 @@ async fn start(
     mut cmd: Command,
     handler: Handler,
     on_started: &mut impl FnMut(watch::Receiver<bool>),
-) -> Result<(Peer, watch::Receiver<bool>)> {
+) -> Result<(Peer, watch::Receiver<bool>, bool)> {
     #[cfg(windows)]
     {
         // The sidecar uses stdio pipes for RPC and needs no Windows console.
@@ -158,7 +158,8 @@ async fn start(
                 && r["approvalRecheck"] == true
                 && r["serverBash"] == true
             {
-                return Ok((guard.0.take().unwrap(), exited));
+                let supports_session_title = r["sessionTitle"] == true;
+                return Ok((guard.0.take().unwrap(), exited, supports_session_title));
             }
             "Update the local marisa-agent binary to a version with agentTools, turnIds, approvalRecheck, codexLogin and serverBash support and reconnect"
         }
@@ -205,7 +206,7 @@ mod tests {
         let handler: Handler =
             std::sync::Arc::new(|_, _| async { anyhow::bail!("unexpected callback") }.boxed());
         let mut exits = Vec::new();
-        let (peer, mut exited) =
+        let (peer, mut exited, _) =
             spawn_candidates(root.path(), root.path(), None, handler.clone(), |exit| {
                 exits.push(exit)
             })

@@ -369,6 +369,13 @@ pub enum SessionStatus {
     #[serde(rename = "closed")]
     Closed,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionTitleSource {
+    Default,
+    Auto,
+    User,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSessionRecord {
@@ -381,6 +388,8 @@ pub struct AgentSessionRecord {
     pub parent_session_id: Option<String>,
     pub linked_task_id: Option<String>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_source: Option<SessionTitleSource>,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
     pub approval_mode: ApprovalMode,
@@ -939,6 +948,12 @@ pub enum SessionEventPayload {
         next_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         action: Option<TodoAction>,
+    },
+    #[serde(rename = "title_updated")]
+    TitleUpdated {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title_source: Option<SessionTitleSource>,
     },
     #[serde(rename = "approval_required")]
     ApprovalRequired { request: ApprovalRequest },

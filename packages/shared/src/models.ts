@@ -296,6 +296,8 @@ export type SessionStatus =
   | "error"
   | "closed";
 
+export type SessionTitleSource = "default" | "auto" | "user";
+
 export interface AgentSessionRecord {
   sessionKind?: SessionKind;
   id: string;
@@ -305,6 +307,7 @@ export interface AgentSessionRecord {
   parentSessionId: string | null;
   linkedTaskId: string | null;
   title: string;
+  titleSource?: SessionTitleSource;
   model: string | null;
   thinkingLevel: string | null;
   approvalMode: ApprovalMode;
@@ -676,6 +679,7 @@ export type SessionEventPayload =
   | { kind: "question_required"; request: AskUserQuestionRequest }
   | { kind: "question_resolved"; requestId: string; cancelled: boolean; answers: AskUserQuestionAnswer[]; globalNote?: string | null; unanswered?: number[] }
   | { kind: "todo_updated"; tasks: TodoItem[]; nextId: number; action?: TodoAction | null }
+  | { kind: "title_updated"; title: string; titleSource?: SessionTitleSource }
   | { kind: "approval_required"; request: ApprovalRequest }
   | { kind: "approval_resolved"; requestId: string; approved: boolean; reason?: string | null }
   | { kind: "turn_end" }

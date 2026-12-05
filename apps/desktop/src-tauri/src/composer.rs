@@ -1459,7 +1459,7 @@ fn leading_skill_command(text: &str) -> Option<(&str, &str)> {
     let tail = tail.strip_prefix("skill:").unwrap_or(tail);
     let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
     let name = &tail[..end];
-    if name.is_empty() || name.eq_ignore_ascii_case("btw") {
+    if name.is_empty() || name.eq_ignore_ascii_case("btw") || name.eq_ignore_ascii_case("recap") {
         return None;
     }
     Some((name, tail[end..].trim_start_matches([' ', '\t'])))

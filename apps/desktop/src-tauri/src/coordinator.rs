@@ -2,6 +2,7 @@
 mod notification_tests;
 mod server_bash;
 mod session_context;
+mod session_titles;
 mod side_chats;
 mod subagents;
 use crate::{
@@ -61,6 +62,7 @@ pub struct Node {
     pub remote: Option<Arc<Remote>>,
     remote_channel: Option<ssh::SetupChannel>,
     read_only: bool,
+    supports_session_title: bool,
     last_used: Mutex<Instant>,
     exited: Option<watch::Receiver<bool>>,
     generation: String,
@@ -199,6 +201,8 @@ pub struct Core {
     aborting: Mutex<HashMap<String, usize>>,
     turns: Mutex<HashMap<String, Turn>>,
     pending_timings: Mutex<PendingTimings>,
+    auto_naming_sessions: Mutex<HashSet<String>>,
+    title_revisions: Mutex<HashMap<String, u64>>,
 }
 pub fn defaults() -> AppSettings {
     AppSettings {
@@ -398,6 +402,8 @@ impl Core {
             approvals: Default::default(),
             aborting: Default::default(),
             turns: Default::default(),
+            auto_naming_sessions: Default::default(),
+            title_revisions: Default::default(),
         }))
     }
     pub fn events(&self) -> Events {
@@ -569,19 +575,19 @@ impl Core {
         }
         let generation = db::id();
         let handler = self.handler(generation.clone(), read_only);
-        let (peer, remote, remote_channel, exited) = if host == "local" {
-            let (peer, exited) =
+        let (peer, remote, remote_channel, exited, supports_session_title) = if host == "local" {
+            let (peer, exited, supports_session_title) =
                 sidecar::spawn(&self.root, &self.resources, handler, |started_exit| {
                     let mut list = self.local_sidecar_exits.lock();
                     list.retain(|rx| !*rx.borrow());
                     list.push(started_exit);
                 })
                 .await?;
-            (peer, None, None, Some(exited))
+            (peer, None, None, Some(exited), supports_session_title)
         } else if let Some(primary) = primary {
             let remote = primary.remote.as_ref().context("Missing SSH connection")?;
             let (peer, channel) = remote.start_side_chat_agent(handler, stop).await?;
-            (peer, Some(remote.clone()), Some(channel), None)
+            (peer, Some(remote.clone()), Some(channel), None, false)
         } else {
             let s: SshServer = serde_json::from_value(self.db.get(Servers, host)?)?;
             let secret = self.vault.read(host)?;
@@ -613,7 +619,7 @@ impl Core {
             };
             self.close_sftp_browser(host).await;
             self.server_state(host,json!({"status":"connected","os":r.os,"arch":r.arch,"deployedAgentVersion":r.version,"lastError":null}))?;
-            (r.peer.clone(), Some(Arc::new(r)), None, None)
+            (r.peer.clone(), Some(Arc::new(r)), None, None, false)
         };
         let n = Arc::new(Node {
             peer,
@@ -622,6 +628,7 @@ impl Core {
             exited,
             generation,
             read_only,
+            supports_session_title,
             last_used: Mutex::new(Instant::now()),
             local_model_gateway: OnceCell::new(),
         });
@@ -2118,15 +2125,20 @@ impl Core {
         let main_context = side_chat
             .then(|| self.parent_transcript(&session))
             .transpose()?;
+        let has_prior_user_msg = self
+            .history
+            .messages(id)?
+            .iter()
+            .any(|m| m.role == ChatMessageViewRole::User);
         let auto_title = side_chat
             && session["title"]
                 .as_str()
                 .is_some_and(|t| t.trim().is_empty() || t == "Side Chat")
-            && !self
-                .history
-                .messages(id)?
-                .iter()
-                .any(|m| m.role == ChatMessageViewRole::User);
+            && !has_prior_user_msg;
+        let auto_name_standard = !side_chat
+            && session["scope"] != "subagent"
+            && session["titleSource"] == "default"
+            && !has_prior_user_msg;
         let already_running = {
             let _pausing = self.pausing.lock();
             let _aborting = self.aborting.lock();
@@ -2269,6 +2281,8 @@ impl Core {
                 json!({"title":title}),
                 &["title"],
             )?;
+        } else if accepted && auto_name_standard {
+            self.spawn_initial_session_title(id, &prompt.title_source);
         }
         Ok(accepted)
     }
@@ -3169,6 +3183,7 @@ impl Core {
                 log::warn!("Could not remove deleted project memory {id}: {error}");
             }
         }
+        self.cleanup_session_title_state(&deleted_session_ids);
         drop(gates);
         Ok(DeleteCascadeResult {
             deleted,
@@ -4222,6 +4237,7 @@ pub(super) mod tests {
             (host.into(), read_only),
             Arc::new(Node {
                 read_only,
+                supports_session_title: false,
                 remote_channel: None,
                 last_used: Mutex::new(Instant::now()),
                 exited: None,
@@ -4581,6 +4597,7 @@ pub(super) mod tests {
                     generation,
                     peer,
                     read_only: true,
+                    supports_session_title: false,
                     remote: None,
                     remote_channel: None,
                     last_used: Mutex::new(Instant::now()),

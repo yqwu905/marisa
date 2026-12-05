@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpCircle,
   BarChart3,
@@ -13,6 +13,7 @@ import {
   Loader2,
   MessageSquarePlus,
   Moon,
+  Pencil,
   Plus,
   Search,
   Server,
@@ -64,11 +65,13 @@ interface SidebarProps {
   sessions: AgentSessionRecord[];
   sessionsByProject: Record<string, AgentSessionRecord[]>;
   activeSessionId: string | null;
+  recappingTitleBySession?: Record<string, boolean>;
   pendingQuestions: AskUserQuestionRequest[];
   pendingApprovals: ApprovalRequest[];
   onSelectSession: (projectId: string, sessionId: string) => void;
   onCreateProjectSession: (projectId: string) => void;
   onCreateFolderSession: (projectId: string, folder: ProjectFolder) => void;
+  onRenameSession: (sessionId: string, title: string) => Promise<void> | void;
   onDeleteSession: (sessionId: string) => void;
   onOpenFilePreview: (folder: ProjectFolder) => void;
   onOpenTerminal: (folder: ProjectFolder) => void;
@@ -121,17 +124,58 @@ export const Sidebar: React.FC<SidebarProps> = ({
   sessions,
   sessionsByProject,
   activeSessionId,
+  recappingTitleBySession,
   pendingQuestions,
   pendingApprovals,
   onSelectSession,
   onCreateProjectSession,
   onCreateFolderSession,
+  onRenameSession,
   onDeleteSession,
   onOpenFilePreview,
   onOpenTerminal,
 }) => {
   const [query, setQuery] = useState("");
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameCancelledRef = useRef(false);
   const normalizedQuery = query.trim().toLowerCase();
+
+  useEffect(() => {
+    if (!editingSessionId) return;
+    const el = renameInputRef.current;
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  }, [editingSessionId]);
+
+  const startRename = (s: AgentSessionRecord) => {
+    renameCancelledRef.current = false;
+    setEditingSessionId(s.id);
+    setEditingTitle(s.title);
+  };
+
+  const cancelRename = () => {
+    renameCancelledRef.current = true;
+    setEditingSessionId(null);
+    setEditingTitle("");
+  };
+
+  const commitRename = (s: AgentSessionRecord) => {
+    if (renameCancelledRef.current) {
+      renameCancelledRef.current = false;
+      return;
+    }
+    renameCancelledRef.current = true;
+    const next = editingTitle.replace(/\s+/g, " ").trim();
+    setEditingSessionId(null);
+    setEditingTitle("");
+    if (next && next !== s.title) {
+      void Promise.resolve(onRenameSession(s.id, next)).catch(() => {});
+    }
+  };
 
   const serverById = useMemo(
     () => new Map(servers.map((s) => [s.id, s])),
@@ -187,20 +231,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const pendingApprovalCount = approvalCountByRoot.get(s.id) ?? 0;
     const pendingQuestionCount = questionCountByRoot.get(s.id) ?? 0;
     const running = s.status === "running" || s.status === "starting";
+    const recapping = Boolean(recappingTitleBySession?.[s.id]);
+    const editing = editingSessionId === s.id;
     const modelTag = shortModelLabel(s.model);
 
     return (
       <div
         key={s.id}
-        onClick={() => onSelectSession(projectId, s.id)}
+        onClick={() => {
+          if (!editing) onSelectSession(projectId, s.id);
+        }}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          startRename(s);
+        }}
         className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded-[6px] px-2 py-1.5 text-[12.5px] transition ${
           active
             ? "bg-[var(--sidebar-active)] font-medium text-[var(--fg)]"
             : "text-[var(--fg-2)] hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
         }`}
       >
-        <div className="flex min-w-0 items-center gap-2">
-          {running ? (
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          {running || recapping ? (
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--working)]" />
           ) : s.scope === "project" ? (
             <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--violet)]" />
@@ -217,45 +269,87 @@ export const Sidebar: React.FC<SidebarProps> = ({
               }`}
             />
           )}
-          <span className="truncate">{s.title}</span>
+          {editing ? (
+            <input
+              ref={renameInputRef}
+              type="text"
+              value={editingTitle}
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              onChange={(e) => setEditingTitle(e.target.value)}
+              onBlur={() => commitRename(s)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  commitRename(s);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cancelRename();
+                }
+              }}
+              aria-label="重命名会话"
+              className="w-full min-w-0 rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg)] px-1.5 py-0 text-[12.5px] font-medium text-[var(--fg)] outline-none focus:border-[var(--fg-3)]"
+            />
+          ) : (
+            <span className="truncate" title={s.title}>
+              {s.title}
+            </span>
+          )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
-          {pendingQuestionCount > 0 && (
-            <span
-              title="待确认"
-              className="inline-flex items-center gap-0.5 rounded bg-[var(--warning-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--warning-text)]"
+        {!editing && (
+          <div className="flex shrink-0 items-center gap-1">
+            {pendingQuestionCount > 0 && (
+              <span
+                title="待确认"
+                className="inline-flex items-center gap-0.5 rounded bg-[var(--warning-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--warning-text)]"
+              >
+                <HelpCircle className="h-3 w-3" />
+                {pendingQuestionCount}
+              </span>
+            )}
+            {pendingApprovalCount > 0 && (
+              <span
+                title="待审批"
+                className="inline-flex items-center gap-0.5 rounded bg-[var(--warning-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--warning-text)]"
+              >
+                <ShieldAlert className="h-3 w-3" />
+                {pendingApprovalCount}
+              </span>
+            )}
+            {modelTag && (
+              <span className="font-mono-code max-w-[68px] truncate text-[10.5px] text-[var(--fg-3)] group-hover:hidden">
+                {modelTag}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                startRename(s);
+              }}
+              title="重命名"
+              aria-label="重命名会话"
+              className="hidden rounded p-0.5 text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] group-hover:inline-flex"
             >
-              <HelpCircle className="h-3 w-3" />
-              {pendingQuestionCount}
-            </span>
-          )}
-          {pendingApprovalCount > 0 && (
-            <span
-              title="待审批"
-              className="inline-flex items-center gap-0.5 rounded bg-[var(--warning-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--warning-text)]"
+              <Pencil className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeleteSession(s.id);
+              }}
+              title="删除会话"
+              className="hidden rounded p-0.5 text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--danger)] group-hover:inline-flex"
             >
-              <ShieldAlert className="h-3 w-3" />
-              {pendingApprovalCount}
-            </span>
-          )}
-          {modelTag && (
-            <span className="font-mono-code max-w-[68px] truncate text-[10.5px] text-[var(--fg-3)] group-hover:hidden">
-              {modelTag}
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onDeleteSession(s.id);
-            }}
-            title="删除会话"
-            className="hidden rounded p-0.5 text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--danger)] group-hover:inline-flex"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
-        </div>
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
       </div>
     );
   };

@@ -425,7 +425,11 @@ impl Db {
         chat["parentSessionId"] = Value::Null;
         chat["status"] = json!("idle");
         if let Some(title) = title {
-            chat["title"] = json!(title);
+            let trimmed = title.trim();
+            if !trimmed.is_empty() {
+                chat["title"] = json!(trimmed);
+                chat["titleSource"] = json!("user");
+            }
         }
         let saved = save_checked::<AgentSessionRecord>(&tx, Sessions, chat)?;
         tx.commit()?;
@@ -874,6 +878,22 @@ impl Db {
             .as_ref()
             .and_then(|f| f["sshServerId"].as_str())
             .unwrap_or("local");
+        let provided_title = input["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        let (title, title_source) = if side_chat {
+            (provided_title.unwrap_or("Side Chat"), None)
+        } else if scope == "subagent" {
+            (
+                provided_title.unwrap_or("Subagent"),
+                Some(SessionTitleSource::User),
+            )
+        } else if let Some(explicit) = provided_title {
+            (explicit, Some(SessionTitleSource::User))
+        } else {
+            ("新会话", Some(SessionTitleSource::Default))
+        };
         let mut v = json!({
             "id": id(),
             "projectId": project,
@@ -881,7 +901,7 @@ impl Db {
             "folderId": input["folderId"],
             "parentSessionId": parent,
             "linkedTaskId": input["linkedTaskId"],
-            "title": input["title"].as_str().unwrap_or("New session"),
+            "title": title,
             "model": if side_chat { input["model"].as_str() } else { input["model"].as_str().or(p["defaultModel"].as_str()) },
             "thinkingLevel": input["thinkingLevel"],
             "approvalMode": Self::approval_mode(&c, host, &requested)?,
@@ -889,6 +909,9 @@ impl Db {
             "nodeHost": host,
             "createdAt": now(),
         });
+        if let Some(source) = title_source {
+            v["titleSource"] = serde_json::to_value(source)?;
+        }
         if side_chat {
             v["sessionKind"] = json!("side_chat");
         }

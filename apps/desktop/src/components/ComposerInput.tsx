@@ -17,6 +17,7 @@ import {
   Laptop,
   Loader2,
   MessageSquare,
+  RefreshCw,
   Server,
   Sparkles,
   X,
@@ -68,6 +69,7 @@ export interface ComposerInputProps {
   draft: ComposerDraft;
   onChangeDraft: (next: ComposerDraft) => void;
   allowBtw?: boolean;
+  allowRecap?: boolean;
   disabled?: boolean;
   compact?: boolean;
   rows?: number;
@@ -125,6 +127,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
       draft,
       onChangeDraft,
       allowBtw = false,
+      allowRecap = false,
       disabled = false,
       compact = false,
       rows = 2,
@@ -376,8 +379,9 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
         query: trigger.query,
         skills,
         allowBtw,
+        allowRecap,
       });
-    }, [trigger, skills, allowBtw]);
+    }, [trigger, skills, allowBtw, allowRecap]);
 
     const optionCount =
       trigger?.kind === "mention"
@@ -947,6 +951,8 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
                           <div className="flex min-w-0 items-center gap-2">
                             {item.kind === "btw" ? (
                               <CornerDownRight className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+                            ) : item.kind === "recap" ? (
+                              <RefreshCw className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
                             ) : (
                               <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--violet)]" />
                             )}

@@ -97,12 +97,25 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; approvalRecheck?: boolean; codexLogin?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
     params: Record<string, never>;
     result: { models: ModelCatalogItem[] };
+  };
+  "runtime.generateSessionTitle": {
+    params: {
+      model?: string | null;
+      customModelGateway?: CustomModelGateway | null;
+      projectName?: string | null;
+      folderAlias?: string | null;
+      currentTitle?: string | null;
+      hint?: string | null;
+      mode: "initial" | "recap";
+      messages: Array<{ role: "user" | "assistant"; text: string }>;
+    };
+    result: { title: string };
   };
   "session.open": {
     params: {

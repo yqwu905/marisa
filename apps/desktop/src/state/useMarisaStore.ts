@@ -82,6 +82,7 @@ import {
   recordSessionConfigEvent,
   recordSessionsDeleted,
   recordSessionStatusEvent,
+  recordSessionTitleEvent,
   shouldApplySessionCommandResult,
   shouldApplySessionConfigResult,
 } from "./storeReconcile";
@@ -154,6 +155,7 @@ export interface MarisaStore {
   sessionStatsBySession: Record<string, SessionTokenStats>;
   sessionStatsStateBySession: Record<string, SessionStatsLoadState>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
+  recappingTitleBySession: Record<string, boolean>;
   tokenUsageRevision: number;
   workspaceTurnRevision: number;
   subagentsByParent: Record<string, SubagentRunSummary[]>;
@@ -256,6 +258,11 @@ export interface MarisaStore {
     folderId?: string | null;
   }) => Promise<SkillCatalogItem[]>;
   abortSession: (sessionId: string) => Promise<void>;
+  renameSession: (sessionId: string, title: string) => Promise<AgentSessionRecord>;
+  recapSessionTitle: (
+    sessionId: string,
+    hint?: string | null
+  ) => Promise<AgentSessionRecord>;
   updateSessionConfig: (
     sessionId: string,
     patch: {
@@ -314,6 +321,9 @@ export function useMarisaStore(): MarisaStore {
   >({});
   const [liveSpeedBySession, setLiveSpeedBySession] = useState<
     Record<string, LiveStreamingSpeed>
+  >({});
+  const [recappingTitleBySession, setRecappingTitleBySession] = useState<
+    Record<string, boolean>
   >({});
   const [tokenUsageRevision, setTokenUsageRevision] = useState(0);
   const [workspaceTurnRevision, setWorkspaceTurnRevision] = useState(0);
@@ -1143,9 +1153,61 @@ export function useMarisaStore(): MarisaStore {
       if (isSessionDeleted(statusTracker, sessionId)) {
         return;
       }
-      streamEpochGuardRef.current.invalidate(sessionId);
+      if (payload.kind !== "title_updated") {
+        streamEpochGuardRef.current.invalidate(sessionId);
+      }
 
       switch (payload.kind) {
+        case "title_updated": {
+          recordSessionTitleEvent(statusTracker, sessionId);
+          const patchTitle = (s: AgentSessionRecord): AgentSessionRecord =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  title: payload.title,
+                  ...(payload.titleSource !== undefined
+                    ? { titleSource: payload.titleSource }
+                    : {}),
+                }
+              : s;
+          setSessions((prev) => prev.map(patchTitle));
+          setSessionsByProject((prev) => {
+            let changed = false;
+            const next: Record<string, AgentSessionRecord[]> = {};
+            for (const [pid, list] of Object.entries(prev)) {
+              const idx = list.findIndex((s) => s.id === sessionId);
+              if (idx >= 0) {
+                changed = true;
+                const copy = [...list];
+                copy[idx] = patchTitle(copy[idx]);
+                next[pid] = copy;
+              } else {
+                next[pid] = list;
+              }
+            }
+            return changed ? next : prev;
+          });
+          setSubagentsByParent((prev) => {
+            let changed = false;
+            const next: Record<string, SubagentRunSummary[]> = {};
+            for (const [parentId, list] of Object.entries(prev)) {
+              const idx = list.findIndex((x) => x.subSession.id === sessionId);
+              if (idx >= 0) {
+                changed = true;
+                const copy = [...list];
+                copy[idx] = {
+                  ...copy[idx],
+                  subSession: patchTitle(copy[idx].subSession),
+                };
+                next[parentId] = copy;
+              } else {
+                next[parentId] = list;
+              }
+            }
+            return changed ? next : prev;
+          });
+          break;
+        }
         case "status_changed": {
           recordSessionStatusEvent(statusTracker, sessionId);
           setSessions((prev) =>
@@ -2557,6 +2619,83 @@ export function useMarisaStore(): MarisaStore {
     []
   );
 
+  const applyUpdatedSessionTitle = useCallback((updated: AgentSessionRecord) => {
+    if (isSessionRecordDeleted(statusTrackerRef.current, updated)) {
+      return;
+    }
+    recordSessionTitleEvent(statusTrackerRef.current, updated.id);
+    const patch = (s: AgentSessionRecord): AgentSessionRecord =>
+      s.id === updated.id
+        ? {
+            ...s,
+            title: updated.title,
+            titleSource: updated.titleSource,
+            updatedAt: updated.updatedAt,
+          }
+        : s;
+    setSessions((prev) => prev.map(patch));
+    setSessionsByProject((prev) => {
+      const list = prev[updated.projectId];
+      if (!list || !list.some((s) => s.id === updated.id)) return prev;
+      return {
+        ...prev,
+        [updated.projectId]: list.map(patch),
+      };
+    });
+    setSubagentsByParent((prev) => {
+      let changed = false;
+      const next: Record<string, SubagentRunSummary[]> = {};
+      for (const [parentId, list] of Object.entries(prev)) {
+        const idx = list.findIndex((x) => x.subSession.id === updated.id);
+        if (idx >= 0) {
+          changed = true;
+          const copy = [...list];
+          copy[idx] = {
+            ...copy[idx],
+            subSession: patch(copy[idx].subSession),
+          };
+          next[parentId] = copy;
+        } else {
+          next[parentId] = list;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const renameSession = useCallback(
+    (sessionId: string, title: string) =>
+      wrapErr(async () => {
+        const updated = await invokeCmd("rename_session", { sessionId, title });
+        applyUpdatedSessionTitle(updated);
+        return updated;
+      }),
+    [applyUpdatedSessionTitle, wrapErr]
+  );
+
+  const recapSessionTitle = useCallback(
+    (sessionId: string, hint?: string | null) =>
+      wrapErr(async () => {
+        setRecappingTitleBySession((prev) => ({ ...prev, [sessionId]: true }));
+        try {
+          const updated = await invokeCmd("recap_session_title", {
+            sessionId,
+            ...(hint ? { hint } : {}),
+          });
+          applyUpdatedSessionTitle(updated);
+          return updated;
+        } finally {
+          setRecappingTitleBySession((prev) => {
+            if (!prev[sessionId]) return prev;
+            const copy = { ...prev };
+            delete copy[sessionId];
+            return copy;
+          });
+        }
+      }),
+    [applyUpdatedSessionTitle, wrapErr]
+  );
+
   const updateSessionConfig = useCallback(
     (
       sessionId: string,
@@ -2819,6 +2958,7 @@ export function useMarisaStore(): MarisaStore {
     sessionStatsBySession,
     sessionStatsStateBySession,
     liveSpeedBySession,
+    recappingTitleBySession,
     tokenUsageRevision,
     workspaceTurnRevision,
     subagentsByParent,
@@ -2869,6 +3009,8 @@ export function useMarisaStore(): MarisaStore {
     searchProjectPaths,
     listSkills,
     abortSession,
+    renameSession,
+    recapSessionTitle,
     updateSessionConfig,
     respondQuestion,
     respondApproval,

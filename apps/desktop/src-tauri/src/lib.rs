@@ -115,6 +115,8 @@ pub fn run() {
             commands::get_global_token_stats,
             commands::send_session_prompt,
             commands::abort_session,
+            commands::rename_session,
+            commands::recap_session_title,
             commands::update_session_config,
             commands::list_pending_questions,
             commands::respond_question,

@@ -12,6 +12,7 @@ import {
   CornerDownLeft,
   Laptop,
   Loader2,
+  Pencil,
   Server,
   Settings,
   Sparkles,
@@ -67,6 +68,7 @@ import {
   EMPTY_COMPOSER_DRAFT,
   isComposerDraftEmpty,
   mergeRestoredComposerDraft,
+  parseRecapCommand,
   reconcileTrackedReferences,
   reconcileTrackedSkill,
   toPromptSkillInvocation,
@@ -90,6 +92,7 @@ interface ChatPaneProps {
   sessionStatsError: string | null;
   liveSpeed: LiveStreamingSpeed | null;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
+  recappingTitle?: boolean;
   subagentRuns: FlattenedSubagentRun[];
   selectedSubagentId: string | null;
   pendingQuestions: AskUserQuestionRequest[];
@@ -113,6 +116,8 @@ interface ChatPaneProps {
     text: string,
     references?: TrackedPromptReference[]
   ) => Promise<boolean | void>;
+  onRenameSession?: (sessionId: string, title: string) => Promise<unknown>;
+  onRecapTitle?: (sessionId: string, hint?: string) => Promise<unknown>;
   onSearchPaths?: (args: {
     projectId: string;
     folderId?: string | null;
@@ -161,6 +166,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   sessionStatsError,
   liveSpeed,
   liveSpeedBySession,
+  recappingTitle = false,
   subagentRuns,
   selectedSubagentId,
   pendingQuestions,
@@ -173,6 +179,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   projectModel,
   onSendPrompt,
   onSendBtw,
+  onRenameSession,
+  onRecapTitle,
   onSearchPaths,
   onListSkills,
   onAbort,
@@ -196,12 +204,27 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   >({});
   const [openThinkingIds, setOpenThinkingIds] = useState<Record<string, boolean>>({});
   const [statsExpanded, setStatsExpanded] = useState(false);
+  const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
+  const [headerTitleDraft, setHeaderTitleDraft] = useState("");
+  const headerTitleInputRef = useRef<HTMLInputElement | null>(null);
+  const headerRenameCancelledRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<ComposerInputHandle | null>(null);
 
   useEffect(() => {
     setStatsExpanded(false);
+    setEditingHeaderTitle(false);
+    setHeaderTitleDraft("");
   }, [session?.id]);
+
+  useEffect(() => {
+    if (!editingHeaderTitle) return;
+    const el = headerTitleInputRef.current;
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  }, [editingHeaderTitle]);
 
   const setSessionDraft = (sessionId: string, next: ComposerDraft) => {
     setDraftsBySession((prev) => {
@@ -388,6 +411,20 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         ),
       }));
     };
+    const recap = parseRecapCommand(text);
+    if (recap.isRecap && onRecapTitle) {
+      if (recappingTitle) return;
+      setSessionSending(targetSessionId, true);
+      setSessionDraft(targetSessionId, EMPTY_COMPOSER_DRAFT);
+      try {
+        await onRecapTitle(targetSessionId, recap.hint || undefined);
+      } catch {
+        restore();
+      } finally {
+        setSessionSending(targetSessionId, false);
+      }
+      return;
+    }
     const btw = parseBtwCommand(text);
     if (btw.isBtw && onSendBtw) {
       setSessionSending(targetSessionId, true);
@@ -428,9 +465,77 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       <div className="shrink-0 border-b border-[var(--border)] bg-[var(--bg)]">
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2">
           <div className="flex min-w-0 items-center gap-2">
-            <span className="truncate text-[13.5px] font-semibold text-[var(--fg)]">
-              {session.title}
-            </span>
+            {editingHeaderTitle && onRenameSession ? (
+              <input
+                ref={headerTitleInputRef}
+                type="text"
+                value={headerTitleDraft}
+                onChange={(e) => setHeaderTitleDraft(e.target.value)}
+                onBlur={() => {
+                  if (headerRenameCancelledRef.current) {
+                    headerRenameCancelledRef.current = false;
+                    return;
+                  }
+                  headerRenameCancelledRef.current = true;
+                  const next = headerTitleDraft.replace(/\s+/g, " ").trim();
+                  setEditingHeaderTitle(false);
+                  if (next && next !== session.title) {
+                    void onRenameSession(session.id, next).catch(() => {});
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    headerRenameCancelledRef.current = true;
+                    const next = headerTitleDraft.replace(/\s+/g, " ").trim();
+                    setEditingHeaderTitle(false);
+                    if (next && next !== session.title) {
+                      void onRenameSession(session.id, next).catch(() => {});
+                    }
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    headerRenameCancelledRef.current = true;
+                    setEditingHeaderTitle(false);
+                    setHeaderTitleDraft("");
+                  }
+                }}
+                aria-label="重命名会话"
+                className="min-w-[140px] max-w-[320px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-0.5 text-[13.5px] font-semibold text-[var(--fg)] outline-none focus:border-[var(--fg-3)]"
+              />
+            ) : (
+              <div className="group flex min-w-0 items-center gap-1">
+                <span
+                  onDoubleClick={() => {
+                    if (!onRenameSession) return;
+                    headerRenameCancelledRef.current = false;
+                    setHeaderTitleDraft(session.title);
+                    setEditingHeaderTitle(true);
+                  }}
+                  title={session.title}
+                  className="truncate text-[13.5px] font-semibold text-[var(--fg)]"
+                >
+                  {session.title}
+                </span>
+                {recappingTitle ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--fg-3)]" />
+                ) : onRenameSession ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      headerRenameCancelledRef.current = false;
+                      setHeaderTitleDraft(session.title);
+                      setEditingHeaderTitle(true);
+                    }}
+                    title="重命名"
+                    aria-label="重命名会话"
+                    className="orca-icon-btn h-5 w-5 opacity-0 transition group-hover:opacity-100"
+                  >
+                    <Pencil className="h-3 w-3" />
+                  </button>
+                ) : null}
+              </div>
+            )}
             {session.scope === "project" ? (
               <span className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--fg-2)]">
                 <Sparkles className="h-3 w-3 text-[var(--violet)]" />
@@ -808,6 +913,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             draft={currentDraft}
             onChangeDraft={(next) => setSessionDraft(session.id, next)}
             allowBtw={Boolean(onSendBtw)}
+            allowRecap={Boolean(onRecapTitle)}
             rows={2}
             placeholder="输入消息"
             onSubmit={() => void handleSubmit(isRunning ? "steer" : undefined)}
@@ -918,7 +1024,16 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               {/* Send / Active Controls */}
               {isRunning ? (
                 <div className="ml-1 flex items-center gap-1.5">
-                  {onSendBtw && parseBtwCommand(input).isBtw ? (
+                  {onRecapTitle && parseRecapCommand(input).isRecap ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleSubmit()}
+                      disabled={sending || recappingTitle}
+                      className="orca-btn-primary h-7 px-2.5 text-[12px]"
+                    >
+                      /recap
+                    </button>
+                  ) : onSendBtw && parseBtwCommand(input).isBtw ? (
                     <button
                       type="button"
                       onClick={() => void handleSubmit()}

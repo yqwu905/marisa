@@ -18,6 +18,8 @@ import {
   type NotificationClickedEvent,
   type ProjectFolder,
   type ProjectTask,
+  type PromptReference,
+  type PromptSkillInvocation,
   type SidebarProjectMode,
   type ThemeMode,
   type UpdateState,
@@ -50,7 +52,6 @@ import {
   isStandardSession,
   makeDiffPopoutId,
   makeFilePopoutId,
-  mergeRestoredDraft,
   nextTerminalLabel,
   readStoredRightPanelState,
   resolveNotificationSessionTarget,
@@ -58,13 +59,20 @@ import {
   shouldShowRightPanel,
   sideChatDraftKey,
   toggleRightPanelState,
-  transferDraft,
   writeStoredRightPanelState,
   type CenterPopoutTab,
   type RightPanelId,
   type RightPanelVisibilityState,
   type TerminalInstance,
 } from "./lib/rightPanel";
+import {
+  EMPTY_COMPOSER_DRAFT,
+  isComposerDraftEmpty,
+  mergeRestoredComposerDraft,
+  transferComposerDraft,
+  type ComposerDraft,
+  type TrackedPromptReference,
+} from "./lib/composer";
 import { useSidebarWidths } from "./lib/sidebarLayout";
 import { collectDescendantSubagents } from "./lib/subagents";
 import { readStoredThemeMode, useResolvedTheme } from "./lib/theme";
@@ -96,7 +104,7 @@ export const App: React.FC = () => {
     () => new Set()
   );
   const [sideChatDraftsByKey, setSideChatDraftsByKey] = useState<
-    Map<string, string>
+    Map<string, ComposerDraft>
   >(() => new Map());
 
   const markSideChatDetached = useCallback(
@@ -120,11 +128,11 @@ export const App: React.FC = () => {
     []
   );
 
-  const setSideChatDraft = useCallback((key: string, value: string) => {
+  const setSideChatDraft = useCallback((key: string, value: ComposerDraft) => {
     if (!key) return;
     setSideChatDraftsByKey((prev) => {
       const next = new Map(prev);
-      if (value) next.set(key, value);
+      if (!isComposerDraftEmpty(value)) next.set(key, value);
       else next.delete(key);
       return next;
     });
@@ -132,17 +140,20 @@ export const App: React.FC = () => {
 
   const transferSideChatDraft = useCallback((fromKey: string, toKey: string) => {
     if (!fromKey || !toKey || fromKey === toKey) return;
-    setSideChatDraftsByKey((prev) => transferDraft(prev, fromKey, toKey));
+    setSideChatDraftsByKey((prev) => transferComposerDraft(prev, fromKey, toKey));
   }, []);
 
-  const restoreSideChatDraft = useCallback((key: string, failedText: string) => {
-    if (!key || !failedText) return;
-    setSideChatDraftsByKey((prev) => {
-      const next = new Map(prev);
-      next.set(key, mergeRestoredDraft(prev.get(key), failedText));
-      return next;
-    });
-  }, []);
+  const restoreSideChatDraft = useCallback(
+    (key: string, failedDraft: ComposerDraft) => {
+      if (!key || isComposerDraftEmpty(failedDraft)) return;
+      setSideChatDraftsByKey((prev) => {
+        const next = new Map(prev);
+        next.set(key, mergeRestoredComposerDraft(prev.get(key), failedDraft));
+        return next;
+      });
+    },
+    []
+  );
 
   const [gitState, setGitState] = useState<{
     folderKey: string;
@@ -901,7 +912,11 @@ export const App: React.FC = () => {
   const handleSendSidePrompt = async (
     text: string,
     targetSideChatId?: string | null,
-    streamingBehavior?: "steer" | "followUp"
+    streamingBehavior?: "steer" | "followUp",
+    options?: {
+      references?: PromptReference[];
+      skill?: PromptSkillInvocation | null;
+    }
   ) => {
     if (!activeSession) return;
     let sid = targetSideChatId ?? null;
@@ -917,6 +932,10 @@ export const App: React.FC = () => {
       await store.sendPrompt(sid, text, streamingBehavior, {
         expectedSessionKind: "side_chat",
         expectedParentSessionId: activeSession.id,
+        ...(options?.references && options.references.length > 0
+          ? { references: options.references }
+          : {}),
+        ...(options?.skill ? { skill: options.skill } : {}),
       });
     } catch (err) {
       if (isSideChatDetachedError(err)) {
@@ -930,7 +949,8 @@ export const App: React.FC = () => {
   };
 
   const handleSendBtwFromMainChat = async (
-    promptText: string
+    promptText: string,
+    trackedRefs?: TrackedPromptReference[]
   ): Promise<boolean> => {
     if (!activeSession) return false;
     if (
@@ -944,10 +964,12 @@ export const App: React.FC = () => {
     const rec = await handleCreateSideChat();
     if (!rec) return false;
     if (promptText) {
+      const references = trackedRefs?.map((item) => item.reference);
       try {
         await store.sendPrompt(rec.id, promptText, undefined, {
           expectedSessionKind: "side_chat",
           expectedParentSessionId: mainId,
+          ...(references && references.length > 0 ? { references } : {}),
         });
       } catch (err) {
         if (isSideChatDetachedError(err)) {
@@ -957,7 +979,11 @@ export const App: React.FC = () => {
           }
           return false;
         }
-        restoreSideChatDraft(sideChatDraftKey(mainId, rec.id), promptText);
+        restoreSideChatDraft(sideChatDraftKey(mainId, rec.id), {
+          text: promptText,
+          references: trackedRefs ?? [],
+          activeSkill: null,
+        });
         return true;
       }
     }
@@ -981,7 +1007,7 @@ export const App: React.FC = () => {
       throw err;
     }
     if (mainId) {
-      setSideChatDraft(sideChatDraftKey(mainId, sideChatId), "");
+      setSideChatDraft(sideChatDraftKey(mainId, sideChatId), EMPTY_COMPOSER_DRAFT);
       setActiveSideChatByMain((prev) => {
         if (prev[mainId] !== sideChatId) return prev;
         const remaining = activeSideChats.filter((s) => s.id !== sideChatId);
@@ -1007,7 +1033,7 @@ export const App: React.FC = () => {
       throw err;
     }
     if (mainId) {
-      setSideChatDraft(sideChatDraftKey(mainId, sideChatId), "");
+      setSideChatDraft(sideChatDraftKey(mainId, sideChatId), EMPTY_COMPOSER_DRAFT);
       setActiveSideChatByMain((prev) => {
         if (prev[mainId] !== sideChatId) return prev;
         const next = { ...prev };
@@ -1447,6 +1473,7 @@ export const App: React.FC = () => {
               <div className={showChat ? "flex min-h-0 min-w-0 flex-1" : "hidden"}>
                 <ChatPane
                   session={activeSession}
+                  projectSessions={activeProjectSessions}
                   recentSessions={recentSessions}
                   messages={
                     activeSession
@@ -1492,6 +1519,8 @@ export const App: React.FC = () => {
                   projectModel={activeProject?.defaultModel ?? null}
                   onSendPrompt={store.sendPrompt}
                   onSendBtw={handleSendBtwFromMainChat}
+                  onSearchPaths={store.searchProjectPaths}
+                  onListSkills={store.listSkills}
                   onAbort={store.abortSession}
                   onUpdateConfig={store.updateSessionConfig}
                   onRespondQuestion={store.respondQuestion}
@@ -1694,6 +1723,7 @@ export const App: React.FC = () => {
               onCreateTerminal={createTerminalInstance}
               onCloseTerminal={closeTerminalInstance}
               mainSession={activeSession}
+              projectSessions={activeProjectSessions}
               sideChats={activeSideChats}
               activeSideChatId={activeSideChatId}
               sideChatDraftsByKey={sideChatDraftsByKey}
@@ -1713,6 +1743,8 @@ export const App: React.FC = () => {
               }}
               onCreateSideChat={() => handleCreateSideChat()}
               onSendSidePrompt={handleSendSidePrompt}
+              onSearchPaths={store.searchProjectPaths}
+              onListSkills={store.listSkills}
               onAbortSideChat={store.abortSession}
               onUpdateSideChatConfig={store.updateSessionConfig}
               onDeleteSideChat={handleDeleteSideChat}

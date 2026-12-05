@@ -542,6 +542,39 @@ pub struct ExecOutput {
     pub truncated: bool,
 }
 
+pub(crate) struct ContainedDirectory {
+    pub entries: Vec<(String, bool)>,
+    pub truncated: bool,
+}
+
+impl ContainedDirectory {
+    fn parse(output: &[u8], mut truncated: bool) -> Self {
+        let mut entries: Vec<_> = output
+            .split_inclusive(|&byte| byte == 0)
+            .filter_map(|record| {
+                let record = record.strip_suffix(&[0])?;
+                if record == b"!" {
+                    truncated = true;
+                    return None;
+                }
+                let (kind, name) = record.split_first()?;
+                let name = std::str::from_utf8(name).ok()?;
+                if !matches!(kind, b'd' | b'f')
+                    || name.is_empty()
+                    || name == "."
+                    || name.contains('/')
+                    || crate::memory::relative(name).is_err()
+                {
+                    return None;
+                }
+                Some((name.to_owned(), *kind == b'd'))
+            })
+            .collect();
+        entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        Self { entries, truncated }
+    }
+}
+
 pub(crate) fn capture(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) -> bool {
     let take = bytes.len().min(limit.saturating_sub(buffer.len()));
     buffer.extend_from_slice(&bytes[..take]);
@@ -627,6 +660,23 @@ async fn close_setup_channel(
     }
     let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, writer.close()).await;
     Err(anyhow!(UnconfirmedChannel))
+}
+
+struct OutputChannel(Option<Channel<client::Msg>>);
+
+impl Drop for OutputChannel {
+    fn drop(&mut self) {
+        if let Some(channel) = self.0.take() {
+            // Expansion can be dropped by its overall deadline or shutdown.
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
+                    let _ = channel.signal(Sig::TERM).await;
+                    channel.close().await
+                })
+                .await;
+            });
+        }
+    }
 }
 
 async fn close_command_channel(ch: Channel<client::Msg>) -> Result<()> {
@@ -1027,7 +1077,10 @@ impl Remote {
         max_bytes: usize,
     ) -> Result<ExecOutput> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut channel = open_setup_channel(&self.client, &self.closing, timeout).await?;
+        let mut output_channel = OutputChannel(Some(
+            open_setup_channel(&self.client, &self.closing, timeout).await?,
+        ));
+        let channel = output_channel.0.as_mut().expect("open SSH channel");
         let execute = async {
             channel.exec(true, command).await?;
             let mut out = ExecOutput::default();
@@ -1052,8 +1105,8 @@ impl Remote {
             _ = self.closing.cancelled() => Err(anyhow!("SSH connection is closing")),
             result = tokio::time::timeout_at(deadline, execute) => result.context("SSH command timed out").and_then(|v| v),
         };
-        if result.is_err() {
-            let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+        if result.is_ok() {
+            output_channel.0.take();
         }
         result
     }
@@ -1118,6 +1171,46 @@ impl Remote {
         // The inspector can finish early on binary data or an invalid header.
         let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
         result
+    }
+
+    pub(crate) async fn read_contained_regular_preview(
+        &self,
+        root: &str,
+        relative: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<FileContentPreview> {
+        let command = contained_context_command(root, relative, "preview", limit + 1)?;
+        let output = self.exec_output(&command, timeout, limit + 1 + 21).await?;
+        ensure!(
+            output.code == 0 && !output.truncated,
+            "Contained file preview failed (exit {}): {}",
+            output.code,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let mut parts = output.stdout.splitn(2, |&byte| byte == b'\n');
+        let size = std::str::from_utf8(parts.next().context("Missing file size")?)?.parse()?;
+        let content = parts.next().context("Missing file preview data")?;
+        ensure!(content.len() <= limit + 1, "Invalid file preview length");
+        Ok(crate::files::text_preview(relative, content, size, limit))
+    }
+
+    pub(crate) async fn list_contained_directory(
+        &self,
+        root: &str,
+        relative: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<ContainedDirectory> {
+        let command = contained_context_command(root, relative, "list", limit)?;
+        let output = self.exec_output(&command, timeout, 1024 * 1024).await?;
+        ensure!(
+            output.code == 0,
+            "Contained directory listing failed (exit {}): {}",
+            output.code,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(ContainedDirectory::parse(&output.stdout, output.truncated))
     }
 
     pub async fn contained(&self, root: &str, relative: &str) -> Result<String> {
@@ -1365,39 +1458,79 @@ fn build_remote_bash_script(
 // The selected folder is the trusted root. Each descendant directory is opened
 // without following links and becomes the next lookup base through fchdir.
 pub(super) fn contained_read_command(root: &str, relative: &str) -> String {
-    const PYTHON: &str = r#"import os, stat, sys
-root, path = sys.argv[1:]
-parts = path.split("/")
-if any(p in ("", ".", "..") for p in parts):
+    contained_fs_command(root, relative, "read", 0)
+}
+
+fn contained_context_command(
+    root: &str,
+    relative: &str,
+    operation: &str,
+    limit: usize,
+) -> Result<String> {
+    crate::memory::relative(relative)?;
+    let relative = relative
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok(contained_fs_command(root, &relative, operation, limit))
+}
+
+fn contained_fs_command(root: &str, relative: &str, operation: &str, limit: usize) -> String {
+    const PYTHON: &str = r#"import os, signal, stat, sys
+root, path, operation, limit = sys.argv[1:]
+limit = int(limit)
+listing = operation == "list"
+if operation != "read":
+    signal.alarm(3)
+parts = path.split("/") if path else []
+if any(p in ("", ".", "..") for p in parts) or (not listing and not parts):
     sys.exit("invalid relative path")
 directory = os.O_RDONLY | os.O_DIRECTORY
 fd = os.open(root, directory)
 os.fchdir(fd)
 os.close(fd)
-for part in parts[:-1]:
+for part in (parts if listing else parts[:-1]):
     fd = os.open(part, directory | os.O_NOFOLLOW)
     os.fchdir(fd)
     os.close(fd)
-leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-mode = os.fstat(leaf).st_mode
-if not stat.S_ISREG(mode):
-    sys.exit("expected a regular file")
 out = os.fdopen(1, "wb")
-out.write(b"100755\n" if mode & stat.S_IXUSR else b"100644\n")
-while True:
-    chunk = os.read(leaf, 65536)
-    if not chunk:
-        break
-    out.write(chunk)
+if listing:
+    with os.scandir(b".") as entries:
+        for i, entry in enumerate(entries):
+            if i == limit:
+                out.write(b"!\0")
+                break
+            if entry.is_dir(follow_symlinks=False):
+                out.write(b"d" + entry.name + b"\0")
+            elif entry.is_file(follow_symlinks=False):
+                out.write(b"f" + entry.name + b"\0")
+else:
+    leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    info = os.fstat(leaf)
+    if not stat.S_ISREG(info.st_mode):
+        sys.exit("expected a regular file")
+    if operation == "preview":
+        out.write(("%d\n" % info.st_size).encode("ascii"))
+    else:
+        out.write(b"100755\n" if info.st_mode & stat.S_IXUSR else b"100644\n")
+    while operation == "read" or limit:
+        chunk = os.read(leaf, 65536 if operation == "read" else min(65536, limit))
+        if not chunk:
+            break
+        out.write(chunk)
+        limit -= len(chunk)
 out.close()
 "#;
     const PERL: &str = r#"use strict;
 use warnings;
-use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK O_DIRECTORY);
-my ($root, $path) = @ARGV;
-my @parts = split m{/}, $path, -1;
-die "invalid relative path" unless @parts && !grep { $_ eq '' || $_ eq '.' || $_ eq '..' } @parts;
-my $leaf = pop @parts;
+use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK O_DIRECTORY :mode);
+my ($root, $path, $operation, $limit) = @ARGV;
+my $listing = $operation eq 'list';
+alarm 3 unless $operation eq 'read';
+my @parts = length($path) ? split(m{/}, $path, -1) : ();
+die "invalid relative path" if (!$listing && !@parts) || grep { $_ eq '' || $_ eq '.' || $_ eq '..' } @parts;
+my $leaf = $listing ? undef : pop @parts;
 my $directory = O_RDONLY | O_DIRECTORY | O_NONBLOCK;
 sysopen(my $base, $root, $directory) or die "open root: $!";
 chdir($base) or die "enter root: $!";
@@ -1405,33 +1538,51 @@ for my $part (@parts) {
     sysopen(my $dir, $part, $directory | O_NOFOLLOW) or die "open directory: $!";
     -d $dir && chdir($dir) or die "enter directory: $!";
 }
-sysopen(my $file, $leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or die "open file: $!";
--f $file or die "expected a regular file";
-my $mode = (stat $file)[2] // die "stat: $!";
 binmode STDOUT;
-print(($mode & 0100) ? "100755\n" : "100644\n") or die "write: $!";
-while (1) {
-    my $n = sysread($file, my $buf, 65536);
-    defined $n or die "read: $!";
-    last unless $n;
-    print $buf or die "write: $!";
+if ($listing) {
+    opendir(my $dir, '.') or die "list directory: $!";
+    while (defined(my $name = readdir($dir))) {
+        next if $name eq '.' || $name eq '..';
+        if (!$limit--) {
+            print "!\0" or die "write: $!";
+            last;
+        }
+        my $mode = (lstat $name)[2];
+        next unless defined $mode;
+        my $kind = S_ISDIR($mode) ? 'd' : S_ISREG($mode) ? 'f' : '';
+        print $kind.$name."\0" or die "write: $!" if length($kind);
+    }
+} else {
+    sysopen(my $file, $leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or die "open file: $!";
+    my @info = stat $file;
+    die "expected a regular file" unless @info && S_ISREG($info[2]);
+    print(($operation eq 'preview') ? "$info[7]\n" : ($info[2] & 0100) ? "100755\n" : "100644\n") or die "write: $!";
+    while ($operation eq 'read' || $limit) {
+        my $size = ($operation eq 'read' || $limit > 65536) ? 65536 : $limit;
+        my $n = sysread($file, my $buf, $size);
+        defined $n or die "read: $!";
+        last unless $n;
+        print $buf or die "write: $!";
+        $limit -= $n;
+    }
 }
 close STDOUT or die "close: $!";
 "#;
     let python = quote(PYTHON);
     let perl = quote(PERL);
-    let probe = quote("import os,stat,sys; sys.exit(0 if all(hasattr(os,k) for k in ('O_NOFOLLOW','O_NONBLOCK','O_DIRECTORY','fchdir')) else 1)");
+    let probe = quote("import os,stat,sys; sys.exit(0 if all(hasattr(os,k) for k in ('O_NOFOLLOW','O_NONBLOCK','O_DIRECTORY','fchdir','scandir')) else 1)");
     let script = format!(
         "if python3 -EsS -c {probe} >/dev/null 2>&1; then exec python3 -EsS -c {python} \"$@\"; \
         elif perl -MFcntl=O_RDONLY,O_NOFOLLOW,O_NONBLOCK,O_DIRECTORY -e 1 >/dev/null 2>&1; then exec perl -e {perl} -- \"$@\"; \
         elif python -EsS -c {probe} >/dev/null 2>&1; then exec python -EsS -c {python} \"$@\"; \
-        else echo 'Contained file read requires python3, perl, or python' >&2; exit 127; fi"
+        else echo 'Contained filesystem access requires Python 3 or Perl' >&2; exit 127; fi"
     );
     format!(
-        "sh -c {} sh {} {}",
+        "sh -c {} sh {} {} {} {limit}",
         quote(&script),
         quote(root),
-        quote(relative)
+        quote(relative),
+        quote(operation),
     )
 }
 
@@ -1602,6 +1753,57 @@ mod tests {
     use super::*;
     const KEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILIG2T/B0l0gaqj3puu510tu9N1OkQ4znY3LYuEm5zCF";
+
+    #[cfg(unix)]
+    #[test]
+    fn contained_context_previews_and_lists_regular_workspace_entries() -> Result<()> {
+        use std::{fs, os::unix::fs::symlink, process::Command};
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("project");
+        let outside = fixture.path().join("outside");
+        fs::create_dir_all(root.join("sub"))?;
+        fs::create_dir(&outside)?;
+        fs::write(root.join("sub/line\nbreak"), "abcdef")?;
+        fs::write(outside.join("private"), "private fixture")?;
+        symlink(&outside, root.join("linked-dir"))?;
+        symlink(outside.join("private"), root.join("linked-file"))?;
+        let root = root.to_str().unwrap();
+        let run = |relative, operation, limit| -> Result<std::process::Output> {
+            let command = contained_context_command(root, relative, operation, limit)?;
+            Ok(Command::new("sh").arg("-c").arg(command).output()?)
+        };
+        let listing = run(".", "list", 10)?;
+        assert!(
+            listing.status.success(),
+            "{}",
+            String::from_utf8_lossy(&listing.stderr)
+        );
+        let listing = ContainedDirectory::parse(&listing.stdout, false);
+        assert_eq!(listing.entries, [("sub".to_owned(), true)]);
+        assert!(!listing.truncated);
+        let bounded = run("sub", "list", 0)?;
+        assert!(bounded.status.success());
+        assert!(ContainedDirectory::parse(&bounded.stdout, false).truncated);
+        let listing = run("sub", "list", 1)?;
+        assert!(listing.status.success());
+        assert_eq!(
+            ContainedDirectory::parse(&listing.stdout, false).entries,
+            [("line\nbreak".to_owned(), false)]
+        );
+        let preview = run("sub/line\nbreak", "preview", 3)?;
+        assert!(preview.status.success());
+        assert_eq!(preview.stdout, b"6\nabc");
+        for (relative, operation) in [
+            ("linked-dir", "list"),
+            ("linked-dir/private", "preview"),
+            ("linked-file", "preview"),
+        ] {
+            let escaped = run(relative, operation, 20)?;
+            assert!(!escaped.status.success());
+            assert!(escaped.stdout.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn directory_completion_resolves_home_prefix_and_trailing_slash() {

@@ -27,9 +27,12 @@ import {
   type ProjectFolder,
   type ProjectFolderInput,
   type ProjectTask,
+  type PromptReference,
+  type PromptSkillInvocation,
   type SaveModelSettingsInput,
   type SessionTodoState,
   type SessionTokenStats,
+  type SkillCatalogItem,
   type SshConfigDiscoveryResult,
   type SshImportConflictStrategy,
   type SshPathCompletionResult,
@@ -43,6 +46,9 @@ import {
   type TokenStatsTimeGranularity,
   type TokenUsageCounts,
   type UpdateState,
+  type WorkspacePathCandidate,
+  type WorkspacePathSearchKind,
+  type WorkspacePathSearchResult,
 } from "@marisa/shared";
 import { EMPTY_MODEL_SETTINGS } from "./modelOptions";
 import { sanitizeLinkHref } from "./markdownPipeline";
@@ -1437,10 +1443,37 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         ? mockState.folders.find((f) => f.id === session.folderId)
         : null;
       const list = mockState.messages[sessionId] ?? [];
+      const mockRefs = Array.isArray(a.references)
+        ? (a.references as PromptReference[])
+        : [];
+      const mockSkill =
+        a.skill && typeof a.skill === "object"
+          ? (a.skill as PromptSkillInvocation)
+          : null;
+      const parts: string[] = [];
+      let remainingText = text;
+      if (mockSkill?.name) {
+        const prefixRegex = new RegExp(
+          `^\\s*/(?:skill:)?${mockSkill.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:[ \\t]+|\\r?\\n|$)`
+        );
+        remainingText = remainingText.replace(prefixRegex, "");
+        parts.push(
+          `<skill name="${mockSkill.name}" location="~/.pi/agent/skills/${mockSkill.name}/SKILL.md">\nReferences are relative to ~/.pi/agent/skills/${mockSkill.name}.\n\nMock skill instructions.\n</skill>`
+        );
+      }
+      if (mockRefs.length > 0) {
+        const refsJson = JSON.stringify({ refs: mockRefs }).replace(/>/g, "\\u003e");
+        parts.push(
+          `<marisa_context>\n<!--marisa_refs:${refsJson}-->\n</marisa_context>`
+        );
+      }
+      if (remainingText.trim()) {
+        parts.push(remainingText.trim());
+      }
       list.push({
         id: `msg-${Date.now()}-u`,
         role: "user",
-        content: text,
+        content: parts.join("\n\n") || text,
         timestamp: nowIso(),
       });
       const inputTokens = Math.max(120, text.length * 4 + list.length * 180);
@@ -1707,6 +1740,106 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         isBinary: false,
       };
       return preview as TauriCommandMap[K]["result"];
+    }
+    case "search_project_paths": {
+      const projectId = String(a.projectId);
+      const preferredFolderId =
+        typeof a.folderId === "string" ? a.folderId : null;
+      const query = String(a.query ?? "").trim().toLowerCase();
+      const kind = (a.kind as WorkspacePathSearchKind | undefined) ?? "all";
+      const limit = Math.min(100, Math.max(1, Number(a.limit ?? 40)));
+      const folders = mockState.folders.filter((f) => f.projectId === projectId);
+      const skippedDisconnectedFolders: string[] = [];
+      const mockTree: Record<string, Array<{ path: string; isDir: boolean }>> = {
+        "fld-local": [
+          { path: "src", isDir: true },
+          { path: "src/components", isDir: true },
+          { path: "src/App.tsx", isDir: false },
+          { path: "src/components/ChatPane.tsx", isDir: false },
+          { path: "package.json", isDir: false },
+          { path: "README.md", isDir: false },
+        ],
+        "fld-remote": [
+          { path: "src", isDir: true },
+          { path: "configs", isDir: true },
+          { path: "src/train.py", isDir: false },
+          { path: "pyproject.toml", isDir: false },
+        ],
+      };
+      const items: WorkspacePathCandidate[] = [];
+      for (const folder of folders) {
+        if (folder.locationType === "ssh") {
+          const srv = mockState.servers.find((s) => s.id === folder.sshServerId);
+          if (!srv || srv.status !== "connected") {
+            skippedDisconnectedFolders.push(folder.alias);
+            continue;
+          }
+        }
+        const entries = mockTree[folder.id] ?? [
+          { path: "README.md", isDir: false },
+        ];
+        for (const entry of entries) {
+          if (kind === "file" && entry.isDir) continue;
+          if (kind === "folder" && !entry.isDir) continue;
+          const name = entry.path.split("/").pop() ?? entry.path;
+          const haystack = `${folder.alias}/${entry.path}`.toLowerCase();
+          if (query && !haystack.includes(query)) continue;
+          items.push({
+            folderId: folder.id,
+            folderAlias: folder.alias,
+            locationType: folder.locationType,
+            path: entry.path,
+            name,
+            isDir: entry.isDir,
+          });
+        }
+      }
+      items.sort((x, y) => {
+        const xp = x.folderId === preferredFolderId ? 0 : 1;
+        const yp = y.folderId === preferredFolderId ? 0 : 1;
+        return xp - yp || x.path.localeCompare(y.path);
+      });
+      const result: WorkspacePathSearchResult = {
+        items: items.slice(0, limit),
+        truncated: items.length > limit,
+        skippedDisconnectedFolders,
+      };
+      return result as TauriCommandMap[K]["result"];
+    }
+    case "list_skills": {
+      const folderId = typeof a.folderId === "string" ? a.folderId : null;
+      const folder = folderId
+        ? mockState.folders.find((f) => f.id === folderId)
+        : null;
+      const skills: SkillCatalogItem[] = [
+        ...(folder
+          ? [
+              {
+                id: `folder:local:${folder.path}/.pi/skills/review/SKILL.md`,
+                name: "review",
+                description: "Review recent code changes and check edge cases.",
+                scope: "folder" as const,
+                folderId: folder.id,
+                folderAlias: folder.alias,
+                filePath: `${folder.path}/.pi/skills/review/SKILL.md`,
+                baseDir: `${folder.path}/.pi/skills/review`,
+                nodeHost: folder.sshServerId ?? "local",
+              },
+            ]
+          : []),
+        {
+          id: "user:local:~/.pi/agent/skills/commit/SKILL.md",
+          name: "commit",
+          description: "Inspect git diff and craft a clean commit.",
+          scope: "user",
+          folderId: null,
+          folderAlias: null,
+          filePath: "~/.pi/agent/skills/commit/SKILL.md",
+          baseDir: "~/.pi/agent/skills/commit",
+          nodeHost: "local",
+        },
+      ];
+      return skills as TauriCommandMap[K]["result"];
     }
     case "get_git_diff_summary": {
       const summary: GitDiffSummary = {

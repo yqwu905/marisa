@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { isAbsolute, join } from "node:path";
 import { stat } from "node:fs/promises";
@@ -27,11 +26,16 @@ import { Questions } from "./tools/ask-user-question.js";
 import { todoTool } from "./tools/todo.js";
 import { replayFromBranch } from "./tools/todo-state.js";
 import { marisaTools, registerTools } from "./tools/index.js";
+import {
+  WORKSPACE_SKILL_SOURCES, discoverWorkspaceSkills, expandWorkspaceSkillPrompt, isLexicallyWithin,
+  openWorkspaceSkillHandle, type WorkspaceSkillHandle, type WorkspaceSkillRef,
+} from "./workspace-skills.js";
 import pkg from "../package.json" with { type: "json" };
 
 type Methods = RuntimeRpcMethods;
 type Open = Methods["session.open"]["params"];
 type Update = Methods["session.updateConfig"]["params"];
+type QueueInput = Methods["session.steer"]["params"] & { turnId?: number };
 export type Mode = Methods["runtime.ping"]["result"]["mode"];
 export const version = pkg.version;
 
@@ -63,6 +67,9 @@ function thinkingLevel(level?: string | null): ThinkingLevel | undefined {
 interface Live {
   pi: AgentSession;
   acceptingQueue: boolean;
+  activeTurn(): number | undefined;
+  workspaceHandle?: WorkspaceSkillHandle;
+  workspaceSkills: Map<string, WorkspaceSkillRef>;
   params: Open;
   approval: ApprovalPolicy;
   questions: Questions;
@@ -102,8 +109,8 @@ export class SessionHub {
       "runtime.listModels": async () => ({ models: await this.models() }),
       "session.open": p => this.open(p),
       "session.prompt": p => this.withSession(p.sessionId, live => this.prompt(live, p)),
-      "session.steer": p => this.withSession(p.sessionId, async live => this.queue(live, p.text, "steer")),
-      "session.followUp": p => this.withSession(p.sessionId, async live => this.queue(live, p.text, "followUp")),
+      "session.steer": (p: QueueInput) => this.withSession(p.sessionId, async live => this.queue(live, p.text, "steer", p.turnId)),
+      "session.followUp": (p: QueueInput) => this.withSession(p.sessionId, async live => this.queue(live, p.text, "followUp", p.turnId)),
       "session.abort": p => this.withSession(p.sessionId, async ({ pi }) => {
         if (pi.isIdle && !pi.agent.state.isStreaming &&
             !pi.agent.hasQueuedMessages() && pi.pendingMessageCount === 0) {
@@ -215,7 +222,7 @@ export class SessionHub {
     try {
       const live = await this.create(p, entries);
       if (this.closing.has(id)) {
-        this.dispose(id, live.pi);
+        this.dispose(id, live.pi, live.workspaceHandle);
         return undefined;
       }
       this.sessions.set(id, live);
@@ -240,99 +247,123 @@ export class SessionHub {
     // reload() resolves packages before it checks noExtensions. Give resource discovery
     // an install-free snapshot while preserving Pi's file-backed user preferences.
     const resourceSettings = SettingsManager.inMemory({ ...settings.getGlobalSettings(), packages: [] }, trust);
-    const skillDir = join(cwd, ".pi", "skills");
-    const manager = SessionManager.inMemory(cwd, { id: session.id }, entries.length ? entries : undefined);
-    const assistantEntryIds = new WeakMap<object, string>();
-    const pendingTimings = new WeakMap<object, { messageId: string; usage: MessageTokenUsage }>();
-    let cursor = manager.getEntryCount();
-    let needsHeader = entries.length === 0;
-    const flush = () => {
-      if (!needsHeader && manager.getEntryCount() === cursor) return;
-      const added = manager.getEntries().slice(cursor);
-      const entryTimings = [];
-      for (const entry of added) {
-        if (entry.type !== "message" || entry.message.role !== "assistant" || !entry.id) continue;
-        assistantEntryIds.set(entry.message, entry.id);
-        const timing = pendingTimings.get(entry.message);
-        if (timing) {
-          entryTimings.push({ entryId: entry.id, ...timing });
-          pendingTimings.delete(entry.message);
-        }
-      }
-      const lines = (needsHeader ? [manager.getHeader(), ...added] : added).map(e => JSON.stringify(e));
-      this.host.emit("event.jsonlAppend", { sessionId: session.id, lines, batchId: randomUUID(), entryTimings });
-      cursor += added.length;
-      needsHeader = false;
-    };
-    let turnId: number | undefined;
-    const currentTurn = () => {
-      if (turnId === undefined) throw new Error("Session turn has settled");
-      return turnId;
-    };
-    const emit = (payload: SessionEventPayload) => this.host.emit("event.session", {
-      sessionId: session.id, rootSessionId, timestamp: new Date().toISOString(),
-      payload: payload.kind === "status_changed" && turnId !== undefined ? { ...payload, turnId } : payload,
-    });
-    const coordinator = session.scope === "project";
+    const workspaceHandle = session.scope === "project" ? undefined : openWorkspaceSkillHandle(cwd);
+    const workspaceSkillRoots = session.scope === "project" ? []
+      : WORKSPACE_SKILL_SOURCES.map(source => join(cwd, source, "skills"));
     let pi: AgentSession | undefined;
-    const approval = new ApprovalPolicy(this.host, { projectId: session.projectId, sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
-      modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn, session.approvalMode);
-    const guarded = guardedTools(approval);
-    const readOnly = params.readOnly === true;
-    const nativeTools = coordinator ? [] : [
-      defineTool(createReadToolDefinition(cwd, { autoResizeImages: settings.getImageAutoResize() })),
-      ...(readOnly ? [] : [
-        guarded(createWriteToolDefinition(cwd)),
-        guarded(createEditToolDefinition(cwd)),
-        guarded(createBashToolDefinition(cwd, remote ? { spawnHook: bashProxyHook(proxyConfig) } : {
-          commandPrefix: settings.getShellCommandPrefix(), shellPath: settings.getShellPath(),
-        })),
-      ]),
-      defineTool(createGrepToolDefinition(cwd)),
-      defineTool(createFindToolDefinition(cwd)),
-      defineTool(createLsToolDefinition(cwd)),
-    ];
-    const questions = new Questions();
-    const initialTodos = replayFromBranch(entries);
-    const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn, guarded, readOnly)];
-    if (!readOnly) tools.push(questions.tool(this.host, {
-      sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
-    }, currentTurn));
-    let sidePromptBase: string | undefined;
-    const sideSystemPrompt = (base: string) => params.mainSessionContext
-      ? base + "\n\nMain conversation transcript (reference only)\n" + params.mainSessionContext
-      : base;
-    const loader = new DefaultResourceLoader({
-      cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
-      additionalSkillPaths: session.scope !== "project" && existsSync(skillDir) ? [skillDir] : [],
-      noExtensions: true, noThemes: true, noSkills: remote, noPromptTemplates: remote,
-      extensionFactories: [extension => {
-        const todos = todoTool(initialTodos, details => {
-          extension.appendEntry("rpiv-todo-state", details);
-          flush();
-          emit({ kind: "todo_updated", tasks: details.tasks, nextId: details.nextId, action: details.action });
-        });
-        registerTools(extension, readOnly ? tools : [...tools, todos]);
-        extension.on("tool_execution_start", e => {
-          if (e.toolName === "ask_user_question") questions.captureBounds(e.toolCallId, e.args);
-        });
-        extension.on("message_end", ({ message }) => {
-          if (message.role !== "toolResult" || message.toolName !== "ask_user_question") return;
-          const result = questions.validationResult(message.toolCallId, true);
-          if (message.isError && result) return { message: { ...message, ...result, isError: false } };
-        });
-        extension.on("before_agent_start", e => {
-          const base = orientation(session, context, readOnly) + "\n\n" + e.systemPrompt;
-          if (!readOnly) return { systemPrompt: base };
-          sidePromptBase = base;
-          return { systemPrompt: sideSystemPrompt(base) };
-        });
-        extension.on("tool_call", (call, ctx) => approval.check(call, ctx.signal));
-      }],
-    });
-    await loader.reload();
-    const names = [...tools.map(t => t.name), ...(readOnly ? [] : ["todo"])];
     try {
+      const manager = SessionManager.inMemory(cwd, { id: session.id }, entries.length ? entries : undefined);
+      const assistantEntryIds = new WeakMap<object, string>();
+      const pendingTimings = new WeakMap<object, { messageId: string; usage: MessageTokenUsage }>();
+      let cursor = manager.getEntryCount();
+      let needsHeader = entries.length === 0;
+      const flush = () => {
+        if (!needsHeader && manager.getEntryCount() === cursor) return;
+        const added = manager.getEntries().slice(cursor);
+        const entryTimings = [];
+        for (const entry of added) {
+          if (entry.type !== "message" || entry.message.role !== "assistant" || !entry.id) continue;
+          assistantEntryIds.set(entry.message, entry.id);
+          const timing = pendingTimings.get(entry.message);
+          if (timing) {
+            entryTimings.push({ entryId: entry.id, ...timing });
+            pendingTimings.delete(entry.message);
+          }
+        }
+        const lines = (needsHeader ? [manager.getHeader(), ...added] : added).map(e => JSON.stringify(e));
+        this.host.emit("event.jsonlAppend", { sessionId: session.id, lines, batchId: randomUUID(), entryTimings });
+        cursor += added.length;
+        needsHeader = false;
+      };
+      let turnId: number | undefined;
+      const currentTurn = () => {
+        if (turnId === undefined) throw new Error("Session turn has settled");
+        return turnId;
+      };
+      const emit = (payload: SessionEventPayload) => this.host.emit("event.session", {
+        sessionId: session.id, rootSessionId, timestamp: new Date().toISOString(),
+        payload: payload.kind === "status_changed" && turnId !== undefined ? { ...payload, turnId } : payload,
+      });
+      const coordinator = session.scope === "project";
+      const approval = new ApprovalPolicy(this.host, { projectId: session.projectId, sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
+        modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn, session.approvalMode);
+      const guarded = guardedTools(approval);
+      const readOnly = params.readOnly === true;
+      const nativeTools = coordinator ? [] : [
+        defineTool(createReadToolDefinition(cwd, { autoResizeImages: settings.getImageAutoResize() })),
+        ...(readOnly ? [] : [
+          guarded(createWriteToolDefinition(cwd)),
+          guarded(createEditToolDefinition(cwd)),
+          guarded(createBashToolDefinition(cwd, remote ? { spawnHook: bashProxyHook(proxyConfig) } : {
+            commandPrefix: settings.getShellCommandPrefix(), shellPath: settings.getShellPath(),
+          })),
+        ]),
+        defineTool(createGrepToolDefinition(cwd)),
+        defineTool(createFindToolDefinition(cwd)),
+        defineTool(createLsToolDefinition(cwd)),
+      ];
+      const questions = new Questions();
+      const initialTodos = replayFromBranch(entries);
+      const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn, guarded, readOnly)];
+      if (!readOnly) tools.push(questions.tool(this.host, {
+        sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
+      }, currentTurn));
+      let sidePromptBase: string | undefined;
+      const sideSystemPrompt = (base: string) => params.mainSessionContext
+        ? base + "\n\nMain conversation transcript (reference only)\n" + params.mainSessionContext
+        : base;
+      const workspaceSkills = new Map<string, WorkspaceSkillRef>();
+      const loader = new DefaultResourceLoader({
+        cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
+        additionalSkillPaths: [],
+        skillsOverride: ({ skills, diagnostics }) => {
+          workspaceSkills.clear();
+          if (!workspaceHandle) return { skills, diagnostics };
+          const userSkills = skills.filter(skill => {
+            const fromWorkspace = remote
+              || skill.sourceInfo?.scope === "project"
+              || workspaceSkillRoots.some(dir => isLexicallyWithin(dir, skill.filePath))
+              || isLexicallyWithin(cwd, skill.filePath)
+              || isLexicallyWithin(workspaceHandle.realCwd, skill.filePath);
+            return !fromWorkspace;
+          });
+          const seenNames = new Set(userSkills.map(skill => skill.name));
+          const merged = [...userSkills];
+          for (const discovered of discoverWorkspaceSkills(workspaceHandle)) {
+            if (seenNames.has(discovered.skill.name)) continue;
+            seenNames.add(discovered.skill.name);
+            workspaceSkills.set(discovered.ref.name, discovered.ref);
+            merged.push(discovered.skill);
+          }
+          return { skills: merged, diagnostics };
+        },
+        noExtensions: true, noThemes: true, noSkills: remote, noPromptTemplates: remote,
+        extensionFactories: [extension => {
+          const todos = todoTool(initialTodos, details => {
+            extension.appendEntry("rpiv-todo-state", details);
+            flush();
+            emit({ kind: "todo_updated", tasks: details.tasks, nextId: details.nextId, action: details.action });
+          });
+          registerTools(extension, readOnly ? tools : [...tools, todos]);
+          extension.on("tool_execution_start", e => {
+            if (e.toolName === "ask_user_question") questions.captureBounds(e.toolCallId, e.args);
+          });
+          extension.on("message_end", ({ message }) => {
+            if (message.role !== "toolResult" || message.toolName !== "ask_user_question") return;
+            const result = questions.validationResult(message.toolCallId, true);
+            if (message.isError && result) return { message: { ...message, ...result, isError: false } };
+          });
+          extension.on("before_agent_start", e => {
+            const base = orientation(session, context, readOnly) + "\n\n" + e.systemPrompt;
+            if (!readOnly) return { systemPrompt: base };
+            sidePromptBase = base;
+            return { systemPrompt: sideSystemPrompt(base) };
+          });
+          extension.on("tool_call", (call, ctx) => approval.check(call, ctx.signal));
+        }],
+      });
+      await loader.reload();
+      const names = [...tools.map(t => t.name), ...(readOnly ? [] : ["todo"])];
       ({ session: pi } = await createAgentSession({
         cwd, agentDir: this.agentDir, settingsManager: settings, modelRuntime: runtime, sessionManager: manager,
         resourceLoader: loader, noTools: coordinator || readOnly ? "builtin" : undefined, tools: names,
@@ -381,7 +412,7 @@ export class SessionHub {
         promptFinished = finish;
         return finish;
       };
-      const live = { pi, params, approval, questions, flush, emit, beginPrompt, reportPromptError, acceptingQueue: false };
+      const live = { pi, params, approval, questions, flush, emit, beginPrompt, reportPromptError, acceptingQueue: false, activeTurn: () => turnId, workspaceHandle, workspaceSkills };
       pi.subscribe(event => {
         // Pi drains its queues before agent_end and may run post-turn handlers
         // before isIdle changes. Input arriving in that interval needs a resume.
@@ -410,16 +441,19 @@ export class SessionHub {
       }
       return live;
     } catch (error) {
-      if (pi) this.dispose(session.id, pi);
+      if (pi) this.dispose(session.id, pi, workspaceHandle);
+      else workspaceHandle?.close();
       throw error;
     }
   }
 
-  private queue({ pi, acceptingQueue }: Live, text: string, behavior: "steer" | "followUp") {
+  private queue({ pi, acceptingQueue, activeTurn }: Live, text: string, behavior: "steer" | "followUp", turnId?: number) {
     if (typeof text !== "string" || !text.trim()) throw new RpcError(-32602, "Expected steering text");
     // AgentSession.steer awaits input handlers before inserting. Use the public
     // synchronous Pi agent queue so settlement cannot interleave with insertion.
-    if (!acceptingQueue || pi.isIdle || !pi.agent.state.isStreaming) return { accepted: false };
+    if ((turnId !== undefined && turnId !== activeTurn()) || !acceptingQueue || pi.isIdle || !pi.agent.state.isStreaming) {
+      return { accepted: false };
+    }
     pi.agent[behavior]({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
     return { accepted: true };
   }
@@ -469,11 +503,12 @@ export class SessionHub {
       await this.applyTurnSettings(live, p);
     }
     if (p.mainSessionContext !== undefined) live.params.mainSessionContext = p.mainSessionContext;
+    const promptText = expandWorkspaceSkillPrompt(p.text, live.workspaceHandle, live.workspaceSkills);
     return new Promise<{ accepted: boolean }>((resolve, reject) => {
       let accepted = false;
       const accept = () => { accepted = true; resolve({ accepted: true }); };
       let finish: ((error?: string) => void) | undefined;
-      void live.pi.prompt(p.text, { streamingBehavior: p.streamingBehavior, source: "rpc", preflightResult: disposition => {
+      void live.pi.prompt(promptText, { streamingBehavior: p.streamingBehavior, source: "rpc", preflightResult: disposition => {
         if (disposition === "started") finish = live.beginPrompt();
         accept();
       } })
@@ -520,12 +555,14 @@ export class SessionHub {
     return { ok: true };
   }
 
-  private dispose(id: string, pi: AgentSession) {
+  private dispose(id: string, pi: AgentSession, workspaceHandle?: WorkspaceSkillHandle) {
     try { pi.dispose(); }
     catch (error) {
       // Later cleanup RPCs must also fail until the coordinator retires this peer.
       this.disposalErrors.set(id, error);
       throw error;
+    } finally {
+      workspaceHandle?.close();
     }
   }
 
@@ -540,13 +577,13 @@ export class SessionHub {
           // A failed creation has nothing left to close unless Pi disposal itself failed.
           if (this.disposalErrors.has(id)) throw this.disposalErrors.get(id);
         }).then(() => ({ closed: true }))
-      : this.withSession(id, async ({ pi, flush, emit }) => {
+      : this.withSession(id, async ({ pi, flush, emit, workspaceHandle }) => {
           try {
             try { await pi.abort(); }
             catch (error) { console.error("Failed to abort session " + id + " during close", error); }
             flush();
             emit({ kind: "status_changed", status: "closed" });
-          } finally { this.dispose(id, pi); }
+          } finally { this.dispose(id, pi, workspaceHandle); }
           return { closed: true };
         });
     const closing = dispose.finally(() => { this.sessions.delete(id); this.closing.delete(id); });

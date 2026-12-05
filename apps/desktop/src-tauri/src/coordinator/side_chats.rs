@@ -85,7 +85,7 @@ impl Core {
                 ChatMessageViewRole::Assistant => "Assistant",
                 ChatMessageViewRole::System => "System",
             };
-            let mut body = msg.content;
+            let mut body = crate::composer::compact_prompt_text(&msg.content);
             for call in msg.tool_calls.into_iter().flatten() {
                 let intent: String = call.intent.unwrap_or_default().chars().take(160).collect();
                 let args: String = serde_json::to_string(&call.args)?

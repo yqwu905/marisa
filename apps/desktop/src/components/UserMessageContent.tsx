@@ -1,0 +1,91 @@
+import React, { useMemo } from "react";
+import {
+  CheckSquare,
+  FileText,
+  Folder,
+  MessageSquare,
+  Sparkles,
+} from "lucide-react";
+import type { PromptReference } from "@marisa/shared";
+import { LightweightMarkdown } from "../lib/markdown";
+import {
+  formatReferenceChipLabel,
+  formatReferenceTitle,
+  parseUserMessageDecorations,
+  promptReferenceKey,
+} from "../lib/composer";
+
+interface UserMessageContentProps {
+  content: string;
+  compact?: boolean;
+  className?: string;
+}
+
+export function ReferenceKindIcon({
+  kind,
+  className = "h-3 w-3 shrink-0",
+}: {
+  kind: PromptReference["kind"];
+  className?: string;
+}) {
+  switch (kind) {
+    case "file":
+      return <FileText className={`${className} text-[var(--info)]`} />;
+    case "folder":
+      return <Folder className={`${className} text-[var(--warning)]`} />;
+    case "session":
+      return <MessageSquare className={`${className} text-[var(--violet)]`} />;
+    case "task":
+      return <CheckSquare className={`${className} text-[var(--success)]`} />;
+  }
+}
+
+export const UserMessageContent: React.FC<UserMessageContentProps> = ({
+  content,
+  compact = false,
+  className,
+}) => {
+  const parsed = useMemo(() => parseUserMessageDecorations(content), [content]);
+  const hasDecorations = Boolean(parsed.skill) || parsed.references.length > 0;
+  const chipTextClass = compact ? "text-[10.5px]" : "text-[11px]";
+
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      {hasDecorations && (
+        <div className="flex flex-wrap items-center gap-1">
+          {parsed.skill && (
+            <span
+              title={parsed.skill.location || `/${parsed.skill.name}`}
+              className={`font-mono-code inline-flex max-w-full items-center gap-1 rounded-[5px] border border-[var(--violet)]/25 bg-[var(--violet-bg)] px-1.5 py-0.5 font-medium text-[var(--violet)] ${chipTextClass}`}
+            >
+              <Sparkles className="h-3 w-3 shrink-0" />
+              <span className="truncate">/{parsed.skill.name}</span>
+            </span>
+          )}
+          {parsed.references.map((ref) => (
+            <span
+              key={promptReferenceKey(ref)}
+              title={formatReferenceTitle(ref)}
+              className={`inline-flex max-w-[240px] items-center gap-1 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 py-0.5 text-[var(--fg-2)] ${chipTextClass}`}
+            >
+              <ReferenceKindIcon kind={ref.kind} className="h-3 w-3 shrink-0" />
+              <span
+                className={`truncate ${
+                  ref.kind === "file" || ref.kind === "folder" || ref.kind === "task"
+                    ? "font-mono-code"
+                    : ""
+                }`}
+              >
+                {formatReferenceChipLabel(ref, false)}
+              </span>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {parsed.body.trim().length > 0 && (
+        <LightweightMarkdown content={parsed.body} className={className} />
+      )}
+    </div>
+  );
+};

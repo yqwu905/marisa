@@ -1,15 +1,28 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
+  AtSign,
   ChevronDown,
   ChevronRight,
   Loader2,
+  Sparkles,
   Square,
   Wrench,
   X,
   Zap,
 } from "lucide-react";
-import type { AgentSessionRecord, ChatMessageView } from "@marisa/shared";
+import type {
+  AgentSessionRecord,
+  ChatMessageView,
+  ProjectFolder,
+  ProjectTask,
+  PromptReference,
+  PromptSkillInvocation,
+  SkillCatalogItem,
+  SshServer,
+  WorkspacePathSearchKind,
+  WorkspacePathSearchResult,
+} from "@marisa/shared";
 import type { LiveStreamingSpeed } from "../state/useMarisaStore";
 import type { ModelOption } from "../lib/modelOptions";
 import { LightweightMarkdown } from "../lib/markdown";
@@ -19,6 +32,16 @@ import { ModelPicker } from "./ModelPicker";
 import { OptionPicker } from "./OptionPicker";
 import { effortLabel, resolveSelectedThinkingLevel } from "../lib/picker";
 import { isSideChatDetachedError, sideChatDraftKey } from "../lib/rightPanel";
+import {
+  EMPTY_COMPOSER_DRAFT,
+  isComposerDraftEmpty,
+  reconcileTrackedReferences,
+  reconcileTrackedSkill,
+  toPromptSkillInvocation,
+  type ComposerDraft,
+} from "../lib/composer";
+import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
+import { UserMessageContent } from "./UserMessageContent";
 
 export { sideChatDraftKey };
 
@@ -26,12 +49,16 @@ const THINKING_LEVELS = ["off", "low", "medium", "high"];
 
 interface SideChatPanelProps {
   mainSession: AgentSessionRecord | null;
+  projectSessions?: AgentSessionRecord[];
+  folders?: ProjectFolder[];
+  servers?: SshServer[];
+  tasks?: ProjectTask[];
   sideChats: AgentSessionRecord[];
   activeSideChatId: string | null;
-  draftsByKey: Map<string, string>;
-  onChangeDraft: (key: string, value: string) => void;
+  draftsByKey: Map<string, ComposerDraft>;
+  onChangeDraft: (key: string, value: ComposerDraft) => void;
   onTransferDraft: (fromKey: string, toKey: string) => void;
-  onRestoreDraft: (key: string, failedText: string) => void;
+  onRestoreDraft: (key: string, failedDraft: ComposerDraft) => void;
   messagesBySession: Record<string, ChatMessageView[]>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
   models: ModelOption[];
@@ -42,8 +69,23 @@ interface SideChatPanelProps {
   onSendSidePrompt: (
     text: string,
     targetSideChatId?: string | null,
-    streamingBehavior?: "steer" | "followUp"
+    streamingBehavior?: "steer" | "followUp",
+    options?: {
+      references?: PromptReference[];
+      skill?: PromptSkillInvocation | null;
+    }
   ) => Promise<void>;
+  onSearchPaths?: (args: {
+    projectId: string;
+    folderId?: string | null;
+    query?: string;
+    kind?: WorkspacePathSearchKind;
+    limit?: number;
+  }) => Promise<WorkspacePathSearchResult>;
+  onListSkills?: (args: {
+    projectId?: string | null;
+    folderId?: string | null;
+  }) => Promise<SkillCatalogItem[]>;
   onAbort: (sessionId: string) => Promise<void>;
   onUpdateConfig: (
     sessionId: string,
@@ -55,6 +97,10 @@ interface SideChatPanelProps {
 
 export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   mainSession,
+  projectSessions = [],
+  folders = [],
+  servers = [],
+  tasks = [],
   sideChats,
   activeSideChatId,
   draftsByKey,
@@ -69,6 +115,8 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   onSelectSideChat,
   onCreateSideChat,
   onSendSidePrompt,
+  onSearchPaths,
+  onListSkills,
   onAbort,
   onUpdateConfig,
   onDeleteSideChat,
@@ -82,6 +130,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
     () => new Set()
   );
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<ComposerInputHandle | null>(null);
 
   const activeSideChat =
     (activeSideChatId
@@ -92,7 +141,8 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
 
   const preCreateKey = sideChatDraftKey(mainSession?.id, null);
   const draftKey = sideChatDraftKey(mainSession?.id, activeSideChat?.id);
-  const input = draftKey ? draftsByKey.get(draftKey) ?? "" : "";
+  const currentDraft = (draftKey ? draftsByKey.get(draftKey) : undefined) ?? EMPTY_COMPOSER_DRAFT;
+  const input = currentDraft.text;
   const sending = Boolean(draftKey && sendingKeys.has(draftKey));
 
   useEffect(() => {
@@ -104,7 +154,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
     ) {
       return;
     }
-    if (draftsByKey.get(preCreateKey)) {
+    if (!isComposerDraftEmpty(draftsByKey.get(preCreateKey))) {
       onTransferDraft(preCreateKey, draftKey);
     }
   }, [preCreateKey, draftKey, draftsByKey, sendingKeys, onTransferDraft]);
@@ -172,12 +222,21 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   );
 
   const handleSubmit = async (streamingBehavior?: "steer" | "followUp") => {
-    const rawInput = input;
+    const rawInput = currentDraft.text;
     const text = rawInput.trim();
     const submitKey = draftKey;
     if (!text || !submitKey || sending) return;
+    const submittedRefs = reconcileTrackedReferences(text, currentDraft.references);
+    const submittedSkill = reconcileTrackedSkill(text, currentDraft.activeSkill);
+    const promptRefs = submittedRefs.map((item) => item.reference);
+    const promptSkill = toPromptSkillInvocation(submittedSkill);
+    const failedDraft: ComposerDraft = {
+      text,
+      references: submittedRefs,
+      activeSkill: submittedSkill,
+    };
     markSending(submitKey, true);
-    onChangeDraft(submitKey, "");
+    onChangeDraft(submitKey, EMPTY_COMPOSER_DRAFT);
     let targetSideChatId = activeSideChat?.id ?? null;
     let targetKey = submitKey;
     try {
@@ -186,11 +245,11 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
         try {
           created = await onCreateSideChat();
         } catch {
-          onRestoreDraft(submitKey, text);
+          onRestoreDraft(submitKey, failedDraft);
           return;
         }
         if (!created) {
-          onRestoreDraft(submitKey, text);
+          onRestoreDraft(submitKey, failedDraft);
           return;
         }
         targetSideChatId = created.id;
@@ -199,7 +258,10 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
         onTransferDraft(submitKey, targetKey);
       }
       try {
-        await onSendSidePrompt(text, targetSideChatId, streamingBehavior);
+        await onSendSidePrompt(text, targetSideChatId, streamingBehavior, {
+          ...(promptRefs.length > 0 ? { references: promptRefs } : {}),
+          ...(promptSkill ? { skill: promptSkill } : {}),
+        });
       } catch (err) {
         if (isSideChatDetachedError(err)) {
           // Restore to preCreateKey; once the surviving Side Chat list renders
@@ -208,10 +270,10 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
             onTransferDraft(targetKey, preCreateKey);
           }
           if (preCreateKey) {
-            onRestoreDraft(preCreateKey, text);
+            onRestoreDraft(preCreateKey, failedDraft);
           }
         } else {
-          onRestoreDraft(targetKey, text);
+          onRestoreDraft(targetKey, failedDraft);
         }
       }
     } finally {
@@ -273,8 +335,9 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                 return (
                   <div key={msg.id} className="flex justify-end">
                     <div className="min-w-0 max-w-[90%] rounded-[11px] border border-[var(--border-card)] bg-[var(--user-bubble)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--fg)]">
-                      <LightweightMarkdown
+                      <UserMessageContent
                         content={msg.content}
+                        compact
                         className="text-[12.5px]"
                       />
                     </div>
@@ -402,22 +465,47 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
       {/* Compact Composer (Model + Effort + Send/Abort; read-only so no Approval picker) */}
       <div className="shrink-0 border-t border-[var(--border)] bg-[var(--bg)] p-2">
         <div className="rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] p-2 transition focus-within:border-[var(--fg-3)]">
-          <textarea
+          <ComposerInput
+            ref={composerRef}
+            projectId={mainSession.projectId}
+            sessionId={activeSideChat?.id ?? mainSession.id}
+            preferredFolderId={activeSideChat?.folderId ?? mainSession.folderId}
+            folders={folders}
+            servers={servers}
+            sessions={projectSessions}
+            tasks={tasks}
+            draft={currentDraft}
+            onChangeDraft={(next) => onChangeDraft(draftKey, next)}
+            compact
             rows={2}
-            value={input}
-            onChange={(e) => onChangeDraft(draftKey, e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void handleSubmit(isRunning ? "steer" : undefined);
-              }
-            }}
             placeholder="/btw…"
-            className="w-full resize-none bg-transparent px-1 py-0.5 text-[12.5px] leading-relaxed text-[var(--fg)] placeholder-[var(--fg-4)] outline-none"
+            onSubmit={() => void handleSubmit(isRunning ? "steer" : undefined)}
+            onSearchPaths={onSearchPaths}
+            onListSkills={onListSkills}
           />
 
           <div className="mt-1 flex items-center justify-between gap-1.5">
             <div className="flex min-w-0 items-center gap-1">
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => composerRef.current?.triggerMention()}
+                title="@ 引用"
+                aria-label="引用"
+                className="orca-icon-btn h-6 w-6 shrink-0"
+              >
+                <AtSign className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => composerRef.current?.triggerSlash()}
+                title="/ Skill"
+                aria-label="Skill"
+                className="orca-icon-btn h-6 w-6 shrink-0"
+              >
+                <Sparkles className="h-3 w-3" />
+              </button>
               {activeSideChat && (
                 <>
                   <ModelPicker

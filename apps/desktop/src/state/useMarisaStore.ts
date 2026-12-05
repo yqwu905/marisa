@@ -25,10 +25,13 @@ import {
   type ProjectFolderInput,
   type ProjectInput,
   type ProjectTask,
+  type PromptReference,
+  type PromptSkillInvocation,
   type SessionKind,
   type SessionStreamEvent,
   type SessionTodoState,
   type SessionTokenStats,
+  type SkillCatalogItem,
   type SshConfigDiscoveryResult,
   type SshImportConflictStrategy,
   type SshPathCompletionResult,
@@ -36,10 +39,13 @@ import {
   type SshServerInput,
   type UpdateState,
   type UpdateTaskInput,
+  type WorkspacePathSearchKind,
+  type WorkspacePathSearchResult,
 } from "@marisa/shared";
 import { invokeCmd, isTauriRuntime, listenEvent } from "../lib/tauri";
 import { buildModelOptions, EMPTY_MODEL_SETTINGS, type ModelOption } from "../lib/modelOptions";
 import { deriveSideChatTitle, isSideChatSession } from "../lib/rightPanel";
+import { stripMessageDecorationsForTitle } from "../lib/composer";
 import { createSerializedSettingsUpdater } from "../lib/settingsDraft";
 import { estimateTokensFromText } from "../lib/tokenFormat";
 import {
@@ -234,8 +240,21 @@ export interface MarisaStore {
     options?: {
       expectedSessionKind?: SessionKind;
       expectedParentSessionId?: string | null;
+      references?: PromptReference[];
+      skill?: PromptSkillInvocation | null;
     }
   ) => Promise<void>;
+  searchProjectPaths: (args: {
+    projectId: string;
+    folderId?: string | null;
+    query?: string;
+    kind?: WorkspacePathSearchKind;
+    limit?: number;
+  }) => Promise<WorkspacePathSearchResult>;
+  listSkills: (args: {
+    projectId?: string | null;
+    folderId?: string | null;
+  }) => Promise<SkillCatalogItem[]>;
   abortSession: (sessionId: string) => Promise<void>;
   updateSessionConfig: (
     sessionId: string,
@@ -2357,6 +2376,8 @@ export function useMarisaStore(): MarisaStore {
       options?: {
         expectedSessionKind?: SessionKind;
         expectedParentSessionId?: string | null;
+        references?: PromptReference[];
+        skill?: PromptSkillInvocation | null;
       }
     ) =>
       wrapErr(async () => {
@@ -2377,7 +2398,7 @@ export function useMarisaStore(): MarisaStore {
           }));
         }
         try {
-          await invokeCmd("send_session_prompt", {
+          const accepted = await invokeCmd("send_session_prompt", {
             sessionId,
             text,
             streamingBehavior,
@@ -2387,7 +2408,14 @@ export function useMarisaStore(): MarisaStore {
             ...(options?.expectedParentSessionId !== undefined
               ? { expectedParentSessionId: options.expectedParentSessionId }
               : {}),
+            ...(options?.references && options.references.length > 0
+              ? { references: options.references }
+              : {}),
+            ...(options?.skill ? { skill: options.skill } : {}),
           });
+          if (accepted === false) {
+            throw new Error("当前轮次已结束，请重试");
+          }
         } catch (err) {
           if (isTauriRuntime()) {
             setMessagesBySession((prev) => ({
@@ -2407,7 +2435,7 @@ export function useMarisaStore(): MarisaStore {
           isSideChatSession(targetSession) &&
           (!targetSession.title.trim() || targetSession.title === "Side Chat")
         ) {
-          const nextTitle = deriveSideChatTitle(text);
+          const nextTitle = deriveSideChatTitle(stripMessageDecorationsForTitle(text));
           const now = new Date().toISOString();
           setSessions((prev) =>
             prev.map((s) =>
@@ -2432,6 +2460,23 @@ export function useMarisaStore(): MarisaStore {
         }
       }),
     [loadSessionMessages, loadSessionTokenStats, wrapErr]
+  );
+
+  const searchProjectPaths = useCallback(
+    (args: {
+      projectId: string;
+      folderId?: string | null;
+      query?: string;
+      kind?: WorkspacePathSearchKind;
+      limit?: number;
+    }) => invokeCmd("search_project_paths", args),
+    []
+  );
+
+  const listSkills = useCallback(
+    (args: { projectId?: string | null; folderId?: string | null }) =>
+      invokeCmd("list_skills", args),
+    []
   );
 
   const abortSession = useCallback(
@@ -2821,6 +2866,8 @@ export function useMarisaStore(): MarisaStore {
     loadSessionTokenStats,
     getGlobalTokenStats,
     sendPrompt,
+    searchProjectPaths,
+    listSkills,
     abortSession,
     updateSessionConfig,
     respondQuestion,

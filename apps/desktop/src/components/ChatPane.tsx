@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
   ArrowUp,
+  AtSign,
   BarChart3,
   CheckSquare,
   ChevronDown,
@@ -28,9 +29,14 @@ import type {
   ChatMessageView,
   ProjectFolder,
   ProjectTask,
+  PromptReference,
+  PromptSkillInvocation,
   SessionTodoState,
   SessionTokenStats,
+  SkillCatalogItem,
   SshServer,
+  WorkspacePathSearchKind,
+  WorkspacePathSearchResult,
 } from "@marisa/shared";
 import type { LiveStreamingSpeed } from "../state/useMarisaStore";
 import type { FlattenedSubagentRun } from "../lib/subagents";
@@ -56,10 +62,23 @@ import { ModelPicker } from "./ModelPicker";
 import { ApprovalModePicker, OptionPicker } from "./OptionPicker";
 import type { ModelOption } from "../lib/modelOptions";
 import { effortLabel, resolveSelectedThinkingLevel } from "../lib/picker";
-import { mergeRestoredDraft, parseBtwCommand } from "../lib/rightPanel";
+import { parseBtwCommand } from "../lib/rightPanel";
+import {
+  EMPTY_COMPOSER_DRAFT,
+  isComposerDraftEmpty,
+  mergeRestoredComposerDraft,
+  reconcileTrackedReferences,
+  reconcileTrackedSkill,
+  toPromptSkillInvocation,
+  type ComposerDraft,
+  type TrackedPromptReference,
+} from "../lib/composer";
+import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
+import { UserMessageContent } from "./UserMessageContent";
 
 interface ChatPaneProps {
   session: AgentSessionRecord | null;
+  projectSessions?: AgentSessionRecord[];
   recentSessions: AgentSessionRecord[];
   messages: ChatMessageView[];
   messagesBySession: Record<string, ChatMessageView[]>;
@@ -84,9 +103,27 @@ interface ChatPaneProps {
   onSendPrompt: (
     sessionId: string,
     text: string,
-    streamingBehavior?: "steer" | "followUp"
+    streamingBehavior?: "steer" | "followUp",
+    options?: {
+      references?: PromptReference[];
+      skill?: PromptSkillInvocation | null;
+    }
   ) => Promise<void>;
-  onSendBtw?: (text: string) => Promise<boolean | void>;
+  onSendBtw?: (
+    text: string,
+    references?: TrackedPromptReference[]
+  ) => Promise<boolean | void>;
+  onSearchPaths?: (args: {
+    projectId: string;
+    folderId?: string | null;
+    query?: string;
+    kind?: WorkspacePathSearchKind;
+    limit?: number;
+  }) => Promise<WorkspacePathSearchResult>;
+  onListSkills?: (args: {
+    projectId?: string | null;
+    folderId?: string | null;
+  }) => Promise<SkillCatalogItem[]>;
   onAbort: (sessionId: string) => Promise<void>;
   onUpdateConfig: (
     sessionId: string,
@@ -112,6 +149,7 @@ const THINKING_LEVELS = ["off", "low", "medium", "high"];
 
 export const ChatPane: React.FC<ChatPaneProps> = ({
   session,
+  projectSessions = [],
   recentSessions,
   messages,
   messagesBySession,
@@ -135,6 +173,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   projectModel,
   onSendPrompt,
   onSendBtw,
+  onSearchPaths,
+  onListSkills,
   onAbort,
   onUpdateConfig,
   onRespondQuestion,
@@ -148,15 +188,42 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onOpenSettings,
   onOpenGlobalTokenStats,
 }) => {
-  const [input, setInput] = useState("");
-  const [sending, setSending] = useState(false);
+  const [draftsBySession, setDraftsBySession] = useState<
+    Record<string, ComposerDraft>
+  >({});
+  const [sendingBySession, setSendingBySession] = useState<
+    Record<string, boolean>
+  >({});
   const [openThinkingIds, setOpenThinkingIds] = useState<Record<string, boolean>>({});
   const [statsExpanded, setStatsExpanded] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<ComposerInputHandle | null>(null);
 
   useEffect(() => {
     setStatsExpanded(false);
   }, [session?.id]);
+
+  const setSessionDraft = (sessionId: string, next: ComposerDraft) => {
+    setDraftsBySession((prev) => {
+      if (isComposerDraftEmpty(next)) {
+        if (!(sessionId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[sessionId];
+        return copy;
+      }
+      return { ...prev, [sessionId]: next };
+    });
+  };
+
+  const setSessionSending = (sessionId: string, active: boolean) => {
+    setSendingBySession((prev) => {
+      if (active) return { ...prev, [sessionId]: true };
+      if (!prev[sessionId]) return prev;
+      const copy = { ...prev };
+      delete copy[sessionId];
+      return copy;
+    });
+  };
 
   const serverMap = React.useMemo(
     () => new Map(servers.map((s) => [s.id, s])),
@@ -295,33 +362,63 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const sessionTodos = todosBySession[session.id];
   const hiddenCompletedTodoIds = todoCompletedHiddenBySession[session.id] ?? [];
 
+  const currentDraft = draftsBySession[session.id] ?? EMPTY_COMPOSER_DRAFT;
+  const input = currentDraft.text;
+  const sending = Boolean(sendingBySession[session.id]);
+
   const handleSubmit = async (streamingBehavior?: "steer" | "followUp") => {
-    const text = input.trim();
+    const targetSessionId = session.id;
+    const text = currentDraft.text.trim();
     if (!text || sending) return;
+    const submittedRefs = reconcileTrackedReferences(text, currentDraft.references);
+    const submittedSkill = reconcileTrackedSkill(text, currentDraft.activeSkill);
+    const promptRefs = submittedRefs.map((item) => item.reference);
+    const promptSkill = toPromptSkillInvocation(submittedSkill);
+    const failedDraft: ComposerDraft = {
+      text,
+      references: submittedRefs,
+      activeSkill: submittedSkill,
+    };
+    const restore = () => {
+      setDraftsBySession((prev) => ({
+        ...prev,
+        [targetSessionId]: mergeRestoredComposerDraft(
+          prev[targetSessionId],
+          failedDraft
+        ),
+      }));
+    };
     const btw = parseBtwCommand(text);
     if (btw.isBtw && onSendBtw) {
-      setSending(true);
-      setInput("");
+      setSessionSending(targetSessionId, true);
+      setSessionDraft(targetSessionId, EMPTY_COMPOSER_DRAFT);
       try {
-        const handled = await onSendBtw(btw.prompt);
+        const btwRefs = reconcileTrackedReferences(btw.prompt, submittedRefs);
+        const handled = await onSendBtw(
+          btw.prompt,
+          btwRefs.length > 0 ? btwRefs : undefined
+        );
         if (handled === false) {
-          setInput((curr) => mergeRestoredDraft(curr, text));
+          restore();
         }
       } catch {
-        setInput((curr) => mergeRestoredDraft(curr, text));
+        restore();
       } finally {
-        setSending(false);
+        setSessionSending(targetSessionId, false);
       }
       return;
     }
-    setSending(true);
-    setInput("");
+    setSessionSending(targetSessionId, true);
+    setSessionDraft(targetSessionId, EMPTY_COMPOSER_DRAFT);
     try {
-      await onSendPrompt(session.id, text, streamingBehavior);
+      await onSendPrompt(targetSessionId, text, streamingBehavior, {
+        ...(promptRefs.length > 0 ? { references: promptRefs } : {}),
+        ...(promptSkill ? { skill: promptSkill } : {}),
+      });
     } catch {
-      setInput((curr) => mergeRestoredDraft(curr, text));
+      restore();
     } finally {
-      setSending(false);
+      setSessionSending(targetSessionId, false);
     }
   };
 
@@ -477,7 +574,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               return (
                 <div key={msg.id} className="flex justify-end">
                   <div className="min-w-0 max-w-[82%] rounded-[13px] border border-[var(--border-card)] bg-[var(--user-bubble)] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-[var(--fg)]">
-                    <LightweightMarkdown content={msg.content} />
+                    <UserMessageContent content={msg.content} />
                   </div>
                 </div>
               );
@@ -699,23 +796,48 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           hiddenCompletedIds={hiddenCompletedTodoIds}
         />
         <div className="mx-auto w-full max-w-[780px] rounded-[14px] border border-[var(--border-strong)] bg-[var(--surface)] p-2.5 shadow-[var(--shadow-card)] transition focus-within:border-[var(--fg-3)]">
-          <textarea
+          <ComposerInput
+            ref={composerRef}
+            projectId={session.projectId}
+            sessionId={session.id}
+            preferredFolderId={session.folderId}
+            folders={folders}
+            servers={servers}
+            sessions={projectSessions}
+            tasks={tasks}
+            draft={currentDraft}
+            onChangeDraft={(next) => setSessionDraft(session.id, next)}
+            allowBtw={Boolean(onSendBtw)}
             rows={2}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void handleSubmit(isRunning ? "steer" : undefined);
-              }
-            }}
-            placeholder="输入消息，或 /btw…"
-            className="w-full resize-none bg-transparent px-1.5 py-1 text-[13.5px] leading-relaxed text-[var(--fg)] placeholder-[var(--fg-4)] outline-none"
+            placeholder="输入消息"
+            onSubmit={() => void handleSubmit(isRunning ? "steer" : undefined)}
+            onSearchPaths={onSearchPaths}
+            onListSkills={onListSkills}
           />
 
           <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 px-0.5">
-            {/* Left status indicator while running */}
-            <div className="flex min-w-0 items-center gap-2 text-[11.5px] text-[var(--fg-3)]">
+            {/* Left triggers & status indicator */}
+            <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-[var(--fg-3)]">
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => composerRef.current?.triggerMention()}
+                title="@ 引用"
+                aria-label="引用"
+                className="orca-icon-btn h-6.5 w-6.5"
+              >
+                <AtSign className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => composerRef.current?.triggerSlash()}
+                title="/ Skill"
+                aria-label="Skill"
+                className="orca-icon-btn h-6.5 w-6.5"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+              </button>
               {session.status === "waiting_approval" ? (
                 <span className="inline-flex items-center gap-1.5 text-[var(--warning-text)]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />

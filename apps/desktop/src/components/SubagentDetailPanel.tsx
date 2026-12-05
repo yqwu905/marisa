@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
+  AtSign,
   ChevronDown,
   ChevronRight,
   CornerDownLeft,
@@ -9,6 +10,7 @@ import {
   Pause,
   Play,
   Server,
+  Sparkles,
   Wrench,
   Zap,
 } from "lucide-react";
@@ -20,9 +22,15 @@ import type {
   AskUserQuestionResponse,
   ChatMessageView,
   ProjectFolder,
+  ProjectTask,
+  PromptReference,
+  PromptSkillInvocation,
   SessionTodoState,
   SessionTokenStats,
+  SkillCatalogItem,
   SshServer,
+  WorkspacePathSearchKind,
+  WorkspacePathSearchResult,
 } from "@marisa/shared";
 import type { LiveStreamingSpeed } from "../state/useMarisaStore";
 import {
@@ -52,10 +60,24 @@ import { SubagentToolCallPill } from "./SubagentCard";
 import { SubagentStatusIcon } from "./SubagentFloatingWindow";
 import { MiniTodoStrip, TodoToolCallPill } from "./TodoDock";
 import { ToolCallIntent } from "./ToolCallIntent";
+import {
+  EMPTY_COMPOSER_DRAFT,
+  mergeRestoredComposerDraft,
+  reconcileTrackedReferences,
+  reconcileTrackedSkill,
+  toPromptSkillInvocation,
+  type ComposerDraft,
+} from "../lib/composer";
+import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
+import { UserMessageContent } from "./UserMessageContent";
 
 export interface SubagentDetailPanelProps {
   runs: FlattenedSubagentRun[];
   selectedRun: FlattenedSubagentRun;
+  projectSessions?: AgentSessionRecord[];
+  folders?: ProjectFolder[];
+  servers?: SshServer[];
+  tasks?: ProjectTask[];
   messagesBySession: Record<string, ChatMessageView[]>;
   todosBySession: Record<string, SessionTodoState>;
   sessionStatsBySession: Record<string, SessionTokenStats>;
@@ -71,8 +93,23 @@ export interface SubagentDetailPanelProps {
   onSendPrompt: (
     sessionId: string,
     text: string,
-    streamingBehavior?: "steer" | "followUp"
+    streamingBehavior?: "steer" | "followUp",
+    options?: {
+      references?: PromptReference[];
+      skill?: PromptSkillInvocation | null;
+    }
   ) => Promise<void>;
+  onSearchPaths?: (args: {
+    projectId: string;
+    folderId?: string | null;
+    query?: string;
+    kind?: WorkspacePathSearchKind;
+    limit?: number;
+  }) => Promise<WorkspacePathSearchResult>;
+  onListSkills?: (args: {
+    projectId?: string | null;
+    folderId?: string | null;
+  }) => Promise<SkillCatalogItem[]>;
   onPauseSubagent: (sessionId: string) => Promise<AgentSessionRecord>;
   onResumeSubagent: (
     sessionId: string,
@@ -89,6 +126,10 @@ export interface SubagentDetailPanelProps {
 export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   runs,
   selectedRun,
+  projectSessions = [],
+  folders = [],
+  servers = [],
+  tasks = [],
   messagesBySession,
   todosBySession,
   sessionStatsBySession,
@@ -102,6 +143,8 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   onLoadTodos,
   onLoadTokenStats,
   onSendPrompt,
+  onSearchPaths,
+  onListSkills,
   onPauseSubagent,
   onResumeSubagent,
   onRespondQuestion,
@@ -112,7 +155,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   const subId = subSession.id;
 
   const [draftsBySession, setDraftsBySession] = useState<
-    Record<string, string>
+    Record<string, ComposerDraft>
   >({});
   const [busyAction, setBusyAction] = useState(false);
   const [openThinkingIds, setOpenThinkingIds] = useState<
@@ -122,6 +165,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   const fetchedTodosRef = useRef<Set<string>>(new Set());
   const fetchedStatsRef = useRef<Set<string>>(new Set());
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<ComposerInputHandle | null>(null);
 
   const messages = messagesBySession[subId] ?? [];
   const todoState = todosBySession[subId];
@@ -180,9 +224,10 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [subId, messages.length, subApprovals.length, subQuestions.length]);
 
-  const input = draftsBySession[subId] ?? "";
-  const setInput = (value: string) => {
-    setDraftsBySession((prev) => ({ ...prev, [subId]: value }));
+  const currentDraft = draftsBySession[subId] ?? EMPTY_COMPOSER_DRAFT;
+  const input = currentDraft.text;
+  const setSessionDraft = (sessionId: string, next: ComposerDraft) => {
+    setDraftsBySession((prev) => ({ ...prev, [sessionId]: next }));
   };
 
   const name = resolveSubagentName(run);
@@ -230,15 +275,31 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   );
 
   const handleSubmit = async (streamingBehavior?: "steer" | "followUp") => {
-    const trimmed = input.trim();
+    const targetSubId = subId;
+    const trimmed = currentDraft.text.trim();
     if (!trimmed || busyAction || isClosed) return;
     if (isActive && !canSteer) return;
+    const submittedRefs = reconcileTrackedReferences(trimmed, currentDraft.references);
+    const submittedSkill = reconcileTrackedSkill(trimmed, currentDraft.activeSkill);
+    const promptRefs = submittedRefs.map((item) => item.reference);
+    const promptSkill = toPromptSkillInvocation(submittedSkill);
+    const failedDraft: ComposerDraft = {
+      text: trimmed,
+      references: submittedRefs,
+      activeSkill: submittedSkill,
+    };
     setBusyAction(true);
-    setInput("");
+    setSessionDraft(targetSubId, EMPTY_COMPOSER_DRAFT);
     try {
-      await onSendPrompt(subId, trimmed, streamingBehavior);
+      await onSendPrompt(targetSubId, trimmed, streamingBehavior, {
+        ...(promptRefs.length > 0 ? { references: promptRefs } : {}),
+        ...(promptSkill ? { skill: promptSkill } : {}),
+      });
     } catch {
-      setInput(trimmed);
+      setDraftsBySession((prev) => ({
+        ...prev,
+        [targetSubId]: mergeRestoredComposerDraft(prev[targetSubId], failedDraft),
+      }));
     } finally {
       setBusyAction(false);
     }
@@ -398,8 +459,9 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
                 return (
                   <div key={msg.id} className="flex justify-end">
                     <div className="min-w-0 max-w-[90%] rounded-[11px] border border-[var(--border-card)] bg-[var(--user-bubble)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--fg)]">
-                      <LightweightMarkdown
+                      <UserMessageContent
                         content={msg.content}
+                        compact
                         className="text-[12.5px]"
                       />
                     </div>
@@ -589,7 +651,11 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
                   <CornerDownLeft className="h-3 w-3" />
                   插队
                 </div>
-                <div className="text-[var(--fg-2)]">{entry.text}</div>
+                <UserMessageContent
+                  content={entry.text}
+                  compact
+                  className="text-[12px] text-[var(--fg-2)]"
+                />
               </div>
             ))}
           </div>
@@ -693,21 +759,20 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
       {/* Follow-up Composer */}
       <div className="shrink-0 border-t border-[var(--border)] bg-[var(--bg-drawer)] p-2.5">
         <div className="rounded-[11px] border border-[var(--border-strong)] bg-[var(--surface)] p-2 shadow-[var(--shadow-card)] transition focus-within:border-[var(--fg-3)]">
-          <textarea
-            rows={2}
-            value={input}
+          <ComposerInput
+            ref={composerRef}
+            projectId={subSession.projectId}
+            sessionId={subId}
+            preferredFolderId={subSession.folderId}
+            folders={folders}
+            servers={servers}
+            sessions={projectSessions}
+            tasks={tasks}
+            draft={currentDraft}
+            onChangeDraft={(next) => setSessionDraft(subId, next)}
             disabled={busyAction || isClosed || (isActive && !canSteer)}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                if (isActive) {
-                  if (canSteer) void handleSubmit("steer");
-                } else {
-                  void handleSubmit();
-                }
-              }
-            }}
+            compact
+            rows={2}
             placeholder={
               isClosed
                 ? "已关闭"
@@ -717,11 +782,41 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
                   : "启动中…"
                 : "发起追问…"
             }
-            className="w-full resize-none bg-transparent px-1 py-0.5 text-[12.5px] leading-relaxed text-[var(--fg)] placeholder-[var(--fg-4)] outline-none disabled:opacity-50"
+            onSubmit={() => {
+              if (isActive) {
+                if (canSteer) void handleSubmit("steer");
+              } else {
+                void handleSubmit();
+              }
+            }}
+            onSearchPaths={onSearchPaths}
+            onListSkills={onListSkills}
           />
 
           <div className="mt-1.5 flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-[var(--fg-3)]">
+            <div className="flex min-w-0 items-center gap-1 text-[11px] text-[var(--fg-3)]">
+              <button
+                type="button"
+                disabled={busyAction || isClosed || (isActive && !canSteer)}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => composerRef.current?.triggerMention()}
+                title="@ 引用"
+                aria-label="引用"
+                className="orca-icon-btn h-6 w-6 shrink-0 disabled:opacity-40"
+              >
+                <AtSign className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                disabled={busyAction || isClosed || (isActive && !canSteer)}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => composerRef.current?.triggerSlash()}
+                title="/ Skill"
+                aria-label="Skill"
+                className="orca-icon-btn h-6 w-6 shrink-0 disabled:opacity-40"
+              >
+                <Sparkles className="h-3 w-3" />
+              </button>
               {status === "waiting_approval" ? (
                 <span className="inline-flex items-center gap-1 text-[var(--warning-text)]">
                   <Loader2 className="h-3 w-3 animate-spin" />

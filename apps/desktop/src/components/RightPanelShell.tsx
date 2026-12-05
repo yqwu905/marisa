@@ -22,14 +22,20 @@ import type {
   Project,
   ProjectFolder,
   ProjectTask,
+  PromptReference,
+  PromptSkillInvocation,
   SessionTodoState,
   SessionTokenStats,
+  SkillCatalogItem,
   SshServer,
   UpdateTaskInput,
+  WorkspacePathSearchKind,
+  WorkspacePathSearchResult,
 } from "@marisa/shared";
 import type { LiveStreamingSpeed } from "../state/useMarisaStore";
 import type { ModelOption } from "../lib/modelOptions";
 import type { RightPanelId, TerminalInstance } from "../lib/rightPanel";
+import type { ComposerDraft } from "../lib/composer";
 import type { FlattenedSubagentRun } from "../lib/subagents";
 import { OptionPicker } from "./OptionPicker";
 import { TaskBoardPanel } from "./TaskBoardPanel";
@@ -103,12 +109,13 @@ interface RightPanelShellProps {
 
   // Side Chat
   mainSession: AgentSessionRecord | null;
+  projectSessions: AgentSessionRecord[];
   sideChats: AgentSessionRecord[];
   activeSideChatId: string | null;
-  sideChatDraftsByKey: Map<string, string>;
-  onChangeSideChatDraft: (key: string, value: string) => void;
+  sideChatDraftsByKey: Map<string, ComposerDraft>;
+  onChangeSideChatDraft: (key: string, value: ComposerDraft) => void;
   onTransferSideChatDraft: (fromKey: string, toKey: string) => void;
-  onRestoreSideChatDraft: (key: string, failedText: string) => void;
+  onRestoreSideChatDraft: (key: string, failedDraft: ComposerDraft) => void;
   messagesBySession: Record<string, ChatMessageView[]>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
   models: ModelOption[];
@@ -118,8 +125,23 @@ interface RightPanelShellProps {
   onSendSidePrompt: (
     text: string,
     targetSideChatId?: string | null,
-    streamingBehavior?: "steer" | "followUp"
+    streamingBehavior?: "steer" | "followUp",
+    options?: {
+      references?: PromptReference[];
+      skill?: PromptSkillInvocation | null;
+    }
   ) => Promise<void>;
+  onSearchPaths: (args: {
+    projectId: string;
+    folderId?: string | null;
+    query?: string;
+    kind?: WorkspacePathSearchKind;
+    limit?: number;
+  }) => Promise<WorkspacePathSearchResult>;
+  onListSkills: (args: {
+    projectId?: string | null;
+    folderId?: string | null;
+  }) => Promise<SkillCatalogItem[]>;
   onAbortSideChat: (sessionId: string) => Promise<void>;
   onUpdateSideChatConfig: (
     sessionId: string,
@@ -146,7 +168,11 @@ interface RightPanelShellProps {
   onSendSubagentPrompt: (
     sessionId: string,
     text: string,
-    streamingBehavior?: "steer" | "followUp"
+    streamingBehavior?: "steer" | "followUp",
+    options?: {
+      references?: PromptReference[];
+      skill?: PromptSkillInvocation | null;
+    }
   ) => Promise<void>;
   onPauseSubagent: (sessionId: string) => Promise<AgentSessionRecord>;
   onResumeSubagent: (
@@ -198,6 +224,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
   onCreateTerminal,
   onCloseTerminal,
   mainSession,
+  projectSessions,
   sideChats,
   activeSideChatId,
   sideChatDraftsByKey,
@@ -211,6 +238,8 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
   onSelectSideChat,
   onCreateSideChat,
   onSendSidePrompt,
+  onSearchPaths,
+  onListSkills,
   onAbortSideChat,
   onUpdateSideChatConfig,
   onDeleteSideChat,
@@ -526,6 +555,10 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
         >
           <SideChatPanel
             mainSession={mainSession}
+            projectSessions={projectSessions}
+            folders={folders}
+            servers={servers}
+            tasks={tasks}
             sideChats={sideChats}
             activeSideChatId={activeSideChatId}
             draftsByKey={sideChatDraftsByKey}
@@ -540,6 +573,8 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
             onSelectSideChat={onSelectSideChat}
             onCreateSideChat={onCreateSideChat}
             onSendSidePrompt={onSendSidePrompt}
+            onSearchPaths={onSearchPaths}
+            onListSkills={onListSkills}
             onAbort={onAbortSideChat}
             onUpdateConfig={onUpdateSideChatConfig}
             onDeleteSideChat={onDeleteSideChat}
@@ -576,6 +611,10 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
             <SubagentDetailPanel
               runs={subagentRuns}
               selectedRun={selectedSubagentRun}
+              projectSessions={projectSessions}
+              folders={folders}
+              servers={servers}
+              tasks={tasks}
               messagesBySession={messagesBySession}
               todosBySession={todosBySession}
               sessionStatsBySession={sessionStatsBySession}
@@ -589,6 +628,8 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
               onLoadTodos={onLoadSessionTodos}
               onLoadTokenStats={onLoadSessionTokenStats}
               onSendPrompt={onSendSubagentPrompt}
+              onSearchPaths={onSearchPaths}
+              onListSkills={onListSkills}
               onPauseSubagent={onPauseSubagent}
               onResumeSubagent={onResumeSubagent}
               onRespondQuestion={onRespondQuestion}

@@ -323,13 +323,25 @@ pub async fn send_session_prompt(
     text: String,
     streaming_behavior: Option<String>,
     expected_session_kind: Option<SessionKind>,
+    references: Option<Vec<PromptReference>>,
+    skill: Option<PromptSkillInvocation>,
     request: tauri::ipc::Request<'_>,
 ) -> Reply<bool> {
     let role = expected_role(expected_session_kind, &request)?;
-    Ok(
-        c.prompt(&session_id, &text, streaming_behavior.as_deref(), role)
-            .await?,
-    )
+    let behavior = streaming_behavior.as_deref();
+    Ok(if references.is_none() && skill.is_none() {
+        c.prompt(&session_id, &text, behavior, role).await?
+    } else {
+        c.prompt_with_options(
+            &session_id,
+            &text,
+            behavior,
+            role,
+            references.as_deref().unwrap_or_default(),
+            skill.as_ref(),
+        )
+        .await?
+    })
 }
 #[tauri::command]
 pub async fn abort_session(c: App<'_>, session_id: String) -> Reply<bool> {
@@ -416,6 +428,33 @@ pub async fn read_file_preview(
     let f = c.folder(&folder_id)?;
     let r = c.remote(&f).await?;
     Ok(files::preview(&f, &relative_path, max_bytes, r.as_deref()).await?)
+}
+#[tauri::command]
+pub async fn search_project_paths(
+    c: App<'_>,
+    project_id: String,
+    folder_id: Option<String>,
+    query: Option<String>,
+    kind: Option<WorkspacePathSearchKind>,
+    limit: Option<usize>,
+) -> Reply<WorkspacePathSearchResult> {
+    Ok(c.search_project_paths(
+        &project_id,
+        folder_id.as_deref(),
+        query.as_deref().unwrap_or_default(),
+        kind.unwrap_or_default(),
+        limit.unwrap_or(40),
+    )
+    .await?)
+}
+#[tauri::command]
+pub async fn list_skills(
+    c: App<'_>,
+    project_id: Option<String>,
+    folder_id: Option<String>,
+) -> Reply<Vec<SkillCatalogItem>> {
+    Ok(c.list_skills(project_id.as_deref(), folder_id.as_deref())
+        .await?)
 }
 #[tauri::command]
 pub async fn open_terminal(

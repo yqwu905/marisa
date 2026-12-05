@@ -135,11 +135,11 @@ export interface RuntimeRpcMethods {
     result: { accepted: boolean };
   };
   "session.followUp": {
-    params: { sessionId: string; text: string };
+    params: { sessionId: string; text: string; turnId?: number };
     result: { accepted: boolean };
   };
   "session.steer": {
-    params: { sessionId: string; text: string };
+    params: { sessionId: string; text: string; turnId?: number };
     result: { accepted: boolean };
   };
   "session.abort": {

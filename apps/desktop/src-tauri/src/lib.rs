@@ -2,6 +2,7 @@ mod bash;
 mod binaries;
 mod browser;
 mod commands;
+mod composer;
 mod coordinator;
 mod credentials;
 mod db;
@@ -125,6 +126,8 @@ pub fn run() {
             commands::respond_approval,
             commands::list_directory,
             commands::read_file_preview,
+            commands::search_project_paths,
+            commands::list_skills,
             commands::open_terminal,
             commands::write_terminal,
             commands::resize_terminal,

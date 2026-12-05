@@ -342,7 +342,15 @@ impl Core {
     }
 
     pub async fn steer_subagent(self: &Arc<Self>, id: &str, text: &str) -> Result<bool> {
-        self.queue_subagent(id, text, "steer").await
+        self.queue_subagent(id, text, "steer", None).await
+    }
+
+    pub(super) fn active_subagent_turn(&self, id: &str) -> Option<(String, u64)> {
+        let bindings = self.bindings.lock();
+        let binding = bindings
+            .get(id)
+            .filter(|b| b.busy && !b.closing && !b.retiring)?;
+        Some((binding.generation.clone(), binding.active_turn?))
     }
 
     pub(super) async fn queue_subagent(
@@ -350,39 +358,65 @@ impl Core {
         id: &str,
         text: &str,
         mode: &str,
+        expected_turn: Option<(String, u64)>,
     ) -> Result<bool> {
         ensure!(!text.trim().is_empty(), "expected prompt text");
+        let matches_expected_turn = || {
+            expected_turn
+                .as_ref()
+                .is_none_or(|expected| self.active_subagent_turn(id).as_ref() == Some(expected))
+        };
+        if !matches_expected_turn() {
+            return Ok(false);
+        }
         let (child, parent, alias) = self.child_context(id)?;
-        ensure!(
-            db::session_is_active(&child),
-            "subagent is not active; use resume"
-        );
-        let (mut ready, stop) = self
+        let current = self
             .turns
             .lock()
             .get(id)
-            .map(|t| (t.ready.clone(), t.stop.clone()))
-            .context("subagent stopped; use resume")?;
-        tokio::select! { biased;
-            _ = stop.cancelled() => bail!("subagent stopped; use resume"),
-            r = ready.wait_for(|v| *v) => { r.context("subagent stopped; use resume")?; }
-        }
+            .map(|t| (t.ready.clone(), t.stop.clone()));
+        let Some((mut ready, stop)) = current.filter(|_| db::session_is_active(&child)) else {
+            return if expected_turn.is_some() {
+                Ok(false)
+            } else {
+                bail!("subagent is not active; use resume")
+            };
+        };
+        let ready_result = tokio::select! { biased;
+            _ = stop.cancelled() => false,
+            result = ready.wait_for(|v| *v) => result.is_ok(),
+        };
         let _permit = self.admit_work().await?;
         let lock = self.lock(format!("prompt/{id}"));
         let _serial = lock.lock().await;
-        let same_turn = self
-            .turns
-            .lock()
-            .get(id)
-            .is_some_and(|t| t.ready.same_channel(&ready));
-        ensure!(
-            same_turn && !self.aborting.lock().contains_key(id),
-            "subagent stopped; use resume"
-        );
-        let node = self
-            .live_node(id)
-            .context("subagent disconnected; use resume")?;
+        let same_turn = ready_result
+            && !stop.is_cancelled()
+            && self
+                .turns
+                .lock()
+                .get(id)
+                .is_some_and(|t| t.ready.same_channel(&ready));
+        if !same_turn || self.aborting.lock().contains_key(id) || !matches_expected_turn() {
+            return if expected_turn.is_some() {
+                Ok(false)
+            } else {
+                bail!("subagent stopped; use resume")
+            };
+        }
+        let node = self.live_node(id);
+        let mut params = json!({"sessionId":id,"text":text});
+        if let Some((generation, turn_id)) = expected_turn.as_ref() {
+            if node
+                .as_ref()
+                .is_none_or(|node| node.generation != *generation)
+                || !matches_expected_turn()
+            {
+                return Ok(false);
+            }
+            params["turnId"] = json!(turn_id);
+        }
         let accepted = node
+            .context("subagent disconnected; use resume")?
             .peer
             .request(
                 if mode == "steer" {
@@ -390,10 +424,13 @@ impl Core {
                 } else {
                     "session.followUp"
                 },
-                json!({"sessionId":id,"text":text}),
+                params,
             )
             .await?["accepted"]
             == true;
+        if !accepted && !matches_expected_turn() {
+            return Ok(false);
+        }
         ensure!(accepted, "subagent stopped; use resume");
         if mode == "steer" {
             self.stream(&parent,json!({"kind":"subagent_updated","subSession":self.db.get(Sessions,id)?,"folderAlias":alias,"steerText":text}))?;

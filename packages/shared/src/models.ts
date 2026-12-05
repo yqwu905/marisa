@@ -830,3 +830,68 @@ export interface InstallUpdateResult {
   activeWorkCount: number;
   blockedByOtherInstance: boolean;
 }
+
+export type WorkspacePathSearchKind = "all" | "file" | "folder";
+
+export interface WorkspacePathCandidate {
+  folderId: string;
+  folderAlias: string;
+  locationType: FolderLocationType;
+  /** Folder-relative POSIX path, e.g. "src/App.tsx" or "src/components" */
+  path: string;
+  /** Basename, e.g. "App.tsx" or "components" */
+  name: string;
+  isDir: boolean;
+}
+
+export interface WorkspacePathSearchResult {
+  items: WorkspacePathCandidate[];
+  truncated: boolean;
+  skippedDisconnectedFolders: string[];
+}
+
+export type SkillScope = "folder" | "project" | "user";
+
+export interface SkillCatalogItem {
+  id: string;
+  name: string;
+  description: string;
+  scope: SkillScope;
+  folderId: string | null;
+  folderAlias: string | null;
+  filePath: string;
+  baseDir: string;
+  /** "local" or SshServer.id */
+  nodeHost: string;
+}
+
+export type PromptReference =
+  | {
+      kind: "file";
+      folderId: string;
+      folderAlias: string;
+      path: string;
+    }
+  | {
+      kind: "folder";
+      folderId: string;
+      folderAlias: string;
+      /** Empty string "" for project folder root, or folder-relative POSIX path */
+      path: string;
+    }
+  | {
+      kind: "session";
+      sessionId: string;
+      title: string;
+    }
+  | {
+      kind: "task";
+      taskId: string;
+      key: string;
+      title: string;
+    };
+
+export interface PromptSkillInvocation {
+  id?: string | null;
+  name: string;
+}

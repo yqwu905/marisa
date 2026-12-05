@@ -1319,3 +1319,88 @@ pub struct CreateSideChatInput {
     pub model: Option<String>,
     pub thinking_level: Option<String>,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkspacePathSearchKind {
+    #[default]
+    All,
+    File,
+    Folder,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspacePathCandidate {
+    pub folder_id: String,
+    pub folder_alias: String,
+    pub location_type: FolderLocationType,
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspacePathSearchResult {
+    pub items: Vec<WorkspacePathCandidate>,
+    pub truncated: bool,
+    pub skipped_disconnected_folders: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkillScope {
+    Folder,
+    Project,
+    User,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillCatalogItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub scope: SkillScope,
+    pub folder_id: Option<String>,
+    pub folder_alias: Option<String>,
+    pub file_path: String,
+    pub base_dir: String,
+    pub node_host: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum PromptReference {
+    File {
+        folder_id: String,
+        folder_alias: String,
+        path: String,
+    },
+    Folder {
+        folder_id: String,
+        folder_alias: String,
+        path: String,
+    },
+    Session {
+        session_id: String,
+        title: String,
+    },
+    Task {
+        task_id: String,
+        key: String,
+        title: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptSkillInvocation {
+    pub id: Option<String>,
+    pub name: String,
+}

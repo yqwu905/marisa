@@ -25,10 +25,13 @@ import type {
   ProjectFolderInput,
   ProjectInput,
   ProjectTask,
+  PromptReference,
+  PromptSkillInvocation,
   SessionKind,
   SessionStreamEvent,
   SessionTokenStats,
   ServerStatus,
+  SkillCatalogItem,
   SshConfigDiscoveryResult,
   SshImportConflictStrategy,
   SshPathCompletionResult,
@@ -39,6 +42,8 @@ import type {
   TerminalSessionInfo,
   UpdateState,
   UpdateTaskInput,
+  WorkspacePathSearchKind,
+  WorkspacePathSearchResult,
 } from "./models.js";
 
 /**
@@ -196,6 +201,8 @@ export interface TauriCommandMap {
       streamingBehavior?: "steer" | "followUp";
       expectedSessionKind?: SessionKind;
       expectedParentSessionId?: string | null;
+      references?: PromptReference[];
+      skill?: PromptSkillInvocation | null;
     };
     result: boolean;
   };
@@ -218,11 +225,28 @@ export interface TauriCommandMap {
   list_pending_approvals: { args: Record<string, never>; result: ApprovalRequest[] };
   respond_approval: { args: { decision: ApprovalDecision }; result: boolean };
 
-  // On-demand Read-only File Preview
+  // On-demand Read-only File Preview & Composer Autocomplete
   list_directory: { args: { folderId: string; relativePath?: string }; result: FileEntry[] };
   read_file_preview: {
     args: { folderId: string; relativePath: string; maxBytes?: number };
     result: FileContentPreview;
+  };
+  search_project_paths: {
+    args: {
+      projectId: string;
+      folderId?: string | null;
+      query?: string;
+      kind?: WorkspacePathSearchKind;
+      limit?: number;
+    };
+    result: WorkspacePathSearchResult;
+  };
+  list_skills: {
+    args: {
+      projectId?: string | null;
+      folderId?: string | null;
+    };
+    result: SkillCatalogItem[];
   };
 
   // On-demand Embedded Terminal (Local or SSH PTY)

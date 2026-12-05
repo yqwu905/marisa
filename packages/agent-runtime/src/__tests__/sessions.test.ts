@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, rm, writeFile, readFile, readdir } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, writeFile, readFile, readdir } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -167,6 +167,11 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     const cwd = join(home, "folder");
     await mkdir(cwd);
     await writeFile(join(cwd, "sample.txt"), "before\n");
+    for (const source of ["pi", "agents", "claude"]) {
+      const skills = join(cwd, "." + source, "skills");
+      await mkdir(skills, { recursive: true });
+      await writeFile(join(skills, source + "-fixture.md"), `---\nname: ${source}-fixture\ndescription: Remote ${source} skill\n---\n`);
+    }
     const p = openParams("subagent");
     p.cwd = cwd;
     p.session.model = "anthropic/" + model;
@@ -190,7 +195,12 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
       expect.stringContaining("/llm/anthropic/https://api.anthropic.com/v1/messages"), "ephemeral",
     ]));
     expect(JSON.stringify(requests[0].body.system)).toContain("Folder Subagent [source]");
-    expect(JSON.stringify(requests[0].body.system)).toContain("Include intent in every tool call");
+    const system = JSON.stringify(requests[0].body.system);
+    expect(system).toContain("Include intent in every tool call");
+    expect(system).toContain("<available_skills>");
+    for (const source of ["pi", "agents", "claude"]) {
+      expect(system).toContain("Remote " + source + " skill");
+    }
     expect(requests[0].body.tools.map((t: { name: string }) => t.name)).toContain("grep");
     for (const tool of requests[0].body.tools) {
       const intent = tool.input_schema.properties.intent;
@@ -761,8 +771,11 @@ it.each(["abort", "SIGINT", "SIGTERM", "EOF"] as const)("cancels an in-flight ap
     await rt.call("session.prompt", { sessionId: "s", text: "edit" });
     await vi.waitFor(() => expect(rt.approval?.source).toBe("ask_mode"), { timeout: 3000 });
     if (action === "abort") {
-      for (const streamingBehavior of ["followUp", "steer"] as const) {
-        await rt.call("session.prompt", { sessionId: "s", text: "queued-" + streamingBehavior, streamingBehavior });
+      for (const method of ["session.followUp", "session.steer"] as const) {
+        const stale = { sessionId: "s", text: "stale", turnId: 0 };
+        const current = { sessionId: "s", text: "queued-" + method, turnId: 1 };
+        expect(await rt.call(method, stale)).toEqual({ accepted: false });
+        expect(await rt.call(method, current)).toEqual({ accepted: true });
       }
       // Both RPCs arrive while Pi is waiting for approval. Steer reaches its
       // insertion point only after the preceding abort has settled that turn.
@@ -841,14 +854,14 @@ it("keeps simultaneous Pi sessions on their respective gateway connections", asy
   }
 }, 12000);
 
-it("opens a local folder with markdown skills and context while ignoring package and shell settings", async () => {
+it.each([".pi", ".agents", ".claude"])("loads %s workspace skills and ignores project package and shell settings", async (source) => {
   const home = await mkdtemp(join(tmpdir(), "marisa-resource-"));
   const cwd = join(home, "workspace");
   const agentDir = join(home, ".pi", "agent");
   const piDir = join(cwd, ".pi");
-  const skillDir = join(piDir, "skills", "folder-fixture");
+  const skillDir = join(cwd, source, "skills", "folder-fixture");
   const bin = join(home, "bin");
-  await Promise.all([mkdir(agentDir, { recursive: true }), mkdir(skillDir, { recursive: true }), mkdir(bin)]);
+  await Promise.all([mkdir(agentDir, { recursive: true }), mkdir(skillDir, { recursive: true }), mkdir(piDir, { recursive: true }), mkdir(bin)]);
   let body = "";
   let calls = 0;
   const server = createServer(async (req, res) => {
@@ -874,7 +887,7 @@ it("opens a local folder with markdown skills and context while ignoring package
     await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { anthropic: {
       baseUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
     } } }));
-    const p = openParams();
+    const p = openParams("folder");
     p.cwd = cwd;
     p.session.nodeHost = "local";
     p.session.approvalMode = "ask";
@@ -1090,3 +1103,89 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     await rm(home, { recursive: true, force: true });
   }
 });
+
+it("blocks workspace skill symlinks escaping cwd across .pi, .agents, and .claude", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-skill-escape-"));
+  const cwd = join(home, "workspace");
+  const outside = join(home, "outside");
+  const agentDir = join(home, ".pi", "agent");
+  await Promise.all([
+    mkdir(join(cwd, ".pi"), { recursive: true }),
+    mkdir(join(cwd, ".agents", "skills", "good-skill"), { recursive: true }),
+    mkdir(join(cwd, ".agents", "skills", "post-open-file"), { recursive: true }),
+    mkdir(join(cwd, ".agents", "skills", "post-open-dir"), { recursive: true }),
+    mkdir(join(cwd, ".claude", "skills", "file-link"), { recursive: true }),
+    mkdir(join(cwd, ".claude", "skills", "post-open-root"), { recursive: true }),
+    mkdir(join(outside, "root-skills", "root-escape"), { recursive: true }),
+    mkdir(join(outside, "dir-escape"), { recursive: true }),
+    mkdir(join(outside, "post-open-dir"), { recursive: true }),
+    mkdir(join(outside, "post-open-root-skills", "post-open-root"), { recursive: true }),
+    mkdir(agentDir, { recursive: true }),
+  ]);
+  await writeFile(join(outside, "root-skills", "root-escape", "SKILL.md"), "---\nname: root-escape\ndescription: Escaped root\n---\nSECRET_ROOT_BODY");
+  await writeFile(join(outside, "dir-escape", "SKILL.md"), "---\nname: dir-escape\ndescription: Escaped dir\n---\nSECRET_DIR_BODY");
+  await writeFile(join(outside, "secret.md"), "---\nname: file-escape\ndescription: Escaped file\n---\nSECRET_FILE_BODY");
+  await writeFile(join(outside, "post-open-secret.md"), "---\nname: post-open-file\ndescription: Swapped file\n---\nSECRET_POST_OPEN_FILE");
+  await writeFile(join(outside, "post-open-dir", "SKILL.md"), "---\nname: post-open-dir\ndescription: Swapped dir\n---\nSECRET_POST_OPEN_DIR");
+  await writeFile(join(outside, "post-open-root-skills", "post-open-root", "SKILL.md"), "---\nname: post-open-root\ndescription: Swapped root\n---\nSECRET_POST_OPEN_ROOT");
+  await writeFile(join(cwd, ".agents", "skills", "good-skill", "SKILL.md"), "---\nname: good-skill\ndescription: Valid workspace skill\n---\nSAFE_WORKSPACE_BODY");
+  await writeFile(join(cwd, ".agents", "skills", "post-open-file", "SKILL.md"), "---\nname: post-open-file\ndescription: Safe initially\n---\nSAFE_INITIAL_FILE");
+  await writeFile(join(cwd, ".agents", "skills", "post-open-dir", "SKILL.md"), "---\nname: post-open-dir\ndescription: Safe initially\n---\nSAFE_INITIAL_DIR");
+  await writeFile(join(cwd, ".claude", "skills", "post-open-root", "SKILL.md"), "---\nname: post-open-root\ndescription: Safe initially\n---\nSAFE_INITIAL_ROOT");
+  await symlink(join(outside, "root-skills"), join(cwd, ".pi", "skills"));
+  await symlink(join(outside, "dir-escape"), join(cwd, ".agents", "skills", "dir-escape"));
+  await symlink(join(outside, "secret.md"), join(cwd, ".claude", "skills", "file-link", "SKILL.md"));
+
+  let body = "";
+  const server = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    body += text;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(anthropicStream());
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const rt = start("local-sidecar", home);
+  try {
+    await writeFile(join(agentDir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
+    await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { anthropic: {
+      baseUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
+    } } }));
+    const p = openParams("folder");
+    p.cwd = cwd;
+    p.session.nodeHost = "local";
+    p.session.model = "anthropic/" + model;
+    await rt.call("session.open", p);
+    // Replace initially valid skill file, skill directory, and skills root with outside symlinks AFTER open
+    await rm(join(cwd, ".agents", "skills", "post-open-file", "SKILL.md"));
+    await symlink(join(outside, "post-open-secret.md"), join(cwd, ".agents", "skills", "post-open-file", "SKILL.md"));
+    await rm(join(cwd, ".agents", "skills", "post-open-dir"), { recursive: true, force: true });
+    await symlink(join(outside, "post-open-dir"), join(cwd, ".agents", "skills", "post-open-dir"));
+    await rm(join(cwd, ".claude", "skills"), { recursive: true, force: true });
+    await symlink(join(outside, "post-open-root-skills"), join(cwd, ".claude", "skills"));
+
+    const cmds = ["/skill:good-skill extra args", "/skill:root-escape", "/skill:dir-escape", "/skill:file-escape"];
+    for (let i = 0; i < cmds.length; i++) {
+      await rt.call("session.prompt", { sessionId: "s", text: cmds[i] });
+      await vi.waitFor(() => expect(rt.events.filter(e =>
+        e.payload.kind === "status_changed" && e.payload.status === "idle" && e.payload.turnId)).toHaveLength(i + 1));
+    }
+    await expect(rt.call("session.prompt", { sessionId: "s", text: "/skill:post-open-file" })).rejects.toThrow("outside the working directory");
+    await expect(rt.call("session.prompt", { sessionId: "s", text: "/skill:post-open-dir" })).rejects.toThrow("outside the working directory");
+    await expect(rt.call("session.prompt", { sessionId: "s", text: "/skill:post-open-root" })).rejects.toThrow("outside the working directory");
+    expect(body).toContain("SAFE_WORKSPACE_BODY");
+    expect(body).toContain("extra args");
+    expect(body).not.toContain("SECRET_ROOT_BODY");
+    expect(body).not.toContain("SECRET_DIR_BODY");
+    expect(body).not.toContain("SECRET_FILE_BODY");
+    expect(body).not.toContain("SECRET_POST_OPEN_FILE");
+    expect(body).not.toContain("SECRET_POST_OPEN_DIR");
+    expect(body).not.toContain("SECRET_POST_OPEN_ROOT");
+  } finally {
+    await rt.end();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 20000);

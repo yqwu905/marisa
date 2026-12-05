@@ -4,6 +4,7 @@ mod server_bash;
 mod side_chats;
 mod subagents;
 use crate::{
+    composer::{ExpandedPrompt, PathCache},
     credentials::{self, Vault},
     db::{self, field, Db, ExpectedRole, Table::*, TurnLock},
     memory::Memory,
@@ -169,6 +170,7 @@ pub struct Core {
     pub model_settings: Arc<ModelSettings>,
     pub updater: crate::updater::Updater,
     work_admission: Arc<RwLock<()>>,
+    prompt_expansion_stop: Mutex<CancellationToken>,
     deleting_container: Mutex<Option<(db::Table, String)>>,
     deletion_lock: AsyncMutex<()>,
     notification_gate: Mutex<()>,
@@ -178,6 +180,7 @@ pub struct Core {
     credentials_gate: Mutex<()>,
     ssh_imports: AsyncMutex<()>,
     pub(crate) root: PathBuf,
+    pub(crate) composer_paths: PathCache,
     resources: PathBuf,
     events: Events,
     notify: Option<Notify>,
@@ -367,6 +370,7 @@ impl Core {
             model_settings: Arc::new(ModelSettings::new(&root)?),
             updater: crate::updater::Updater::new(&root, version, events.clone()),
             work_admission: Default::default(),
+            prompt_expansion_stop: Default::default(),
             deleting_container: Default::default(),
             deletion_lock: Default::default(),
             notification_gate: Default::default(),
@@ -381,6 +385,7 @@ impl Core {
             notify,
             nodes: Default::default(),
             sftp_browsers: Default::default(),
+            composer_paths: Default::default(),
             transport_admission: Default::default(),
             local_sidecar_exits: Default::default(),
             bindings: Default::default(),
@@ -1251,7 +1256,14 @@ impl Core {
             !self.shutting_down_for_update.load(Ordering::SeqCst),
             "Marisa is installing an update and restarting"
         );
+        ensure!(!self.exiting.load(Ordering::SeqCst), "Marisa is exiting");
         Ok(())
+    }
+
+    pub(crate) fn prompt_expansion_token(&self) -> Result<CancellationToken> {
+        let token = self.prompt_expansion_stop.lock();
+        self.ensure_accepting_work()?;
+        Ok(token.clone())
     }
 
     async fn admit_work(&self) -> Result<OwnedRwLockReadGuard<()>> {
@@ -1264,7 +1276,9 @@ impl Core {
     pub(crate) async fn pause_work_for_update(&self) -> UpdateShutdown<'_> {
         // Drain admissions through registration before inspecting sessions and terminals.
         let _exclusive = self.work_admission.write().await;
+        let stop = self.prompt_expansion_stop.lock();
         self.shutting_down_for_update.store(true, Ordering::SeqCst);
+        stop.cancel();
         UpdateShutdown {
             core: self,
             exclusive_instance: false,
@@ -1313,7 +1327,11 @@ impl Core {
         }
     }
     pub async fn shutdown(&self) {
-        self.exiting.store(true, Ordering::SeqCst);
+        {
+            let stop = self.prompt_expansion_stop.lock();
+            self.exiting.store(true, Ordering::SeqCst);
+            stop.cancel();
+        }
         if let Err(error) = self.shutdown_services().await {
             log::error!("Could not shut down Marisa services: {error}");
         }
@@ -1969,33 +1987,90 @@ impl Core {
         behavior: Option<&str>,
         expected: ExpectedRole,
     ) -> Result<bool> {
+        self.prompt_with_options(id, text, behavior, expected, &[], None)
+            .await
+    }
+    pub async fn prompt_with_options(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        behavior: Option<&str>,
+        expected: ExpectedRole,
+        references: &[PromptReference],
+        skill: Option<&PromptSkillInvocation>,
+    ) -> Result<bool> {
         self.ensure_accepting_work()?;
         let session = self.db.get(Sessions, id)?;
-        if session["scope"] == "subagent" {
-            if expected.kind.is_some() || expected.parent.is_some() {
-                let lock = self.lock(format!("prompt/{id}"));
-                let _guard = lock.lock().await;
-                expected.check(&self.db.get(Sessions, id)?)?;
-            }
-            // Kind and parent are immutable for a subagent. Release admission before its turn manager re-enters.
-            return match behavior {
-                Some(mode @ ("steer" | "followUp")) => self.queue_subagent(id, text, mode).await,
-                None => Ok(
-                    self.resume_subagent(id, &json!({"prompt":text})).await?["status"] != "error",
-                ),
-                Some(_) => bail!("invalid streaming behavior"),
+        let session = if session["scope"] == "subagent"
+            && (expected.kind.is_some() || expected.parent.is_some())
+        {
+            let lock = self.lock(format!("prompt/{id}"));
+            let _guard = lock.lock().await;
+            self.db.get(Sessions, id)?
+        } else {
+            session
+        };
+        expected.check(&session)?;
+        ensure!(
+            behavior.is_none_or(|b| matches!(b, "steer" | "followUp")),
+            "invalid streaming behavior"
+        );
+        let subagent = session["scope"] == "subagent";
+        let active_turn = if subagent && behavior.is_some() {
+            Some(
+                self.active_subagent_turn(id)
+                    .context("subagent is not active; use resume")?,
+            )
+        } else {
+            None
+        };
+        let expanded = self
+            .expand_prompt(&session, text, references, skill)
+            .await?;
+        if subagent {
+            // Kind and parent are immutable for a subagent. Its turn manager handles admission.
+            return if let Some(mode) = behavior {
+                self.queue_subagent(id, &expanded.text, mode, active_turn)
+                    .await
+            } else {
+                Ok(self
+                    .resume_subagent(id, &json!({"prompt":expanded.text}))
+                    .await?["status"]
+                    != "error")
             };
         }
-        expected.check(&session)?;
         let expected = ExpectedRole::observed(&session);
         let permit = self.admit_work().await?;
-        self.prompt_admitted(id, text, behavior, expected, &Default::default(), permit)
-            .await
+        self.prompt_expanded_admitted(
+            id,
+            expanded,
+            behavior,
+            expected,
+            &Default::default(),
+            permit,
+        )
+        .await
     }
     async fn prompt_admitted(
         self: &Arc<Self>,
         id: &str,
         text: &str,
+        behavior: Option<&str>,
+        expected: ExpectedRole,
+        stop: &CancellationToken,
+        permit: OwnedRwLockReadGuard<()>,
+    ) -> Result<bool> {
+        let prompt = ExpandedPrompt {
+            text: text.to_owned(),
+            title_source: text.to_owned(),
+        };
+        self.prompt_expanded_admitted(id, prompt, behavior, expected, stop, permit)
+            .await
+    }
+    async fn prompt_expanded_admitted(
+        self: &Arc<Self>,
+        id: &str,
+        prompt: ExpandedPrompt,
         behavior: Option<&str>,
         expected: ExpectedRole,
         stop: &CancellationToken,
@@ -2086,7 +2161,7 @@ impl Core {
             }
             already_running
         };
-        let mut p = json!({"sessionId":id,"text":text,"customModelGateway":custom_gateway,
+        let mut p = json!({"sessionId":id,"text":prompt.text,"customModelGateway":custom_gateway,
             "effectiveModel":model,"effectiveThinkingLevel":thinking,"smartApprovalModel":smart_model});
         if let Some(v) = behavior {
             p["streamingBehavior"] = json!(v)
@@ -2186,7 +2261,7 @@ impl Core {
         self.notify(notification);
         r?;
         if accepted && auto_title {
-            let title = side_chat_title(text);
+            let title = side_chat_title(&prompt.title_source);
             self.db.update::<AgentSessionRecord>(
                 Sessions,
                 id,
@@ -3975,6 +4050,10 @@ impl Drop for UpdateShutdown<'_> {
             if let Err(error) = file.unlock().and_then(|()| file.lock_shared()) {
                 log::error!("Could not restore shared instance lock: {error}");
             }
+        }
+        let mut stop = self.core.prompt_expansion_stop.lock();
+        if !self.core.exiting.load(Ordering::SeqCst) {
+            *stop = CancellationToken::new();
         }
         self.core
             .shutting_down_for_update
@@ -5946,6 +6025,28 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn update_cancels_expansion_tokens_and_reopens_with_a_fresh_token() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().join("marisa"),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let pending = core.prompt_expansion_token()?;
+        let gate = core.pause_work_for_update().await;
+        assert!(pending.is_cancelled());
+        assert!(core.prompt_expansion_token().is_err());
+        drop(gate);
+        let next = core.prompt_expansion_token()?;
+        assert!(!next.is_cancelled());
+        assert!(pending.is_cancelled());
+        core.shutdown().await;
+        assert!(next.is_cancelled());
+        assert!(core.prompt_expansion_token().is_err());
+        Ok(())
+    }
+
     fn import_input(name: &str, host: &str) -> Value {
         json!({
             "name": name, "host": host, "port": 22, "username": " user ", "authMethod": "key",
@@ -6799,6 +6900,9 @@ pub(super) mod tests {
             "event.session",
             event(json!({"kind":"status_changed","status":"running","turnId":1})),
         )?;
+        let first_turn = core
+            .active_subagent_turn(leaf)
+            .context("missing first turn")?;
         let state = json!({"tasks":[{"id":1,"subject":"A","status":"pending"}],"nextId":2});
         let history = [
             json!({"type":"custom","customType":"rpiv-todo-state","data":state}),
@@ -6933,6 +7037,18 @@ pub(super) mod tests {
                     "event.session",
                     event(json!({"kind":"status_changed","status":"running","turnId":2})),
                 )?;
+                for mode in ["steer", "followUp"] {
+                    assert!(
+                        !core
+                            .queue_subagent(
+                                leaf,
+                                "Old turn instruction",
+                                mode,
+                                Some(first_turn.clone())
+                            )
+                            .await?
+                    );
+                }
                 let configured = core.db.get(Sessions, leaf)?;
                 assert_eq!(configured["model"], "other/model");
                 assert_eq!(configured["thinkingLevel"], "low");
@@ -7111,8 +7227,9 @@ pub(super) mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("resume"));
-            let (method, _) = remote_calls.recv().await.unwrap();
+            let (method, params) = remote_calls.recv().await.unwrap();
             assert_eq!(method, "session.followUp");
+            assert_eq!(params["turnId"], 1);
             assert!(core
                 .prompt(sid, "fresh", None, Default::default())
                 .await

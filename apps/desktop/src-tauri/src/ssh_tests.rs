@@ -360,8 +360,8 @@ impl server::Handler for Host {
                         async move {
                             ensure!(!fail_ping, "agent startup error");
                             ensure!(m == "runtime.ping", "unknown mock method");
-                            let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true});
-                            if !legacy { result["agentTools"] = json!(true); result["turnIds"] = json!(true); }
+                            let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true,"agentTools":true,"turnIds":true});
+                            if !legacy { result["approvalRecheck"] = json!(true); }
                             Ok(result)
                         }.boxed()
                     }),

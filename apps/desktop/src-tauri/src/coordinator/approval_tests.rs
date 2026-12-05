@@ -1,4 +1,4 @@
-use super::tests::{approval_params, attach_with_timeout};
+use super::tests::{approval_params, attach, attach_with_timeout};
 use super::*;
 use tokio::sync::mpsc;
 
@@ -167,22 +167,47 @@ async fn failed_relaxation_requires_manual_review_until_reconfirmed() -> Result<
     let mut f = Fixture::new(ApprovalMode::Smart, Duration::from_secs(2), true)?;
     let id = f.root.clone();
     f.running(&id).await?;
-    let update = f.switch("auto");
-    f.next_config()
-        .await?
-        .reply
-        .send(Err(anyhow::anyhow!("runtime rejected the policy")))
-        .unwrap();
-    assert!(update.await?.is_err());
-    assert!(f.core.bindings.lock()[&id].policy_unconfirmed);
     let core = f.core.clone();
     let generation = core.bindings.lock()[&id].generation.clone();
+    let before = core.db.get(Sessions, &id)?;
+    let changes = json!({"approvalMode":"auto","model":"provider/new","thinkingLevel":"high"});
+    let update = core.config(&id, changes);
+    tokio::pin!(update);
+    let call = tokio::select! {
+        call = f.next_config() => call?,
+        result = &mut update => panic!("early config result: {result:?}"),
+    };
+    let staged = core.db.get(Sessions, &id)?;
+    assert_eq!(staged["approvalMode"], "auto");
+    assert_eq!(staged["requestedApprovalMode"], "auto");
+    assert_eq!(staged["model"], "provider/new");
+    assert_eq!(staged["thinkingLevel"], "high");
+    assert!(core.bindings.lock()[&id].policy_unconfirmed);
     let pending = core.callback(
         &generation,
         "host.approval.request",
         approval_params(&id, "unsure", "ask_mode"),
     );
     tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    call.reply
+        .send(Err(anyhow::anyhow!("runtime rejected the policy")))
+        .unwrap();
+    assert!(update
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("runtime rejected"));
+    assert!(core.bindings.lock()[&id].policy_unconfirmed);
+    let restored = core.db.get(Sessions, &id)?;
+    for key in [
+        "approvalMode",
+        "requestedApprovalMode",
+        "model",
+        "thinkingLevel",
+    ] {
+        assert_eq!(restored.get(key), before.get(key));
+    }
     assert!(futures_util::poll!(&mut pending).is_pending());
     assert_eq!(core.approval_list()[0].id, "unsure");
     let (result, ()) = tokio::join!(core.prompt(&id, "resume", None), async {
@@ -198,53 +223,120 @@ async fn failed_relaxation_requires_manual_review_until_reconfirmed() -> Result<
 }
 
 #[tokio::test]
-async fn unacknowledged_relaxation_restores_the_previous_mode_or_retires_the_peer() -> Result<()> {
-    for confirm_restore in [true, false] {
-        let mut f = Fixture::new(ApprovalMode::Ask, Duration::from_millis(200), false)?;
+async fn unacknowledged_relaxation_keeps_the_commit_and_isolates_before_updating_children(
+) -> Result<()> {
+    for confirm_close in [true, false] {
+        let mut f = Fixture::new(ApprovalMode::Ask, Duration::from_millis(300), confirm_close)?;
+        let id = f.root.clone();
+        let child = f.child(&id)?;
+        f.core.open(&child).await?;
+        f.running(&id).await?;
+        let generation = f.core.bindings.lock()[&id].generation.clone();
+        let switch = f.switch("auto");
+        let lost_ack = f.next_config().await?;
+        assert_eq!(lost_ack.params["sessionId"], id);
+        assert_eq!(lost_ack.params["approvalMode"], "auto");
+        assert_eq!(f.core.db.get(Sessions, &id)?["approvalMode"], "auto");
+        assert!(f.core.bindings.lock()[&id].policy_unconfirmed);
+        let approval = f.core.callback(
+            &generation,
+            "host.approval.request",
+            approval_params(&id, "late", "smart_escalated"),
+        );
+        tokio::pin!(approval);
+        assert!(futures_util::poll!(&mut approval).is_pending());
+        assert!(switch.await?.unwrap_err().to_string().contains("timed out"));
+        assert!(approval.await.is_err());
+        let saved = f.core.db.get(Sessions, &id)?;
+        assert_eq!(saved["approvalMode"], "auto");
+        assert_eq!(saved["requestedApprovalMode"], "auto");
+        assert_eq!(f.core.db.get(Sessions, &child)?["approvalMode"], "ask");
+        assert!(f.calls.try_recv().is_err());
+        assert!(!f.core.bindings.lock().contains_key(&id));
+        for method in ["session.abort", "session.close"] {
+            assert!(f
+                .history
+                .lock()
+                .iter()
+                .any(|(m, p)| m == method && p["sessionId"] == id));
+        }
+        if confirm_close {
+            f.core.open(&id).await?;
+            assert_eq!(
+                f.history.lock().last().unwrap().1["session"]["approvalMode"],
+                "auto"
+            );
+        } else {
+            tokio::time::timeout(Duration::from_secs(1), f.peer.closed().cancelled()).await?;
+        }
+    }
+    Ok(())
+}
+
+fn reject_config_writes(core: &Core) -> Result<()> {
+    core.db.0.lock().execute_batch(
+        "CREATE TEMP TRIGGER reject_config BEFORE UPDATE OF doc ON sessions
+         WHEN NEW.doc->>'approvalMode' IS NOT OLD.doc->>'approvalMode'
+           OR NEW.doc->>'model' IS NOT OLD.doc->>'model'
+         BEGIN SELECT RAISE(ABORT,'config write failed'); END;",
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_relaxation_write_never_reaches_the_runtime() -> Result<()> {
+    let mut f = Fixture::new(ApprovalMode::Smart, Duration::from_millis(300), true)?;
+    f.running(&f.root).await?;
+    reject_config_writes(&f.core)?;
+    let error = f.switch("auto").await?.unwrap_err();
+    assert!(error.to_string().contains("config write failed"));
+    assert!(f.calls.try_recv().is_err());
+    assert!(!f
+        .history
+        .lock()
+        .iter()
+        .any(|(m, _)| m == "session.updateConfig"));
+    let saved = f.core.db.get(Sessions, &f.root)?;
+    assert_eq!(saved["approvalMode"], "smart");
+    assert_eq!(saved["requestedApprovalMode"], "smart");
+    assert!(!f.core.bindings.lock()[&f.root].policy_unconfirmed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn acknowledged_config_is_isolated_if_persistence_fails() -> Result<()> {
+    for changes in [
+        json!({"approvalMode":"ask"}),
+        json!({"model":"provider/new"}),
+    ] {
+        let mut f = Fixture::new(ApprovalMode::Smart, Duration::from_secs(2), true)?;
         let id = f.root.clone();
         f.running(&id).await?;
-        let switch = f.switch("auto");
-        // Model a runtime that applied the first update but never sent its ACK.
-        let lost_ack = f.next_config().await?;
-        assert_eq!(lost_ack.params["approvalMode"], "auto");
-        let restore = f.next_config().await?;
-        assert_eq!(restore.params["approvalMode"], "ask");
-        assert!(f.core.bindings.lock()[&id].policy_unconfirmed);
-        assert_eq!(f.core.db.get(Sessions, &id)?["approvalMode"], "ask");
-        if confirm_restore {
-            restore.reply.send(Ok(json!({"ok":true}))).unwrap();
-        }
-        assert!(switch.await?.unwrap_err().to_string().contains("timed out"));
-        assert_eq!(
-            f.core.db.get(Sessions, &id)?["requestedApprovalMode"],
-            "ask"
-        );
-        if confirm_restore {
-            assert!(!f.core.bindings.lock()[&id].policy_unconfirmed);
-            let generation = f.core.bindings.lock()[&id].generation.clone();
-            let approval = f.core.callback(
-                &generation,
-                "host.approval.request",
-                approval_params(&id, "restored", "ask_mode"),
-            );
-            tokio::pin!(approval);
-            assert!(futures_util::poll!(&mut approval).is_pending());
-            assert_eq!(f.core.approval_list()[0].id, "restored");
-            assert!(f.core.approve(serde_json::from_value(
-                json!({"requestId":"restored","approved":false})
-            )?)?);
-            assert_eq!(approval.await?["approved"], false);
-            assert!(f.peer.alive());
-        } else {
-            assert!(!f.core.bindings.lock().contains_key(&id));
-            for method in ["session.abort", "session.close"] {
-                assert!(f
-                    .history
-                    .lock()
-                    .iter()
-                    .any(|(m, p)| m == method && p["sessionId"] == id));
-            }
-            tokio::time::timeout(Duration::from_secs(1), f.peer.closed().cancelled()).await?;
+        reject_config_writes(&f.core)?;
+        let core = f.core.clone();
+        let (result, ()) = tokio::join!(core.config(&id, changes), async {
+            f.next_config()
+                .await
+                .unwrap()
+                .reply
+                .send(Ok(json!({"ok":true})))
+                .unwrap();
+        });
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("config write failed"));
+        let old = core.db.get(Sessions, &id)?;
+        assert_eq!(old["approvalMode"], "smart");
+        assert_eq!(old["model"], Value::Null);
+        assert_eq!(old["status"], "error");
+        assert!(!core.bindings.lock().contains_key(&id));
+        for method in ["session.abort", "session.close"] {
+            assert!(f
+                .history
+                .lock()
+                .iter()
+                .any(|(m, p)| m == method && p["sessionId"] == id));
         }
     }
     Ok(())
@@ -564,5 +656,85 @@ async fn resaving_the_same_model_retries_only_sessions_missing_its_generation() 
     save().await??;
     assert!(f.calls.try_recv().is_err());
     assert_eq!(f.core.bindings.lock()[&child].smart_approval_model_gen, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrading_legacy_children_preserves_only_explicit_stricter_modes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("marisa.db");
+    let db = Db::open(&path)?;
+    let project = db.project(None, &json!({"name":"legacy"}), &ApprovalMode::Auto)?;
+    db.server("ssh", false, &json!({"host":"legacy.test","username":"user","name":"SSH","authMethod":"key","defaultApprovalMode":"ask"}), false, &defaults())?;
+    let local = db.folder(None, &json!({"projectId":project["id"],"alias":"local","locationType":"local","path":dir.path()}))?;
+    let remote = db.folder(None, &json!({"projectId":project["id"],"alias":"remote","locationType":"ssh","sshServerId":"ssh","path":"/work"}))?;
+    let root = |mode| {
+        db.session(
+            &json!({"projectId":project["id"],"scope":"project","approvalMode":mode}),
+            None,
+        )
+    };
+    let child = |parent: &Value, folder: &Value| {
+        db.session(
+            &json!({"projectId":project["id"],"scope":"subagent","folderId":folder["id"]}),
+            Some(field(parent, "id")?),
+        )
+    };
+    let auto = root("auto")?;
+    let ask = root("ask")?;
+    let pinned = child(&auto, &local)?;
+    let inherited = child(&ask, &local)?;
+    let ssh = child(&auto, &remote)?;
+    let grandchild = child(&pinned, &local)?;
+    {
+        let conn = db.0.lock();
+        conn.execute_batch(
+            "PRAGMA user_version=1;
+            UPDATE sessions SET doc=json_remove(doc,'$.requestedApprovalMode');
+            UPDATE sessions SET doc=json_set(doc,'$.approvalMode','ask') WHERE parent IS NOT NULL;",
+        )?;
+    }
+    drop(db);
+    let core = Core::new(
+        dir.path().into(),
+        dir.path().into(),
+        Arc::new(|_, _| Ok(())),
+    )?;
+    let (_local, mut local_calls) = attach(&core, "local");
+    let (_remote, mut remote_calls) = attach(&core, "ssh");
+    for (session, requested) in [
+        (&pinned, Some(json!("ask"))),
+        (&inherited, None),
+        (&ssh, None),
+        (&grandchild, None),
+    ] {
+        let id = field(session, "id")?;
+        let saved = core.db.get(Sessions, id)?;
+        assert_eq!(saved.get("requestedApprovalMode"), requested.as_ref());
+        core.open(id).await?;
+        let calls = if session == &ssh {
+            &mut remote_calls
+        } else {
+            &mut local_calls
+        };
+        let (method, params) = calls.recv().await.context("missing open")?;
+        assert_eq!(method, "session.open");
+        assert_eq!(params["session"]["approvalMode"], "ask");
+    }
+    core.config(field(&ask, "id")?, json!({"approvalMode":"auto"}))
+        .await?;
+    let (method, params) = local_calls
+        .recv()
+        .await
+        .context("missing inherited config")?;
+    assert_eq!(method, "session.updateConfig");
+    assert_eq!(params["sessionId"], inherited["id"]);
+    assert_eq!(params["approvalMode"], "auto");
+    for (session, expected) in [(&inherited, "auto"), (&pinned, "ask"), (&ssh, "ask")] {
+        assert_eq!(
+            core.db.get(Sessions, field(session, "id")?)?["approvalMode"],
+            expected
+        );
+    }
     Ok(())
 }

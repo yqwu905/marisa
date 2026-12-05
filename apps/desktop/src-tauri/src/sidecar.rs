@@ -22,7 +22,7 @@ pub async fn spawn(
     resources: &Path,
     handler: Handler,
     on_started: impl FnMut(watch::Receiver<bool>),
-) -> Result<(Peer, watch::Receiver<bool>, bool)> {
+) -> Result<(Peer, watch::Receiver<bool>)> {
     spawn_candidates(
         root,
         resources,
@@ -39,7 +39,7 @@ async fn spawn_candidates(
     override_bin: Option<PathBuf>,
     handler: Handler,
     mut on_started: impl FnMut(watch::Receiver<bool>),
-) -> Result<(Peer, watch::Receiver<bool>, bool)> {
+) -> Result<(Peer, watch::Receiver<bool>)> {
     if let Some(bin) = override_bin {
         return start(Command::new(&bin), handler, &mut on_started)
             .await
@@ -91,7 +91,7 @@ async fn spawn_candidates(
         }
     }
     anyhow::bail!(
-        "Install an updated local marisa-agent with agentTools, turnIds and codexLogin support. Attempts: {}",
+        "Install an updated local marisa-agent with agentTools, turnIds, approvalRecheck and codexLogin support. Attempts: {}",
         failures.join(", ")
     )
 }
@@ -100,7 +100,7 @@ async fn start(
     mut cmd: Command,
     handler: Handler,
     on_started: &mut impl FnMut(watch::Receiver<bool>),
-) -> Result<(Peer, watch::Receiver<bool>, bool)> {
+) -> Result<(Peer, watch::Receiver<bool>)> {
     #[cfg(windows)]
     {
         // The sidecar uses stdio pipes for RPC and needs no Windows console.
@@ -152,14 +152,14 @@ async fn start(
     .await;
     let error = match health {
         Ok(Ok(r)) if r["mode"] == "local-sidecar" => {
-            if r["agentTools"] == true && r["turnIds"] == true && r["codexLogin"] == true {
-                return Ok((
-                    guard.0.take().unwrap(),
-                    exited,
-                    r["approvalRecheck"] == true,
-                ));
+            if r["agentTools"] == true
+                && r["turnIds"] == true
+                && r["codexLogin"] == true
+                && r["approvalRecheck"] == true
+            {
+                return Ok((guard.0.take().unwrap(), exited));
             }
-            "Update the local marisa-agent binary to a version with agentTools, turnIds and codexLogin support and reconnect"
+            "Update the local marisa-agent binary to a version with agentTools, turnIds, approvalRecheck and codexLogin support and reconnect"
         }
         _ => "local sidecar failed runtime.ping",
     };
@@ -187,7 +187,10 @@ mod tests {
         let packaged = root.path().join("agents").join(&name);
         for (path, compatible) in [(&cached, false), (&packaged, true)] {
             std::fs::create_dir_all(path.parent().unwrap())?;
-            let reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"turnIds":true,"codexLogin":compatible}});
+            let mut reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"turnIds":true,"codexLogin":true}});
+            if compatible {
+                reply["result"]["approvalRecheck"] = json!(true);
+            }
             std::fs::write(
                 path,
                 format!("#!/bin/sh\nread -r ping\necho '{reply}'\ncat >/dev/null\n"),
@@ -197,12 +200,11 @@ mod tests {
         let handler: Handler =
             std::sync::Arc::new(|_, _| async { anyhow::bail!("unexpected callback") }.boxed());
         let mut exits = Vec::new();
-        let (peer, mut exited, approval_recheck) =
+        let (peer, mut exited) =
             spawn_candidates(root.path(), root.path(), None, handler.clone(), |exit| {
                 exits.push(exit)
             })
             .await?;
-        assert!(!approval_recheck);
         assert_eq!(exits.len(), 2);
         assert!(*exits[0].borrow() && peer.alive());
         peer.close();

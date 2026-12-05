@@ -540,7 +540,6 @@ pub struct Remote {
     pub pty_tasks: TaskTracker,
     pub proxy: Option<RemoteProxyConfig>,
     pub custom_models: bool,
-    pub approval_recheck: bool,
     pub version: String,
     pub os: String,
     pub arch: String,
@@ -856,7 +855,6 @@ impl Remote {
                             closing: closing.clone(),
                             pty_tasks: Default::default(),
                             proxy,
-                            approval_recheck: ping["approvalRecheck"] == true,
                             custom_models: ping["customModels"] == true,
                             version: ping["version"].as_str().unwrap().to_owned(),
                             os,
@@ -874,7 +872,7 @@ impl Remote {
                     }
                 }
             }
-            bail!("Install an updated marisa-agent-{os}-{arch} with agentTools and turnIds support in {} and check SSH execute/write access to {bin}. Attempts: {}",
+            bail!("Install an updated marisa-agent-{os}-{arch} with agentTools, turnIds and approvalRecheck support in {} and check SSH execute/write access to {bin}. Attempts: {}",
                 root.join("cache/agents").display(), attempts.failures.join(", "))
         }.await;
         if !matches!(result, Ok(Some(_))) {
@@ -1040,8 +1038,8 @@ async fn start_agent(
             "invalid remote runtime.ping"
         );
         ensure!(
-            v["agentTools"] == true && v["turnIds"] == true,
-            "remote agent lacks agentTools or turnIds"
+            v["agentTools"] == true && v["turnIds"] == true && v["approvalRecheck"] == true,
+            "remote agent lacks agentTools, turnIds or approvalRecheck"
         );
         Ok::<_, anyhow::Error>(v)
     })

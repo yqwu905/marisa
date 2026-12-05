@@ -71,17 +71,41 @@ function sensitiveCwd(cwd: string, lexical: boolean) {
   } catch { return true; }
 }
 
-// Read whole shell words before removing quotes, including adjacent quoted fragments
-// and Bash line continuations (\<newline>) outside single quotes.
+// Remove Bash line continuations (\<newline>) outside single quotes while preserving
+// escaped backslashes (\\<newline> stays a literal backslash followed by a newline).
+function stripLineContinuations(src: string): string {
+  let out = "";
+  let quote: "" | "'" | '"' = "";
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (quote === "'") {
+      out += ch;
+      if (ch === "'") quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      if (src[i + 1] === "\n") { i++; continue; }
+      if (src[i + 1] === "\r" && src[i + 2] === "\n") { i += 2; continue; }
+      out += ch;
+      if (i + 1 < src.length) out += src[++i];
+      continue;
+    }
+    out += ch;
+    if (ch === quote) quote = "";
+    else if (!quote && (ch === "'" || ch === '"')) quote = ch;
+  }
+  return out;
+}
+
+// Read whole shell words before removing quotes, including adjacent quoted fragments.
 function* outputTargets(command: string) {
-  const tokens = /(?:[^\s'"\\;&|<>()>]+|'[^']*'|"(?:(?:\\\r?\n|\\.)|[^"\\])*"|\\\r?\n|\\.)+|&>>?|>>|>\||>&|>|[^\s]/gs;
+  const tokens = /(?:[^\s'"\\;&|<>()>]+|'[^']*'|"(?:(?:\\.)|[^"\\])*"|\\.)+|&>>?|>>|>\||>&|>|[^\s]/gs;
   let output = "";
   for (const [word] of command.matchAll(tokens)) {
     if (output) {
       if (!(output === ">&" && /^(?:\d+|-)$/.test(word))) {
-        yield word.replace(/'([^']*)'|"((?:\\\r?\n|\\.|[^"\\])*)"|\\\r?\n|\\(.)/gs,
-          (_match, single, double, escaped) =>
-            single ?? double?.replace(/\\\r?\n/g, "").replace(/\\(["\\$\x60])/g, "$1") ?? escaped ?? "");
+        yield word.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/gs,
+          (_match, single, double, escaped) => single ?? double?.replace(/\\(["\\$\x60])/g, "$1") ?? escaped);
       }
       output = "";
     } else if ([">", ">>", ">|", ">&", "&>", "&>>"].includes(word)) output = word;
@@ -96,8 +120,8 @@ export function obviousRisk(call: ToolCall, cwd: string, lexical = false): strin
   }
   lexical ||= cwd === "~" || cwd.startsWith("~/");
   if (sensitiveCwd(cwd, lexical)) return "Command targets a sensitive working directory.";
-  const raw = String(call.input.command);
-  const command = raw.replace(/\\\r?\n/g, "").replace(/['"]/g, "");
+  const raw = stripLineContinuations(String(call.input.command));
+  const command = raw.replace(/['"]/g, "");
   if (/\brm\s+(?:--?[^\s]+\s+)+\/+(?:\*|\s|[;&|]|$)/.test(command) ||
       /\bmkfs(?:\.|\s|$)|\bdd\s+[^;&|]*\bof=\/dev\/|:\s*\(\s*\)\s*\{\s*:\s*\|\s*:/.test(command)) {
     return "Command may destroy system data or exhaust resources.";
@@ -190,7 +214,6 @@ export class ApprovalPolicy {
 
   async executeGuarded<T>(toolCallId: string, signal: AbortSignal | undefined,
     executing: { name: string; args: unknown }, run: (entry: EvaluatedApproval) => Promise<T>): Promise<T> {
-    let refreshedTarget = false;
     while (true) {
       signal?.throwIfAborted();
       const entry = this.prepared.get(toolCallId);
@@ -208,10 +231,6 @@ export class ApprovalPolicy {
         if (result?.block) throw new Error(result.reason || "Approval denied");
         continue;
       }
-      if (refreshedTarget && entry.version === this.policyVersion) {
-        this.prepared.delete(toolCallId);
-        return await run(entry);
-      }
       const live = await this.bashTarget(entry.call.input, signal);
       signal?.throwIfAborted();
       if (this.prepared.get(toolCallId) !== entry || entry.turnId !== this.currentTurn()) continue;
@@ -227,7 +246,6 @@ export class ApprovalPolicy {
       }
       const result = await this.check(entry.call, signal);
       if (result?.block) throw new Error(result.reason || "Approval denied");
-      refreshedTarget = true;
     }
   }
 

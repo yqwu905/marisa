@@ -334,11 +334,12 @@ it.each([
   ["/srv/app", 'echo hi >| "$dest"', true],
   ["/srv/app", "echo hi > safe 2> $(choose)", true],
   ["/srv/app", "echo hi > `choose`", true],
+  ["/srv/app", "echo hi \\\\\n/etc/passwd", true],
 ] as const)("escalates redirection or sensitive cwd %s %s (lexical %s)", (cwd, command, lexical) => {
   expect(obviousRisk({ ...tool, input: { command } }, cwd, lexical)).toBeTruthy();
 });
 
-it.each(["echo hi > out.log", 'echo hi 1>> "test run/out.log"', "echo hi >&2 2>&1 3>&-",
+it.each(["echo hi > out.log", "echo hi > \\\n out.log", 'echo hi 1>> "test run/out.log"', "echo hi >&2 2>&1 3>&-",
   "echo hi &> file", "echo hi >| file"])("leaves routine workspace command to the classifier: %s", command => {
   expect(obviousRisk({ ...tool, input: { command } }, "/srv/app", true)).toBeUndefined();
 });
@@ -357,7 +358,9 @@ it("re-evaluates the target floor after a smart model change even in an auto ses
   const run = vi.fn(async () => "done");
   await instance.executeGuarded("tc", undefined, { name: action.toolName, args: action.input }, run);
   expect(judge).toHaveBeenCalledOnce();
-  expect(host.mock.lastCall?.[1].request).toMatchObject({ targetFingerprint: "second", source: "ask_mode" });
+  const approvals = host.mock.calls.filter(([method]) => method === "host.approval.request");
+  expect(approvals).toHaveLength(1);
+  expect(approvals[0][1].request).toMatchObject({ targetFingerprint: "second", source: "ask_mode" });
   expect(run).toHaveBeenCalledWith(expect.objectContaining({ target, mode: "ask", turnId: 3, approvedByUser: true }));
 });
 
@@ -385,22 +388,28 @@ it.each([false, true])("preserves pending human approval after smart switches to
   expect(calls.mock.calls.filter(([method]) => method === "host.approval.request")).toHaveLength(changed ? 2 : 1);
 });
 
-it("re-prompts instead of dispatching a stale fingerprint when a target changes after human approval without a policy change", async () => {
+it("re-prompts across successive target edits (A -> B -> C) without dispatching a stale fingerprint", async () => {
   const action = { ...tool, toolName: "server_bash", input: { serverIdOrName: "Build", command: "pwd" } };
-  const target = { nodeHost: "remote", cwd: "/srv/a", effectiveApprovalMode: "ask", targetFingerprint: "first" };
+  const target = { nodeHost: "remote", cwd: "/srv/a", effectiveApprovalMode: "ask", targetFingerprint: "A" };
+  let approvalCount = 0;
   const calls = vi.fn(async (method, params) => {
     if (method === "host.server.bashTarget") return { ...target };
+    approvalCount++;
+    if (approvalCount === 2) {
+      // Simulate a second edit arriving before the replacement approval finishes dispatch.
+      target.cwd = "/srv/c";
+      target.targetFingerprint = "C";
+    }
     return { requestId: params.request.id, approved: true, approvedByUser: true };
   });
   const policy = new ApprovalPolicy({ call: calls } as unknown as HostClient, context, allow, () => 3, "smart");
   await expect(policy.check(action)).resolves.toBeUndefined();
   target.cwd = "/srv/b";
-  target.targetFingerprint = "second";
+  target.targetFingerprint = "B";
   const run = vi.fn(async () => "done");
   await policy.executeGuarded("tc", undefined, { name: action.toolName, args: action.input }, run);
   const approvals = calls.mock.calls.filter(([method]) => method === "host.approval.request");
-  expect(approvals).toHaveLength(2);
-  expect(approvals[1][1].request).toMatchObject({ cwd: "/srv/b", targetFingerprint: "second", source: "ask_mode" });
+  expect(approvals.map(([, p]) => p.request.targetFingerprint)).toEqual(["A", "B", "C"]);
   expect(run).toHaveBeenCalledOnce();
-  expect(run).toHaveBeenCalledWith(expect.objectContaining({ target: expect.objectContaining({ cwd: "/srv/b", targetFingerprint: "second" }), approvedByUser: true }));
+  expect(run).toHaveBeenCalledWith(expect.objectContaining({ target: expect.objectContaining({ cwd: "/srv/c", targetFingerprint: "C" }), approvedByUser: true }));
 });

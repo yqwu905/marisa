@@ -1,17 +1,10 @@
 use super::*;
 
-fn active(s: &Value) -> bool {
-    matches!(
-        s["status"].as_str(),
-        Some("starting" | "running" | "waiting_approval" | "waiting_input")
-    )
-}
-
 impl Core {
     fn child_context(&self, id: &str) -> Result<(Value, Value, String)> {
-        let child = self.db.get(Sessions, id)?;
+        let child = self.get_session(id)?;
         ensure!(child["scope"] == "subagent", "expected subagent session");
-        let parent = self.db.get(Sessions, field(&child, "parentSessionId")?)?;
+        let parent = self.get_session(field(&child, "parentSessionId")?)?;
         let alias = self.folder(field(&child, "folderId")?)?.alias;
         Ok((child, parent, alias))
     }
@@ -22,6 +15,10 @@ impl Core {
         action: &str,
         p: &Value,
     ) -> Result<Value> {
+        ensure!(
+            parent["sessionKind"] != "side_chat",
+            "Side Chat is read-only"
+        );
         let pid = field(parent, "id")?;
         match action {
             "create" => return self.start_child(parent, None, p).await,
@@ -170,12 +167,18 @@ impl Core {
                 !self.turns.lock().contains_key(id),
                 "subagent already working"
             );
+            let turn_lock = Arc::new(
+                self.db
+                    .try_turn_lock(id)?
+                    .context("subagent already working")?,
+            );
             let (tx, rx) = oneshot::channel();
             let stop = CancellationToken::new();
             let (ready, receiver) = watch::channel(false);
             self.turns.lock().insert(
                 id.into(),
                 Turn {
+                    turn_lock: turn_lock.clone(),
                     stop: stop.clone(),
                     ready: receiver,
                     ended: false,
@@ -199,7 +202,7 @@ impl Core {
             } else {
                 self.stream(parent,json!({"kind":"subagent_spawned","subSession":child,"folderAlias":alias,"prompt":prompt}))?;
             }
-            (child, alias, lock, stop, ready, rx, cleanup)
+            (child, alias, (lock, turn_lock), stop, ready, rx, cleanup)
         };
         let id = field(&child, "id")?.to_owned();
         let scheduled =
@@ -216,7 +219,7 @@ impl Core {
                     core.config_unless_cancelled(&id, config, &stop).await?;
                 }
                 ensure!(
-                    core.prompt_admitted(&id, &prompt, None, &stop, permit)
+                    core.prompt_admitted(&id, &prompt, None, Default::default(), &stop, permit)
                         .await?,
                     "Prompt rejected"
                 );
@@ -285,7 +288,7 @@ impl Core {
         let starting = {
             let mut pausing = self.pausing.lock();
             let child = self.db.get(Sessions, id)?;
-            ensure!(active(&child), "subagent is not active");
+            ensure!(db::session_is_active(&child), "subagent is not active");
             pausing.insert(id.into(), None);
             let starting = child["status"] == "starting";
             if starting {
@@ -350,7 +353,10 @@ impl Core {
     ) -> Result<bool> {
         ensure!(!text.trim().is_empty(), "expected prompt text");
         let (child, parent, alias) = self.child_context(id)?;
-        ensure!(active(&child), "subagent is not active; use resume");
+        ensure!(
+            db::session_is_active(&child),
+            "subagent is not active; use resume"
+        );
         let (mut ready, stop) = self
             .turns
             .lock()

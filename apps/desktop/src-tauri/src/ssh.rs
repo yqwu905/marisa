@@ -40,6 +40,7 @@ pub struct ClientHandler {
     pin: PathBuf,
     known_hosts: PathBuf,
     routes: Routes,
+    _transport_lifetime: tokio_util::sync::DropGuard,
 }
 impl client::Handler for ClientHandler {
     type Error = anyhow::Error;
@@ -182,11 +183,13 @@ async fn connect_ssh(
     secret: Option<String>,
     root: &Path,
     routes: Routes,
-) -> Result<client::Handle<ClientHandler>> {
+) -> Result<(client::Handle<ClientHandler>, CancellationToken)> {
     let port = u16::try_from(server.port)?;
     let pins = root.join("host-keys");
     credentials::private_dir(&pins)?;
+    let transport_closed = CancellationToken::new();
     let handler_ssh = ClientHandler {
+        _transport_lifetime: transport_closed.clone().drop_guard(),
         host: server.host.clone(),
         port,
         pin: pins.join(format!("{}-{port}", hex::encode(server.host.as_bytes()))),
@@ -232,7 +235,7 @@ async fn connect_ssh(
         }
     };
     ensure!(auth.success(), "SSH authentication rejected");
-    Ok(client)
+    Ok((client, transport_closed))
 }
 
 async fn sftp_stream_cancellable(
@@ -297,7 +300,7 @@ impl SftpBrowser {
         root: &Path,
     ) -> Result<Self> {
         tokio::time::timeout(SFTP_BROWSE_TIMEOUT, async {
-            let client = connect_ssh(server, secret, root, Routes::default()).await?;
+            let (client, _) = connect_ssh(server, secret, root, Routes::default()).await?;
             Self::open(Arc::new(client), true).await
         })
         .await
@@ -531,7 +534,22 @@ impl SftpBrowser {
     }
 }
 
+#[derive(Default)]
+pub struct ExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub code: i32,
+    pub truncated: bool,
+}
+
+pub(crate) fn capture(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) -> bool {
+    let take = bytes.len().min(limit.saturating_sub(buffer.len()));
+    buffer.extend_from_slice(&bytes[..take]);
+    take < bytes.len()
+}
+
 pub struct Remote {
+    transport_closed: CancellationToken,
     client: Arc<client::Handle<ClientHandler>>,
     pub sftp: SftpSession,
     pub peer: Peer,
@@ -617,7 +635,7 @@ async fn close_command_channel(ch: Channel<client::Msg>) -> Result<()> {
 }
 
 // Keep the SSH control half after handing an IO stream to the RPC or SFTP client.
-struct SetupChannel {
+pub(crate) struct SetupChannel {
     writer: russh::ChannelWriteHalf<client::Msg>,
     exited: CancellationToken,
     closed: CancellationToken,
@@ -670,12 +688,14 @@ impl SetupChannel {
         (channel, stream)
     }
 
-    async fn close(&self) -> Result<()> {
-        close_setup_channel(&self.writer, async {
-            self.closed.cancelled().await;
-            Ok(())
-        })
-        .await
+    pub(crate) async fn close(&self) -> Result<()> {
+        tokio::select! { biased;
+            _ = self.closed.cancelled() => Ok(()),
+            result = close_setup_channel(&self.writer, async {
+                self.closed.cancelled().await;
+                Ok(())
+            }) => result,
+        }
     }
 }
 
@@ -701,13 +721,12 @@ impl Remote {
         let mut on_deploy = Some(on_deploy);
         loop {
             let routes = Routes::default();
-            let client = Arc::new(
-                during_setup(
-                    stop,
-                    connect_ssh(server, secret.clone(), root, routes.clone()),
-                )
-                .await?,
-            );
+            let (client, transport_closed) = during_setup(
+                stop,
+                connect_ssh(server, secret.clone(), root, routes.clone()),
+            )
+            .await?;
+            let client = Arc::new(client);
             let closing = CancellationToken::new();
             if let Some(deploy) = on_deploy.take() {
                 deploy(&client);
@@ -715,6 +734,7 @@ impl Remote {
             let result = Self::setup(
                 server,
                 &client,
+                transport_closed,
                 routes,
                 root,
                 resources,
@@ -743,6 +763,7 @@ impl Remote {
     async fn setup(
         server: &SshServer,
         client: &Arc<client::Handle<ClientHandler>>,
+        transport_closed: CancellationToken,
         routes: Routes,
         root: &Path,
         resources: &Path,
@@ -844,6 +865,7 @@ impl Remote {
                 match attempt {
                     Ok((peer, process, ping)) => {
                         return Ok(Some(Self {
+                            transport_closed,
                             client: client.clone(),
                             sftp,
                             peer,
@@ -911,6 +933,23 @@ impl Remote {
         .await
     }
 
+    pub(crate) async fn start_side_chat_agent(
+        &self,
+        handler: Handler,
+        stop: &CancellationToken,
+    ) -> Result<(Peer, SetupChannel)> {
+        let (peer, channel, _) =
+            start_agent(&self.client, handler, stop)
+                .await
+                .inspect_err(|error| {
+                    if error.is::<UnconfirmedChannel>() {
+                        // A channel may still be running. Retire the connection that owns it.
+                        self.peer.close();
+                    }
+                })?;
+        Ok((peer, channel))
+    }
+
     pub async fn channel(&self) -> Result<Channel<client::Msg>> {
         Ok(self.client.channel_open_session().await?)
     }
@@ -922,10 +961,45 @@ impl Remote {
         .await
         .context("Timed out opening the SSH directory browser")?
     }
-    pub async fn close(&self) {
+    // Deployment must confirm a channel closed before reusing the transport.
+    // For an established runtime, termination of the SSH session also ends all its channels.
+    async fn close_runtime_channel(&self, channel: &SetupChannel) -> Result<()> {
+        tokio::select! { biased;
+            _ = self.transport_closed.cancelled() => Ok(()),
+            result = channel.close() => if self.client.is_closed() { Ok(()) } else { result },
+        }
+    }
+
+    async fn disconnect_transport(&self) -> Result<()> {
+        if self.client.is_closed() {
+            return Ok(());
+        }
+        tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
+            let _ = self
+                .client
+                .disconnect(Disconnect::ByApplication, "Marisa disconnected", "en")
+                .await;
+            self.transport_closed.cancelled().await;
+        })
+        .await
+        .context("Could not confirm SSH transport shutdown")
+    }
+
+    pub(crate) async fn close_side_channel(&self, channel: &SetupChannel) -> Result<()> {
+        if self.close_runtime_channel(channel).await.is_err() {
+            self.peer.close();
+            self.disconnect_transport().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn close(&self) -> Result<()> {
         self.closing.cancel();
         self.pty_tasks.close();
         self.peer.close();
+        if self.client.is_closed() {
+            return Ok(());
+        }
         let grace = Duration::from_millis(1500);
         if tokio::time::timeout(grace, async {
             let _ = self.process.writer.eof().await;
@@ -937,19 +1011,115 @@ impl Remote {
         {
             log::warn!("SSH agent or PTY did not finish within the shutdown grace period");
         }
+        let agent_closed = self.close_runtime_channel(&self.process).await;
         let _ = tokio::time::timeout(grace, async {
-            let _ = self.process.writer.close().await;
             let _ = self.sftp.close().await;
             let _ = self.sftp_channel.writer.close().await;
         })
         .await;
-        let _ = tokio::time::timeout(
-            grace,
-            self.client
-                .disconnect(Disconnect::ByApplication, "Marisa disconnected", "en"),
-        )
-        .await;
+        let transport_closed = self.disconnect_transport().await;
+        agent_closed.or(transport_closed)
     }
+    pub async fn exec_output(
+        &self,
+        command: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<ExecOutput> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut channel = open_setup_channel(&self.client, &self.closing, timeout).await?;
+        let execute = async {
+            channel.exec(true, command).await?;
+            let mut out = ExecOutput::default();
+            let mut status = None;
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => {
+                        out.truncated |= capture(&mut out.stdout, &data, max_bytes)
+                    }
+                    ChannelMsg::ExtendedData { data, ext: 1 } => {
+                        capture(&mut out.stderr, &data, 8192);
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status as i32),
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            out.code = status.context("SSH command ended without an exit status")?;
+            Ok(out)
+        };
+        let result = tokio::select! {
+            _ = self.closing.cancelled() => Err(anyhow!("SSH connection is closing")),
+            result = tokio::time::timeout_at(deadline, execute) => result.context("SSH command timed out").and_then(|v| v),
+        };
+        if result.is_err() {
+            let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+        }
+        result
+    }
+    /// Open each component relative to the previous descriptor. SSH/SFTP v3
+    /// cannot express a no-follow open relative to an already opened directory.
+    pub async fn read_contained_regular(
+        &self,
+        root: &str,
+        relative: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<crate::git::UntrackedFile> {
+        use tokio::io::AsyncReadExt;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut channel = open_setup_channel(&self.client, &self.closing, timeout).await?;
+        let execute = async {
+            channel
+                .exec(true, contained_read_command(root, relative))
+                .await?;
+            // EOF on stdout alone does not establish success. Expose EOF to the
+            // inspector only after the command closes with a successful exit.
+            let chunks = stream::try_unfold(
+                (&mut channel, None, Vec::new()),
+                |(ch, mut status, mut stderr)| async move {
+                    while let Some(msg) = ch.wait().await {
+                        match msg {
+                            ChannelMsg::Data { data } if !data.is_empty() => {
+                                return Ok(Some((data, (ch, status, stderr))))
+                            }
+                            ChannelMsg::ExtendedData { data, ext: 1 } => {
+                                capture(&mut stderr, &data, 8192);
+                            }
+                            ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                            ChannelMsg::Close => break,
+                            _ => {}
+                        }
+                    }
+                    if status != Some(0) {
+                        return Err(std::io::Error::other(format!(
+                            "Contained file read failed (exit {status:?}): {}",
+                            String::from_utf8_lossy(&stderr).trim()
+                        )));
+                    }
+                    Ok(None)
+                },
+            );
+            let chunks = std::pin::pin!(chunks);
+            let mut reader = tokio_util::io::StreamReader::new(chunks);
+            let mut header = [0; 7];
+            reader.read_exact(&mut header).await?;
+            let mode = match &header {
+                b"100644\n" => "100644",
+                b"100755\n" => "100755",
+                _ => bail!("Invalid contained file mode"),
+            };
+            crate::git::UntrackedFile::inspect(reader, mode, limit).await
+        };
+        let result = tokio::select! {
+            _ = self.closing.cancelled() => Err(anyhow!("SSH connection is closing")),
+            result = tokio::time::timeout_at(deadline, execute) => result.context("Untracked file read timed out").and_then(|v| v),
+        };
+        // The inspector can finish early on binary data or an invalid header.
+        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+        result
+    }
+
     pub async fn contained(&self, root: &str, relative: &str) -> Result<String> {
         crate::memory::relative(relative)?;
         let base = self.sftp.canonicalize(root).await?;
@@ -980,10 +1150,13 @@ pub(crate) async fn exec_bash_direct<G>(
     command: BashCommand<'_, G>,
 ) -> Result<RemoteBashOutput> {
     let routes = Routes::default();
-    let client = tokio::select! { biased;
+    let (client, transport_closed) = tokio::select! { biased;
         _ = command.stop.cancelled() => bail!("Command aborted"),
         _ = tokio::time::sleep_until(command.deadline) => return Ok(OutputTail::default().finish(None,true)),
-        client = connect_ssh(server, secret, root, routes.clone()) => Arc::new(client?),
+        connected = connect_ssh(server, secret, root, routes.clone()) => {
+            let (client, transport_closed) = connected?;
+            (Arc::new(client), transport_closed)
+        }
     };
     let closing = CancellationToken::new();
     let result = async {
@@ -1032,6 +1205,8 @@ pub(crate) async fn exec_bash_direct<G>(
                     return Err(error);
                 }
             }
+        } else {
+            transport_closed.cancelled().await;
         }
         Ok::<_, anyhow::Error>(())
     })
@@ -1185,6 +1360,79 @@ fn build_remote_bash_script(
     let command = quote(command);
     script.push_str(&format!("if command -v bash >/dev/null 2>&1; then exec bash -c {command} </dev/null; else exec sh -c {command} </dev/null; fi"));
     script
+}
+
+// The selected folder is the trusted root. Each descendant directory is opened
+// without following links and becomes the next lookup base through fchdir.
+pub(super) fn contained_read_command(root: &str, relative: &str) -> String {
+    const PYTHON: &str = r#"import os, stat, sys
+root, path = sys.argv[1:]
+parts = path.split("/")
+if any(p in ("", ".", "..") for p in parts):
+    sys.exit("invalid relative path")
+directory = os.O_RDONLY | os.O_DIRECTORY
+fd = os.open(root, directory)
+os.fchdir(fd)
+os.close(fd)
+for part in parts[:-1]:
+    fd = os.open(part, directory | os.O_NOFOLLOW)
+    os.fchdir(fd)
+    os.close(fd)
+leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+mode = os.fstat(leaf).st_mode
+if not stat.S_ISREG(mode):
+    sys.exit("expected a regular file")
+out = os.fdopen(1, "wb")
+out.write(b"100755\n" if mode & stat.S_IXUSR else b"100644\n")
+while True:
+    chunk = os.read(leaf, 65536)
+    if not chunk:
+        break
+    out.write(chunk)
+out.close()
+"#;
+    const PERL: &str = r#"use strict;
+use warnings;
+use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK O_DIRECTORY);
+my ($root, $path) = @ARGV;
+my @parts = split m{/}, $path, -1;
+die "invalid relative path" unless @parts && !grep { $_ eq '' || $_ eq '.' || $_ eq '..' } @parts;
+my $leaf = pop @parts;
+my $directory = O_RDONLY | O_DIRECTORY | O_NONBLOCK;
+sysopen(my $base, $root, $directory) or die "open root: $!";
+chdir($base) or die "enter root: $!";
+for my $part (@parts) {
+    sysopen(my $dir, $part, $directory | O_NOFOLLOW) or die "open directory: $!";
+    -d $dir && chdir($dir) or die "enter directory: $!";
+}
+sysopen(my $file, $leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or die "open file: $!";
+-f $file or die "expected a regular file";
+my $mode = (stat $file)[2] // die "stat: $!";
+binmode STDOUT;
+print(($mode & 0100) ? "100755\n" : "100644\n") or die "write: $!";
+while (1) {
+    my $n = sysread($file, my $buf, 65536);
+    defined $n or die "read: $!";
+    last unless $n;
+    print $buf or die "write: $!";
+}
+close STDOUT or die "close: $!";
+"#;
+    let python = quote(PYTHON);
+    let perl = quote(PERL);
+    let probe = quote("import os,stat,sys; sys.exit(0 if all(hasattr(os,k) for k in ('O_NOFOLLOW','O_NONBLOCK','O_DIRECTORY','fchdir')) else 1)");
+    let script = format!(
+        "if python3 -EsS -c {probe} >/dev/null 2>&1; then exec python3 -EsS -c {python} \"$@\"; \
+        elif perl -MFcntl=O_RDONLY,O_NOFOLLOW,O_NONBLOCK,O_DIRECTORY -e 1 >/dev/null 2>&1; then exec perl -e {perl} -- \"$@\"; \
+        elif python -EsS -c {probe} >/dev/null 2>&1; then exec python -EsS -c {python} \"$@\"; \
+        else echo 'Contained file read requires python3, perl, or python' >&2; exit 127; fi"
+    );
+    format!(
+        "sh -c {} sh {} {}",
+        quote(&script),
+        quote(root),
+        quote(relative)
+    )
 }
 
 pub fn quote(v: &str) -> String {
@@ -1548,6 +1796,7 @@ mod tests {
             );
         let pin = tmp.path().join("pin");
         let handler = ClientHandler {
+            _transport_lifetime: CancellationToken::new().drop_guard(),
             host: "fixture".into(),
             port: 22,
             pin: pin.clone(),

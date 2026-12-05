@@ -328,6 +328,58 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
   }
 }, 20000);
 
+it("uses Pi's configured default on open, main model reset, and an inherited Side Chat turn", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-default-model-"));
+  const dir = join(home, ".pi", "agent");
+  await mkdir(dir, { recursive: true });
+  const requests: string[] = [];
+  const server = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    requests.push(JSON.parse(text).model);
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(anthropicStream());
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const baseUrl = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  await writeFile(join(dir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
+  await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl } } }));
+  const main = start("local-sidecar", home, { PI_OFFLINE: "1" });
+  const side = start("local-sidecar", home, { PI_OFFLINE: "1" });
+  try {
+    const available = (await main.call("runtime.listModels", {})).models.filter(m => m.hasAuth);
+    const first = available[0]!;
+    const configured = available.find(m => m.provider === "anthropic" && m.id !== first.id)!;
+    expect(configured.fullId).not.toBe(first.fullId);
+    await writeFile(join(dir, "settings.json"), JSON.stringify({ defaultProvider: configured.provider, defaultModel: configured.id }));
+
+    const parent = openParams("project");
+    expect((await main.call("session.open", parent)).model).toBe(configured.fullId);
+    await main.call("session.updateConfig", { sessionId: parent.session.id, model: first.fullId });
+    expect((await main.call("session.open", parent)).model).toBe(first.fullId);
+    const chat = openParams("project");
+    chat.session.id = chat.rootSessionId = "side";
+    chat.session.sessionKind = "side_chat";
+    chat.session.parentSessionId = parent.session.id;
+    chat.readOnly = true;
+    chat.effectiveModel = first.fullId;
+    expect((await side.call("session.open", chat)).model).toBe(first.fullId);
+
+    await main.call("session.updateConfig", { sessionId: parent.session.id, model: null });
+    expect((await main.call("session.open", parent)).model).toBe(configured.fullId);
+    await main.call("session.prompt", { sessionId: parent.session.id, text: "main", effectiveModel: null });
+    await main.settled;
+    await side.call("session.prompt", { sessionId: chat.session.id, text: "side", effectiveModel: null });
+    await side.settled;
+    expect(requests).toEqual([configured.id, configured.id]);
+  } finally {
+    await Promise.all([main.end(), side.end()]);
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 20000);
+
 it.each([
   ["success", "open cancelled"],
   ["creation failure", "fixture creation failed"],
@@ -900,7 +952,7 @@ it.each([false, true])("aborts an unfinished gateway response (headers sent: %s)
   }
 }, 10000);
 
-it("runs a custom OpenAI-compatible model through the SSH agent gateway", async () => {
+it.each(["subagent", "side_chat"] as const)("routes custom %s models through the SSH agent gateway", async kind => {
   const home = await mkdtemp(join(tmpdir(), "marisa-custom-"));
   const requests: { url: string; auth: string | undefined; token: string | string[] | undefined; body: any }[] = [];
   const gateway = createServer(async (req, res) => {
@@ -919,7 +971,7 @@ it("runs a custom OpenAI-compatible model through the SSH agent gateway", async 
   await once(gateway, "listening");
   const rt = start("remote-agent", home);
   try {
-    const p = openParams("subagent");
+    const p = openParams(kind === "side_chat" ? "folder" : "subagent");
     p.cwd = home;
     const url = "http://127.0.0.1:" + (gateway.address() as AddressInfo).port;
     const provider = "marisa-custom-test";
@@ -935,8 +987,22 @@ it("runs a custom OpenAI-compatible model through the SSH agent gateway", async 
         thinkingLevels: ["off", "low"], defaultThinkingLevel: "low",
       }],
     }] };
-    expect(await rt.call("runtime.ping", {})).toMatchObject({ customModels: true, agentTools: true, approvalRecheck: true, serverBash: true });
-    expect(await rt.call("session.open", p)).toEqual({ sessionId: "s", model: p.session.model });
+    const modelB = p.session.model;
+    const providerC = "marisa-custom-next";
+    if (kind === "side_chat") {
+      p.session.sessionKind = "side_chat";
+      p.session.parentSessionId = "parent";
+      p.readOnly = true;
+      p.context.project.defaultModel = "project-default/a";
+      p.session.model = null;
+      p.effectiveModel = modelB;
+      p.effectiveThinkingLevel = "low";
+      p.customModelGateway.providers.push({ ...p.customModelGateway.providers[0]!, id: providerC,
+        baseUrl: "http://second.test/v1", models: [{ ...p.customModelGateway.providers[0]!.models[0]!, id: "new-model",
+          thinkingLevels: ["off", "low", "high"] }] });
+    }
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ customModels: true, agentTools: true, approvalRecheck: true, serverBash: true, sideChat: true });
+    expect(await rt.call("session.open", p)).toEqual({ sessionId: "s", model: modelB });
     await rt.call("session.prompt", { sessionId: "s", text: "Test the custom model" });
     await rt.settled;
     expect(requests).toEqual([expect.objectContaining({
@@ -945,9 +1011,82 @@ it("runs a custom OpenAI-compatible model through the SSH agent gateway", async 
       body: expect.objectContaining({ model: "test/reasoner", max_tokens: 512, reasoning_effort: "low" }),
     })]);
     expect(rt.events.some(event => event.payload.kind === "message_end" && event.payload.text === "custom SSH reply")).toBe(true);
+    if (kind === "side_chat") {
+      await vi.waitFor(() => expect(rt.events.some(e => e.payload.kind === "status_changed" && e.payload.status === "idle" && e.payload.turnId)).toBe(true));
+      await rt.call("session.prompt", { sessionId: "s", text: "Use updated parent settings",
+        effectiveModel: providerC + "/new-model", effectiveThinkingLevel: "high", customModelGateway: p.customModelGateway });
+      await vi.waitFor(() => expect(requests).toHaveLength(2));
+      expect(requests[1]).toMatchObject({
+        url: "/llm/" + providerC + "/http://second.test/v1/chat/completions", token: "custom-token",
+        body: { model: "new-model", reasoning_effort: "high" },
+      });
+    }
   } finally {
     await rt.end();
     gateway.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it.each(["folder", "project"] as const)("projects fresh %s context on read-only turns and restores full tools on promotion", async scope => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-side-chat-"));
+  const requests: any[] = [];
+  const gateway = createServer(async (req, res) => {
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    requests.push(JSON.parse(data));
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end(anthropicStream());
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const url = "http://127.0.0.1:" + (gateway.address() as AddressInfo).port;
+  const project = scope === "project";
+  if (project) {
+    const dir = join(home, ".pi", "agent");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
+    await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl: url } } }));
+  }
+  const rt = start(project ? "local-sidecar" : "remote-agent", home, { PI_OFFLINE: "1" });
+  try {
+    const p = openParams(scope);
+    if (!project) p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.session.sessionKind = "side_chat";
+    p.session.parentSessionId = "main";
+    if (!project) p.proxyConfig = { llmGatewayUrl: url,
+      llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+    p.mainSessionContext = "parent snapshot one";
+    expect((await rt.call("runtime.ping", {})).sideChat).toBe(true);
+    await expect(rt.call("session.open", p)).rejects.toThrow("read-only");
+    p.readOnly = true;
+    await rt.call("session.open", p);
+    const allowed = [...(project ? [] : ["read", "grep", "find", "ls"]), "server_list", "server_get", "project_get", "folder_list",
+      "folder_get", "task_list", "task_get", "memory_list", "memory_read"].sort();
+    for (let turn = 1; turn <= 2; turn++) {
+      await rt.call("session.prompt", { sessionId: "s", text: "question " + turn,
+        ...(turn === 2 ? { mainSessionContext: "parent snapshot two" } : {}) });
+      await vi.waitFor(() => expect(rt.events.filter(e =>
+        e.payload.kind === "status_changed" && e.payload.status === "idle" && e.payload.turnId)).toHaveLength(turn));
+      expect(requests[turn - 1].tools.map((t: { name: string }) => t.name).sort()).toEqual(allowed);
+      const system = JSON.stringify(requests[turn - 1].system);
+      expect(system).toContain("read-only /btw");
+      expect(system).toContain(turn === 1 ? "parent snapshot one" : "parent snapshot two");
+      if (turn === 2) expect(system).not.toContain("parent snapshot one");
+      expect(rt.lines.join("\n")).not.toContain("parent snapshot");
+    }
+    await rt.call("session.close", { sessionId: "s" });
+    await rt.call("session.open", { ...p, readOnly: false, initialJsonlLines: [...rt.lines], mainSessionContext: null,
+      session: { ...p.session, sessionKind: "standard", parentSessionId: null } });
+    await rt.call("session.prompt", { sessionId: "s", text: "promoted" });
+    await vi.waitFor(() => expect(requests).toHaveLength(3));
+    expect(requests[2].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "todo", "memory_edit"]));
+    expect(JSON.stringify(requests[2].system)).not.toContain("parent snapshot");
+  } finally {
+    await rt.end();
+    gateway.closeAllConnections();
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
     await rm(home, { recursive: true, force: true });
   }
 });

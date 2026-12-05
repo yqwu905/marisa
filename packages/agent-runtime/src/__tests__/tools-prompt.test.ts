@@ -27,8 +27,8 @@ it("routes every tool through its typed host callback and supplies session-owned
     ["task_update", { taskIdOrKey: "t", appendNote: "progress", status: "done" }, "task.update",
       { ...owner, taskIdOrKey: "t", patch: { status: "done", appendNote: note } }],
     ["memory_list", {}, "memory.list", project], ["memory_read", { path: "MEMORY.md" }, "memory.read", project],
-    ["memory_write", { path: "x", content: "y" }, "memory.write", project],
-    ["memory_edit", { path: "x", oldText: "a", newText: "b" }, "memory.edit", project],
+    ["memory_write", { path: "x", content: "y" }, "memory.write", owner],
+    ["memory_edit", { path: "x", oldText: "a", newText: "b" }, "memory.edit", owner],
   ];
   const registerTool = vi.fn();
   registerTools({ registerTool } as never, tools);
@@ -45,6 +45,7 @@ it("routes every tool through its typed host callback and supplies session-owned
     const names = (nodeHost: string) => marisaTools({} as HostClient, { ...session, nodeHost }, turn, guard).map(t => t.name);
     expect(names("local")).toEqual([...cases.map(c => c[0]), "server_bash", "subagent"]);
     expect(names("ssh-1")).toEqual([...cases.map(c => c[0]), "subagent"]);
+    expect(marisaTools({} as HostClient, { ...session, nodeHost: "local" }, turn, guard, true).map(t => t.name)).not.toContain("server_bash");
   }
 });
 
@@ -101,8 +102,11 @@ it("places optional public servers before folders and directs simple work to ser
   context.servers = [{ name: "build|box", id: "ssh-1", host: "build.test" } as NonNullable<typeof context.servers>[number]];
   const prompt = orientation(session, context);
   const remotePrompt = orientation({ scope: "subagent", nodeHost: "ssh-1" }, context);
+  const readOnlyPrompt = orientation(session, context, true);
   expect(remotePrompt).not.toContain("server_bash");
   expect(remotePrompt).not.toContain("Servers\n");
+  expect(readOnlyPrompt).not.toContain("server_bash");
+  expect(readOnlyPrompt).not.toContain("Servers\n");
   expect(prompt).toContain("server_bash directly for simple");
   expect(prompt).toContain("subagent for multi-step");
   expect(prompt).toContain("| Name | ID | Host |\n| --- | --- | --- |\n| build\\|box | ssh-1 | build.test |\nFolders\n");

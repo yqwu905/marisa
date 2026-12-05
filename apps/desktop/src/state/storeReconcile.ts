@@ -156,16 +156,34 @@ export function collectProjectSeedSessionIds<T extends SubagentLinkLike>(
   return seeds;
 }
 
+export function resolveDeletedSessionIds<T extends SubagentLinkLike>(
+  seedIds: Iterable<string>,
+  sources: SessionGraphSources<T>,
+  exactIds = false
+): Set<string> {
+  if (exactIds) {
+    const exact = new Set<string>();
+    for (const id of seedIds) {
+      if (id) exact.add(id);
+    }
+    return exact;
+  }
+  return collectCascadeSessionIds(seedIds, sources);
+}
+
 export function pruneSessionList(
   prev: AgentSessionRecord[],
-  removedIds: ReadonlySet<string>
+  removedIds: ReadonlySet<string>,
+  exactIds = false
 ): AgentSessionRecord[] {
   if (removedIds.size === 0 || prev.length === 0) return prev;
-  const expanded = collectCascadeSessionIds(removedIds, {
-    sessions: prev,
-    sessionsByProject: {},
-    subagentsByParent: {},
-  });
+  const expanded = exactIds
+    ? removedIds
+    : collectCascadeSessionIds(removedIds, {
+        sessions: prev,
+        sessionsByProject: {},
+        subagentsByParent: {},
+      });
   const filtered = prev.filter((s) => !expanded.has(s.id));
   return filtered.length === prev.length ? prev : filtered;
 }
@@ -525,7 +543,14 @@ function mergeSessionRecordWithLive(
   if (!keepLiveStatus && !keepLiveConfig) return snap;
   return {
     ...snap,
-    ...(keepLiveStatus ? { status: live.status, title: live.title } : {}),
+    ...(keepLiveStatus
+      ? {
+          status: live.status,
+          title: live.title,
+          sessionKind: live.sessionKind,
+          parentSessionId: live.parentSessionId,
+        }
+      : {}),
     ...(keepLiveConfig
       ? {
           model: live.model,
@@ -544,17 +569,32 @@ export function reconcileSessionSnapshot(
   projectId: string,
   startSeq: number
 ): AgentSessionRecord[] {
-  const excluded = collectDeletedIdsInRecords(tracker, [...snapshot, ...prev]);
   const prevById = new Map(prev.map((s) => [s.id, s]));
+  // Merge authoritative live fields (including promoted sessionKind / detached parentSessionId)
+  // BEFORE computing cascade exclusions so deleting a former parent cannot hide a promoted session.
+  const mergedSnapshot = snapshot.map((snap) =>
+    mergeSessionRecordWithLive(tracker, snap, prevById.get(snap.id), startSeq)
+  );
+  // Deduplicate by session id so a fresh promoted snapshot record supersedes any stale
+  // cached row that still points at a deleted former parent.
+  const authoritativeById = new Map<string, AgentSessionRecord>();
+  for (const live of prev) {
+    authoritativeById.set(live.id, live);
+  }
+  for (const rec of mergedSnapshot) {
+    authoritativeById.set(rec.id, rec);
+  }
+  const excluded = collectDeletedIdsInRecords(
+    tracker,
+    Array.from(authoritativeById.values())
+  );
   const seen = new Set<string>();
   const result: AgentSessionRecord[] = [];
 
-  for (const snap of snapshot) {
-    if (excluded.has(snap.id)) continue;
-    seen.add(snap.id);
-    result.push(
-      mergeSessionRecordWithLive(tracker, snap, prevById.get(snap.id), startSeq)
-    );
+  for (const rec of mergedSnapshot) {
+    if (excluded.has(rec.id)) continue;
+    seen.add(rec.id);
+    result.push(rec);
   }
 
   for (const live of prev) {

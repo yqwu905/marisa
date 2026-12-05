@@ -1,6 +1,6 @@
 use crate::{
     coordinator::Core,
-    db::{field, Table::*},
+    db::{field, ExpectedRole, Table::*},
     files,
     models::*,
     notifications::{NotificationClick, PendingNotificationClick},
@@ -261,19 +261,25 @@ pub async fn delete_memory_file(c: App<'_>, project_id: String, path: String) ->
 }
 #[tauri::command]
 pub async fn list_sessions(c: App<'_>, project_id: String) -> Reply<Vec<AgentSessionRecord>> {
-    take(json!(c.db.list(Sessions, Some(&project_id))?))
+    take(json!(c.list_sessions(Some(&project_id))?))
 }
 #[tauri::command]
 pub async fn create_session(c: App<'_>, input: CreateSessionInput) -> Reply<AgentSessionRecord> {
     Ok(c.create_session(&input).await?)
 }
 #[tauri::command]
-pub async fn delete_session(c: App<'_>, session_id: String) -> Reply<DeleteCascadeResult> {
-    Ok(c.delete_session(&session_id).await?)
+pub async fn delete_session(
+    c: App<'_>,
+    session_id: String,
+    expected_session_kind: Option<SessionKind>,
+    request: tauri::ipc::Request<'_>,
+) -> Reply<DeleteCascadeResult> {
+    let role = expected_role(expected_session_kind, &request)?;
+    Ok(c.delete_session_checked(&session_id, &role).await?)
 }
 #[tauri::command]
 pub async fn get_session_messages(c: App<'_>, session_id: String) -> Reply<Vec<ChatMessageView>> {
-    c.db.get(Sessions, &session_id)?;
+    c.get_session(&session_id)?;
     let mut messages = c.history.messages(&session_id)?;
     if let Err(e) = c.db.enrich_messages(&session_id, &mut messages) {
         log::warn!("Could not enrich chat history for {session_id}: {e:#}");
@@ -291,15 +297,34 @@ pub async fn get_global_token_stats(
 ) -> Reply<GlobalTokenStatsResponse> {
     Ok(c.db.global_token_stats(query.unwrap_or_default())?)
 }
+fn expected_role(
+    kind: Option<SessionKind>,
+    request: &tauri::ipc::Request<'_>,
+) -> Reply<ExpectedRole> {
+    // Tauri's Option argument deserializer would collapse an explicit null and an omitted parent.
+    let tauri::ipc::InvokeBody::Json(args) = request.body() else {
+        return Err(anyhow::anyhow!("JSON arguments required").into());
+    };
+    let parent = args
+        .get("expectedParentSessionId")
+        .map(|v| serde_json::from_value::<Option<String>>(v.clone()))
+        .transpose()?;
+    Ok(ExpectedRole { kind, parent })
+}
 #[tauri::command]
 pub async fn send_session_prompt(
     c: App<'_>,
     session_id: String,
     text: String,
     streaming_behavior: Option<String>,
+    expected_session_kind: Option<SessionKind>,
+    request: tauri::ipc::Request<'_>,
 ) -> Reply<bool> {
-    Ok(c.prompt(&session_id, &text, streaming_behavior.as_deref())
-        .await?)
+    let role = expected_role(expected_session_kind, &request)?;
+    Ok(
+        c.prompt(&session_id, &text, streaming_behavior.as_deref(), role)
+            .await?,
+    )
 }
 #[tauri::command]
 pub async fn abort_session(c: App<'_>, session_id: String) -> Reply<bool> {
@@ -458,4 +483,38 @@ pub async fn install_update(
 pub async fn open_update_release_page(c: App<'_>) -> Reply<bool> {
     c.updater.open_release_page()?;
     Ok(true)
+}
+
+#[tauri::command]
+pub async fn create_side_chat(c: App<'_>, input: CreateSideChatInput) -> Reply<AgentSessionRecord> {
+    Ok(c.create_side_chat(&input).await?)
+}
+#[tauri::command]
+pub async fn promote_side_chat(
+    c: App<'_>,
+    session_id: String,
+    title: Option<String>,
+) -> Reply<AgentSessionRecord> {
+    Ok(c.promote_side_chat(&session_id, title).await?)
+}
+#[tauri::command]
+pub async fn get_git_diff_summary(c: App<'_>, folder_id: String) -> Reply<GitDiffSummary> {
+    let folder = c.folder(&folder_id)?;
+    let remote = c.connected_remote(&folder)?;
+    Ok(crate::git::Repository::new(&folder, remote.as_deref())
+        .summary()
+        .await?)
+}
+#[tauri::command]
+pub async fn get_git_file_diff(
+    c: App<'_>,
+    folder_id: String,
+    path: String,
+    max_bytes: Option<usize>,
+) -> Reply<GitFileDiff> {
+    let folder = c.folder(&folder_id)?;
+    let remote = c.connected_remote(&folder)?;
+    Ok(crate::git::Repository::new(&folder, remote.as_deref())
+        .file_diff(&path, max_bytes)
+        .await?)
 }

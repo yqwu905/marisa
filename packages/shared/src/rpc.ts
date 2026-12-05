@@ -96,7 +96,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; approvalRecheck?: boolean; codexLogin?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; approvalRecheck?: boolean; codexLogin?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -105,6 +105,10 @@ export interface RuntimeRpcMethods {
   };
   "session.open": {
     params: {
+      readOnly?: boolean;
+      mainSessionContext?: string | null;
+      effectiveModel?: string | null;
+      effectiveThinkingLevel?: string | null;
       session: AgentSessionRecord;
       rootSessionId: string;
       cwd: string | null;
@@ -121,6 +125,9 @@ export interface RuntimeRpcMethods {
     params: {
       sessionId: string;
       text: string;
+      mainSessionContext?: string | null;
+      effectiveModel?: string | null;
+      effectiveThinkingLevel?: string | null;
       streamingBehavior?: "steer" | "followUp";
       customModelGateway?: CustomModelGateway | null;
       smartApprovalModel?: string | null;
@@ -237,12 +244,12 @@ export interface HostCallbackRpcMethods {
     result: { path: string; content: string | null };
   };
   "host.memory.write": {
-    params: { projectId: string; path: string; content: string };
+    params: { sessionId?: string; projectId: string; path: string; content: string };
     result: { path: string; sizeBytes: number };
   };
   "host.memory.edit": {
     params: {
-      projectId: string;
+      sessionId?: string; projectId: string;
       path: string;
       oldText: string;
       newText: string;

@@ -1,20 +1,20 @@
-import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BarChart3,
   Columns3,
-  Eye,
+  FileText,
+  GitBranch,
   Loader2,
   MessageSquare,
-  PanelRightClose,
-  PanelRightOpen,
   Plus,
   Settings,
-  Terminal as TerminalIcon,
   X,
 } from "lucide-react";
 import {
   TAURI_EVENTS,
+  type AgentSessionRecord,
+  type GitDiffSummary,
   type NotificationClickedEvent,
   type ProjectFolder,
   type ProjectTask,
@@ -36,34 +36,129 @@ import { Sidebar } from "./components/Sidebar";
 import { SidebarResizeHandle } from "./components/SidebarResizeHandle";
 import { ChatPane } from "./components/ChatPane";
 import { TaskBoardPanel } from "./components/TaskBoardPanel";
-import { MemoryPanel } from "./components/MemoryPanel";
-import { SubagentDetailPanel } from "./components/SubagentDetailPanel";
+import { RightPanelTriggerBar } from "./components/RightPanelTriggerBar";
+import { RightPanelShell } from "./components/RightPanelShell";
 import { ProjectModal } from "./components/ProjectModal";
 import { SettingsView, type SettingsTabId } from "./components/SettingsView";
 import { TokenStatsPanel } from "./components/TokenStatsPanel";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateModal, type BlockedActiveWorkState } from "./components/UpdateModal";
+import {
+  folderCacheKey,
+  isSideChatDetachedError,
+  isSideChatSession,
+  isStandardSession,
+  makeDiffPopoutId,
+  makeFilePopoutId,
+  mergeRestoredDraft,
+  nextTerminalLabel,
+  readStoredRightPanelState,
+  resolveNotificationSessionTarget,
+  resolveTargetFolder,
+  shouldShowRightPanel,
+  sideChatDraftKey,
+  toggleRightPanelState,
+  transferDraft,
+  writeStoredRightPanelState,
+  type CenterPopoutTab,
+  type RightPanelId,
+  type RightPanelVisibilityState,
+  type TerminalInstance,
+} from "./lib/rightPanel";
 import { useSidebarWidths } from "./lib/sidebarLayout";
 import { collectDescendantSubagents } from "./lib/subagents";
 import { readStoredThemeMode, useResolvedTheme } from "./lib/theme";
 
-const LazyFilePreviewTab = React.lazy(() => import("./components/FilePreviewTab"));
-const LazyTerminalTab = React.lazy(() => import("./components/TerminalTab"));
-
-type AuxTab =
-  | { id: string; kind: "preview"; folder: ProjectFolder }
-  | { id: string; kind: "terminal"; folder: ProjectFolder };
+const LazyFileViewerTab = React.lazy(() => import("./components/FileViewerTab"));
+const LazyGitDiffTab = React.lazy(() => import("./components/GitDiffTab"));
 
 type CenterTabId = "chat" | "tasks" | "settings" | "token-stats" | string;
 
 export const App: React.FC = () => {
   const store = useMarisaStore();
-  const [rightDrawerOpen, setRightDrawerOpen] = useState(true);
-  const [rightTab, setRightTab] = useState<"tasks" | "memory" | "subagent">("tasks");
+  const [rightPanelState, setRightPanelState] = useState<RightPanelVisibilityState>(
+    () => readStoredRightPanelState()
+  );
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
   const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(null);
+  const [manualFolderId, setManualFolderId] = useState<string | null>(null);
+  const [filesRefreshNonce, setFilesRefreshNonce] = useState(0);
 
-  const [auxTabs, setAuxTabs] = useState<AuxTab[]>([]);
+  const [popoutTabs, setPopoutTabs] = useState<CenterPopoutTab[]>([]);
+  const [terminals, setTerminals] = useState<TerminalInstance[]>([]);
+  const [activeTerminalByFolder, setActiveTerminalByFolder] = useState<
+    Record<string, string>
+  >({});
+  const [activeSideChatByMain, setActiveSideChatByMain] = useState<
+    Record<string, string>
+  >({});
+  const [detachedSideChatIds, setDetachedSideChatIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [sideChatDraftsByKey, setSideChatDraftsByKey] = useState<
+    Map<string, string>
+  >(() => new Map());
+
+  const markSideChatDetached = useCallback(
+    (mainId: string | null, sideChatId: string) => {
+      if (!sideChatId) return;
+      setDetachedSideChatIds((prev) => {
+        if (prev.has(sideChatId)) return prev;
+        const next = new Set(prev);
+        next.add(sideChatId);
+        return next;
+      });
+      if (mainId) {
+        setActiveSideChatByMain((prev) => {
+          if (prev[mainId] !== sideChatId) return prev;
+          const next = { ...prev };
+          delete next[mainId];
+          return next;
+        });
+      }
+    },
+    []
+  );
+
+  const setSideChatDraft = useCallback((key: string, value: string) => {
+    if (!key) return;
+    setSideChatDraftsByKey((prev) => {
+      const next = new Map(prev);
+      if (value) next.set(key, value);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+
+  const transferSideChatDraft = useCallback((fromKey: string, toKey: string) => {
+    if (!fromKey || !toKey || fromKey === toKey) return;
+    setSideChatDraftsByKey((prev) => transferDraft(prev, fromKey, toKey));
+  }, []);
+
+  const restoreSideChatDraft = useCallback((key: string, failedText: string) => {
+    if (!key || !failedText) return;
+    setSideChatDraftsByKey((prev) => {
+      const next = new Map(prev);
+      next.set(key, mergeRestoredDraft(prev.get(key), failedText));
+      return next;
+    });
+  }, []);
+
+  const [gitState, setGitState] = useState<{
+    folderKey: string;
+    summary: GitDiffSummary | null;
+    loading: boolean;
+    error: string | null;
+  }>({
+    folderKey: "",
+    summary: null,
+    loading: false,
+    error: null,
+  });
+  const [gitRefreshEpoch, setGitRefreshEpoch] = useState(0);
+  const gitReqSeqRef = useRef(0);
+  const skipNextManualResetRef = useRef(false);
+
   const [activeTabId, setActiveTabId] = useState<CenterTabId>("chat");
   const [tokenStatsTabOpen, setTokenStatsTabOpen] = useState(false);
   const [settingsTabOpen, setSettingsTabOpen] = useState(false);
@@ -232,14 +327,35 @@ export const App: React.FC = () => {
     verifyingNotificationClickRef.current = click;
     const seq = ++notificationVerifySeqRef.current;
     const startSessionRevision = sessionRevisionRef.current;
+    let verifiedSessions: AgentSessionRecord[] | null = null;
     void executeVerifiedNotificationNavigation(decision, {
-      fetchProjectSessions: (projectId) =>
-        notificationNavContextRef.current.fetchProjectSessions(projectId),
-      selectProjectSession: (projectId, sessionId) =>
-        notificationNavContextRef.current.selectProjectSession(
-          projectId,
+      fetchProjectSessions: async (projectId) => {
+        const latest =
+          await notificationNavContextRef.current.fetchProjectSessions(
+            projectId
+          );
+        verifiedSessions = latest;
+        return latest;
+      },
+      selectProjectSession: (projectId, sessionId) => {
+        const navCtx = notificationNavContextRef.current;
+        const candidates =
+          verifiedSessions ??
+          navCtx.sessionsByProject[projectId] ??
+          navCtx.sessions;
+        const resolved = resolveNotificationSessionTarget(
+          candidates,
           sessionId
-        ),
+        );
+        navCtx.selectProjectSession(projectId, resolved.mainSessionId);
+        if (resolved.sideChatId) {
+          setActiveSideChatByMain((prev) => ({
+            ...prev,
+            [resolved.mainSessionId]: resolved.sideChatId!,
+          }));
+          setRightPanelState({ open: true, panel: "sidechat" });
+        }
+      },
       openChatTab: () => setActiveTabId("chat"),
       isCurrentRequest: () => notificationVerifySeqRef.current === seq,
       isModalBlocking: () =>
@@ -407,10 +523,69 @@ export const App: React.FC = () => {
     ? store.tasks.filter((t) => t.projectId === activeProject.id)
     : [];
   const activeSession =
-    activeProjectSessions.find((s) => s.id === store.activeSessionId) ?? null;
+    activeProjectSessions.find(
+      (s) => s.id === store.activeSessionId && isStandardSession(s)
+    ) ?? null;
+
+  useEffect(() => {
+    setDetachedSideChatIds((prev) => {
+      if (prev.size === 0) return prev;
+      const presentSideChats = new Set(
+        store.sessions.filter((s) => isSideChatSession(s)).map((s) => s.id)
+      );
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (presentSideChats.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [store.sessions]);
+
+  const activeSideChats = useMemo(() => {
+    if (!activeSession) return [];
+    return activeProjectSessions
+      .filter(
+        (s) =>
+          isSideChatSession(s) &&
+          s.parentSessionId === activeSession.id &&
+          !detachedSideChatIds.has(s.id)
+      )
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }, [activeProjectSessions, activeSession, detachedSideChatIds]);
+
+  const activeSideChatId = useMemo(() => {
+    if (!activeSession) return null;
+    const preferred = activeSideChatByMain[activeSession.id];
+    if (preferred && activeSideChats.some((s) => s.id === preferred)) {
+      return preferred;
+    }
+    return activeSideChats[0]?.id ?? null;
+  }, [activeSession, activeSideChatByMain, activeSideChats]);
+
+  const sideChatRunning = activeSideChats.some(
+    (s) =>
+      s.status === "running" ||
+      s.status === "starting" ||
+      s.status === "waiting_approval" ||
+      s.status === "waiting_input"
+  );
+
   const activeSessionSubagents = useMemo(
-    () => collectDescendantSubagents(activeSession?.id ?? null, store.subagentsByParent),
+    () =>
+      collectDescendantSubagents(
+        activeSession?.id ?? null,
+        store.subagentsByParent
+      ),
     [activeSession?.id, store.subagentsByParent]
+  );
+  const subagentRunning = activeSessionSubagents.some(
+    (item) =>
+      item.run.subSession.status === "running" ||
+      item.run.subSession.status === "starting" ||
+      item.run.subSession.status === "waiting_approval" ||
+      item.run.subSession.status === "waiting_input"
   );
   const activeFolderMap = useMemo(
     () => new Map(activeProjectFolders.map((f) => [f.id, f])),
@@ -433,12 +608,16 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     setSelectedSubagentId(null);
-    setRightTab((curr) => (curr === "subagent" ? "tasks" : curr));
+    setRightPanelState((curr) =>
+      curr.panel === "subagent" ? { ...curr, panel: "tasks" } : curr
+    );
   }, [activeSession?.id]);
 
   useEffect(() => {
     if (activeSessionSubagents.length === 0) {
-      if (rightTab === "subagent") setRightTab("tasks");
+      setRightPanelState((curr) =>
+        curr.panel === "subagent" ? { ...curr, panel: "tasks" } : curr
+      );
       if (selectedSubagentId !== null) setSelectedSubagentId(null);
       return;
     }
@@ -450,34 +629,393 @@ export const App: React.FC = () => {
     ) {
       setSelectedSubagentId(activeSessionSubagents[0].run.subSession.id);
     }
-  }, [activeSessionSubagents, rightTab, selectedSubagentId]);
+  }, [activeSessionSubagents, selectedSubagentId]);
 
   const handleSelectSubagent = (subSessionId: string) => {
     setSelectedSubagentId(subSessionId);
-    setRightTab("subagent");
-    setRightDrawerOpen(true);
+    if (
+      activeTabId === "tasks" ||
+      activeTabId === "settings" ||
+      activeTabId === "token-stats"
+    ) {
+      setActiveTabId("chat");
+    }
+    setRightPanelState({ open: true, panel: "subagent" });
   };
 
   const recentSessions = useMemo(() => {
     const all = Object.values(store.sessionsByProject).flat();
-    const list = (all.length > 0 ? all : store.sessions).filter(
-      (s) => s.scope !== "subagent"
+    const list = (all.length > 0 ? all : store.sessions).filter((s) =>
+      isStandardSession(s)
     );
     return [...list].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }, [store.sessions, store.sessionsByProject]);
 
-  const openFilePreview = (folder: ProjectFolder) => {
-    const id = `preview-${folder.id}`;
-    setAuxTabs((prev) =>
-      prev.some((t) => t.id === id) ? prev : [...prev, { id, kind: "preview", folder }]
+  const targetFolder = useMemo(
+    () =>
+      resolveTargetFolder(activeProjectFolders, activeSession, manualFolderId),
+    [activeProjectFolders, activeSession, manualFolderId]
+  );
+
+  useEffect(() => {
+    writeStoredRightPanelState(rightPanelState);
+  }, [rightPanelState]);
+
+  // Reset manual folder override when switching project or active session
+  useEffect(() => {
+    if (skipNextManualResetRef.current) {
+      skipNextManualResetRef.current = false;
+      return;
+    }
+    setManualFolderId(null);
+  }, [activeProject?.id, activeSession?.id]);
+
+  const serverStatusById = useMemo(
+    () => new Map(store.servers.map((s) => [s.id, s.status])),
+    [store.servers]
+  );
+
+  const loadGitSummary = useCallback(async (folder: ProjectFolder) => {
+    const reqKey = folderCacheKey(folder);
+    const seq = ++gitReqSeqRef.current;
+    setGitState((prev) =>
+      prev.folderKey === reqKey
+        ? { ...prev, loading: true, error: null }
+        : { folderKey: reqKey, summary: null, loading: true, error: null }
+    );
+    try {
+      const res = await invokeCmd("get_git_diff_summary", {
+        folderId: folder.id,
+      });
+      if (seq !== gitReqSeqRef.current) return;
+      setGitState({
+        folderKey: reqKey,
+        summary: res,
+        loading: false,
+        error: null,
+      });
+      setGitRefreshEpoch((n) => n + 1);
+    } catch (e) {
+      if (seq !== gitReqSeqRef.current) return;
+      setGitState({
+        folderKey: reqKey,
+        summary: null,
+        loading: false,
+        error: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }, []);
+
+  const targetFolderKey = folderCacheKey(targetFolder);
+  const targetSshConnected =
+    !targetFolder ||
+    targetFolder.locationType === "local" ||
+    (targetFolder.sshServerId != null &&
+      serverStatusById.get(targetFolder.sshServerId) === "connected");
+
+  const showRightDrawer = shouldShowRightPanel(
+    rightPanelState.open,
+    Boolean(activeProject),
+    activeTabId
+  );
+
+  const diffPanelVisible = showRightDrawer && rightPanelState.panel === "diff";
+  const currentGitSummary =
+    gitState.folderKey === targetFolderKey ? gitState.summary : null;
+  const currentGitLoading =
+    gitState.folderKey === targetFolderKey
+      ? gitState.loading
+      : Boolean(targetFolder && (targetSshConnected || diffPanelVisible));
+  const currentGitError =
+    gitState.folderKey === targetFolderKey ? gitState.error : null;
+
+  // Refresh Git Diff summary when target folder changes, diff panel opens, or a session turn finishes
+  useEffect(() => {
+    if (!targetFolder) {
+      gitReqSeqRef.current += 1;
+      setGitState({ folderKey: "", summary: null, loading: false, error: null });
+      return;
+    }
+    if (!targetSshConnected && !diffPanelVisible) {
+      gitReqSeqRef.current += 1;
+      setGitState({
+        folderKey: targetFolderKey,
+        summary: null,
+        loading: false,
+        error: null,
+      });
+      return;
+    }
+    void loadGitSummary(targetFolder);
+  }, [
+    targetFolderKey,
+    targetSshConnected,
+    diffPanelVisible,
+    store.workspaceTurnRevision,
+    loadGitSummary,
+  ]);
+
+  const activeTerminalId = targetFolder
+    ? activeTerminalByFolder[targetFolder.id] ?? null
+    : null;
+
+  const handleSelectRightPanel = (panel: RightPanelId) => {
+    const next = toggleRightPanelState(rightPanelState, panel, activeTabId);
+    setRightPanelState({ open: next.open, panel: next.panel });
+    if (next.switchToChat) {
+      setActiveTabId("chat");
+    }
+    if (
+      next.open &&
+      next.panel === "terminal" &&
+      targetFolder &&
+      !terminals.some((t) => t.folder.id === targetFolder.id)
+    ) {
+      createTerminalInstance(targetFolder);
+    }
+  };
+
+  const openPopoutFile = (folder: ProjectFolder, path: string) => {
+    const id = makeFilePopoutId(folder.id, path);
+    setPopoutTabs((prev) =>
+      prev.some((t) => t.id === id)
+        ? prev
+        : [...prev, { id, kind: "file", folder, path }]
     );
     setActiveTabId(id);
   };
 
-  const openTerminal = (folder: ProjectFolder) => {
-    const id = `term-${folder.id}-${Date.now()}`;
-    setAuxTabs((prev) => [...prev, { id, kind: "terminal", folder }]);
+  const openPopoutDiff = (
+    folder: ProjectFolder,
+    initialFilePath?: string | null
+  ) => {
+    const id = makeDiffPopoutId(folder.id);
+    setPopoutTabs((prev) =>
+      prev.some((t) => t.id === id)
+        ? prev.map((t) =>
+            t.id === id && t.kind === "diff"
+              ? { ...t, folder, initialFilePath }
+              : t
+          )
+        : [...prev, { id, kind: "diff", folder, initialFilePath }]
+    );
     setActiveTabId(id);
+  };
+
+  const closePopoutTab = (tabId: string) => {
+    setPopoutTabs((prev) => prev.filter((t) => t.id !== tabId));
+    if (activeTabId === tabId) {
+      setActiveTabId("chat");
+    }
+  };
+
+  const createTerminalInstance = (folder: ProjectFolder) => {
+    const id = `term-${folder.id}-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 6)}`;
+    setTerminals((prev) => [
+      ...prev,
+      { id, folder, label: nextTerminalLabel(prev, folder) },
+    ]);
+    setActiveTerminalByFolder((prev) => ({ ...prev, [folder.id]: id }));
+  };
+
+  const closeTerminalInstance = (termId: string) => {
+    setTerminals((prev) => {
+      const closing = prev.find((t) => t.id === termId);
+      const next = prev.filter((t) => t.id !== termId);
+      if (closing) {
+        const remainingInFolder = next.filter(
+          (t) => t.folder.id === closing.folder.id
+        );
+        setActiveTerminalByFolder((curr) => {
+          if (curr[closing.folder.id] !== termId) return curr;
+          const copy = { ...curr };
+          if (remainingInFolder.length > 0) {
+            copy[closing.folder.id] =
+              remainingInFolder[remainingInFolder.length - 1].id;
+          } else {
+            delete copy[closing.folder.id];
+          }
+          return copy;
+        });
+      }
+      return next;
+    });
+  };
+
+  const focusFolderInRightPanel = (
+    folder: ProjectFolder,
+    panel: "files" | "terminal"
+  ) => {
+    if (folder.projectId !== store.activeProjectId) {
+      skipNextManualResetRef.current = true;
+      store.setActiveProjectId(folder.projectId);
+    }
+    setManualFolderId(folder.id);
+    if (
+      activeTabId === "tasks" ||
+      activeTabId === "settings" ||
+      activeTabId === "token-stats"
+    ) {
+      setActiveTabId("chat");
+    }
+    setRightPanelState({ open: true, panel });
+    if (panel === "terminal") {
+      const existing = terminals.find((t) => t.folder.id === folder.id);
+      if (existing) {
+        setActiveTerminalByFolder((prev) => ({
+          ...prev,
+          [folder.id]: existing.id,
+        }));
+      } else {
+        createTerminalInstance(folder);
+      }
+    }
+  };
+
+  const openFilePreview = (folder: ProjectFolder) => {
+    focusFolderInRightPanel(folder, "files");
+  };
+
+  const openTerminal = (folder: ProjectFolder) => {
+    focusFolderInRightPanel(folder, "terminal");
+  };
+
+  const handleCreateSideChat = async (
+    title?: string
+  ): Promise<AgentSessionRecord | null> => {
+    if (!activeSession) return null;
+    const rec = await store.createSideChat({
+      parentSessionId: activeSession.id,
+      title,
+    });
+    setActiveSideChatByMain((prev) => ({
+      ...prev,
+      [activeSession.id]: rec.id,
+    }));
+    setRightPanelState({ open: true, panel: "sidechat" });
+    return rec;
+  };
+
+  const handleSendSidePrompt = async (
+    text: string,
+    targetSideChatId?: string | null,
+    streamingBehavior?: "steer" | "followUp"
+  ) => {
+    if (!activeSession) return;
+    let sid = targetSideChatId ?? null;
+    if (!sid) {
+      sid = activeSideChatId;
+      if (!sid || !activeSideChats.some((s) => s.id === sid)) {
+        const rec = await handleCreateSideChat();
+        if (!rec) return;
+        sid = rec.id;
+      }
+    }
+    try {
+      await store.sendPrompt(sid, text, streamingBehavior, {
+        expectedSessionKind: "side_chat",
+        expectedParentSessionId: activeSession.id,
+      });
+    } catch (err) {
+      if (isSideChatDetachedError(err)) {
+        markSideChatDetached(activeSession.id, sid);
+        if (activeProject) {
+          await store.refreshProjectData(activeProject.id).catch(() => {});
+        }
+      }
+      throw err;
+    }
+  };
+
+  const handleSendBtwFromMainChat = async (
+    promptText: string
+  ): Promise<boolean> => {
+    if (!activeSession) return false;
+    if (
+      activeTabId === "tasks" ||
+      activeTabId === "settings" ||
+      activeTabId === "token-stats"
+    ) {
+      setActiveTabId("chat");
+    }
+    const mainId = activeSession.id;
+    const rec = await handleCreateSideChat();
+    if (!rec) return false;
+    if (promptText) {
+      try {
+        await store.sendPrompt(rec.id, promptText, undefined, {
+          expectedSessionKind: "side_chat",
+          expectedParentSessionId: mainId,
+        });
+      } catch (err) {
+        if (isSideChatDetachedError(err)) {
+          markSideChatDetached(mainId, rec.id);
+          if (activeProject) {
+            void store.refreshProjectData(activeProject.id);
+          }
+          return false;
+        }
+        restoreSideChatDraft(sideChatDraftKey(mainId, rec.id), promptText);
+        return true;
+      }
+    }
+    return true;
+  };
+
+  const handleDeleteSideChat = async (sideChatId: string) => {
+    const mainId = activeSession?.id ?? null;
+    try {
+      await store.deleteSession(sideChatId, {
+        expectedSessionKind: "side_chat",
+        ...(mainId ? { expectedParentSessionId: mainId } : {}),
+      });
+    } catch (err) {
+      if (isSideChatDetachedError(err)) {
+        markSideChatDetached(mainId, sideChatId);
+        if (activeProject) {
+          void store.refreshProjectData(activeProject.id);
+        }
+      }
+      throw err;
+    }
+    if (mainId) {
+      setSideChatDraft(sideChatDraftKey(mainId, sideChatId), "");
+      setActiveSideChatByMain((prev) => {
+        if (prev[mainId] !== sideChatId) return prev;
+        const remaining = activeSideChats.filter((s) => s.id !== sideChatId);
+        const next = { ...prev };
+        if (remaining[0]) next[mainId] = remaining[0].id;
+        else delete next[mainId];
+        return next;
+      });
+    }
+  };
+
+  const handlePromoteSideChat = async (sideChatId: string) => {
+    const mainId = activeSession?.id ?? null;
+    try {
+      await store.promoteSideChat(sideChatId);
+    } catch (err) {
+      if (isSideChatDetachedError(err)) {
+        markSideChatDetached(mainId, sideChatId);
+        if (activeProject) {
+          void store.refreshProjectData(activeProject.id);
+        }
+      }
+      throw err;
+    }
+    if (mainId) {
+      setSideChatDraft(sideChatDraftKey(mainId, sideChatId), "");
+      setActiveSideChatByMain((prev) => {
+        if (prev[mainId] !== sideChatId) return prev;
+        const next = { ...prev };
+        delete next[mainId];
+        return next;
+      });
+    }
+    setActiveTabId("chat");
   };
 
   const openTokenStats = (projectId?: string | null) => {
@@ -509,38 +1047,33 @@ export const App: React.FC = () => {
     }
   };
 
-  const closeAuxTab = (tabId: string) => {
-    setAuxTabs((prev) => prev.filter((t) => t.id !== tabId));
-    if (activeTabId === tabId) {
-      setActiveTabId("chat");
-    }
-  };
-
-  // Sync open file preview / terminal tab metadata when folders are edited
+  // Sync open popout tabs & right-panel terminal metadata when folders are edited
   useEffect(() => {
     const allFolders = Object.values(store.foldersByProject).flat();
     const source = allFolders.length > 0 ? allFolders : store.folders;
     if (source.length === 0) return;
     const byId = new Map(source.map((f) => [f.id, f]));
-    setAuxTabs((prev) => {
+    const syncFolder = <T extends { folder: ProjectFolder }>(prev: T[]): T[] => {
       let changed = false;
-      const next = prev.map((tab) => {
-        const latest = byId.get(tab.folder.id);
+      const next = prev.map((item) => {
+        const latest = byId.get(item.folder.id);
         if (
           latest &&
-          (latest.alias !== tab.folder.alias ||
-            latest.path !== tab.folder.path ||
-            latest.locationType !== tab.folder.locationType ||
-            latest.sshServerId !== tab.folder.sshServerId ||
-            latest.updatedAt !== tab.folder.updatedAt)
+          (latest.alias !== item.folder.alias ||
+            latest.path !== item.folder.path ||
+            latest.locationType !== item.folder.locationType ||
+            latest.sshServerId !== item.folder.sshServerId ||
+            latest.updatedAt !== item.folder.updatedAt)
         ) {
           changed = true;
-          return { ...tab, folder: latest };
+          return { ...item, folder: latest };
         }
-        return tab;
+        return item;
       });
       return changed ? next : prev;
-    });
+    };
+    setPopoutTabs(syncFolder);
+    setTerminals(syncFolder);
   }, [store.folders, store.foldersByProject]);
 
   const handleCreateProjectSession = async (projectId?: string) => {
@@ -616,18 +1149,18 @@ export const App: React.FC = () => {
     void store.updateSettings({ sidebarProjectMode: next });
   };
 
-  const activeAuxTab =
+  const activePopoutTab =
     activeTabId === "chat" ||
     activeTabId === "tasks" ||
     activeTabId === "settings" ||
     activeTabId === "token-stats"
       ? null
-      : auxTabs.find((t) => t.id === activeTabId) ?? null;
+      : popoutTabs.find((t) => t.id === activeTabId) ?? null;
   const showTokenStats = tokenStatsTabOpen && activeTabId === "token-stats";
   const showSettings = settingsTabOpen && activeTabId === "settings";
   const showTasksBoard = activeTabId === "tasks";
-  const showChat = !activeAuxTab && !showTokenStats && !showSettings && !showTasksBoard;
-  const showRightDrawer = rightDrawerOpen && Boolean(activeProject) && showChat;
+  const showChat =
+    !activePopoutTab && !showTokenStats && !showSettings && !showTasksBoard;
   const sidebarLayout = useSidebarWidths(showRightDrawer);
 
   const modalProject =
@@ -833,31 +1366,40 @@ export const App: React.FC = () => {
                 </div>
               )}
 
-              {auxTabs.map((tab) => {
+              {popoutTabs.map((tab) => {
                 const active = activeTabId === tab.id;
+                const label =
+                  tab.kind === "file"
+                    ? tab.path.split("/").pop() ?? tab.path
+                    : `Diff · ${tab.folder.alias}`;
                 return (
                   <div
                     key={tab.id}
                     onClick={() => setActiveTabId(tab.id)}
-                    className={`inline-flex cursor-pointer items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
+                    title={
+                      tab.kind === "file"
+                        ? `${tab.folder.alias}/${tab.path}`
+                        : `Git Diff · ${tab.folder.alias}`
+                    }
+                    className={`inline-flex max-w-[190px] cursor-pointer items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
                       active
                         ? "bg-[var(--bg)] font-medium text-[var(--fg)]"
                         : "text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg-2)]"
                     }`}
                   >
-                    {tab.kind === "preview" ? (
-                      <Eye className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+                    {tab.kind === "file" ? (
+                      <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--info)]" />
                     ) : (
-                      <TerminalIcon className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+                      <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
                     )}
-                    <span className="font-mono-code text-[12px]">
-                      {tab.folder.alias}
+                    <span className="font-mono-code truncate text-[12px]">
+                      {label}
                     </span>
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        closeAuxTab(tab.id);
+                        closePopoutTab(tab.id);
                       }}
                       className="rounded p-0.5 text-[var(--fg-4)] hover:bg-[var(--surface-2)] hover:text-[var(--fg)]"
                     >
@@ -880,28 +1422,22 @@ export const App: React.FC = () => {
               </button>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1 px-2">
-              <button
-                type="button"
-                onClick={() => {
-                  if (!showChat) {
-                    setActiveTabId("chat");
-                    setRightDrawerOpen(true);
-                  } else {
-                    setRightDrawerOpen((v) => !v);
-                  }
-                }}
-                data-active={showRightDrawer ? "true" : undefined}
-                title="右侧边栏"
-                className="orca-icon-btn h-7 w-7"
-              >
-                {showRightDrawer ? (
-                  <PanelRightClose className="h-4 w-4" />
-                ) : (
-                  <PanelRightOpen className="h-4 w-4" />
-                )}
-              </button>
-            </div>
+            <RightPanelTriggerBar
+              open={showRightDrawer}
+              activePanel={rightPanelState.panel}
+              disabled={!activeProject}
+              taskCount={activeProjectTasks.length}
+              terminalCount={terminals.length}
+              gitDirtyCount={
+                currentGitSummary?.isGitRepo ? currentGitSummary.dirtyCount : 0
+              }
+              sideChatCount={activeSideChats.length}
+              sideChatRunning={sideChatRunning}
+              memoryCount={store.memoryFiles.length}
+              subagentCount={activeSessionSubagents.length}
+              subagentRunning={subagentRunning}
+              onSelectPanel={handleSelectRightPanel}
+            />
           </div>
 
           {/* Active Workspace Body + Optional Right Drawer */}
@@ -942,7 +1478,7 @@ export const App: React.FC = () => {
                   liveSpeedBySession={store.liveSpeedBySession}
                   subagentRuns={activeSessionSubagents}
                   selectedSubagentId={
-                    showRightDrawer && rightTab === "subagent"
+                    showRightDrawer && rightPanelState.panel === "subagent"
                       ? selectedSubagentRun?.run.subSession.id ?? null
                       : null
                   }
@@ -955,6 +1491,7 @@ export const App: React.FC = () => {
                   modelCatalog={store.modelCatalog}
                   projectModel={activeProject?.defaultModel ?? null}
                   onSendPrompt={store.sendPrompt}
+                  onSendBtw={handleSendBtwFromMainChat}
                   onAbort={store.abortSession}
                   onUpdateConfig={store.updateSessionConfig}
                   onRespondQuestion={store.respondQuestion}
@@ -972,8 +1509,7 @@ export const App: React.FC = () => {
                   }}
                   onFocusTask={(taskId) => {
                     setFocusedTaskId(taskId);
-                    setRightTab("tasks");
-                    setRightDrawerOpen(true);
+                    setRightPanelState({ open: true, panel: "tasks" });
                   }}
                   onOpenTasksBoard={() => setActiveTabId("tasks")}
                   onOpenSettings={() => openSettings("general")}
@@ -1051,8 +1587,8 @@ export const App: React.FC = () => {
                 </div>
               )}
 
-              {/* Aux File Preview & Terminal Tabs (kept mounted when hidden so PTYs persist) */}
-              {auxTabs.map((tab) => {
+              {/* Popped-out Widescreen File & Git Diff Tabs */}
+              {popoutTabs.map((tab) => {
                 const visible = activeTabId === tab.id;
                 return (
                   <div
@@ -1066,10 +1602,14 @@ export const App: React.FC = () => {
                         </div>
                       }
                     >
-                      {tab.kind === "preview" ? (
-                        <LazyFilePreviewTab folder={tab.folder} />
+                      {tab.kind === "file" ? (
+                        <LazyFileViewerTab folder={tab.folder} path={tab.path} />
                       ) : (
-                        <LazyTerminalTab folder={tab.folder} />
+                        <LazyGitDiffTab
+                          folder={tab.folder}
+                          initialFilePath={tab.initialFilePath}
+                          onOpenFile={openPopoutFile}
+                        />
                       )}
                     </Suspense>
                   </div>
@@ -1077,118 +1617,125 @@ export const App: React.FC = () => {
               })}
             </div>
 
-            {/* Right Collapsible Sidebar: Status-Grouped Tasks & Memory */}
-            {showRightDrawer && activeProject && (
-              <>
-                <SidebarResizeHandle
-                  side="right"
-                  width={sidebarLayout.widths.right}
-                  minWidth={sidebarLayout.bounds.right.min}
-                  maxWidth={sidebarLayout.bounds.right.max}
-                  onResizeStart={sidebarLayout.startResize}
-                  onResizeDrag={sidebarLayout.dragResize}
-                  onResizeEnd={sidebarLayout.endResize}
-                  onStep={sidebarLayout.stepSidebarWidth}
-                  onSetWidth={sidebarLayout.setSidebarWidth}
-                  onReset={sidebarLayout.resetSidebarWidth}
-                />
-                <aside
-                  style={{ width: sidebarLayout.widths.right }}
-                  className="flex h-full min-w-0 shrink-0 flex-col border-l border-[var(--border)] bg-[var(--bg-drawer)]"
-                >
-                  <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border)] px-2">
-                    <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
-                      <button
-                        type="button"
-                        onClick={() => setRightTab("tasks")}
-                        className={`shrink-0 whitespace-nowrap rounded-[6px] px-2 py-1 text-[11.5px] font-medium transition ${
-                          rightTab === "tasks"
-                            ? "bg-[var(--surface-2)] text-[var(--fg)]"
-                            : "text-[var(--fg-3)] hover:text-[var(--fg)]"
-                        }`}
-                      >
-                        任务 ({activeProjectTasks.length})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setRightTab("memory")}
-                        className={`shrink-0 whitespace-nowrap rounded-[6px] px-2 py-1 text-[11.5px] font-medium transition ${
-                          rightTab === "memory"
-                            ? "bg-[var(--surface-2)] text-[var(--fg)]"
-                            : "text-[var(--fg-3)] hover:text-[var(--fg)]"
-                        }`}
-                      >
-                        Memory ({store.memoryFiles.length})
-                      </button>
-                      {activeSessionSubagents.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setRightTab("subagent")}
-                          className={`shrink-0 whitespace-nowrap rounded-[6px] px-2 py-1 text-[11.5px] font-medium transition ${
-                            rightTab === "subagent"
-                              ? "bg-[var(--surface-2)] text-[var(--fg)]"
-                              : "text-[var(--fg-3)] hover:text-[var(--fg)]"
-                          }`}
-                        >
-                          子 Agent ({activeSessionSubagents.length})
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="min-h-0 flex-1">
-                    {rightTab === "subagent" && selectedSubagentRun ? (
-                      <SubagentDetailPanel
-                        runs={activeSessionSubagents}
-                        selectedRun={selectedSubagentRun}
-                        messagesBySession={store.messagesBySession}
-                        todosBySession={store.todosBySession}
-                        sessionStatsBySession={store.sessionStatsBySession}
-                        liveSpeedBySession={store.liveSpeedBySession}
-                        pendingQuestions={store.pendingQuestions}
-                        pendingApprovals={store.pendingApprovals}
-                        folderMap={activeFolderMap}
-                        serverMap={serverMap}
-                        onSelectSubagent={handleSelectSubagent}
-                        onLoadMessages={store.loadSessionMessages}
-                        onLoadTodos={store.loadSessionTodos}
-                        onLoadTokenStats={store.loadSessionTokenStats}
-                        onSendPrompt={store.sendPrompt}
-                        onPauseSubagent={store.pauseSubagent}
-                        onResumeSubagent={store.resumeSubagent}
-                        onRespondQuestion={store.respondQuestion}
-                        onRespondApproval={store.respondApproval}
-                      />
-                    ) : rightTab === "tasks" ? (
-                      <TaskBoardPanel
-                        variant="drawer"
-                        projectId={activeProject.id}
-                        tasks={activeProjectTasks}
-                        folders={activeProjectFolders}
-                        focusedTaskId={focusedTaskId}
-                        onSelectTask={setFocusedTaskId}
-                        onCreateTask={store.createTask}
-                        onUpdateTask={store.updateTask}
-                        onDeleteTask={store.deleteTask}
-                        onLaunchTaskSession={(t, fid) =>
-                          void handleLaunchTaskSession(t, fid)
-                        }
-                        onOpenFullBoard={() => setActiveTabId("tasks")}
-                      />
-                    ) : (
-                      <MemoryPanel
-                        key={activeProject.id}
-                        projectId={activeProject.id}
-                        files={store.memoryFiles}
-                        onReadFile={store.readMemoryFile}
-                        onWriteFile={store.writeMemoryFile}
-                        onDeleteFile={store.deleteMemoryFile}
-                      />
-                    )}
-                  </div>
-                </aside>
-              </>
+            {/* Right Resizable Panel (T3 Code workbench shell; kept mounted for terminal PTY persistence) */}
+            {showRightDrawer && (
+              <SidebarResizeHandle
+                side="right"
+                width={sidebarLayout.widths.right}
+                minWidth={sidebarLayout.bounds.right.min}
+                maxWidth={sidebarLayout.bounds.right.max}
+                onResizeStart={sidebarLayout.startResize}
+                onResizeDrag={sidebarLayout.dragResize}
+                onResizeEnd={sidebarLayout.endResize}
+                onStep={sidebarLayout.stepSidebarWidth}
+                onSetWidth={sidebarLayout.setSidebarWidth}
+                onReset={sidebarLayout.resetSidebarWidth}
+              />
             )}
+            <aside
+              style={{ width: sidebarLayout.widths.right }}
+              className={
+                showRightDrawer
+                  ? "flex h-full min-w-0 shrink-0 flex-col border-l border-[var(--border)] bg-[var(--bg-drawer)]"
+                  : "hidden"
+              }
+              aria-label="右面板"
+            >
+              <RightPanelShell
+                visible={showRightDrawer}
+                activePanel={rightPanelState.panel}
+              project={activeProject}
+              folders={activeProjectFolders}
+              servers={store.servers}
+              targetFolder={targetFolder}
+              onSelectFolder={setManualFolderId}
+              onClose={() =>
+                setRightPanelState((prev) => ({ ...prev, open: false }))
+              }
+              tasks={activeProjectTasks}
+              focusedTaskId={focusedTaskId}
+              onSelectTask={setFocusedTaskId}
+              onCreateTask={store.createTask}
+              onUpdateTask={store.updateTask}
+              onDeleteTask={store.deleteTask}
+              onLaunchTaskSession={(t, fid) =>
+                void handleLaunchTaskSession(t, fid)
+              }
+              onOpenFullTasksBoard={() => setActiveTabId("tasks")}
+              memoryFiles={store.memoryFiles}
+              onReadMemoryFile={store.readMemoryFile}
+              onWriteMemoryFile={store.writeMemoryFile}
+              onDeleteMemoryFile={store.deleteMemoryFile}
+              filesRefreshNonce={filesRefreshNonce}
+              onRefreshFiles={() => setFilesRefreshNonce((n) => n + 1)}
+              onPopoutFile={openPopoutFile}
+              gitSummary={currentGitSummary}
+              gitSummaryFolderKey={gitState.folderKey}
+              gitLoading={currentGitLoading}
+              gitError={currentGitError}
+              gitRefreshEpoch={gitRefreshEpoch}
+              onRefreshGit={() => {
+                if (targetFolder) {
+                  void loadGitSummary(targetFolder);
+                }
+              }}
+              onPopoutDiff={(folder) => openPopoutDiff(folder)}
+              terminals={terminals}
+              activeTerminalId={activeTerminalId}
+              onSelectTerminal={(termId) => {
+                const chosen = terminals.find((t) => t.id === termId);
+                if (chosen) {
+                  setActiveTerminalByFolder((prev) => ({
+                    ...prev,
+                    [chosen.folder.id]: termId,
+                  }));
+                }
+              }}
+              onCreateTerminal={createTerminalInstance}
+              onCloseTerminal={closeTerminalInstance}
+              mainSession={activeSession}
+              sideChats={activeSideChats}
+              activeSideChatId={activeSideChatId}
+              sideChatDraftsByKey={sideChatDraftsByKey}
+              onChangeSideChatDraft={setSideChatDraft}
+              onTransferSideChatDraft={transferSideChatDraft}
+              onRestoreSideChatDraft={restoreSideChatDraft}
+              messagesBySession={store.messagesBySession}
+              liveSpeedBySession={store.liveSpeedBySession}
+              models={store.models}
+              modelCatalog={store.modelCatalog}
+              onSelectSideChat={(sid) => {
+                if (!activeSession) return;
+                setActiveSideChatByMain((prev) => ({
+                  ...prev,
+                  [activeSession.id]: sid,
+                }));
+              }}
+              onCreateSideChat={() => handleCreateSideChat()}
+              onSendSidePrompt={handleSendSidePrompt}
+              onAbortSideChat={store.abortSession}
+              onUpdateSideChatConfig={store.updateSessionConfig}
+              onDeleteSideChat={handleDeleteSideChat}
+              onPromoteSideChat={handlePromoteSideChat}
+              onLoadSessionMessages={store.loadSessionMessages}
+              subagentRuns={activeSessionSubagents}
+              selectedSubagentRun={selectedSubagentRun}
+              todosBySession={store.todosBySession}
+              sessionStatsBySession={store.sessionStatsBySession}
+              pendingQuestions={store.pendingQuestions}
+              pendingApprovals={store.pendingApprovals}
+              folderMap={activeFolderMap}
+              serverMap={serverMap}
+              onSelectSubagent={handleSelectSubagent}
+              onLoadSessionTodos={store.loadSessionTodos}
+              onLoadSessionTokenStats={store.loadSessionTokenStats}
+              onSendSubagentPrompt={store.sendPrompt}
+              onPauseSubagent={store.pauseSubagent}
+              onResumeSubagent={store.resumeSubagent}
+              onRespondQuestion={store.respondQuestion}
+              onRespondApproval={store.respondApproval}
+            />
+            </aside>
           </div>
         </main>
       </div>
@@ -1272,7 +1819,7 @@ export const App: React.FC = () => {
           onUpdateProject={store.updateProject}
           onDeleteProject={async (id) => {
             await store.deleteProject(id);
-            setAuxTabs((prev) => {
+            setPopoutTabs((prev) => {
               const removedIds = new Set(
                 prev.filter((t) => t.folder.projectId === id).map((t) => t.id)
               );
@@ -1280,18 +1827,40 @@ export const App: React.FC = () => {
               setActiveTabId((curr) => (removedIds.has(curr) ? "chat" : curr));
               return prev.filter((t) => t.folder.projectId !== id);
             });
+            setTerminals((prev) => {
+              const removedFolderIds = new Set(
+                prev
+                  .filter((t) => t.folder.projectId === id)
+                  .map((t) => t.folder.id)
+              );
+              if (removedFolderIds.size > 0) {
+                setActiveTerminalByFolder((curr) => {
+                  const next = { ...curr };
+                  for (const fid of removedFolderIds) delete next[fid];
+                  return next;
+                });
+              }
+              return prev.filter((t) => t.folder.projectId !== id);
+            });
           }}
           onAddFolder={store.addFolder}
           onUpdateFolder={store.updateFolder}
           onRemoveFolder={async (id) => {
             await store.removeFolder(id);
-            setAuxTabs((prev) => {
+            setPopoutTabs((prev) => {
               const removedIds = new Set(
                 prev.filter((t) => t.folder.id === id).map((t) => t.id)
               );
               if (removedIds.size === 0) return prev;
               setActiveTabId((curr) => (removedIds.has(curr) ? "chat" : curr));
               return prev.filter((t) => t.folder.id !== id);
+            });
+            setTerminals((prev) => prev.filter((t) => t.folder.id !== id));
+            setActiveTerminalByFolder((curr) => {
+              if (!(id in curr)) return curr;
+              const next = { ...curr };
+              delete next[id];
+              return next;
             });
           }}
           onDeleteSession={store.deleteSession}

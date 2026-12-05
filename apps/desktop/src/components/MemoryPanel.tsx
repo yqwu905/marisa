@@ -5,6 +5,7 @@ import type { MemoryFileEntry } from "@marisa/shared";
 interface MemoryPanelProps {
   projectId: string;
   files: MemoryFileEntry[];
+  hideTitle?: boolean;
   onReadFile: (projectId: string, path: string) => Promise<string>;
   onWriteFile: (projectId: string, path: string, content: string) => Promise<void>;
   onDeleteFile: (projectId: string, path: string) => Promise<void>;
@@ -13,6 +14,7 @@ interface MemoryPanelProps {
 export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   projectId,
   files,
+  hideTitle = false,
   onReadFile,
   onWriteFile,
   onDeleteFile,
@@ -103,17 +105,19 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-drawer)]">
-      <div className="flex items-center justify-between border-b border-[var(--border)] px-3 py-2">
-        <span className="text-[12px] font-medium text-[var(--fg-2)]">Memory</span>
-        <button
-          type="button"
-          onClick={() => setCreating((v) => !v)}
-          className="orca-icon-btn h-6.5 gap-1 px-2 text-[11.5px]"
-        >
-          <FilePlus2 className="h-3.5 w-3.5" />
-          新建
-        </button>
-      </div>
+      {!hideTitle && (
+        <div className="flex items-center justify-between border-b border-[var(--border)] px-3 py-2">
+          <span className="text-[12px] font-medium text-[var(--fg-2)]">Memory</span>
+          <button
+            type="button"
+            onClick={() => setCreating((v) => !v)}
+            className="orca-icon-btn h-6.5 gap-1 px-2 text-[11.5px]"
+          >
+            <FilePlus2 className="h-3.5 w-3.5" />
+            新建
+          </button>
+        </div>
+      )}
 
       {creating && (
         <form
@@ -134,7 +138,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
       )}
 
       {/* Memory file chips */}
-      <div className="flex flex-wrap gap-1.5 border-b border-[var(--border)] p-2.5">
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border)] p-2.5">
         {sortedFiles.length === 0 ? (
           <button
             type="button"
@@ -173,6 +177,17 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
               </div>
             );
           })
+        )}
+        {hideTitle && (
+          <button
+            type="button"
+            onClick={() => setCreating((v) => !v)}
+            title="新建 Memory"
+            aria-label="新建 Memory"
+            className="orca-icon-btn ml-auto h-6 w-6"
+          >
+            <FilePlus2 className="h-3.5 w-3.5" />
+          </button>
         )}
       </div>
 

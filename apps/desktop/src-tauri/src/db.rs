@@ -3,7 +3,10 @@ use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{
+    fs::{File, TryLockError},
+    path::{Path, PathBuf},
+};
 
 use crate::models::*;
 
@@ -29,8 +32,67 @@ pub fn patch(mut record: Value, changes: &Value, allowed: &[&str]) -> Result<Val
     }
     Ok(record)
 }
+pub fn session_is_active(session: &Value) -> bool {
+    matches!(
+        session["status"].as_str(),
+        Some("starting" | "running" | "waiting_approval" | "waiting_input")
+    )
+}
 pub const MAX_SUBAGENT_DEPTH: usize = 3;
-pub struct Db(pub(crate) Mutex<Connection>);
+#[derive(Default)]
+pub struct ExpectedRole {
+    pub kind: Option<SessionKind>,
+    pub parent: Option<Option<String>>,
+}
+impl ExpectedRole {
+    pub fn observed(session: &Value) -> Self {
+        let kind = if session["sessionKind"] == "side_chat" {
+            SessionKind::SideChat
+        } else {
+            SessionKind::Standard
+        };
+        Self {
+            kind: Some(kind),
+            parent: Some(session["parentSessionId"].as_str().map(str::to_owned)),
+        }
+    }
+
+    fn matches(&self, session: &Value) -> bool {
+        let read_only = session["sessionKind"] == "side_chat";
+        self.kind
+            .is_none_or(|kind| (kind == SessionKind::SideChat) == read_only)
+            && self
+                .parent
+                .as_ref()
+                .is_none_or(|expected| expected.as_deref() == session["parentSessionId"].as_str())
+    }
+
+    pub fn check(&self, session: &Value) -> Result<()> {
+        ensure!(
+            self.matches(session),
+            "Session role changed; reload before sending"
+        );
+        Ok(())
+    }
+}
+
+pub struct TurnLock {
+    session_id: String,
+    file: File,
+}
+impl Drop for TurnLock {
+    fn drop(&mut self) {
+        // A concurrent fork may briefly hold a duplicate descriptor until exec.
+        // Release at the end of this owner's turn even during that interval.
+        let _ = self.file.unlock();
+    }
+}
+impl TurnLock {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+}
+pub struct Db(pub(crate) Mutex<Connection>, PathBuf);
 #[derive(Clone, Copy)]
 pub enum Table {
     Servers,
@@ -79,7 +141,6 @@ impl Db {
  CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY,task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,doc TEXT NOT NULL);
  CREATE TRIGGER IF NOT EXISTS unlink_task AFTER DELETE ON tasks BEGIN UPDATE sessions SET doc=json_set(doc,'$.linkedTaskId',NULL) WHERE doc->>'linkedTaskId'=old.id; END;
  UPDATE servers SET doc=json_set(doc,'$.status','disconnected') WHERE doc->>'status'!='disconnected';
- UPDATE sessions SET doc=json_set(doc,'$.status','idle') WHERE doc->>'status' IN ('starting','running','waiting_approval','waiting_input');
  "#)?;
         tx.commit()?;
         if let Err(e) = crate::token_usage::init(&c) {
@@ -92,21 +153,112 @@ impl Db {
                 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
             |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase())),
         )?;
-        Ok(Self(Mutex::new(c)))
+        let dir = path.with_extension("turn-locks");
+        crate::credentials::private_dir(&dir)?;
+        let db = Self(Mutex::new(c), dir);
+        {
+            let mut connection = db.0.lock();
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut query = tx.prepare("SELECT id FROM sessions WHERE doc->>'status' IN ('starting','running','waiting_approval','waiting_input')")?;
+            let active = query
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            drop(query);
+            for id in active {
+                if let Some(_lock) = db.lock_file(&id)? {
+                    tx.execute(
+                        "UPDATE sessions SET doc=json_set(doc,'$.status','idle') WHERE id=?1",
+                        [&id],
+                    )?;
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(db)
+    }
+
+    pub(super) fn turn_lock_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.1.join(crate::credentials::component(id)?))
+    }
+
+    fn lock_file(&self, id: &str) -> Result<Option<TurnLock>> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.turn_lock_path(id)?)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(TurnLock {
+                session_id: id.to_owned(),
+                file,
+            })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    pub fn try_turn_lock(&self, id: &str) -> Result<Option<TurnLock>> {
+        // Serialize file creation with deletion so a late prompt cannot recreate a deleted lock.
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::read(&tx, Sessions, id)?;
+        let lock = self.lock_file(id)?;
+        tx.commit()?;
+        Ok(lock)
+    }
+
+    pub fn recover_session_status_if_exists(&self, id: &str) -> Result<Option<Value>> {
+        // A single transaction covers row lookup, lock-file creation, and status recovery.
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut row) = Self::read_optional(&tx, Sessions, id)? else {
+            return Ok(None);
+        };
+        if session_is_active(&row) {
+            if let Some(_turn) = self.lock_file(id)? {
+                row["status"] = json!("idle");
+                row = save_checked::<AgentSessionRecord>(&tx, Sessions, row)?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(row))
+    }
+
+    pub fn runtime_status(
+        &self,
+        id: &str,
+        status: &SessionStatus,
+        read_only: bool,
+        opening_idle: bool,
+    ) -> Result<Option<Value>> {
+        let status = serde_json::to_value(status)?;
+        let doc: Option<String> = self.0.lock().query_row(
+            "UPDATE sessions SET doc=json_set(doc,'$.status',?2,'$.updatedAt',?3)
+             WHERE id=?1 AND (COALESCE(doc->>'sessionKind','standard')='side_chat')=?4
+             AND (NOT ?5 OR doc->>'status' NOT IN ('starting','running','waiting_approval','waiting_input')) RETURNING doc",
+            params![id, status.as_str(), now(), read_only, opening_idle], |r| r.get(0),
+        ).optional()?;
+        Ok(doc.map(|s| serde_json::from_str(&s)).transpose()?)
     }
     fn save<T: Serialize>(c: &Connection, t: Table, id: &str, doc: &T) -> Result<()> {
         c.execute(&format!("INSERT INTO {}(id,doc) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET doc=excluded.doc",t.name()),params![id,serde_json::to_string(doc)?])?;
         Ok(())
     }
     fn read(c: &Connection, t: Table, id: &str) -> Result<Value> {
-        let s: String = c
+        Self::read_optional(c, t, id)?.ok_or_else(|| anyhow!("{} record not found", t.name()))
+    }
+    fn read_optional(c: &Connection, t: Table, id: &str) -> Result<Option<Value>> {
+        let Some(s): Option<String> = c
             .query_row(
                 &format!("SELECT doc FROM {} WHERE id=?1", t.name()),
                 [id],
                 |r| r.get(0),
             )
             .optional()?
-            .ok_or_else(|| anyhow!("{} record not found", t.name()))?;
+        else {
+            return Ok(None);
+        };
         let mut v: Value = serde_json::from_str(&s)?;
         if matches!(t, Tasks) {
             for (key, sql) in [
@@ -132,7 +284,7 @@ impl Db {
                     .collect::<Result<Vec<_>, _>>()?
             );
         }
-        Ok(v)
+        Ok(Some(v))
     }
     pub fn get(&self, t: Table, id: &str) -> Result<Value> {
         Self::read(&self.0.lock(), t, id)
@@ -147,7 +299,9 @@ impl Db {
         let ids = q
             .query_map([project], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        ids.iter().map(|id| Self::read(&c, t, id)).collect()
+        ids.iter()
+            .filter_map(|id| Self::read_optional(&c, t, id).transpose())
+            .collect()
     }
     pub fn delete(&self, t: Table, id: &str) -> Result<bool> {
         Ok(self
@@ -227,9 +381,55 @@ impl Db {
         p: Value,
         keys: &[&str],
     ) -> Result<Value> {
-        let c = self.0.lock();
-        let v = patch(Self::read(&c, t, id)?, &p, keys)?;
-        save_checked::<T>(&c, t, v)
+        self.update_if::<T>(t, id, p, keys, |_| Ok(()))
+    }
+
+    pub fn update_if<T: DeserializeOwned>(
+        &self,
+        t: Table,
+        id: &str,
+        p: Value,
+        keys: &[&str],
+        check: impl FnOnce(&Value) -> Result<()>,
+    ) -> Result<Value> {
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = Self::read(&tx, t, id)?;
+        check(&current)?;
+        let saved = save_checked::<T>(&tx, t, patch(current, &p, keys)?)?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    pub fn promote_side_chat(
+        &self,
+        id: &str,
+        title: Option<String>,
+        turn: &TurnLock,
+    ) -> Result<Value> {
+        ensure!(
+            turn.session_id() == id,
+            "Turn lock belongs to another session"
+        );
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut chat = Self::read(&tx, Sessions, id)?;
+        ensure!(chat["sessionKind"] == "side_chat", "Expected a Side Chat");
+        let parent = Self::read(&tx, Sessions, field(&chat, "parentSessionId")?)?;
+        for key in ["model", "thinkingLevel"] {
+            if chat[key].is_null() {
+                chat[key] = parent[key].clone();
+            }
+        }
+        chat["sessionKind"] = json!("standard");
+        chat["parentSessionId"] = Value::Null;
+        chat["status"] = json!("idle");
+        if let Some(title) = title {
+            chat["title"] = json!(title);
+        }
+        let saved = save_checked::<AgentSessionRecord>(&tx, Sessions, chat)?;
+        tx.commit()?;
+        Ok(saved)
     }
     pub fn restore_session_config(
         &self,
@@ -237,8 +437,9 @@ impl Db {
         previous: &Value,
         changes: &Value,
     ) -> Result<()> {
-        let c = self.0.lock();
-        let mut current = Self::read(&c, Sessions, id)?;
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut current = Self::read(&tx, Sessions, id)?;
         let fields = current
             .as_object_mut()
             .ok_or_else(|| anyhow!("expected session object"))?;
@@ -256,7 +457,8 @@ impl Db {
                 }
             }
         }
-        save_checked::<AgentSessionRecord>(&c, Sessions, current)?;
+        save_checked::<AgentSessionRecord>(&tx, Sessions, current)?;
+        tx.commit()?;
         Ok(())
     }
     pub fn project(
@@ -510,7 +712,11 @@ impl Db {
         while let Some(id) = next {
             ensure!(!chain.contains(&id), "session ancestry cycle");
             let row = Self::read(c, Sessions, &id)?;
-            next = row["parentSessionId"].as_str().map(str::to_owned);
+            next = if row["sessionKind"] == "side_chat" {
+                None
+            } else {
+                row["parentSessionId"].as_str().map(str::to_owned)
+            };
             chain.push(id);
         }
         Ok(chain)
@@ -524,7 +730,44 @@ impl Db {
         Ok(self.lineage(id)?.pop().expect("lineage includes session"))
     }
 
-    pub fn cascade_sessions(&self, table: Table, id: &str) -> Result<Vec<String>> {
+    pub fn cascade_sessions(
+        &self,
+        table: Table,
+        id: &str,
+        expected: &ExpectedRole,
+    ) -> Result<Vec<String>> {
+        Self::cascade_sessions_in(&self.0.lock(), table, id, expected)
+    }
+
+    pub fn delete_cascade(
+        &self,
+        table: Table,
+        id: &str,
+        expected: &ExpectedRole,
+    ) -> Result<(bool, Vec<String>)> {
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids = Self::cascade_sessions_in(&tx, table, id, expected)?;
+        let deleted = tx.execute(&format!("DELETE FROM {} WHERE id=?1", table.name()), [id])? != 0;
+        tx.commit()?;
+        Ok((deleted, ids))
+    }
+
+    fn cascade_sessions_in(
+        c: &Connection,
+        table: Table,
+        id: &str,
+        expected: &ExpectedRole,
+    ) -> Result<Vec<String>> {
+        if matches!(table, Sessions) && (expected.kind.is_some() || expected.parent.is_some()) {
+            let Some(row) = Self::read_optional(c, Sessions, id)? else {
+                return Ok(Vec::new());
+            };
+            ensure!(
+                expected.matches(&row),
+                "Session role changed; reload before deleting"
+            );
+        }
         let column = match table {
             Projects => "project",
             Folders => "folder",
@@ -533,7 +776,7 @@ impl Db {
         };
         // UNION deduplicates overlapping trees, including cross-folder descendants.
         strings(
-            &self.0.lock(),
+            c,
             &format!(
                 "WITH RECURSIVE removed(id) AS (
             SELECT id FROM sessions WHERE {column}=?1 UNION
@@ -544,19 +787,27 @@ impl Db {
         )
     }
 
-    // Close descendants before SQLite cascades their rows. The path guard
+    // Operational subtree for abort and subagent operations. The path guard
     // also terminates traversal if an older database contains a parent cycle.
     pub fn subtree(&self, id: &str) -> Result<Vec<String>> {
+        self.descendants(id, false)
+    }
+
+    pub fn policy_subtree(&self, id: &str) -> Result<Vec<String>> {
+        self.descendants(id, true)
+    }
+
+    fn descendants(&self, id: &str, include_side_chats: bool) -> Result<Vec<String>> {
         let c = self.0.lock();
         let mut stmt = c.prepare(
             "WITH RECURSIVE children(id,depth,path) AS (
             SELECT id,0,'/'||id||'/' FROM sessions WHERE id=?1 UNION ALL
             SELECT s.id,c.depth+1,c.path||s.id||'/' FROM sessions s JOIN children c ON s.parent=c.id
-            WHERE instr(c.path,'/'||s.id||'/')=0)
+            WHERE (s.doc->>'scope'='subagent' OR (?2 AND s.doc->>'sessionKind'='side_chat')) AND instr(c.path,'/'||s.id||'/')=0)
             SELECT id FROM children ORDER BY depth DESC,id",
         )?;
         let ids = stmt
-            .query_map([id], |r| r.get(0))?
+            .query_map(params![id, include_side_chats], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(ids)
     }
@@ -571,10 +822,15 @@ impl Db {
             .map(|id| Self::read(&c, Folders, id))
             .transpose()?;
         let scope = field(input, "scope")?;
+        let side_chat = input["sessionKind"] == "side_chat";
         ensure!(
             matches!(
-                (scope, folder.is_some(), parent.is_some()),
-                ("project", false, false) | ("folder", true, false) | ("subagent", true, true)
+                (scope, folder.is_some(), parent.is_some(), side_chat),
+                ("project", false, false, false)
+                    | ("folder", true, false, false)
+                    | ("subagent", true, true, false)
+                    | ("project", false, true, true)
+                    | ("folder", true, true, true)
             ),
             "invalid session scope"
         );
@@ -584,6 +840,18 @@ impl Db {
         let requested = if let Some(id) = parent {
             let parent = Self::read(&c, Sessions, id)?;
             ensure!(parent["projectId"] == project, "foreign parent session");
+            ensure!(
+                parent["sessionKind"] != "side_chat",
+                "Side Chats cannot own child sessions"
+            );
+            if side_chat {
+                ensure!(
+                    parent["parentSessionId"].is_null()
+                        && parent["scope"] == scope
+                        && parent["folderId"] == input["folderId"],
+                    "Side Chat requires a matching main session"
+                );
+            }
             ensure!(
                 Self::lineage_in(&c, id)?.len() <= MAX_SUBAGENT_DEPTH,
                 "maximum subagent depth is {MAX_SUBAGENT_DEPTH}"
@@ -614,13 +882,16 @@ impl Db {
             "parentSessionId": parent,
             "linkedTaskId": input["linkedTaskId"],
             "title": input["title"].as_str().unwrap_or("New session"),
-            "model": input["model"].as_str().or(p["defaultModel"].as_str()),
+            "model": if side_chat { input["model"].as_str() } else { input["model"].as_str().or(p["defaultModel"].as_str()) },
             "thinkingLevel": input["thinkingLevel"],
             "approvalMode": Self::approval_mode(&c, host, &requested)?,
             "status": "idle",
             "nodeHost": host,
             "createdAt": now(),
         });
+        if side_chat {
+            v["sessionKind"] = json!("side_chat");
+        }
         if parent.is_none() {
             v["requestedApprovalMode"] = requested;
         }

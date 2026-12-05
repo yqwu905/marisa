@@ -94,7 +94,7 @@ impl Fixture {
 
     fn watch_disconnect(&self, host: &str) -> tokio::task::JoinHandle<()> {
         self.core
-            .watch_node_disconnect(host, &self.core.nodes.lock()[host])
+            .watch_node_disconnect(host, &self.core.nodes.lock()[&(host.to_owned(), false)])
     }
 
     fn empty(&mut self) {
@@ -152,7 +152,7 @@ async fn approval_and_question_target_the_root_session_and_respect_settings() ->
         let id = format!("approval-{sequence}");
         let call = core.callback(
             &gen,
-            "host.approval.request",
+            false, "host.approval.request",
             json!({"turnId":1,"request":{"id":id,"sessionId":session,"rootSessionId":"forged","toolCallId":"tool","toolName":"write","args":{},
                 "intent":intent,"riskSummary":"替换现有文件","cwd":"/","nodeHost":"forged","source":"ask_mode","createdAt":"now"}}),
         );
@@ -187,7 +187,7 @@ async fn approval_and_question_target_the_root_session_and_respect_settings() ->
         core.update_settings(&json!({"notifyOnApproval":enabled}))?;
         let call = core.callback(
             &gen,
-            "host.question.request",
+            false, "host.question.request",
             json!({"turnId":1,"request":{"id":"question","sessionId":f.child,"rootSessionId":"forged","toolCallId":"tool","cwd":"/",
                 "nodeHost":"forged","createdAt":"now","questions":[{"question":" 是否\t继续？ ","header":" ","options":[]},{"question":"第二个问题","header":"第二个","options":[]}]}}),
         );
@@ -249,6 +249,47 @@ async fn completion_requires_an_active_root_turn_and_consumes_it_once() -> Resul
         .update_settings(&json!({"notifyOnCompletion":true}))?;
     f.status(&f.root, "idle", None)?;
     f.empty();
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_side_chat_inherits_policy_and_receives_its_own_turn_notifications() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    let (peer, mut calls) = super::tests::attach_role(&f.core, "local", true);
+    let chat = f
+        .core
+        .create_side_chat(&serde_json::from_value(json!({
+            "parentSessionId":f.root, "title":"旁聊",
+        }))?)
+        .await?;
+    assert_eq!(calls.try_recv()?.0, "runtime.ping");
+    let (_, opened) = calls.try_recv()?;
+    assert_eq!(opened["readOnly"], true);
+
+    f.core
+        .config(&f.root, json!({"approvalMode":"smart"}))
+        .await?;
+    let (method, params) = calls.try_recv()?;
+    assert_eq!(method, "session.updateConfig");
+    assert_eq!(params["approvalMode"], "smart");
+    for (turn, outcome, kind) in [
+        (1, "completed", SessionCompleted),
+        (2, "failed", SessionFailed),
+    ] {
+        let status = |status, outcome| {
+            json!({"sessionId":chat.id, "rootSessionId":f.root, "timestamp":"now",
+            "payload":{"kind":"status_changed", "status":status, "turnId":turn, "outcome":outcome}})
+        };
+        peer.request("event.session", status("running", None))
+            .await?;
+        peer.request("event.session", status("idle", Some(outcome)))
+            .await?;
+        let notice = f.notices.try_recv()?;
+        assert_eq!(notice.kind, kind);
+        assert_eq!(notice.target.session_id, chat.id);
+        assert_eq!(notice.target.project_id, f.project);
+        f.empty();
+    }
     Ok(())
 }
 
@@ -484,7 +525,10 @@ async fn abort_pause_close_and_delete_do_not_notify() -> Result<()> {
     f.status(&f.root, "error", None)?;
     f.empty();
 
-    assert!(core.prompt(&f.root, "再试一次", None).await?);
+    assert!(
+        core.prompt(&f.root, "再试一次", None, Default::default())
+            .await?
+    );
     f.status(&f.root, "idle", Some(2))?;
     f.empty();
     f.status(&f.root, "idle", None)?;
@@ -494,7 +538,10 @@ async fn abort_pause_close_and_delete_do_not_notify() -> Result<()> {
     f.status(&f.root, "paused", Some(3))?;
     f.status(&f.root, "idle", None)?;
     f.empty();
-    assert!(core.prompt(&f.root, "继续", None).await?);
+    assert!(
+        core.prompt(&f.root, "继续", None, Default::default())
+            .await?
+    );
     f.status(&f.root, "running", Some(4))?;
     f.status(&f.root, "closed", Some(4))?;
     f.status(&f.root, "idle", None)?;
@@ -601,7 +648,7 @@ async fn ssh_disconnect_during_pending_abort_only_notifies_on_failure() -> Resul
         let root = field(&session, "id")?;
         let core = f.core.clone();
         let (runtime, mut calls) = attach_with_abort_reply(&core, "remote", std::future::pending);
-        assert!(core.prompt(root, "运行", None).await?);
+        assert!(core.prompt(root, "运行", None, Default::default()).await?);
         let abort = core.abort(root);
         tokio::pin!(abort);
         tokio::select! {
@@ -662,7 +709,7 @@ async fn disconnect_during_prompt_admission_settles_the_turn_once() -> Result<()
         }),
     );
     let root = f.root.clone();
-    let prompt = core.prompt(&root, "运行", None);
+    let prompt = core.prompt(&root, "运行", None, Default::default());
     tokio::pin!(prompt);
     tokio::select! {
         _ = tokio::time::timeout(Duration::from_secs(5), started.cancelled()) => {

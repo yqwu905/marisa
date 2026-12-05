@@ -245,10 +245,11 @@ impl Core {
     fn require_local_bash_session(&self, gen: &str, session: &Value) -> Result<()> {
         ensure!(
             session["nodeHost"] == "local"
+                && session["sessionKind"] != "side_chat"
                 && self
                     .nodes
                     .lock()
-                    .get("local")
+                    .get(&("local".to_owned(), false))
                     .is_some_and(|node| node.generation == gen && node.peer.alive()),
             "server_bash is only available from local sessions"
         );
@@ -509,7 +510,7 @@ impl Core {
                 .and_then(|_guard| {
                     self.nodes
                         .lock()
-                        .get(&target.node_host)
+                        .get(&(target.node_host.clone(), false))
                         .filter(|n| n.peer.alive())
                         .and_then(|n| n.remote.clone())
                 })
@@ -647,7 +648,9 @@ mod tests {
         let id = field(&session, "id")?;
         let (_peer, _rx) = crate::coordinator::tests::attach(&core, "local");
         core.open(id).await?;
-        let generation = core.nodes.lock()["local"].generation.clone();
+        let generation = core.nodes.lock()[&("local".to_owned(), false)]
+            .generation
+            .clone();
         let resolve = |mut args: Value| {
             args["projectId"] = project["id"].clone();
             args["sessionId"] = json!(id);

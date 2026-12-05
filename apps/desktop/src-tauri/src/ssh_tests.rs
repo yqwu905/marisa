@@ -1,5 +1,5 @@
 //! Loopback SSH server. It implements the setup commands and a tiny SFTP filesystem,
-//! without running shell commands or accessing the user's SSH account.
+//! Git tests execute generated Git and file-read commands against a temporary repository.
 use super::*;
 use anyhow::{ensure, Result};
 use futures_util::FutureExt;
@@ -44,7 +44,8 @@ struct Observed {
     launches: usize,
     session_calls: Vec<String>,
     ports: Vec<u32>,
-    agent: Option<ChannelId>,
+    agents: HashSet<ChannelId>,
+    agent_close_gate: Option<(CancellationToken, CancellationToken)>,
     terminated: bool,
     handle: Option<server::Handle>,
     sftp_sessions: usize,
@@ -52,6 +53,7 @@ struct Observed {
     reclaimed_directories: Vec<(usize, String)>,
     stalled_listing: Option<usize>,
     disconnected: usize,
+    transport_socket: Option<std::net::TcpStream>,
     exec_requests: usize,
     bash_scripts: Vec<String>,
     bash_terms: usize,
@@ -61,6 +63,8 @@ struct Observed {
     late_closed: CancellationToken,
     withhold_bash_close: bool,
     bash_waiting: CancellationToken,
+    #[cfg(unix)]
+    next_file_read: Option<&'static str>,
     fail_next_listing: bool,
     link_stats: Vec<String>,
 }
@@ -360,6 +364,30 @@ impl server::Handler for Host {
                 s.close(id)?;
                 return Ok(());
             }
+            #[cfg(unix)]
+            c if c.starts_with("LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 git ")
+                || c.starts_with("sh -c ") =>
+            {
+                let c = if c.starts_with("sh -c ") {
+                    self.observed.lock().next_file_read.take().unwrap_or(c)
+                } else {
+                    c
+                };
+                let output = tokio::process::Command::new("sh")
+                    .args(["-c", c])
+                    .output()
+                    .await?;
+                if !output.stdout.is_empty() {
+                    s.data(id, output.stdout)?;
+                }
+                if !output.stderr.is_empty() {
+                    s.extended_data(id, 1, output.stderr)?;
+                }
+                s.exit_status_request(id, output.status.code().unwrap_or(1) as u32)?;
+                s.eof(id)?;
+                s.close(id)?;
+                return Ok(());
+            }
             "uname -s" => Some("Linux\n"),
             "uname -m" => Some("aarch64\n"),
             c if c.starts_with("umask 077 && mkdir") => {
@@ -399,7 +427,7 @@ impl server::Handler for Host {
             "exec \"$HOME/.marisa/bin/marisa-agent\" --mode remote-agent" => {
                 let (legacy, fail_ping) = {
                     let mut observed = self.observed.lock();
-                    observed.agent = Some(id);
+                    observed.agents.insert(id);
                     observed.launches += 1;
                     (
                         observed.legacy_agent,
@@ -419,6 +447,8 @@ impl server::Handler for Host {
                         async move {
                             ensure!(!fail_ping, "agent startup error");
                             match m.as_str() {
+                                "runtime.listModels" => return Ok(json!({"models":[]})),
+                                "session.prompt" => return Ok(json!({"accepted":true})),
                                 "session.open" => return Ok(json!({"sessionId":params["session"]["id"]})),
                                 "session.abort" => return Ok(json!({"aborted":true})),
                                 "session.close" => return Ok(json!({"closed":true})),
@@ -426,7 +456,7 @@ impl server::Handler for Host {
                                 _ => anyhow::bail!("unknown mock method {m}"),
                             }
                             let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true,"agentTools":true,"turnIds":true});
-                            if !legacy { result["approvalRecheck"] = json!(true); }
+                            if !legacy { result["approvalRecheck"] = json!(true); result["sideChat"] = json!(true); }
                             Ok(result)
                         }.boxed()
                     }),
@@ -507,7 +537,12 @@ impl server::Handler for Host {
                 return Ok(());
             }
         }
-        if self.observed.lock().agent == Some(id) {
+        if self.observed.lock().agents.remove(&id) {
+            let gate = self.observed.lock().agent_close_gate.take();
+            if let Some((received, proceed)) = gate {
+                received.cancel();
+                proceed.cancelled().await;
+            }
             self.observed.lock().terminated = true;
             s.exit_status_request(id, 0)?;
             s.eof(id)?;
@@ -535,6 +570,8 @@ enum SetupFault {
     LateBashUnconfirmed,
     UnconfirmedBash,
     BashPeerDisconnect,
+    DelayAgentClose,
+    DropActiveTransport,
 }
 
 // A forced SSH transport shutdown can surface as an aborted or reset socket
@@ -557,7 +594,357 @@ fn check_fixture_disconnect(result: Result<()>) -> Result<()> {
     result
 }
 
+#[cfg(unix)]
+async fn check_remote_untracked_files(
+    remote: &ssh::Remote,
+    folder: &models::ProjectFolder,
+    root: &std::path::Path,
+    state: &Shared,
+) -> Result<()> {
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+    };
+    let repo_path = root.join("repo with 'quotes");
+    fs::create_dir(&repo_path)?;
+    ensure!(tokio::process::Command::new("git")
+        .current_dir(&repo_path)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .await?
+        .success());
+    let name = "docs/a'b/notes:today.txt";
+    let file = repo_path.join(name);
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::write(&file, "first\nsecond\n")?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+    let secret = "external fixture content";
+    fs::write(root.join("private.txt"), secret)?;
+    symlink(root.join("private.txt"), repo_path.join("leaf"))?;
+    symlink(root, repo_path.join("ancestor"))?;
+
+    let mut folder = folder.clone();
+    folder.path = repo_path.to_str().unwrap().to_owned();
+    let repo = crate::git::Repository::new(&folder, Some(remote));
+    let summary = repo.summary().await?;
+    assert_eq!(summary.branch.as_deref(), Some("main"));
+    assert_eq!((summary.dirty_count, summary.total_additions), (3, 2));
+    assert_eq!(
+        summary
+            .files
+            .iter()
+            .find(|f| f.path == name)
+            .unwrap()
+            .additions,
+        2
+    );
+    let diff = repo.file_diff(name, None).await?;
+    assert!(diff.diff.contains("new file mode 100755") && diff.diff.contains("+first\n+second\n"));
+    let prefix = repo.file_diff(name, Some(14)).await?;
+    assert!(prefix.truncated && prefix.diff == diff.diff[..14]);
+    let error = repo.file_diff("leaf", None).await.unwrap_err().to_string();
+    assert!(error.contains("Contained file read failed") && !error.contains(secret));
+    let error = remote
+        .read_contained_regular(
+            &folder.path,
+            "ancestor/private.txt",
+            1024,
+            Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("Contained file read failed") && !error.contains(secret));
+    let timeout = Duration::from_secs(5);
+    let error = remote
+        .read_contained_regular(&folder.path, "docs", 1024, timeout)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("expected a regular file"),
+        "{error}"
+    );
+
+    // The helper has already emitted a valid header and some file data when the read fails.
+    state.lock().next_file_read = Some(r"printf '100644\npartial text\n'; exit 23");
+    let err = repo.file_diff(name, None).await.unwrap_err();
+    assert!(err.to_string().contains("23"), "{err}");
+    state.lock().next_file_read = Some(r"printf '100644\n\000binary'; exit 23");
+    assert!(repo.file_diff(name, None).await?.is_binary);
+    state.lock().next_file_read = Some(r"printf '\000binary\n'; exit 23");
+    assert!(repo.file_diff(name, None).await.is_err());
+
+    let paths = ["a:b.txt", r"a\b.txt"];
+    for tracked in [false, true] {
+        for path in paths {
+            fs::write(
+                repo_path.join(path),
+                if tracked { "after\n" } else { "before\n" },
+            )?;
+        }
+        let summary = repo.summary().await?;
+        for path in paths {
+            let entry = summary.files.iter().find(|f| f.path == path).unwrap();
+            assert_eq!((entry.additions, entry.deletions), (1, u64::from(tracked)));
+            let patch = repo.file_diff(path, None).await?;
+            assert!(patch.diff.contains(if tracked {
+                "-before\n+after"
+            } else {
+                "+before"
+            }));
+        }
+        if !tracked {
+            ensure!(tokio::process::Command::new("git")
+                .current_dir(&repo_path)
+                .args(["add", "--", paths[0], paths[1]])
+                .status()
+                .await?
+                .success());
+            ensure!(tokio::process::Command::new("git")
+                .current_dir(&repo_path)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false",
+                    "commit",
+                    "-qm",
+                    "base"
+                ])
+                .status()
+                .await?
+                .success());
+        }
+    }
+    let line = "x".repeat(1023) + "\n";
+    let lines = 17 * 1024;
+    fs::write(repo_path.join("large"), line.repeat(lines))?;
+    let summary = repo.summary().await?;
+    assert_eq!(
+        summary
+            .files
+            .iter()
+            .find(|f| f.path == "large")
+            .unwrap()
+            .additions,
+        lines as u64
+    );
+    let diff = repo.file_diff("large", Some(4096)).await?;
+    assert!(diff.truncated && diff.diff.len() == 4096);
+    assert!(diff
+        .diff
+        .contains(&format!("@@ -0,0 +1,{lines} @@\n+{line}")));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn contained_read_interpreters_agree_on_literal_paths_modes_and_symlinks() -> Result<()> {
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+        process::Command,
+    };
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(root.join("sub"))?;
+    let cases = [
+        ("sub/a:b.txt", 0o644, "100644\ntext"),
+        (r"sub/a\b.txt", 0o755, "100755\ntext"),
+    ];
+    for (name, mode, _) in cases {
+        fs::write(root.join(name), "text")?;
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode))?;
+    }
+    symlink("sub", root.join("ancestor"))?;
+    symlink("sub/a:b.txt", root.join("leaf"))?;
+    for interpreter in ["python3", "perl", "python"] {
+        let bin = tmp.path().join(interpreter);
+        fs::create_dir(&bin)?;
+        // On macOS /usr/bin/python3 is an xcrun shim whose behavior depends on argv[0].
+        let which = if interpreter == "perl" {
+            Command::new("sh")
+                .args(["-c", "command -v perl"])
+                .output()?
+        } else {
+            Command::new("python3")
+                .args(["-c", "import sys; print(sys.executable)"])
+                .output()?
+        };
+        ensure!(which.status.success(), "test requires {interpreter}");
+        symlink(
+            std::str::from_utf8(&which.stdout)?.trim(),
+            bin.join(interpreter),
+        )?;
+        symlink("/bin/sh", bin.join("sh"))?;
+        let run = |name| {
+            Command::new("/bin/sh")
+                .env("PATH", &bin)
+                .args([
+                    "-c",
+                    &ssh::contained_read_command(root.to_str().unwrap(), name),
+                ])
+                .output()
+        };
+        for (name, _, expected) in cases {
+            let out = run(name)?;
+            assert!(
+                out.status.success(),
+                "{interpreter}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stdout, expected.as_bytes());
+        }
+        for name in ["leaf", "ancestor/a:b.txt", "sub"] {
+            let out = run(name)?;
+            assert!(
+                !out.status.success() && out.stdout.is_empty(),
+                "{interpreter} {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn contained_read_falls_back_to_perl_when_python3_shim_fails() -> Result<()> {
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+        process::Command,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let bin = tmp.path().join("bin");
+    let root = tmp.path().join("repo");
+    fs::create_dir(&bin)?;
+    fs::create_dir(&root)?;
+    symlink("/bin/sh", bin.join("sh"))?;
+    let perl = Command::new("/bin/sh")
+        .args(["-c", "command -v perl"])
+        .output()?;
+    ensure!(perl.status.success(), "test requires perl");
+    symlink(std::str::from_utf8(&perl.stdout)?.trim(), bin.join("perl"))?;
+    fs::write(
+        bin.join("python3"),
+        "#!/bin/sh\necho broken shim >&2\nexit 1\n",
+    )?;
+    fs::set_permissions(bin.join("python3"), fs::Permissions::from_mode(0o755))?;
+    fs::write(root.join("file"), "data")?;
+    symlink("file", root.join("link"))?;
+    let run = |name| {
+        Command::new("/bin/sh")
+            .env("PATH", &bin)
+            .args([
+                "-c",
+                &ssh::contained_read_command(root.to_str().unwrap(), name),
+            ])
+            .output()
+    };
+    let regular = run("file")?;
+    assert!(regular.status.success() && regular.stderr.is_empty());
+    assert_eq!(regular.stdout, b"100644\ndata");
+    let link = run("link")?;
+    assert!(!link.status.success() && link.stdout.is_empty());
+    Ok(())
+}
+
+async fn check_disconnect_lock(
+    core: &Arc<coordinator::Core>,
+    root: &std::path::Path,
+    id: &str,
+    state: &Shared,
+    drop_transport: bool,
+) -> Result<()> {
+    let other = coordinator::Core::new(root.into(), root.into(), Arc::new(|_, _| Ok(())))?;
+    let project = core
+        .db
+        .project(None, &json!({"name":"peers"}), &models::ApprovalMode::Auto)?;
+    let folder = core.db.folder(None, &json!({"projectId":project["id"],"alias":"remote","locationType":"ssh","sshServerId":id,"path":"/app"}))?;
+    let main = core.db.session(
+        &json!({"projectId":project["id"],"scope":"folder","folderId":folder["id"]}),
+        None,
+    )?;
+    let chat = core
+        .create_side_chat(&serde_json::from_value(
+            json!({"parentSessionId":main["id"]}),
+        )?)
+        .await?;
+    assert!(
+        core.prompt(&chat.id, "turn", None, Default::default())
+            .await?
+    );
+    if drop_transport {
+        let main_id = db::field(&main, "id")?;
+        assert!(
+            core.prompt(main_id, "turn", None, Default::default())
+                .await?
+        );
+        assert!(other.db.try_turn_lock(main_id)?.is_none());
+        assert!(other.db.try_turn_lock(&chat.id)?.is_none());
+        let first = core.node(id, false).await?;
+        let closed = first.remote.as_ref().unwrap().peer.closed();
+        state
+            .lock()
+            .transport_socket
+            .take()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Both)?;
+        closed.cancelled().await;
+        let second = core.node(id, false).await?;
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(state.lock().sftp_sessions, 2);
+        for session in [main_id, &chat.id] {
+            assert!(other.db.try_turn_lock(session)?.is_some());
+            assert_eq!(
+                other.db.get(db::Table::Sessions, session)?["status"],
+                "idle"
+            );
+        }
+        assert!(
+            core.prompt(&chat.id, "reconnected", None, Default::default())
+                .await?
+        );
+        core.disconnect(id).await?;
+        return Ok(());
+    }
+    let received = CancellationToken::new();
+    let proceed = CancellationToken::new();
+    state.lock().agent_close_gate = Some((received.clone(), proceed.clone()));
+    let probe = async {
+        received.cancelled().await;
+        assert_eq!(
+            other.db.get(db::Table::Sessions, &chat.id)?["status"],
+            "running"
+        );
+        assert!(other
+            .promote_side_chat(&chat.id, None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("busy"));
+        proceed.cancel();
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(core.disconnect(id), probe)?;
+    assert_eq!(
+        other.db.get(db::Table::Sessions, &chat.id)?["status"],
+        "idle"
+    );
+    other.promote_side_chat(&chat.id, None).await?;
+    Ok(())
+}
+
 async fn run(method: &str, fault: SetupFault) -> Result<()> {
+    Box::pin(run_inner(method, fault)).await
+}
+
+async fn run_inner(method: &str, fault: SetupFault) -> Result<()> {
     let fail_ping = fault == SetupFault::Ping;
     let stall_upload = fault == SetupFault::Upload;
     let stall_chmod = matches!(fault, SetupFault::Chmod | SetupFault::WithholdClose);
@@ -602,6 +989,13 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         let cfg = Arc::new(cfg);
         let accept = || async {
             let (stream, _) = listener.accept().await?;
+            let stream = if fault == SetupFault::DropActiveTransport {
+                let socket = stream.into_std()?;
+                server_state.lock().transport_socket = Some(socket.try_clone()?);
+                tokio::net::TcpStream::from_std(socket)?
+            } else {
+                stream
+            };
             let host = Host {
                 identity: identity.public_key().clone(),
                 observed: server_state.clone(),
@@ -615,6 +1009,8 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
             // The remaining artifact is accepted only on a second TCP connection.
             check_fixture_disconnect(accept().await)?;
             server_state.lock().disconnected += 1;
+        } else if fault == SetupFault::DropActiveTransport {
+            let _ = accept().await;
         } else if reconnect {
             let error = accept().await.unwrap_err().to_string();
             assert!(error.contains("fixture disconnect"), "{error}");
@@ -666,47 +1062,50 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         return Ok(());
     }
     if fault == SetupFault::WithholdClose {
-        let row = serde_json::from_value(core.db.get(db::Table::Servers, id)?)?;
-        let eof = state.lock().chmod_eof.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let stop = CancellationToken::new();
-        let connect = ssh::Remote::connect(
-            &row,
-            None,
-            root.path(),
-            root.path(),
-            Arc::new(|_, _| async { anyhow::bail!("unexpected callback") }.boxed()),
-            false,
-            &stop,
-            |client| {
-                tx.send(client.clone()).ok().unwrap();
-            },
-        );
-        let probe = async {
-            let client = rx.await?;
-            eof.cancelled().await;
-            // This server answers unsupported global requests with REQUEST_FAILURE,
-            // the keepalive round trip previously accepted as proof of cleanup.
-            assert!(matches!(
-                client
-                    .send_global_request("keepalive@openssh.com", &[], true)
-                    .await,
-                Err(russh::Error::RequestDenied)
-            ));
-            assert!(!state.lock().closed_chmod);
-            Ok::<_, anyhow::Error>(())
-        };
-        let (remote, ()) = tokio::try_join!(connect, probe)?;
-        {
-            let observed = state.lock();
-            assert_eq!(observed.disconnected, 1);
-            assert_eq!(observed.sftp_sessions, 2);
-            assert_eq!(observed.upload, b"packaged fixture");
-            assert_eq!(observed.launches, 1);
-        }
-        remote.close().await;
-        check_fixture_disconnect(server.await?)?;
-        return Ok(());
+        return Box::pin(async {
+            let row = serde_json::from_value(core.db.get(db::Table::Servers, id)?)?;
+            let eof = state.lock().chmod_eof.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let stop = CancellationToken::new();
+            let connect = ssh::Remote::connect(
+                &row,
+                None,
+                root.path(),
+                root.path(),
+                Arc::new(|_, _| async { anyhow::bail!("unexpected callback") }.boxed()),
+                false,
+                &stop,
+                |client| {
+                    tx.send(client.clone()).ok().unwrap();
+                },
+            );
+            let probe = async {
+                let client = rx.await?;
+                eof.cancelled().await;
+                // This server answers unsupported global requests with REQUEST_FAILURE,
+                // the keepalive round trip previously accepted as proof of cleanup.
+                assert!(matches!(
+                    client
+                        .send_global_request("keepalive@openssh.com", &[], true)
+                        .await,
+                    Err(russh::Error::RequestDenied)
+                ));
+                assert!(!state.lock().closed_chmod);
+                Ok::<_, anyhow::Error>(())
+            };
+            let (remote, ()) = tokio::try_join!(connect, probe)?;
+            {
+                let observed = state.lock();
+                assert_eq!(observed.disconnected, 1);
+                assert_eq!(observed.sftp_sessions, 2);
+                assert_eq!(observed.upload, b"packaged fixture");
+                assert_eq!(observed.launches, 1);
+            }
+            remote.close().await?;
+            check_fixture_disconnect(server.await?)?;
+            Ok(())
+        })
+        .await;
     }
     if fault == SetupFault::ColdBash {
         let (peer, args) =
@@ -732,53 +1131,56 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         fault,
         SetupFault::LateBashCancel | SetupFault::LateBashTimeout | SetupFault::LateBashUnconfirmed
     ) {
-        let stop = CancellationToken::new();
-        let entered = CancellationToken::new();
-        let release = CancellationToken::new();
-        let late_closed = {
-            let mut observed = state.lock();
-            observed.late_open = Some((entered.clone(), release.clone()));
-            observed.late_closed.clone()
-        };
-        let timeout = if fault == SetupFault::LateBashCancel {
-            Duration::from_secs(10)
-        } else {
-            Duration::from_millis(250)
-        };
-        let (result, ()) = tokio::join!(
-            remote.exec_bash("fixture-output", Some("~"), timeout, &stop),
-            async {
-                entered.cancelled().await;
-                if fault == SetupFault::LateBashCancel {
-                    stop.cancel();
+        return Box::pin(async {
+            let stop = CancellationToken::new();
+            let entered = CancellationToken::new();
+            let release = CancellationToken::new();
+            let late_closed = {
+                let mut observed = state.lock();
+                observed.late_open = Some((entered.clone(), release.clone()));
+                observed.late_closed.clone()
+            };
+            let timeout = if fault == SetupFault::LateBashCancel {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_millis(250)
+            };
+            let (result, ()) = tokio::join!(
+                remote.exec_bash("fixture-output", Some("~"), timeout, &stop),
+                async {
+                    entered.cancelled().await;
+                    if fault == SetupFault::LateBashCancel {
+                        stop.cancel();
+                    }
                 }
+            );
+            if fault == SetupFault::LateBashCancel {
+                assert_eq!(result.unwrap_err().to_string(), "Command aborted");
+            } else {
+                assert!(result?.timed_out);
             }
-        );
-        if fault == SetupFault::LateBashCancel {
-            assert_eq!(result.unwrap_err().to_string(), "Command aborted");
-        } else {
-            assert!(result?.timed_out);
-        }
-        assert!(state.lock().bash_scripts.is_empty());
-        if fault == SetupFault::LateBashUnconfirmed {
-            // Keep OPEN_CONFIRMATION withheld past CHANNEL_CLOSE_TIMEOUT so cleanup retires the transport.
-            node.peer.closed().cancelled().await;
-            assert!(remote.closing.is_cancelled());
-            release.cancel();
-        } else {
-            release.cancel();
-            late_closed.cancelled().await;
-            // The fixture accepts just one TCP connection.
-            let (peer, mut args) = bash_callback(&core, id, "fixture-output").await?;
-            args["evaluatedApprovalMode"] = json!("smart");
-            let result = peer.request("host.server.bash", args).await?;
-            assert_eq!(result["output"], "stdoutstderr");
-            assert_eq!(result["exitCode"], 7);
-            assert!(node.peer.alive() && !remote.closing.is_cancelled());
-            core.disconnect(id).await?;
-        }
-        check_fixture_disconnect(server.await?)?;
-        return Ok(());
+            assert!(state.lock().bash_scripts.is_empty());
+            if fault == SetupFault::LateBashUnconfirmed {
+                // Keep OPEN_CONFIRMATION withheld past CHANNEL_CLOSE_TIMEOUT so cleanup retires the transport.
+                node.peer.closed().cancelled().await;
+                assert!(remote.closing.is_cancelled());
+                release.cancel();
+            } else {
+                release.cancel();
+                late_closed.cancelled().await;
+                // The fixture accepts just one TCP connection.
+                let (peer, mut args) = bash_callback(&core, id, "fixture-output").await?;
+                args["evaluatedApprovalMode"] = json!("smart");
+                let result = peer.request("host.server.bash", args).await?;
+                assert_eq!(result["output"], "stdoutstderr");
+                assert_eq!(result["exitCode"], 7);
+                assert!(node.peer.alive() && !remote.closing.is_cancelled());
+                core.disconnect(id).await?;
+            }
+            check_fixture_disconnect(server.await?)?;
+            Ok(())
+        })
+        .await;
     }
     if fault == SetupFault::UnconfirmedBash {
         state.lock().withhold_bash_close = true;
@@ -815,7 +1217,7 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         return Ok(());
     }
     if fault == SetupFault::ServerBash {
-        check_server_bash(&core, remote, id, &state, root.path()).await?;
+        Box::pin(check_server_bash(&core, remote, id, &state, root.path())).await?;
         core.disconnect(id).await?;
         check_fixture_disconnect(server.await?)?;
         return Ok(());
@@ -825,6 +1227,21 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         if reuse_legacy || fail_ping { 2 } else { 1 }
     );
     assert_eq!(state.lock().closed_chmod, stall_chmod);
+    if matches!(
+        fault,
+        SetupFault::DelayAgentClose | SetupFault::DropActiveTransport
+    ) {
+        Box::pin(check_disconnect_lock(
+            &core,
+            root.path(),
+            id,
+            &state,
+            fault == SetupFault::DropActiveTransport,
+        ))
+        .await?;
+        check_fixture_disconnect(server.await?)?;
+        return Ok(());
+    }
     if reconnect {
         assert_eq!(state.lock().sftp_sessions, 2);
         assert_eq!(state.lock().upload, b"packaged fixture");
@@ -871,9 +1288,19 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
     let mut response = String::new();
     gateway.read_to_string(&mut response).await?;
     assert!(response.starts_with("HTTP/1.1 403"));
-    let folder = serde_json::from_value(
+    let folder: models::ProjectFolder = serde_json::from_value(
         json!({"id":"f","projectId":"p","alias":"F","locationType":"ssh","sshServerId":"fixture","path":"/work","description":"","createdAt":"","updatedAt":""}),
     )?;
+    #[cfg(unix)]
+    if fault == SetupFault::None && method == "key" {
+        Box::pin(check_remote_untracked_files(
+            remote,
+            &folder,
+            root.path(),
+            &state,
+        ))
+        .await?;
+    }
     let terms = terminal::Terminals::default();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let events: Events = Arc::new(move |name, v| {
@@ -887,6 +1314,22 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
     while !output.contains("test-marker") {
         let (_, v) = rx.recv().await.unwrap();
         output.push_str(v["data"].as_str().unwrap())
+    }
+    if fault == SetupFault::None && method == "key" {
+        let project =
+            core.db
+                .project(None, &json!({"name":"Peers"}), &models::ApprovalMode::Auto)?;
+        let folder = core.db.folder(None, &json!({"projectId":project["id"],"alias":"remote","locationType":"ssh","sshServerId":id,"path":"/app"}))?;
+        let main = core.db.session(
+            &json!({"projectId":project["id"],"scope":"folder","folderId":folder["id"]}),
+            None,
+        )?;
+        core.open(main["id"].as_str().unwrap()).await?;
+        core.create_side_chat(&serde_json::from_value(
+            json!({"parentSessionId":main["id"]}),
+        )?)
+        .await?;
+        assert_eq!(state.lock().agents.len(), 2);
     }
     let unchanged = core
         .save_server(Some(id), json!({"notes":"updated"}))
@@ -911,7 +1354,26 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
     drop(ssh_handle);
     let _ = server.await?;
     assert!(state.lock().terminated);
+    if fault == SetupFault::None {
+        assert!(state.lock().agents.is_empty());
+    }
     Ok(())
+}
+#[tokio::test]
+async fn remote_disconnect_keeps_turn_lock_until_channel_close() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        run("key", SetupFault::DelayAgentClose),
+    )
+    .await?
+}
+#[tokio::test]
+async fn lost_ssh_transport_releases_active_turns_and_allows_reconnect() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        run("key", SetupFault::DropActiveTransport),
+    )
+    .await?
 }
 #[tokio::test]
 async fn legacy_ssh_agent_is_redeployed_before_gateway_and_pty_use() -> Result<()> {

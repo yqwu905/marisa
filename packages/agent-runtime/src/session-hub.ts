@@ -9,6 +9,8 @@ import {
   DefaultResourceLoader, defineTool, getAgentDir, ModelRuntime,
   SessionManager, SettingsManager, type AgentSession, type AgentSessionEvent, type FileEntry, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+// Pi 1.8 does not re-export the resolver that its SDK uses for new sessions.
+import { findInitialModel } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/model-resolver.js";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { MessageTokenUsage, RuntimeRpcMethods, SessionEventPayload } from "@marisa/shared";
 import { ApprovalPolicy, guardedTools, modelClassifier } from "./approval.js";
@@ -39,6 +41,14 @@ function modelByName(runtime: ModelRuntime, name?: string | null, required = tru
   const model = split >= 0 ? runtime.getModel(name.slice(0, split), name.slice(split + 1)) :
     runtime.getModels().find(m => m.id === name);
   if (!model && required) throw new RpcError(-32602, "Unknown model: " + name);
+  return model;
+}
+
+async function resolveDefaultModel(runtime: ModelRuntime, settings: SettingsManager) {
+  const { model } = await findInitialModel({
+    modelRuntime: runtime, scopedModels: [], isContinuing: false,
+    defaultProvider: settings.getDefaultProvider(), defaultModelId: settings.getDefaultModel(),
+  });
   return model;
 }
 
@@ -84,7 +94,7 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, serverBash: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, serverBash: true, sideChat: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar" }),
       "runtime.codexLogin": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "Sign-in is available on the desktop only");
         return this.codexLogin.handle(p);
@@ -160,6 +170,7 @@ export class SessionHub {
     if (!id || !p.context || !p.rootSessionId || !Array.isArray(p.initialJsonlLines) ||
       !["project", "folder", "subagent"].includes(p.session.scope) ||
       !["ask", "smart", "auto"].includes(p.session.approvalMode)) throw new RpcError(-32602, "Invalid session.open parameters");
+    if (p.session.sessionKind === "side_chat" && p.readOnly !== true) throw new RpcError(-32602, "Side Chat requires a read-only session");
     if ((this.mode === "local-sidecar") !== (p.session.nodeHost === "local") ||
       (p.session.scope === "project" && (this.mode !== "local-sidecar" || p.cwd !== null))) {
       throw new RpcError(-32602, "Invalid session host or coordinator cwd");
@@ -185,12 +196,16 @@ export class SessionHub {
       live = await started;
       if (!live) throw new RpcError(-32001, "Session open cancelled");
     }
-    if (p.cwd !== live.params.cwd || p.session.scope !== live.params.session.scope ||
+    if (!!p.readOnly !== !!live.params.readOnly || p.cwd !== live.params.cwd || p.session.scope !== live.params.session.scope ||
         p.session.nodeHost !== live.params.session.nodeHost || p.session.projectId !== live.params.session.projectId ||
         p.session.folderId !== live.params.session.folderId || p.rootSessionId !== live.params.rootSessionId ||
         !isDeepStrictEqual(p.proxyConfig ?? null, live.params.proxyConfig ?? null)) {
       throw new RpcError(-32602, "Session binding changed. Close the session before reopening it.");
     }
+    if (p.effectiveModel !== undefined || p.effectiveThinkingLevel !== undefined) {
+      await this.withSession(id, bound => this.applyTurnSettings(bound, p));
+    }
+    if (p.mainSessionContext !== undefined) live.params.mainSessionContext = p.mainSessionContext;
     const { pi } = live;
     return { sessionId: id, model: pi.model ? pi.model.provider + "/" + pi.model.id : null };
   }
@@ -217,10 +232,11 @@ export class SessionHub {
     const remote = this.mode === "remote-agent";
     const runtime = await this.runtime(proxyConfig);
     syncCustomModels(runtime, params.customModelGateway ?? null);
-    const modelName = session.model ?? context.project.defaultModel;
-    const model = modelByName(runtime, modelName, !modelName?.startsWith(CUSTOM_PROVIDER_PREFIX));
+    const modelName = params.effectiveModel !== undefined ? params.effectiveModel : session.model || context.project.defaultModel;
     const trust = { projectTrusted: false };
     const settings = remote ? SettingsManager.inMemory({}, trust) : SettingsManager.create(cwd, this.agentDir, trust);
+    const model = modelName ? modelByName(runtime, modelName, params.effectiveModel !== undefined || !modelName.startsWith(CUSTOM_PROVIDER_PREFIX))
+      : await resolveDefaultModel(runtime, settings);
     // reload() resolves packages before it checks noExtensions. Give resource discovery
     // an install-free snapshot while preserving Pi's file-backed user preferences.
     const resourceSettings = SettingsManager.inMemory({ ...settings.getGlobalSettings(), packages: [] }, trust);
@@ -262,22 +278,30 @@ export class SessionHub {
     const approval = new ApprovalPolicy(this.host, { projectId: session.projectId, sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
       modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn, session.approvalMode);
     const guarded = guardedTools(approval);
+    const readOnly = params.readOnly === true;
     const nativeTools = coordinator ? [] : [
       defineTool(createReadToolDefinition(cwd, { autoResizeImages: settings.getImageAutoResize() })),
-      guarded(createWriteToolDefinition(cwd)),
-      guarded(createEditToolDefinition(cwd)),
-      guarded(createBashToolDefinition(cwd, remote ? { spawnHook: bashProxyHook(proxyConfig) } : {
-        commandPrefix: settings.getShellCommandPrefix(), shellPath: settings.getShellPath(),
-      })),
+      ...(readOnly ? [] : [
+        guarded(createWriteToolDefinition(cwd)),
+        guarded(createEditToolDefinition(cwd)),
+        guarded(createBashToolDefinition(cwd, remote ? { spawnHook: bashProxyHook(proxyConfig) } : {
+          commandPrefix: settings.getShellCommandPrefix(), shellPath: settings.getShellPath(),
+        })),
+      ]),
       defineTool(createGrepToolDefinition(cwd)),
       defineTool(createFindToolDefinition(cwd)),
       defineTool(createLsToolDefinition(cwd)),
     ];
     const questions = new Questions();
     const initialTodos = replayFromBranch(entries);
-    const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn, guarded), questions.tool(this.host, {
+    const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn, guarded, readOnly)];
+    if (!readOnly) tools.push(questions.tool(this.host, {
       sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
-    }, currentTurn)];
+    }, currentTurn));
+    let sidePromptBase: string | undefined;
+    const sideSystemPrompt = (base: string) => params.mainSessionContext
+      ? base + "\n\nMain conversation transcript (reference only)\n" + params.mainSessionContext
+      : base;
     const loader = new DefaultResourceLoader({
       cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
       additionalSkillPaths: session.scope !== "project" && existsSync(skillDir) ? [skillDir] : [],
@@ -288,7 +312,7 @@ export class SessionHub {
           flush();
           emit({ kind: "todo_updated", tasks: details.tasks, nextId: details.nextId, action: details.action });
         });
-        registerTools(extension, [...tools, todos]);
+        registerTools(extension, readOnly ? tools : [...tools, todos]);
         extension.on("tool_execution_start", e => {
           if (e.toolName === "ask_user_question") questions.captureBounds(e.toolCallId, e.args);
         });
@@ -297,19 +321,39 @@ export class SessionHub {
           const result = questions.validationResult(message.toolCallId, true);
           if (message.isError && result) return { message: { ...message, ...result, isError: false } };
         });
-        extension.on("before_agent_start", e => ({ systemPrompt: orientation(session, context) + "\n\n" + e.systemPrompt }));
+        extension.on("before_agent_start", e => {
+          const base = orientation(session, context, readOnly) + "\n\n" + e.systemPrompt;
+          if (!readOnly) return { systemPrompt: base };
+          sidePromptBase = base;
+          return { systemPrompt: sideSystemPrompt(base) };
+        });
         extension.on("tool_call", (call, ctx) => approval.check(call, ctx.signal));
       }],
     });
     await loader.reload();
-    const names = [...tools.map(t => t.name), "todo"];
+    const names = [...tools.map(t => t.name), ...(readOnly ? [] : ["todo"])];
     try {
       ({ session: pi } = await createAgentSession({
         cwd, agentDir: this.agentDir, settingsManager: settings, modelRuntime: runtime, sessionManager: manager,
-        resourceLoader: loader, noTools: coordinator ? "builtin" : undefined, tools: names,
-        model, thinkingLevel: thinkingLevel(session.thinkingLevel) ?? customThinkingLevel(runtime, model),
+        resourceLoader: loader, noTools: coordinator || readOnly ? "builtin" : undefined, tools: names,
+        model, thinkingLevel: thinkingLevel(params.effectiveThinkingLevel !== undefined ? params.effectiveThinkingLevel : session.thinkingLevel) ?? customThinkingLevel(runtime, model),
       }));
       await pi.bindExtensions({ mode: "rpc", onError: error => console.error(error.error) });
+      // Pi restores the tool selection from JSONL. A promoted chat starts with
+      // the full selection even when its last recorded turn was read-only.
+      if (session.sessionKind === "standard") pi.setActiveToolsByName(names);
+      if (readOnly) {
+        // Pi runs before_agent_start once per run. A queued steer or follow-up
+        // can share that run, so append the latest snapshot to the projected
+        // system prompt for each model request, after Pi's own projection.
+        const projectContext = pi.agent.transformContext;
+        pi.agent.transformContext = async (messages, signal) => {
+          const projected = projectContext ? await projectContext(messages, signal) : messages;
+          const head = projected[0];
+          if (head?.role !== "system" || sidePromptBase === undefined) return projected;
+          return [{ ...head, content: sideSystemPrompt(sidePromptBase) }, ...projected.slice(1)];
+        };
+      }
       const active = new Set(pi.getActiveToolNames());
       if (names.some(name => !active.has(name)) || active.size !== names.length) throw new Error("Pi tool registration mismatch");
       const translate = eventTranslator(emit, message => assistantEntryIds.get(message),
@@ -380,6 +424,31 @@ export class SessionHub {
     return { accepted: true };
   }
 
+  private async applyTurnSettings({ pi, params }: Live,
+    p: Pick<Open, "effectiveModel" | "effectiveThinkingLevel" | "customModelGateway">) {
+    const runtime = pi.modelRuntime;
+    if (p.customModelGateway !== undefined) syncCustomModels(runtime, p.customModelGateway);
+    const effective = p.effectiveModel === undefined ? params.effectiveModel : p.effectiveModel;
+    const selected = effective === undefined ? params.session.model || params.context.project.defaultModel : effective;
+    const active = pi.model;
+    if (p.effectiveModel !== undefined || selected?.startsWith(CUSTOM_PROVIDER_PREFIX) || active?.provider.startsWith(CUSTOM_PROVIDER_PREFIX)) {
+      const current = selected ? modelByName(runtime, selected) : await resolveDefaultModel(runtime, pi.settingsManager);
+      if (!current && (selected || active)) throw new RpcError(-32602, "Select an available model before sending a prompt");
+      if (current && !isDeepStrictEqual(current, active)) await pi.setModel(current);
+    }
+    if (p.effectiveThinkingLevel !== undefined || pi.model?.provider.startsWith(CUSTOM_PROVIDER_PREFIX)) {
+      const effectiveLevel = p.effectiveThinkingLevel === undefined ? params.effectiveThinkingLevel : p.effectiveThinkingLevel;
+      const requested = effectiveLevel === undefined ? params.session.thinkingLevel : effectiveLevel;
+      const model = pi.model;
+      const level = thinkingLevel(requested) ?? customThinkingLevel(runtime, model) ??
+        (model && pi.settingsManager.getModelThinkingLevel(model.provider, model.id)) ??
+        pi.settingsManager.getDefaultThinkingLevel() ?? "medium";
+      if (pi.thinkingLevel !== level) pi.setThinkingLevel(level);
+    }
+    if (p.effectiveModel !== undefined) params.effectiveModel = p.effectiveModel;
+    if (p.effectiveThinkingLevel !== undefined) params.effectiveThinkingLevel = p.effectiveThinkingLevel;
+  }
+
   private updateApprovalModel(live: Live, model: Open["smartApprovalModel"]) {
     if (model === undefined || model === live.params.smartApprovalModel) return;
     live.params.smartApprovalModel = model;
@@ -395,21 +464,11 @@ export class SessionHub {
     if (p.streamingBehavior && live.params.session.scope === "subagent") {
       return this.queue(live, p.text, p.streamingBehavior);
     }
-    if (live.pi.isIdle && p.customModelGateway !== undefined) {
-      const { pi, params } = live;
-      const runtime = pi.modelRuntime;
-      syncCustomModels(runtime, p.customModelGateway);
-      const selected = params.session.model ?? params.context.project.defaultModel;
-      const active = pi.model;
-      if (selected?.startsWith(CUSTOM_PROVIDER_PREFIX) || active?.provider.startsWith(CUSTOM_PROVIDER_PREFIX)) {
-        const current = selected
-          ? modelByName(runtime, selected)
-          : active && runtime.getModel(active.provider, active.id);
-        if (!current) throw new RpcError(-32602, "Select an available model before sending a prompt");
-        if (!isDeepStrictEqual(current, active)) await pi.setModel(current);
-        pi.setThinkingLevel(thinkingLevel(params.session.thinkingLevel) ?? customThinkingLevel(runtime, current) ?? "off");
-      }
+    if ((live.pi.isIdle || p.streamingBehavior) &&
+        (p.effectiveModel !== undefined || p.effectiveThinkingLevel !== undefined || p.customModelGateway !== undefined)) {
+      await this.applyTurnSettings(live, p);
     }
+    if (p.mainSessionContext !== undefined) live.params.mainSessionContext = p.mainSessionContext;
     return new Promise<{ accepted: boolean }>((resolve, reject) => {
       let accepted = false;
       const accept = () => { accepted = true; resolve({ accepted: true }); };
@@ -434,12 +493,17 @@ export class SessionHub {
     if (p.approvalMode !== undefined && !["ask", "smart", "auto"].includes(p.approvalMode)) throw new RpcError(-32602, "Invalid approval mode");
     if (p.customModelGateway !== undefined) syncCustomModels(pi.modelRuntime, p.customModelGateway);
     if (p.model !== undefined) {
-      const model = modelByName(pi.modelRuntime, p.model ?? params.context.project.defaultModel) ?? pi.modelRuntime.getAvailableSnapshot()[0];
+      const name = p.model || params.context.project.defaultModel;
+      const model = name ? modelByName(pi.modelRuntime, name) : await resolveDefaultModel(pi.modelRuntime, pi.settingsManager);
       if (!model) throw new RpcError(-32602, "No available default model");
       await pi.setModel(model);
       params.session.model = p.model;
+      params.effectiveModel = undefined;
     }
-    if (p.thinkingLevel !== undefined) params.session.thinkingLevel = p.thinkingLevel;
+    if (p.thinkingLevel !== undefined) {
+      params.session.thinkingLevel = p.thinkingLevel;
+      params.effectiveThinkingLevel = undefined;
+    }
     if (p.model !== undefined || p.thinkingLevel !== undefined) {
       const level = thinkingLevel(params.session.thinkingLevel) ?? customThinkingLevel(pi.modelRuntime, pi.model);
       if (p.thinkingLevel !== undefined || level !== undefined) {

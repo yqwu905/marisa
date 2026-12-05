@@ -275,6 +275,42 @@ async fn rpc_correlates_out_of_order_and_services_callbacks_on_same_stream() -> 
 }
 
 #[tokio::test]
+async fn malformed_rpc_frames_close_peer_without_rejecting_pending_config() -> Result<()> {
+    let error = json!({"code":-32000,"message":"model unavailable"});
+    for mut frame in [
+        json!({"method":null,"error":error}),
+        json!({"method":"host.echo","error":error}),
+        json!({"method":"host.echo","result":null}),
+        json!({"params":null,"error":error}),
+        json!({"params":{},"result":null}),
+    ] {
+        let (host, agent) = tokio::io::duplex(1024);
+        let (r, w) = tokio::io::split(host);
+        let peer = Peer::spawn(
+            r,
+            w,
+            Arc::new(|_, _| panic!("malformed request dispatched")),
+        );
+        let (r, mut w) = tokio::io::split(agent);
+        let mut lines = BufReader::new(r).lines();
+        let reply = async {
+            let request: Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+            frame["jsonrpc"] = json!("2.0");
+            frame["id"] = request["id"].clone();
+            w.write_all(format!("{frame}\n").as_bytes()).await
+        };
+        let (result, sent) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(peer.request("session.updateConfig", json!({})), reply)
+        })
+        .await?;
+        sent?;
+        assert!(!result.unwrap_err().is::<rpc_peer::RpcResponseError>());
+        assert!(!peer.alive());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn local_file_preview_respects_folder_and_binary_limits() -> Result<()> {
     let tmp = tempdir()?;
     std::fs::write(tmp.path().join("file"), "ABC東京")?;
@@ -322,12 +358,30 @@ async fn workspace_sidecar_rpc_smoke() -> Result<()> {
         serde_json::from_str::<Value>(&history[0])?["type"],
         "session"
     );
+    let side = core
+        .create_side_chat(&serde_json::from_value(json!({"parentSessionId":sid}))?)
+        .await?;
+    let side_node = core.open(&side.id).await?;
+    assert_eq!(
+        side_node.peer.request("runtime.ping", json!({})).await?["activeSessions"],
+        1
+    );
+    assert_eq!(
+        node.peer.request("runtime.ping", json!({})).await?["activeSessions"],
+        1
+    );
+    let side_closed = side_node.peer.closed();
+    drop(side_node);
     let closed = node.peer.closed();
     drop(node);
     core.update_settings(&json!({"sidecarIdleTimeoutSec":1}))?;
     core.start_reaper();
     tokio::time::timeout(Duration::from_secs(6), closed.cancelled()).await?;
+    tokio::time::timeout(Duration::from_secs(6), side_closed.cancelled()).await?;
     let _resumed = core.open(sid).await?;
+    let resumed_side = core.open(&side.id).await?;
+    let side_closed = resumed_side.peer.closed();
+    drop(resumed_side);
     assert_eq!(
         core.history
             .lines(sid)?
@@ -338,6 +392,7 @@ async fn workspace_sidecar_rpc_smoke() -> Result<()> {
     );
     assert!(core.delete_session(sid).await?.deleted);
     core.shutdown().await;
+    assert!(side_closed.is_cancelled());
     Ok(())
 }
 
@@ -465,16 +520,20 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
     });
     let root = tempdir()?;
     let (events, mut stream) = mpsc::unbounded_channel();
-    let core = coordinator::Core::new(
-        root.path().join("app"),
-        Path::new(".").into(),
-        Arc::new(move |name, value| {
-            if name == "marisa://session-stream" {
-                let _ = events.send(value);
-            }
-            Ok(())
-        }),
-    )?;
+    let open_desktop = || {
+        let events = events.clone();
+        coordinator::Core::new(
+            root.path().join("app"),
+            Path::new(".").into(),
+            Arc::new(move |name, value| {
+                if name == "marisa://session-stream" {
+                    let _ = events.send(value);
+                }
+                Ok(())
+            }),
+        )
+    };
+    let core = open_desktop()?;
     core.update_settings(&json!({"defaultUpstreamProxyMode":"direct"}))?;
     let provider = format!("marisa-custom-{}", uuid::Uuid::new_v4());
     let model = format!("{provider}/team/reasoner");
@@ -547,13 +606,28 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
         .await?;
     assert_eq!(session.model.as_deref(), Some(model.as_str()));
 
-    for (max_tokens, effort) in [(768, "high"), (512, "low")] {
+    let other = open_desktop()?;
+    let mut expected_users = Vec::new();
+    for (desktop, text, max_tokens, effort) in [
+        (&core, "Warmup", 768, "high"),
+        (&core, "A1", 512, "low"),
+        (&other, "B1", 512, "low"),
+        (&core, "A2", 512, "high"),
+    ] {
+        if text == "A2" {
+            let before = core.history.contents(&session.id)?;
+            core.config(&session.id, json!({"thinkingLevel":"high"}))
+                .await?;
+            assert_eq!(core.history.contents(&session.id)?, before);
+        }
         assert!(
-            core.prompt(&session.id, "Reply with one line.", None)
+            desktop
+                .prompt(&session.id, text, None, Default::default())
                 .await?
         );
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut reply = false;
+            let mut ended = false;
             while let Some(event) = stream.recv().await {
                 let payload = &event["payload"];
                 if payload["kind"] == "error" {
@@ -564,6 +638,9 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
                 }
                 if payload["kind"] == "agent_end" {
                     anyhow::ensure!(reply, "missing streamed model reply");
+                    ended = true;
+                }
+                if ended && payload["kind"] == "status_changed" && payload["status"] == "idle" {
                     return Ok(());
                 }
             }
@@ -582,7 +659,24 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
         assert_eq!(body["model"], "team/reasoner");
         assert_eq!(body["max_completion_tokens"], max_tokens);
         assert_eq!(body["reasoning_effort"], effort);
+        expected_users.push(text);
+        let model_users: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| {
+                m["content"]
+                    .as_str()
+                    .or_else(|| m["content"][0]["text"].as_str())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(model_users, expected_users);
 
+        if text != "Warmup" {
+            continue;
+        }
         input["customProviders"][0]
             .as_object_mut()
             .unwrap()
@@ -596,6 +690,7 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
         core.model_settings
             .save(serde_json::from_value(input.clone())?)?;
     }
+    other.shutdown().await;
     core.shutdown().await;
     upstream.abort();
     Ok(())

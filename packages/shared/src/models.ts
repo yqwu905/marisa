@@ -242,6 +242,48 @@ export interface UpdateTaskInput {
   };
 }
 
+export type GitFileStatus = "modified" | "added" | "deleted" | "renamed" | "copied" | "untracked" | "conflicted";
+
+export interface GitDiffFileEntry {
+  path: string;
+  oldPath: string | null;
+  status: GitFileStatus;
+  staged: boolean;
+  unstaged: boolean;
+  additions: number;
+  deletions: number;
+  isBinary: boolean;
+}
+
+export interface GitDiffSummary {
+  folderId: string;
+  isGitRepo: boolean;
+  branch: string | null;
+  headShortSha: string | null;
+  dirtyCount: number;
+  totalAdditions: number;
+  totalDeletions: number;
+  files: GitDiffFileEntry[];
+}
+
+export interface GitFileDiff {
+  folderId: string;
+  path: string;
+  status: GitFileStatus;
+  diff: string;
+  truncated: boolean;
+  isBinary: boolean;
+}
+
+export type SessionKind = "standard" | "side_chat";
+
+export interface CreateSideChatInput {
+  parentSessionId: string;
+  title?: string;
+  model?: string | null;
+  thinkingLevel?: string | null;
+}
+
 export type SessionScope = "project" | "folder" | "subagent";
 
 export type SessionStatus =
@@ -255,6 +297,7 @@ export type SessionStatus =
   | "closed";
 
 export interface AgentSessionRecord {
+  sessionKind?: SessionKind;
   id: string;
   projectId: string;
   scope: SessionScope;

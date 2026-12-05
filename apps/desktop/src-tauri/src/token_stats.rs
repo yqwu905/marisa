@@ -322,7 +322,7 @@ impl Db {
         let mut children = Totals::default();
         let mut models = Groups::new();
         let mut last_updated = None;
-        let sql = format!("{SELECT}{FROM} WHERE e.root_session_id=?1 OR e.session_id IN (WITH RECURSIVE branch(id) AS (SELECT ?1 UNION SELECT s.id FROM sessions s JOIN branch ON s.parent=branch.id) SELECT id FROM branch) ORDER BY e.created_at_ms,e.rowid");
+        let sql = format!("{SELECT}{FROM} WHERE e.root_session_id=?1 OR e.session_id IN (WITH RECURSIVE branch(id) AS (SELECT ?1 UNION SELECT s.id FROM sessions s JOIN branch ON s.parent=branch.id WHERE s.doc->>'scope'='subagent') SELECT id FROM branch) ORDER BY e.created_at_ms,e.rowid");
         let mut stmt = c.prepare(&sql)?;
         for row in stmt.query_map([id], Fact::read)? {
             let e = row?;

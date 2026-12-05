@@ -1,5 +1,5 @@
 //! Single LF reader and writer per transport. Requests may call back into the same peer.
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -19,17 +19,17 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub type Handler = Arc<dyn Fn(String, Value) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
-/// The runtime explicitly rejected a correlated JSON-RPC request.
+/// An error reply from the remote handler, received for this request.
 #[derive(Debug)]
-pub struct RpcRemoteError(pub(crate) String);
+pub(crate) struct RpcResponseError(pub(crate) String);
 
-impl std::fmt::Display for RpcRemoteError {
+impl std::fmt::Display for RpcResponseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for RpcRemoteError {}
+impl std::error::Error for RpcResponseError {}
 
 /// The request never entered the writer channel and cannot reach the runtime.
 #[derive(Debug)]
@@ -110,7 +110,11 @@ impl Peer {
                     break;
                 }
                 let Some(inner) = weak.upgrade() else { break };
-                if let Some(m) = v["method"].as_str() {
+                if let Some(method) = v.get("method") {
+                    let Some(m) = method.as_str() else { break };
+                    if v.get("result").is_some() || v.get("error").is_some() {
+                        break;
+                    }
                     let params = v.get("params").cloned().unwrap_or(json!({}));
                     let h = handler.clone();
                     if let Some(id) = v.get("id").cloned() {
@@ -133,20 +137,17 @@ impl Peer {
                     } else if !m.starts_with("event.") || h(m.into(), params).await.is_err() {
                         break;
                     }
+                } else if v.get("params").is_some() {
+                    break;
                 } else if let Some(id) = v["id"].as_str() {
                     let reply = inner.pending.lock().remove(id);
                     if let Some(tx) = reply {
-                        let r = if let Some(e) = v.get("error") {
-                            match (e["code"].as_i64(), e["message"].as_str(), v.get("result")) {
-                                (Some(_), Some(message), None) => {
-                                    Err(RpcRemoteError(message.to_owned()).into())
-                                }
-                                _ => Err(anyhow!("invalid JSON-RPC error response")),
+                        let r = match (v.get("result"), v.get("error")) {
+                            (Some(result), None) => Ok(result.clone()),
+                            (None, Some(e)) if e["code"].is_i64() && e["message"].is_string() => {
+                                Err(RpcResponseError(e["message"].as_str().unwrap().into()).into())
                             }
-                        } else {
-                            v.get("result")
-                                .cloned()
-                                .ok_or_else(|| anyhow!("invalid response"))
+                            _ => Err(anyhow!("invalid response")),
                         };
                         let _ = tx.send(r);
                     }
@@ -201,7 +202,7 @@ impl Peer {
         // Once enqueued, a lost reply cannot tell us whether the runtime applied the request.
         tokio::select! {
             biased;
-            r = timeout_at(deadline, rx) => r.map_err(|_| anyhow!("runtime RPC timed out"))?
+            r = timeout_at(deadline, rx) => r.context("runtime RPC timed out")?
                 .map_err(|_| anyhow!("runtime disconnected"))?,
             _ = self.0.cancel.cancelled() => bail!("runtime disconnected"),
         }

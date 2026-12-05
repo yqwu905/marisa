@@ -579,7 +579,7 @@ impl Db {
             .as_ref()
             .and_then(|f| f["sshServerId"].as_str())
             .unwrap_or("local");
-        let v = json!({
+        let mut v = json!({
             "id": id(),
             "projectId": project,
             "scope": scope,
@@ -594,6 +594,9 @@ impl Db {
             "nodeHost": host,
             "createdAt": now(),
         });
+        if parent.is_none() {
+            v["requestedApprovalMode"] = requested;
+        }
         let session = save_checked::<AgentSessionRecord>(&c, Sessions, v)?;
         c.commit()?;
         Ok(session)

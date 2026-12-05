@@ -109,17 +109,18 @@ export class ApprovalPolicy {
     else this.prepared.delete(toolCallId);
   }
 
-  async verifyBeforeExecute(toolCallId: string, signal?: AbortSignal, executing?: { name: string; args: unknown }) {
+  async executeGuarded<T>(toolCallId: string, signal: AbortSignal | undefined,
+    executing: { name: string; args: unknown }, run: () => Promise<T>): Promise<T> {
     while (true) {
       signal?.throwIfAborted();
       const entry = this.prepared.get(toolCallId);
       if (!entry) throw new Error("Tool call has no active approval");
-      if (executing && (executing.name !== entry.call.toolName || !isDeepStrictEqual(executing.args, splitToolArguments(entry.call.input).args))) {
+      if (executing.name !== entry.call.toolName || !isDeepStrictEqual(executing.args, splitToolArguments(entry.call.input).args)) {
         throw new Error("Prepared approval does not match this tool call");
       }
       if (entry.approvedByUser || entry.version === this.policyVersion || this.mode === "auto") {
         this.prepared.delete(toolCallId);
-        return;
+        return await run();
       }
       const result = await this.check(entry.call, signal);
       if (result?.block) throw new Error(result.reason || "Approval denied");

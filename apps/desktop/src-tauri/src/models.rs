@@ -382,6 +382,8 @@ pub struct AgentSessionRecord {
     pub model: Option<String>,
     pub thinking_level: Option<String>,
     pub approval_mode: ApprovalMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_approval_mode: Option<ApprovalMode>,
     pub status: SessionStatus,
     pub node_host: String,
     pub created_at: String,

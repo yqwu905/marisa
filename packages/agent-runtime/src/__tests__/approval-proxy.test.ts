@@ -102,18 +102,48 @@ it("invalidates a prepared classification after changing the smart model", async
   const { instance, call } = policy(judge, false);
   await instance.check(tool);
   instance.restartClassifiers();
-  await expect(instance.verifyBeforeExecute(tool.toolCallId)).rejects.toThrow("UI decision");
+  await expect(instance.executeGuarded(tool.toolCallId, undefined, { name: "bash", args: tool.input }, vi.fn())).rejects.toThrow("UI decision");
   expect(judge).toHaveBeenCalledTimes(2);
   expect(call.mock.calls[0][1].request.source).toBe("smart_escalated");
 });
 
 it("keeps a prepared approval bound to its tool, arguments and a single execution", async () => {
   const { instance } = policy();
+  const run = vi.fn(async () => "done");
   await instance.check(tool);
-  await expect(instance.verifyBeforeExecute(tool.toolCallId, undefined, { name: "write", args: tool.input })).rejects.toThrow("does not match");
-  await expect(instance.verifyBeforeExecute(tool.toolCallId, undefined, { name: "bash", args: { command: "ls" } })).rejects.toThrow("does not match");
-  await instance.verifyBeforeExecute(tool.toolCallId, undefined, { name: "bash", args: tool.input });
-  await expect(instance.verifyBeforeExecute(tool.toolCallId, undefined, { name: "bash", args: tool.input })).rejects.toThrow("no active approval");
+  await expect(instance.executeGuarded(tool.toolCallId, undefined, { name: "write", args: tool.input }, run)).rejects.toThrow("does not match");
+  await expect(instance.executeGuarded(tool.toolCallId, undefined, { name: "bash", args: { command: "ls" } }, run)).rejects.toThrow("does not match");
+  await instance.executeGuarded(tool.toolCallId, undefined, { name: "bash", args: tool.input }, run);
+  await expect(instance.executeGuarded(tool.toolCallId, undefined, { name: "bash", args: tool.input }, run)).rejects.toThrow("no active approval");
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+it("starts the native tool in the same microtask that consumes its approval", async () => {
+  const { instance, call } = policy(allow, false);
+  const executing = { name: tool.toolName, args: tool.input };
+  const events: string[] = [];
+  const run = vi.fn(async () => {
+    events.push("start");
+    await Promise.resolve();
+    events.push("finish");
+    return "result";
+  });
+  instance.setMode("auto");
+  await instance.check(tool);
+  queueMicrotask(() => { instance.setMode("ask"); events.push("ask"); });
+  const result = instance.executeGuarded(tool.toolCallId, undefined, executing, run);
+  expect(events).toEqual(["start"]);
+  expect(await result).toBe("result");
+  expect(events).toEqual(["start", "ask", "finish"]);
+  expect(call).not.toHaveBeenCalled();
+
+  instance.setMode("auto");
+  await instance.check(tool);
+  queueMicrotask(() => instance.setMode("ask"));
+  const next = Promise.resolve().then(() => instance.executeGuarded(tool.toolCallId, undefined, executing, run));
+  await expect(next).rejects.toThrow("UI decision");
+  expect(call.mock.calls[0][1].request.source).toBe("ask_mode");
+  expect(run).toHaveBeenCalledTimes(1);
 });
 
 it("keeps turn cancellation authoritative during a switch to auto", async () => {

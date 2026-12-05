@@ -259,8 +259,8 @@ export class SessionHub {
     const guarded = <Params extends TSchema, Details, State>(tool: ToolDefinition<Params, Details, State>) => defineTool({
       ...tool,
       async execute(id, input, signal, update, ctx) {
-        await approval.verifyBeforeExecute(id, signal, { name: tool.name, args: input });
-        return tool.execute(id, input, signal, update, ctx);
+        return approval.executeGuarded(id, signal, { name: tool.name, args: input },
+          () => tool.execute(id, input, signal, update, ctx));
       },
     });
     const nativeTools = coordinator ? [] : [
@@ -414,12 +414,13 @@ export class SessionHub {
         pi.setThinkingLevel(level ?? pi.settingsManager.getDefaultThinkingLevel() ?? "medium");
       }
     }
+    flush();
+    this.updateApprovalModel(live, p.smartApprovalModel);
+    // An explicit RPC rejection must leave the previous approval policy in force.
     if (p.approvalMode) {
       params.session.approvalMode = p.approvalMode;
       approval.setMode(p.approvalMode);
     }
-    this.updateApprovalModel(live, p.smartApprovalModel);
-    flush();
     return { ok: true };
   }
 

@@ -18,6 +18,18 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub type Handler = Arc<dyn Fn(String, Value) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
+/// The runtime explicitly rejected a correlated JSON-RPC request.
+#[derive(Debug)]
+pub struct RpcRemoteError(pub(crate) String);
+
+impl std::fmt::Display for RpcRemoteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RpcRemoteError {}
+
 struct Inner {
     send: mpsc::Sender<Vec<u8>>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>,
@@ -112,10 +124,12 @@ impl Peer {
                     let reply = inner.pending.lock().remove(id);
                     if let Some(tx) = reply {
                         let r = if let Some(e) = v.get("error") {
-                            Err(anyhow!(
-                                "{}",
-                                e["message"].as_str().unwrap_or("runtime RPC error")
-                            ))
+                            match (e["code"].as_i64(), e["message"].as_str(), v.get("result")) {
+                                (Some(_), Some(message), None) => {
+                                    Err(RpcRemoteError(message.to_owned()).into())
+                                }
+                                _ => Err(anyhow!("invalid JSON-RPC error response")),
+                            }
                         } else {
                             v.get("result")
                                 .cloned()

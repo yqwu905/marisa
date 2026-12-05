@@ -245,6 +245,7 @@ export interface AgentSessionRecord {
   model: string | null;
   thinkingLevel: string | null;
   approvalMode: ApprovalMode;
+  requestedApprovalMode?: ApprovalMode;
   status: SessionStatus;
   /** "local" or an SshServer.id */
   nodeHost: string;

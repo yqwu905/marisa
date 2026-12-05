@@ -1,144 +1,336 @@
-import React from "react";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+import rehypeHighlight from "rehype-highlight";
+import { Check, Copy, Image as ImageIcon } from "lucide-react";
+import { invokeCmd } from "./tauri";
+import {
+  rehypeScopeFootnotes,
+  remarkSafeHtml,
+  remarkSafeMath,
+  sanitizeImageSrc,
+  sanitizeLinkHref,
+} from "./markdownPipeline";
 
-interface Block {
-  type: "code" | "text";
-  lang?: string;
-  content: string;
+type RemarkPlugins = React.ComponentProps<typeof ReactMarkdown>["remarkPlugins"];
+type RehypePlugins = React.ComponentProps<typeof ReactMarkdown>["rehypePlugins"];
+
+const REMARK_PLUGINS: RemarkPlugins = [
+  remarkGfm,
+  [remarkMath, { singleDollarTextMath: false }],
+  remarkSafeMath,
+  remarkSafeHtml,
+];
+
+function markdownUrlTransform(url: string, key: string): string {
+  if (key === "href") {
+    return sanitizeLinkHref(url)?.href ?? "";
+  }
+  if (key === "src") {
+    const safe = sanitizeImageSrc(url);
+    if (!safe) return "";
+    return safe.kind === "inline" ? safe.src : safe.href;
+  }
+  return "";
 }
 
-function splitCodeBlocks(markdown: string): Block[] {
-  const blocks: Block[] = [];
-  const regex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
-  let lastIdx = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = regex.exec(markdown)) !== null) {
-    if (match.index > lastIdx) {
-      blocks.push({ type: "text", content: markdown.slice(lastIdx, match.index) });
-    }
-    blocks.push({ type: "code", lang: match[1] || undefined, content: match[2] });
-    lastIdx = regex.lastIndex;
+function extractNodeText(node: React.ReactNode): string {
+  if (node == null || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join("");
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractNodeText(node.props.children);
   }
-
-  if (lastIdx < markdown.length) {
-    blocks.push({ type: "text", content: markdown.slice(lastIdx) });
-  }
-  return blocks;
+  return "";
 }
 
-function renderInline(text: string): React.ReactNode[] {
-  const tokens: React.ReactNode[] = [];
-  const pattern = /(`[^`]+`|\*\*[^*]+\*\*)/g;
-  let last = 0;
-  let match: RegExpExecArray | null;
-  let key = 0;
+function extractCodeBlockMeta(children: React.ReactNode): {
+  lang: string | null;
+  rawCode: string;
+} {
+  let codeEl: React.ReactElement<{
+    className?: string;
+    children?: React.ReactNode;
+  }> | null = null;
 
-  while ((match = pattern.exec(text)) !== null) {
-    if (match.index > last) {
-      tokens.push(text.slice(last, match.index));
+  const list = React.Children.toArray(children);
+  for (const child of list) {
+    if (
+      React.isValidElement<{
+        className?: string;
+        children?: React.ReactNode;
+      }>(child)
+    ) {
+      codeEl = child;
+      break;
     }
-    const raw = match[0];
-    if (raw.startsWith("`")) {
-      tokens.push(
-        <code
-          key={key++}
-          className="font-mono-code rounded-[4px] border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[12.5px] text-[var(--fg)]"
+  }
+
+  const className = codeEl?.props.className ?? "";
+  const langMatch = /\blanguage-([a-zA-Z0-9_+#.-]+)/.exec(className);
+  const rawLang = langMatch?.[1] ?? null;
+  const lang =
+    rawLang && rawLang !== "math" && rawLang !== "plaintext" && rawLang !== "text"
+      ? rawLang
+      : null;
+
+  const rawText = extractNodeText(codeEl ? codeEl.props.children : children);
+  const rawCode = rawText.endsWith("\n") ? rawText.slice(0, -1) : rawText;
+
+  return { lang, rawCode };
+}
+
+const MarkdownCodeBlock: React.FC<React.ComponentPropsWithoutRef<"pre">> = ({
+  children,
+  className,
+  ...rest
+}) => {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  const { lang, rawCode } = useMemo(
+    () => extractCodeBlockMeta(children),
+    [children]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback(() => {
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+      return;
+    }
+    void navigator.clipboard
+      .writeText(rawCode)
+      .then(() => {
+        setCopied(true);
+        if (timerRef.current !== null) {
+          window.clearTimeout(timerRef.current);
+        }
+        timerRef.current = window.setTimeout(() => {
+          setCopied(false);
+          timerRef.current = null;
+        }, 1500);
+      })
+      .catch(() => {});
+  }, [rawCode]);
+
+  return (
+    <div className="marisa-md-codeblock">
+      <div className="marisa-md-codeblock-header">
+        <span className="font-mono-code marisa-md-codeblock-lang">
+          {lang ?? ""}
+        </span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          title={copied ? "已复制" : "复制"}
+          aria-label="复制代码"
+          className="orca-icon-btn h-6 w-6 shrink-0"
         >
-          {raw.slice(1, -1)}
-        </code>
-      );
-    } else if (raw.startsWith("**")) {
-      tokens.push(
-        <strong key={key++} className="font-semibold text-[var(--fg)]">
-          {raw.slice(2, -2)}
-        </strong>
+          {copied ? (
+            <Check className="h-3.5 w-3.5 text-[var(--success-text)]" />
+          ) : (
+            <Copy className="h-3.5 w-3.5" />
+          )}
+        </button>
+      </div>
+      <pre
+        className={`font-mono-code ${className ?? ""}`.trim()}
+        {...rest}
+      >
+        {children}
+      </pre>
+    </div>
+  );
+};
+
+const InsideLinkContext = createContext(false);
+
+const MarkdownImage: React.FC<{
+  src?: string;
+  alt?: string;
+  title?: string;
+}> = ({ src, alt, title }) => {
+  const insideLink = useContext(InsideLinkContext);
+  const [failed, setFailed] = useState(false);
+  const safe = useMemo(() => sanitizeImageSrc(src), [src]);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  if (!safe) {
+    return alt ? <span>{alt}</span> : null;
+  }
+
+  if (safe.kind === "external") {
+    const externalUrl = safe.href;
+    const label = alt || externalUrl;
+    if (insideLink) {
+      return (
+        <span
+          title={title ?? externalUrl}
+          className="marisa-md-external-img"
+        >
+          <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+          <span>{label}</span>
+        </span>
       );
     }
-    last = pattern.lastIndex;
-  }
-
-  if (last < text.length) {
-    tokens.push(text.slice(last));
-  }
-  return tokens;
-}
-
-export const LightweightMarkdown: React.FC<{ content: string; className?: string }> =
-  React.memo(({ content, className = "" }) => {
-    const blocks = React.useMemo(() => splitCodeBlocks(content), [content]);
-
     return (
-      <div className={`space-y-2 break-words text-[13.5px] text-[var(--fg)] ${className}`}>
-        {blocks.map((block, idx) => {
-          if (block.type === "code") {
-            return (
-              <div
-                key={idx}
-                className="overflow-hidden rounded-[9px] border border-[var(--border-card)] bg-[var(--code-bg)]"
-              >
-                {block.lang && (
-                  <div className="border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-[11px] font-medium uppercase tracking-wider text-[var(--fg-3)]">
-                    {block.lang}
-                  </div>
-                )}
-                <pre className="font-mono-code overflow-x-auto p-3 text-[12.5px] leading-relaxed text-[var(--fg)]">
-                  <code>{block.content}</code>
-                </pre>
-              </div>
-            );
-          }
-
-          const lines = block.content.split("\n");
-          return (
-            <div key={idx} className="space-y-1.5">
-              {lines.map((line, lIdx) => {
-                if (!line.trim()) {
-                  return <div key={lIdx} className="h-1.5" />;
-                }
-                if (line.startsWith("### ")) {
-                  return (
-                    <h4 key={lIdx} className="pt-1 text-[14.5px] font-semibold text-[var(--fg)]">
-                      {renderInline(line.slice(4))}
-                    </h4>
-                  );
-                }
-                if (line.startsWith("## ")) {
-                  return (
-                    <h3 key={lIdx} className="pt-1.5 text-[15.5px] font-semibold text-[var(--fg)]">
-                      {renderInline(line.slice(3))}
-                    </h3>
-                  );
-                }
-                if (line.startsWith("# ")) {
-                  return (
-                    <h2 key={lIdx} className="pt-2 text-[16.5px] font-bold text-[var(--fg)]">
-                      {renderInline(line.slice(2))}
-                    </h2>
-                  );
-                }
-                if (/^\s*[-*]\s+/.test(line)) {
-                  const clean = line.replace(/^\s*[-*]\s+/, "");
-                  return (
-                    <div key={lIdx} className="flex gap-2 pl-1">
-                      <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--fg-3)]" />
-                      <span>{renderInline(clean)}</span>
-                    </div>
-                  );
-                }
-                return (
-                  <p key={lIdx} className="leading-relaxed">
-                    {renderInline(line)}
-                  </p>
-                );
-              })}
-            </div>
+      <a
+        href={externalUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        title={title ?? externalUrl}
+        className="marisa-md-external-img"
+        onClick={(e) => {
+          e.preventDefault();
+          void invokeCmd("open_external_url", { url: externalUrl }).catch(
+            () => {}
           );
-        })}
+        }}
+      >
+        <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+        <span>{label}</span>
+      </a>
+    );
+  }
+
+  if (failed) {
+    return alt ? <span className="text-[var(--fg-3)]">{alt}</span> : null;
+  }
+
+  return (
+    <img
+      src={safe.src}
+      alt={alt ?? ""}
+      title={title}
+      loading="lazy"
+      className="marisa-md-img"
+      onError={() => setFailed(true)}
+    />
+  );
+};
+
+const MARKDOWN_COMPONENTS: Components = {
+  pre({ node: _node, children, ...props }) {
+    return <MarkdownCodeBlock {...props}>{children}</MarkdownCodeBlock>;
+  },
+  table({ node: _node, children, ...props }) {
+    return (
+      <div className="marisa-md-table-wrap">
+        <table {...props}>{children}</table>
       </div>
     );
-  });
+  },
+  a({ node: _node, href, title, children, ...props }) {
+    const safe = sanitizeLinkHref(href);
+    if (!safe) {
+      return <span className="marisa-md-link-disabled">{children}</span>;
+    }
+    if (safe.kind === "hash") {
+      return (
+        <a href={safe.href} title={title} {...props}>
+          <InsideLinkContext.Provider value={true}>
+            {children}
+          </InsideLinkContext.Provider>
+        </a>
+      );
+    }
+    return (
+      <a
+        href={safe.href}
+        target="_blank"
+        rel="noopener noreferrer"
+        title={title ?? safe.href}
+        onClick={(e) => {
+          e.preventDefault();
+          void invokeCmd("open_external_url", { url: safe.href }).catch(
+            () => {}
+          );
+        }}
+        {...props}
+      >
+        <InsideLinkContext.Provider value={true}>
+          {children}
+        </InsideLinkContext.Provider>
+      </a>
+    );
+  },
+  img({ node: _node, src, alt, title }) {
+    return <MarkdownImage src={src} alt={alt} title={title} />;
+  },
+  input({ node: _node, type, checked }) {
+    if (type !== "checkbox") return null;
+    return (
+      <input
+        type="checkbox"
+        checked={Boolean(checked)}
+        readOnly
+        disabled
+        tabIndex={-1}
+        className="marisa-md-checkbox"
+      />
+    );
+  },
+};
 
-LightweightMarkdown.displayName = "LightweightMarkdown";
+export interface MarkdownRendererProps {
+  content: string;
+  className?: string;
+}
+
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
+  ({ content, className = "" }) => {
+    const rawId = useId();
+    const footnoteScope = useMemo(
+      () => `md-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`,
+      [rawId]
+    );
+    const rehypePlugins: RehypePlugins = useMemo(
+      () => [
+        [rehypeKatex, { throwOnError: false, strict: false }],
+        [rehypeHighlight, { detect: false, ignoreMissing: true }],
+        [rehypeScopeFootnotes, { scope: footnoteScope }],
+      ],
+      [footnoteScope]
+    );
+
+    return (
+      <div className={`marisa-markdown ${className}`.trim()}>
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={rehypePlugins}
+          components={MARKDOWN_COMPONENTS}
+          urlTransform={markdownUrlTransform}
+        >
+          {content}
+        </ReactMarkdown>
+      </div>
+    );
+  }
+);
+
+MarkdownRenderer.displayName = "MarkdownRenderer";
+
+export const LightweightMarkdown = MarkdownRenderer;
 
 export const DiffViewer: React.FC<{ diff: string }> = React.memo(({ diff }) => {
   const lines = React.useMemo(() => diff.split("\n"), [diff]);

@@ -43,6 +43,14 @@
   --violet-bg: rgba(124, 58, 237, 0.1);
   --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.06);
   --shadow-popover: 0 10px 28px rgba(0, 0, 0, 0.12);
+  --hljs-comment: #6a737d;
+  --hljs-keyword: #cf222e;
+  --hljs-string: #0a3069;
+  --hljs-number: #0550ae;
+  --hljs-title: #8250df;
+  --hljs-attr: #116329;
+  --hljs-type: #953800;
+  --hljs-punctuation: #57606a;
   --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236e6e77' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 }
 
@@ -88,6 +96,14 @@
   --violet-bg: rgba(167, 139, 250, 0.13);
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.25);
   --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --hljs-comment: #8b949e;
+  --hljs-keyword: #ff7b72;
+  --hljs-string: #a5d6ff;
+  --hljs-number: #79c0ff;
+  --hljs-title: #d2a8ff;
+  --hljs-attr: #7ee787;
+  --hljs-type: #ffa657;
+  --hljs-punctuation: #9e9ea6;
   --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2383838a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 }
 
@@ -316,6 +332,512 @@
   .orca-switch[aria-checked="true"]::after {
     transform: translateX(15px);
     background: var(--primary-fg);
+  }
+
+  /* -----------------------------------------------------------------------
+   * Markdown Content Typography & Components
+   * ----------------------------------------------------------------------- */
+  .marisa-markdown {
+    min-width: 0;
+    max-width: 100%;
+    color: inherit;
+    font-size: inherit;
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .marisa-markdown > :first-child {
+    margin-top: 0;
+  }
+
+  .marisa-markdown > :last-child {
+    margin-bottom: 0;
+  }
+
+  .marisa-markdown p {
+    margin: 0.55em 0;
+  }
+
+  .marisa-markdown h1,
+  .marisa-markdown h2,
+  .marisa-markdown h3,
+  .marisa-markdown h4,
+  .marisa-markdown h5,
+  .marisa-markdown h6 {
+    margin: 1.15em 0 0.45em;
+    font-weight: 650;
+    line-height: 1.35;
+    letter-spacing: -0.01em;
+    color: inherit;
+  }
+
+  .marisa-markdown h1 {
+    font-size: 1.32em;
+    font-weight: 700;
+    padding-bottom: 0.28em;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .marisa-markdown h2 {
+    font-size: 1.18em;
+    padding-bottom: 0.22em;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .marisa-markdown h3 {
+    font-size: 1.08em;
+  }
+
+  .marisa-markdown h4 {
+    font-size: 1em;
+  }
+
+  .marisa-markdown h5 {
+    font-size: 0.94em;
+    color: var(--fg-2);
+  }
+
+  .marisa-markdown h6 {
+    font-size: 0.89em;
+    color: var(--fg-3);
+  }
+
+  .marisa-markdown hr {
+    border: 0;
+    border-top: 1px solid var(--border-strong);
+    margin: 1.05em 0;
+  }
+
+  .marisa-markdown strong,
+  .marisa-markdown b {
+    font-weight: 650;
+  }
+
+  .marisa-markdown em,
+  .marisa-markdown i {
+    font-style: italic;
+  }
+
+  .marisa-markdown del,
+  .marisa-markdown s {
+    text-decoration: line-through;
+    color: var(--fg-3);
+  }
+
+  .marisa-markdown u,
+  .marisa-markdown ins {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .marisa-markdown mark {
+    background: var(--warning-bg);
+    color: inherit;
+    border-radius: 3px;
+    padding: 0.05em 0.25em;
+  }
+
+  .marisa-markdown kbd {
+    font-family:
+      "JetBrains Mono Variable",
+      "JetBrains Mono",
+      "SF Mono",
+      ui-monospace,
+      SFMono-Regular,
+      Menlo,
+      monospace;
+    font-size: 0.84em;
+    padding: 0.1em 0.42em;
+    border-radius: 4px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--fg);
+    box-shadow: inset 0 -1px 0 var(--border-strong);
+  }
+
+  .marisa-markdown sub,
+  .marisa-markdown sup {
+    font-size: 0.78em;
+    line-height: 0;
+    position: relative;
+    vertical-align: baseline;
+  }
+
+  .marisa-markdown sup {
+    top: -0.45em;
+  }
+
+  .marisa-markdown sub {
+    bottom: -0.22em;
+  }
+
+  .marisa-markdown a {
+    color: var(--info);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    text-decoration-color: color-mix(in srgb, var(--info) 45%, transparent);
+    transition: text-decoration-color 0.12s ease, opacity 0.12s ease;
+    cursor: pointer;
+  }
+
+  .marisa-markdown a:hover {
+    text-decoration-color: var(--info);
+  }
+
+  .marisa-markdown .marisa-md-link-disabled {
+    color: inherit;
+  }
+
+  .marisa-markdown blockquote {
+    margin: 0.7em 0;
+    padding: 0.15em 0 0.15em 0.9em;
+    border-left: 3px solid var(--border-strong);
+    color: var(--fg-2);
+  }
+
+  .marisa-markdown blockquote > :first-child {
+    margin-top: 0;
+  }
+
+  .marisa-markdown blockquote > :last-child {
+    margin-bottom: 0;
+  }
+
+  .marisa-markdown ul,
+  .marisa-markdown ol {
+    margin: 0.55em 0;
+    padding-left: 1.5em;
+  }
+
+  .marisa-markdown ul {
+    list-style-type: disc;
+  }
+
+  .marisa-markdown ul ul {
+    list-style-type: circle;
+  }
+
+  .marisa-markdown ul ul ul {
+    list-style-type: square;
+  }
+
+  .marisa-markdown ol {
+    list-style-type: decimal;
+  }
+
+  .marisa-markdown li {
+    margin: 0.24em 0;
+  }
+
+  .marisa-markdown li::marker {
+    color: var(--fg-3);
+  }
+
+  .marisa-markdown li > p {
+    margin: 0.28em 0;
+  }
+
+  .marisa-markdown li > p:first-child {
+    margin-top: 0;
+  }
+
+  .marisa-markdown li > p:last-child {
+    margin-bottom: 0;
+  }
+
+  .marisa-markdown li > ul,
+  .marisa-markdown li > ol {
+    margin: 0.24em 0;
+  }
+
+  .marisa-markdown li.task-list-item {
+    list-style: none;
+  }
+
+  .marisa-markdown .marisa-md-checkbox {
+    width: 0.95em;
+    height: 0.95em;
+    margin: 0 0.45em 0 -1.35em;
+    vertical-align: -0.14em;
+    accent-color: var(--primary);
+    cursor: default;
+  }
+
+  .marisa-markdown :not(pre) > code {
+    font-family:
+      "JetBrains Mono Variable",
+      "JetBrains Mono",
+      "SF Mono",
+      "Cascadia Code",
+      "Fira Code",
+      ui-monospace,
+      SFMono-Regular,
+      Menlo,
+      monospace;
+    font-size: 0.88em;
+    padding: 0.12em 0.38em;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: inherit;
+    overflow-wrap: anywhere;
+  }
+
+  .marisa-markdown .marisa-md-codeblock {
+    margin: 0.75em 0;
+    max-width: 100%;
+    overflow: hidden;
+    border-radius: 9px;
+    border: 1px solid var(--border-card);
+    background: var(--code-bg);
+  }
+
+  .marisa-markdown .marisa-md-codeblock-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 30px;
+    padding: 3px 6px 3px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+
+  .marisa-markdown .marisa-md-codeblock-lang {
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.03em;
+    color: var(--fg-3);
+    text-transform: lowercase;
+    user-select: none;
+  }
+
+  .marisa-markdown .marisa-md-codeblock pre {
+    margin: 0;
+    overflow-x: auto;
+    padding: 10px 12px;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--fg);
+  }
+
+  .marisa-markdown .marisa-md-codeblock pre code {
+    display: block;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    font-size: inherit;
+    color: inherit;
+    white-space: pre;
+    overflow-wrap: normal;
+    word-break: normal;
+  }
+
+  .marisa-markdown .marisa-md-table-wrap {
+    margin: 0.75em 0;
+    max-width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border-card);
+    border-radius: 9px;
+    background: var(--surface);
+  }
+
+  .marisa-markdown table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.93em;
+    line-height: 1.5;
+  }
+
+  .marisa-markdown thead {
+    background: var(--surface-2);
+  }
+
+  .marisa-markdown th {
+    padding: 0.5em 0.75em;
+    text-align: left;
+    font-weight: 600;
+    color: var(--fg);
+    border-bottom: 1px solid var(--border-strong);
+  }
+
+  .marisa-markdown td {
+    padding: 0.48em 0.75em;
+    border-top: 1px solid var(--border);
+    vertical-align: top;
+    color: inherit;
+  }
+
+  .marisa-markdown th + th,
+  .marisa-markdown td + td {
+    border-left: 1px solid var(--border);
+  }
+
+  .marisa-markdown tbody tr:hover {
+    background: var(--surface-hover);
+  }
+
+  .marisa-markdown details {
+    margin: 0.65em 0;
+    border: 1px solid var(--border-card);
+    border-radius: 8px;
+    background: var(--surface);
+    padding: 0.45em 0.75em;
+  }
+
+  .marisa-markdown summary {
+    cursor: pointer;
+    font-weight: 550;
+    color: var(--fg);
+  }
+
+  .marisa-markdown details[open] > summary {
+    margin-bottom: 0.45em;
+    padding-bottom: 0.35em;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .marisa-markdown .marisa-md-img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 0.65em 0;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+  }
+
+  .marisa-markdown .marisa-md-external-img {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    padding: 0.15em 0.5em;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    text-decoration: none;
+  }
+
+  .marisa-markdown .marisa-md-external-img:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+  }
+
+  .marisa-markdown section.footnotes {
+    margin-top: 1em;
+    padding-top: 0.65em;
+    border-top: 1px solid var(--border);
+    font-size: 0.88em;
+    color: var(--fg-2);
+  }
+
+  .marisa-markdown section.footnotes .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .marisa-markdown .katex {
+    font-size: 1.04em;
+    color: inherit;
+  }
+
+  .marisa-markdown .katex-display {
+    margin: 0.75em 0;
+    padding: 0.25em 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  /* Syntax highlighting tokens (light & dark via CSS variables) */
+  .marisa-markdown .hljs {
+    background: transparent;
+    color: var(--fg);
+  }
+
+  .marisa-markdown .hljs-comment,
+  .marisa-markdown .hljs-quote {
+    color: var(--hljs-comment);
+    font-style: italic;
+  }
+
+  .marisa-markdown .hljs-keyword,
+  .marisa-markdown .hljs-selector-tag,
+  .marisa-markdown .hljs-doctag,
+  .marisa-markdown .hljs-template-tag,
+  .marisa-markdown .hljs-template-variable,
+  .marisa-markdown .hljs-type {
+    color: var(--hljs-keyword);
+  }
+
+  .marisa-markdown .hljs-string,
+  .marisa-markdown .hljs-regexp,
+  .marisa-markdown .hljs-meta .hljs-string {
+    color: var(--hljs-string);
+  }
+
+  .marisa-markdown .hljs-number,
+  .marisa-markdown .hljs-literal,
+  .marisa-markdown .hljs-symbol,
+  .marisa-markdown .hljs-bullet,
+  .marisa-markdown .hljs-variable,
+  .marisa-markdown .hljs-attr,
+  .marisa-markdown .hljs-attribute {
+    color: var(--hljs-number);
+  }
+
+  .marisa-markdown .hljs-title,
+  .marisa-markdown .hljs-title\.class_,
+  .marisa-markdown .hljs-title\.function_,
+  .marisa-markdown .hljs-section {
+    color: var(--hljs-title);
+  }
+
+  .marisa-markdown .hljs-built_in,
+  .marisa-markdown .hljs-class .hljs-title,
+  .marisa-markdown .hljs-params {
+    color: var(--hljs-type);
+  }
+
+  .marisa-markdown .hljs-name,
+  .marisa-markdown .hljs-tag,
+  .marisa-markdown .hljs-selector-id,
+  .marisa-markdown .hljs-selector-class {
+    color: var(--hljs-attr);
+  }
+
+  .marisa-markdown .hljs-punctuation,
+  .marisa-markdown .hljs-operator {
+    color: var(--hljs-punctuation);
+  }
+
+  .marisa-markdown .hljs-meta {
+    color: var(--info);
+  }
+
+  .marisa-markdown .hljs-addition {
+    background-color: var(--success-bg);
+    color: var(--success-text);
+  }
+
+  .marisa-markdown .hljs-deletion {
+    background-color: var(--danger-bg);
+    color: var(--danger);
+  }
+
+  .marisa-markdown .hljs-emphasis {
+    font-style: italic;
+  }
+
+  .marisa-markdown .hljs-strong {
+    font-weight: 700;
   }
 }
 

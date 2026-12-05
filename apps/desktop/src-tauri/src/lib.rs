@@ -59,6 +59,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::open_external_url,
             commands::get_pending_notification_click,
             commands::ack_notification_click,
             commands::get_settings,

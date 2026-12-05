@@ -476,7 +476,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             if (isUser) {
               return (
                 <div key={msg.id} className="flex justify-end">
-                  <div className="max-w-[82%] rounded-[13px] border border-[var(--border-card)] bg-[var(--user-bubble)] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-[var(--fg)]">
+                  <div className="min-w-0 max-w-[82%] rounded-[13px] border border-[var(--border-card)] bg-[var(--user-bubble)] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-[var(--fg)]">
                     <LightweightMarkdown content={msg.content} />
                   </div>
                 </div>
@@ -487,7 +487,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               return (
                 <div
                   key={msg.id}
-                  className="rounded-[9px] border border-[var(--danger)]/30 bg-[var(--danger-bg)] px-3.5 py-2.5 text-[13px] text-[var(--danger)]"
+                  className="min-w-0 rounded-[9px] border border-[var(--danger)]/30 bg-[var(--danger-bg)] px-3.5 py-2.5 text-[13px] text-[var(--danger)]"
                 >
                   <LightweightMarkdown content={msg.content} />
                 </div>
@@ -495,7 +495,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             }
 
             return (
-              <div key={msg.id} className="flex flex-col gap-2.5">
+              <div key={msg.id} className="flex min-w-0 flex-col gap-2.5">
                 {msg.thinking && (
                   <div>
                     <button

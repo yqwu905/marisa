@@ -45,6 +45,7 @@ import {
   type UpdateState,
 } from "@marisa/shared";
 import { EMPTY_MODEL_SETTINGS } from "./modelOptions";
+import { sanitizeLinkHref } from "./markdownPipeline";
 import { computeZonedTimeBucket, parseStrictRfc3339Ms } from "./tokenFormat";
 
 export function isTauriRuntime(): boolean {
@@ -1821,6 +1822,16 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         `https://github.com/${mockState.updateState.repository}/releases`;
       if (typeof window !== "undefined") {
         window.open(url, "_blank", "noopener,noreferrer");
+      }
+      return true as TauriCommandMap[K]["result"];
+    }
+    case "open_external_url": {
+      const safe = sanitizeLinkHref(String(a.url ?? ""));
+      if (!safe || safe.kind !== "external") {
+        throw new Error("Unsupported external URL scheme");
+      }
+      if (typeof window !== "undefined") {
+        window.open(safe.href, "_blank", "noopener,noreferrer");
       }
       return true as TauriCommandMap[K]["result"];
     }

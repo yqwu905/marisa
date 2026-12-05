@@ -397,7 +397,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
               if (msg.role === "user") {
                 return (
                   <div key={msg.id} className="flex justify-end">
-                    <div className="max-w-[90%] rounded-[11px] border border-[var(--border-card)] bg-[var(--user-bubble)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--fg)]">
+                    <div className="min-w-0 max-w-[90%] rounded-[11px] border border-[var(--border-card)] bg-[var(--user-bubble)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--fg)]">
                       <LightweightMarkdown
                         content={msg.content}
                         className="text-[12.5px]"
@@ -411,7 +411,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
                 return (
                   <div
                     key={msg.id}
-                    className="rounded-[8px] border border-[var(--danger)]/30 bg-[var(--danger-bg)] px-2.5 py-2 text-[12px] text-[var(--danger)]"
+                    className="min-w-0 rounded-[8px] border border-[var(--danger)]/30 bg-[var(--danger-bg)] px-2.5 py-2 text-[12px] text-[var(--danger)]"
                   >
                     <LightweightMarkdown
                       content={msg.content}
@@ -422,7 +422,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
               }
 
               return (
-                <div key={msg.id} className="flex flex-col gap-2">
+                <div key={msg.id} className="flex min-w-0 flex-col gap-2">
                   {msg.thinking && (
                     <div>
                       <button

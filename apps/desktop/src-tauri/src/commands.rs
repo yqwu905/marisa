@@ -33,6 +33,11 @@ fn take<T: serde::de::DeserializeOwned>(v: Value) -> Reply<T> {
     Ok(serde_json::from_value(v)?)
 }
 #[tauri::command]
+pub fn open_external_url(url: String) -> Reply<bool> {
+    crate::browser::open_external(&url)?;
+    Ok(true)
+}
+#[tauri::command]
 pub fn get_pending_notification_click(
     c: App<'_>,
     pending: State<'_, PendingNotificationClick>,

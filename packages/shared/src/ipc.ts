@@ -251,6 +251,7 @@ export interface TauriCommandMap {
     result: InstallUpdateResult;
   };
   open_update_release_page: { args: Record<string, never>; result: boolean };
+  open_external_url: { args: { url: string }; result: boolean };
 
   // Token Usage Statistics
   get_session_token_stats: {

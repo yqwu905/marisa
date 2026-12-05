@@ -246,7 +246,7 @@ pub async fn delete_memory_file(c: App<'_>, project_id: String, path: String) ->
 }
 #[tauri::command]
 pub async fn list_sessions(c: App<'_>, project_id: String) -> Reply<Vec<AgentSessionRecord>> {
-    take(json!(c.db.list(Sessions, Some(&project_id))?))
+    take(json!(c.list_sessions(Some(&project_id))?))
 }
 #[tauri::command]
 pub async fn create_session(c: App<'_>, input: CreateSessionInput) -> Reply<AgentSessionRecord> {
@@ -258,7 +258,7 @@ pub async fn delete_session(c: App<'_>, session_id: String) -> Reply<DeleteCasca
 }
 #[tauri::command]
 pub async fn get_session_messages(c: App<'_>, session_id: String) -> Reply<Vec<ChatMessageView>> {
-    c.db.get(Sessions, &session_id)?;
+    c.get_session(&session_id)?;
     let mut messages = c.history.messages(&session_id)?;
     if let Err(e) = c.db.enrich_messages(&session_id, &mut messages) {
         log::warn!("Could not enrich chat history for {session_id}: {e:#}");

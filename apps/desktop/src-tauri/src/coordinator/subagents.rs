@@ -1,17 +1,10 @@
 use super::*;
 
-fn active(s: &Value) -> bool {
-    matches!(
-        s["status"].as_str(),
-        Some("starting" | "running" | "waiting_approval" | "waiting_input")
-    )
-}
-
 impl Core {
     fn child_context(&self, id: &str) -> Result<(Value, Value, String)> {
-        let child = self.db.get(Sessions, id)?;
+        let child = self.get_session(id)?;
         ensure!(child["scope"] == "subagent", "expected subagent session");
-        let parent = self.db.get(Sessions, field(&child, "parentSessionId")?)?;
+        let parent = self.get_session(field(&child, "parentSessionId")?)?;
         let alias = self.folder(field(&child, "folderId")?)?.alias;
         Ok((child, parent, alias))
     }
@@ -302,7 +295,7 @@ impl Core {
         let starting = {
             let mut pausing = self.pausing.lock();
             let child = self.db.get(Sessions, id)?;
-            ensure!(active(&child), "subagent is not active");
+            ensure!(db::session_is_active(&child), "subagent is not active");
             pausing.insert(id.into(), None);
             let starting = child["status"] == "starting";
             if starting {
@@ -367,7 +360,10 @@ impl Core {
     ) -> Result<bool> {
         ensure!(!text.trim().is_empty(), "expected prompt text");
         let (child, parent, alias) = self.child_context(id)?;
-        ensure!(active(&child), "subagent is not active; use resume");
+        ensure!(
+            db::session_is_active(&child),
+            "subagent is not active; use resume"
+        );
         let (mut ready, stop) = self
             .turns
             .lock()

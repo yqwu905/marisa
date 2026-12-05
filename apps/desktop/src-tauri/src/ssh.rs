@@ -39,6 +39,7 @@ pub struct ClientHandler {
     pin: PathBuf,
     known_hosts: PathBuf,
     routes: Routes,
+    _transport_lifetime: tokio_util::sync::DropGuard,
 }
 impl client::Handler for ClientHandler {
     type Error = anyhow::Error;
@@ -181,11 +182,13 @@ async fn connect_ssh(
     secret: Option<String>,
     root: &Path,
     routes: Routes,
-) -> Result<client::Handle<ClientHandler>> {
+) -> Result<(client::Handle<ClientHandler>, CancellationToken)> {
     let port = u16::try_from(server.port)?;
     let pins = root.join("host-keys");
     credentials::private_dir(&pins)?;
+    let transport_closed = CancellationToken::new();
     let handler_ssh = ClientHandler {
+        _transport_lifetime: transport_closed.clone().drop_guard(),
         host: server.host.clone(),
         port,
         pin: pins.join(format!("{}-{port}", hex::encode(server.host.as_bytes()))),
@@ -231,7 +234,7 @@ async fn connect_ssh(
         }
     };
     ensure!(auth.success(), "SSH authentication rejected");
-    Ok(client)
+    Ok((client, transport_closed))
 }
 
 async fn sftp_stream_cancellable(
@@ -296,7 +299,7 @@ impl SftpBrowser {
         root: &Path,
     ) -> Result<Self> {
         tokio::time::timeout(SFTP_BROWSE_TIMEOUT, async {
-            let client = connect_ssh(server, secret, root, Routes::default()).await?;
+            let (client, _) = connect_ssh(server, secret, root, Routes::default()).await?;
             Self::open(Arc::new(client), true).await
         })
         .await
@@ -545,6 +548,7 @@ pub(crate) fn capture(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) -> bool 
 }
 
 pub struct Remote {
+    transport_closed: CancellationToken,
     client: Arc<client::Handle<ClientHandler>>,
     pub sftp: SftpSession,
     pub peer: Peer,
@@ -720,13 +724,12 @@ impl Remote {
         let mut on_deploy = Some(on_deploy);
         loop {
             let routes = Routes::default();
-            let client = Arc::new(
-                during_setup(
-                    stop,
-                    connect_ssh(server, secret.clone(), root, routes.clone()),
-                )
-                .await?,
-            );
+            let (client, transport_closed) = during_setup(
+                stop,
+                connect_ssh(server, secret.clone(), root, routes.clone()),
+            )
+            .await?;
+            let client = Arc::new(client);
             let closing = CancellationToken::new();
             if let Some(deploy) = on_deploy.take() {
                 deploy(&client);
@@ -734,6 +737,7 @@ impl Remote {
             let result = Self::setup(
                 server,
                 &client,
+                transport_closed,
                 routes,
                 root,
                 resources,
@@ -762,6 +766,7 @@ impl Remote {
     async fn setup(
         server: &SshServer,
         client: &Arc<client::Handle<ClientHandler>>,
+        transport_closed: CancellationToken,
         routes: Routes,
         root: &Path,
         resources: &Path,
@@ -863,6 +868,7 @@ impl Remote {
                 match attempt {
                     Ok((peer, process, ping)) => {
                         return Ok(Some(Self {
+                            transport_closed,
                             client: client.clone(),
                             sftp,
                             peer,
@@ -926,10 +932,45 @@ impl Remote {
         .await
         .context("Timed out opening the SSH directory browser")?
     }
+    // Deployment must confirm a channel closed before reusing the transport.
+    // For an established runtime, termination of the SSH session also ends all its channels.
+    async fn close_runtime_channel(&self, channel: &SetupChannel) -> Result<()> {
+        tokio::select! { biased;
+            _ = self.transport_closed.cancelled() => Ok(()),
+            result = channel.close() => if self.client.is_closed() { Ok(()) } else { result },
+        }
+    }
+
+    async fn disconnect_transport(&self) -> Result<()> {
+        if self.client.is_closed() {
+            return Ok(());
+        }
+        tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
+            let _ = self
+                .client
+                .disconnect(Disconnect::ByApplication, "Marisa disconnected", "en")
+                .await;
+            self.transport_closed.cancelled().await;
+        })
+        .await
+        .context("Could not confirm SSH transport shutdown")
+    }
+
+    pub(crate) async fn close_side_channel(&self, channel: &SetupChannel) -> Result<()> {
+        if self.close_runtime_channel(channel).await.is_err() {
+            self.peer.close();
+            self.disconnect_transport().await?;
+        }
+        Ok(())
+    }
+
     pub async fn close(&self) -> Result<()> {
         self.closing.cancel();
         self.pty_tasks.close();
         self.peer.close();
+        if self.client.is_closed() {
+            return Ok(());
+        }
         let grace = Duration::from_millis(1500);
         if tokio::time::timeout(grace, async {
             let _ = self.process.writer.eof().await;
@@ -941,19 +982,14 @@ impl Remote {
         {
             log::warn!("SSH agent or PTY did not finish within the shutdown grace period");
         }
-        let agent_closed = self.process.close().await;
+        let agent_closed = self.close_runtime_channel(&self.process).await;
         let _ = tokio::time::timeout(grace, async {
             let _ = self.sftp.close().await;
             let _ = self.sftp_channel.writer.close().await;
         })
         .await;
-        let _ = tokio::time::timeout(
-            grace,
-            self.client
-                .disconnect(Disconnect::ByApplication, "Marisa disconnected", "en"),
-        )
-        .await;
-        agent_closed
+        let transport_closed = self.disconnect_transport().await;
+        agent_closed.or(transport_closed)
     }
     pub async fn exec_output(
         &self,
@@ -1504,6 +1540,7 @@ mod tests {
             );
         let pin = tmp.path().join("pin");
         let handler = ClientHandler {
+            _transport_lifetime: CancellationToken::new().drop_guard(),
             host: "fixture".into(),
             port: 22,
             pin: pin.clone(),

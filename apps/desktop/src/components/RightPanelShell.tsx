@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useState } from "react";
 import {
   ArrowUpRight,
   Laptop,
@@ -211,18 +211,17 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
     folders.length > 0 &&
     Boolean(targetFolder);
 
+  const [promotingSideChatId, setPromotingSideChatId] = useState<string | null>(
+    null
+  );
   const activeSideChat =
     (activeSideChatId
       ? sideChats.find((s) => s.id === activeSideChatId)
       : null) ??
     sideChats[0] ??
     null;
-  const activeSideChatBusy = Boolean(
-    activeSideChat &&
-      (activeSideChat.status === "running" ||
-        activeSideChat.status === "starting" ||
-        activeSideChat.status === "waiting_approval" ||
-        activeSideChat.status === "waiting_input")
+  const promotingActiveSideChat = Boolean(
+    activeSideChat && promotingSideChatId === activeSideChat.id
   );
 
   return (
@@ -330,8 +329,18 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
                 <>
                   <button
                     type="button"
-                    disabled={activeSideChatBusy}
-                    onClick={() => void onPromoteSideChat(activeSideChat.id)}
+                    disabled={promotingActiveSideChat}
+                    onClick={() => {
+                      const targetId = activeSideChat.id;
+                      setPromotingSideChatId(targetId);
+                      void onPromoteSideChat(targetId)
+                        .catch(() => {})
+                        .finally(() => {
+                          setPromotingSideChatId((curr) =>
+                            curr === targetId ? null : curr
+                          );
+                        });
+                    }}
                     title="转正为正式会话"
                     aria-label="转正为正式会话"
                     className="orca-icon-btn h-6.5 w-6.5 disabled:cursor-not-allowed disabled:opacity-40"

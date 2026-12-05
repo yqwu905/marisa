@@ -31,7 +31,7 @@ impl Core {
             self.delete_session(id).await?;
             return Err(error);
         }
-        Ok(serde_json::from_value(self.db.get(Sessions, id)?)?)
+        Ok(serde_json::from_value(self.get_session(id)?)?)
     }
 
     pub async fn promote_side_chat(
@@ -59,7 +59,8 @@ impl Core {
         let _connected = lifecycle.lock().await;
         if let Some(n) = self.bound_node(id) {
             ensure!(
-                self.close_session_or_retire(host, &n, id, &turn).await?,
+                self.close_session_or_retire(host, &n, id, Some(&turn))
+                    .await?,
                 "Runtime retired after unconfirmed session.close"
             );
         }

@@ -52,6 +52,7 @@ struct Observed {
     reclaimed_directories: Vec<(usize, String)>,
     stalled_listing: Option<usize>,
     disconnected: usize,
+    transport_socket: Option<std::net::TcpStream>,
     exec_requests: usize,
     #[cfg(unix)]
     next_file_read: Option<&'static str>,
@@ -485,6 +486,7 @@ enum SetupFault {
     Disconnect,
     WithholdClose,
     DelayAgentClose,
+    DropActiveTransport,
 }
 
 // A forced SSH transport shutdown can surface as an aborted or reset socket
@@ -770,6 +772,7 @@ async fn check_disconnect_lock(
     root: &std::path::Path,
     id: &str,
     state: &Shared,
+    drop_transport: bool,
 ) -> Result<()> {
     let other = coordinator::Core::new(root.into(), root.into(), Arc::new(|_, _| Ok(())))?;
     let project = core
@@ -789,6 +792,40 @@ async fn check_disconnect_lock(
         core.prompt(&chat.id, "turn", None, Default::default())
             .await?
     );
+    if drop_transport {
+        let main_id = db::field(&main, "id")?;
+        assert!(
+            core.prompt(main_id, "turn", None, Default::default())
+                .await?
+        );
+        assert!(other.db.try_turn_lock(main_id)?.is_none());
+        assert!(other.db.try_turn_lock(&chat.id)?.is_none());
+        let first = core.node(id, false).await?;
+        let closed = first.remote.as_ref().unwrap().peer.closed();
+        state
+            .lock()
+            .transport_socket
+            .take()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Both)?;
+        closed.cancelled().await;
+        let second = core.node(id, false).await?;
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(state.lock().sftp_sessions, 2);
+        for session in [main_id, &chat.id] {
+            assert!(other.db.try_turn_lock(session)?.is_some());
+            assert_eq!(
+                other.db.get(db::Table::Sessions, session)?["status"],
+                "idle"
+            );
+        }
+        assert!(
+            core.prompt(&chat.id, "reconnected", None, Default::default())
+                .await?
+        );
+        core.disconnect(id).await?;
+        return Ok(());
+    }
     let received = CancellationToken::new();
     let proceed = CancellationToken::new();
     state.lock().agent_close_gate = Some((received.clone(), proceed.clone()));
@@ -861,6 +898,13 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         let cfg = Arc::new(cfg);
         let accept = || async {
             let (stream, _) = listener.accept().await?;
+            let stream = if fault == SetupFault::DropActiveTransport {
+                let socket = stream.into_std()?;
+                server_state.lock().transport_socket = Some(socket.try_clone()?);
+                tokio::net::TcpStream::from_std(socket)?
+            } else {
+                stream
+            };
             let host = Host {
                 identity: identity.public_key().clone(),
                 observed: server_state.clone(),
@@ -874,6 +918,8 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
             // The remaining artifact is accepted only on a second TCP connection.
             check_fixture_disconnect(accept().await)?;
             server_state.lock().disconnected += 1;
+        } else if fault == SetupFault::DropActiveTransport {
+            let _ = accept().await;
         } else if reconnect {
             let error = accept().await.unwrap_err().to_string();
             assert!(error.contains("fixture disconnect"), "{error}");
@@ -975,8 +1021,18 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         if reuse_legacy || fail_ping { 2 } else { 1 }
     );
     assert_eq!(state.lock().closed_chmod, stall_chmod);
-    if fault == SetupFault::DelayAgentClose {
-        Box::pin(check_disconnect_lock(&core, root.path(), id, &state)).await?;
+    if matches!(
+        fault,
+        SetupFault::DelayAgentClose | SetupFault::DropActiveTransport
+    ) {
+        Box::pin(check_disconnect_lock(
+            &core,
+            root.path(),
+            id,
+            &state,
+            fault == SetupFault::DropActiveTransport,
+        ))
+        .await?;
         check_fixture_disconnect(server.await?)?;
         return Ok(());
     }
@@ -1096,6 +1152,14 @@ async fn remote_disconnect_keeps_turn_lock_until_channel_close() -> Result<()> {
     tokio::time::timeout(
         Duration::from_secs(12),
         run("key", SetupFault::DelayAgentClose),
+    )
+    .await?
+}
+#[tokio::test]
+async fn lost_ssh_transport_releases_active_turns_and_allows_reconnect() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        run("key", SetupFault::DropActiveTransport),
     )
     .await?
 }

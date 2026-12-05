@@ -411,6 +411,31 @@ describe("rightPanel helpers", () => {
       mergeRestoredDraft(transferred.get("side:main-1:sc-1"), "failed first prompt")
     ).toBe("failed first prompt\ntyped during create");
 
+    // Pre-admission detachment restores to preCreateKey and adopts into any surviving chat
+    // revealed by refresh without clobbering that chat's own draft.
+    const detachedStage = new Map<string, string>([
+      ["side:main-1:sc-1", "typed during create"],
+      ["side:main-1:sc-2", "existing surviving draft"],
+    ]);
+    const movedToPreCreate = transferDraft(
+      detachedStage,
+      "side:main-1:sc-1",
+      "new:main-1"
+    );
+    movedToPreCreate.set(
+      "new:main-1",
+      mergeRestoredDraft(movedToPreCreate.get("new:main-1"), "failed first prompt")
+    );
+    const adoptedBySurviving = transferDraft(
+      movedToPreCreate,
+      "new:main-1",
+      "side:main-1:sc-2"
+    );
+    expect(adoptedBySurviving.has("new:main-1")).toBe(false);
+    expect(adoptedBySurviving.get("side:main-1:sc-2")).toBe(
+      "failed first prompt\ntyped during create\nexisting surviving draft"
+    );
+
     // Detached/promoted errors are recognized so drafts return to a visible composer
     expect(
       isSideChatDetachedError(new Error("Session role changed; reload before sending"))

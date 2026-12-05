@@ -484,16 +484,20 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
     });
     let root = tempdir()?;
     let (events, mut stream) = mpsc::unbounded_channel();
-    let core = coordinator::Core::new(
-        root.path().join("app"),
-        Path::new(".").into(),
-        Arc::new(move |name, value| {
-            if name == "marisa://session-stream" {
-                let _ = events.send(value);
-            }
-            Ok(())
-        }),
-    )?;
+    let open_desktop = || {
+        let events = events.clone();
+        coordinator::Core::new(
+            root.path().join("app"),
+            Path::new(".").into(),
+            Arc::new(move |name, value| {
+                if name == "marisa://session-stream" {
+                    let _ = events.send(value);
+                }
+                Ok(())
+            }),
+        )
+    };
+    let core = open_desktop()?;
     core.update_settings(&json!({"defaultUpstreamProxyMode":"direct"}))?;
     let provider = format!("marisa-custom-{}", uuid::Uuid::new_v4());
     let model = format!("{provider}/team/reasoner");
@@ -566,18 +570,28 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
         .await?;
     assert_eq!(session.model.as_deref(), Some(model.as_str()));
 
-    for (max_tokens, effort) in [(768, "high"), (512, "low")] {
+    let other = open_desktop()?;
+    let mut expected_users = Vec::new();
+    for (desktop, text, max_tokens, effort) in [
+        (&core, "Warmup", 768, "high"),
+        (&core, "A1", 512, "low"),
+        (&other, "B1", 512, "low"),
+        (&core, "A2", 512, "high"),
+    ] {
+        if text == "A2" {
+            let before = core.history.contents(&session.id)?;
+            core.config(&session.id, json!({"thinkingLevel":"high"}))
+                .await?;
+            assert_eq!(core.history.contents(&session.id)?, before);
+        }
         assert!(
-            core.prompt(
-                &session.id,
-                "Reply with one line.",
-                None,
-                Default::default()
-            )
-            .await?
+            desktop
+                .prompt(&session.id, text, None, Default::default())
+                .await?
         );
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut reply = false;
+            let mut ended = false;
             while let Some(event) = stream.recv().await {
                 let payload = &event["payload"];
                 if payload["kind"] == "error" {
@@ -588,6 +602,9 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
                 }
                 if payload["kind"] == "agent_end" {
                     anyhow::ensure!(reply, "missing streamed model reply");
+                    ended = true;
+                }
+                if ended && payload["kind"] == "status_changed" && payload["status"] == "idle" {
                     return Ok(());
                 }
             }
@@ -606,7 +623,24 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
         assert_eq!(body["model"], "team/reasoner");
         assert_eq!(body["max_completion_tokens"], max_tokens);
         assert_eq!(body["reasoning_effort"], effort);
+        expected_users.push(text);
+        let model_users: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| {
+                m["content"]
+                    .as_str()
+                    .or_else(|| m["content"][0]["text"].as_str())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(model_users, expected_users);
 
+        if text != "Warmup" {
+            continue;
+        }
         input["customProviders"][0]
             .as_object_mut()
             .unwrap()
@@ -620,6 +654,7 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
         core.model_settings
             .save(serde_json::from_value(input.clone())?)?;
     }
+    other.shutdown().await;
     core.shutdown().await;
     upstream.abort();
     Ok(())

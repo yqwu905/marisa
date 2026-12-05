@@ -593,7 +593,7 @@ export const App: React.FC = () => {
           return next;
         });
         if (activeProject) {
-          void store.refreshProjectData(activeProject.id);
+          await store.refreshProjectData(activeProject.id).catch(() => {});
         }
       }
       throw err;

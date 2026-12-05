@@ -833,15 +833,12 @@ impl Core {
                 .await
                 .context("Timed out waiting for the local sidecar to exit")?
                 .context("Could not confirm local sidecar exit")?;
-        } else if let Some(channel) = &n.remote_channel {
-            if let Err(error) = channel.close().await {
-                if let Some(remote) = &n.remote {
-                    remote.peer.close();
-                }
-                return Err(error);
-            }
         } else if let Some(remote) = &n.remote {
-            remote.close().await?;
+            if let Some(channel) = &n.remote_channel {
+                remote.close_side_channel(channel).await?;
+            } else {
+                remote.close().await?;
+            }
         }
         Ok(())
     }
@@ -853,7 +850,7 @@ impl Core {
         host: &str,
         n: &Node,
         id: &str,
-        turn: &Arc<TurnLock>,
+        turn: Option<&Arc<TurnLock>>,
     ) -> Result<bool> {
         let reply = n
             .peer
@@ -868,7 +865,7 @@ impl Core {
             let _input = self.input_gate.lock();
             if let Some(b) = self.bindings.lock().get_mut(id) {
                 b.retiring = true;
-                b.turn_lock = Some(turn.clone());
+                b.turn_lock = turn.cloned();
             }
         }
         Box::pin(self.stop_peer_and_dependents(host, n.read_only)).await?;
@@ -1183,10 +1180,7 @@ impl Core {
         match self.db.list(Sessions, None) {
             Ok(rows) => {
                 for row in rows {
-                    if matches!(
-                        row["status"].as_str(),
-                        Some("starting" | "running" | "waiting_approval" | "waiting_input")
-                    ) {
+                    if db::session_is_active(&row) {
                         if let Some(id) = row["id"].as_str() {
                             sessions.insert(id.to_owned());
                         }
@@ -1249,12 +1243,15 @@ impl Core {
         }
         Ok(())
     }
-    fn release(&self, id: &str) {
-        let _events = self.notification_gate.lock();
-        let _gate = self.input_gate.lock();
+    fn release_binding_locked(&self, id: &str) {
         self.bindings.lock().remove(id);
         self.pending_timings.lock().remove(id);
         self.cancel_pending_locked(id, "Session closed or disconnected");
+    }
+    fn release(&self, id: &str) {
+        let _events = self.notification_gate.lock();
+        let _gate = self.input_gate.lock();
+        self.release_binding_locked(id);
         if let Some(t) = self.turns.lock().remove(id) {
             let _ = t.reply.send(("Session closed".into(), true));
         }
@@ -1464,6 +1461,34 @@ impl Core {
         self.db.session(input, parent)
     }
 
+    fn recover_session_for_read(&self, row: Value) -> Result<Value> {
+        if db::session_is_active(&row) {
+            let id = field(&row, "id")?;
+            let bindings = self.bindings.lock();
+            if !bindings
+                .get(id)
+                .is_some_and(|b| b.busy || b.turn_lock.is_some())
+            {
+                if let Some(turn) = self.db.try_turn_lock(id)? {
+                    return self.db.recover_session_status(&turn);
+                }
+            }
+        }
+        Ok(row)
+    }
+
+    pub fn list_sessions(&self, project: Option<&str>) -> Result<Vec<Value>> {
+        self.db
+            .list(Sessions, project)?
+            .into_iter()
+            .map(|row| self.recover_session_for_read(row))
+            .collect()
+    }
+
+    pub fn get_session(&self, id: &str) -> Result<Value> {
+        self.recover_session_for_read(self.db.get(Sessions, id)?)
+    }
+
     pub async fn create_session(
         self: &Arc<Self>,
         input: &CreateSessionInput,
@@ -1483,7 +1508,7 @@ impl Core {
             self.delete_session(id).await?;
             return Err(error);
         }
-        Ok(serde_json::from_value(self.db.get(Sessions, id)?)?)
+        Ok(serde_json::from_value(self.get_session(id)?)?)
     }
 
     pub async fn open_terminal(
@@ -1632,7 +1657,7 @@ impl Core {
                 (contents, turn.clone())
             };
             if self
-                .close_session_or_retire(&host, &node, id, &refresh_lock)
+                .close_session_or_retire(&host, &node, id, Some(&refresh_lock))
                 .await?
             {
                 self.bindings.lock().remove(id);
@@ -1829,16 +1854,7 @@ impl Core {
         };
         // A steer/follow-up shares this runtime's existing turn. Pin the same lock
         // through admission even if a terminal event arrives while opening.
-        let existing = self
-            .bindings
-            .lock()
-            .get(id)
-            .and_then(|b| b.turn_lock.clone());
-        let existing = existing.or_else(|| self.turns.lock().get(id).map(|t| t.turn_lock.clone()));
-        let turn_lock = match existing {
-            Some(lock) => lock,
-            None => Arc::new(self.db.try_turn_lock(id)?.context("Session is busy")?),
-        };
+        let turn_lock = self.try_session_turn(id)?.context("Session is busy")?;
         let n = self
             .open_admitted(id, &expected, stop, Some(&turn_lock))
             .await?;
@@ -1923,7 +1939,7 @@ impl Core {
                     .get(&(host.into(), n.read_only))
                     .is_some_and(|current| Arc::ptr_eq(current, &n))
                 {
-                    self.close_session_or_retire(host, &n, id, &turn_lock)
+                    self.close_session_or_retire(host, &n, id, Some(&turn_lock))
                         .await?;
                     self.release(id);
                 }
@@ -1941,6 +1957,18 @@ impl Core {
             )?;
         }
         Ok(accepted)
+    }
+    fn try_session_turn(&self, id: &str) -> Result<Option<Arc<TurnLock>>> {
+        let owned = self
+            .bindings
+            .lock()
+            .get(id)
+            .and_then(|b| b.turn_lock.clone());
+        if let Some(lock) = owned.or_else(|| self.turns.lock().get(id).map(|t| t.turn_lock.clone()))
+        {
+            return Ok(Some(lock));
+        }
+        Ok(self.db.try_turn_lock(id)?.map(Arc::new))
     }
     fn live_node(&self, id: &str) -> Option<Arc<Node>> {
         self.bound_node(id).filter(|n| n.peer.alive())
@@ -2016,18 +2044,31 @@ impl Core {
         mut p: Value,
         stop: &CancellationToken,
     ) -> Result<Value> {
+        let prompt = self.lock(format!("prompt/{id}"));
+        let _admission = stop
+            .run_until_cancelled(prompt.lock())
+            .await
+            .context("Delegation aborted")?;
         let lock = self.lock(format!("session/{id}"));
         let _g = tokio::select! { biased;
             _ = stop.cancelled() => bail!("Delegation aborted"),
             guard = lock.lock() => guard,
         };
-        let s = self.db.get(Sessions, id)?;
-        let host = field(&s, "nodeHost")?;
+        let row = self.db.get(Sessions, id)?;
+        let host = field(&row, "nodeHost")?;
         let lifecycle = self.lock(format!("node/{host}"));
         let _connected = tokio::select! { biased;
             _ = stop.cancelled() => bail!("Delegation aborted"),
             guard = lifecycle.lock() => guard,
         };
+        let node = self.live_node(id);
+        let turn = if node.is_some() {
+            self.try_session_turn(id)?
+        } else {
+            None
+        };
+        // Promotion and history writes by another desktop can precede lock acquisition.
+        let s = self.db.get(Sessions, id)?;
         if let Some(mode) = p.get_mut("approvalMode") {
             let mut floor = self.db.effective_mode(host, mode)?;
             if let Some(parent) = s["parentSessionId"].as_str() {
@@ -2037,35 +2078,72 @@ impl Core {
             }
             *mode = json!(floor);
         }
-        if let Some(n) = self.live_node(id) {
-            let mut rpc = p.clone();
-            rpc["sessionId"] = json!(id);
-            let mut next = s.clone();
-            for key in ["model", "thinkingLevel"] {
-                if let Some(v) = p.get(key) {
-                    next[key] = v.clone();
+        let save_config = |changes| {
+            self.db.update::<AgentSessionRecord>(
+                Sessions,
+                id,
+                changes,
+                &["model", "thinkingLevel", "approvalMode"],
+            )
+        };
+        if let Some(n) = node {
+            let fresh = {
+                let _events = self.notification_gate.lock();
+                let _input = self.input_gate.lock();
+                let mut bindings = self.bindings.lock();
+                let b = bindings.get_mut(id).context("Session disconnected")?;
+                let fresh = turn.is_some()
+                    && !b.retiring
+                    && b.read_only == (s["sessionKind"] == "side_chat")
+                    && b.history_digest.matches(&self.history.contents(id)?);
+                if !fresh {
+                    // Ignore any trailing JSONL flush or status from the obsolete branch.
+                    b.retiring = true;
                 }
+                fresh
+            };
+            if fresh {
+                self.update_runtime_config(&n, id, &s, &p).await?;
+            } else {
+                let saved = save_config(p);
+                if self
+                    .close_session_or_retire(host, &n, id, turn.as_ref())
+                    .await?
+                {
+                    // A subagent resume may own its next turn while replacing its old binding.
+                    let _events = self.notification_gate.lock();
+                    let _gate = self.input_gate.lock();
+                    self.release_binding_locked(id);
+                }
+                return saved;
             }
-            let project = self.db.get(Projects, field(&s, "projectId")?)?;
-            let (model, level) = self.effective_settings(&next, &project)?;
-            if p.get("model").is_some() {
-                rpc["model"] = model.clone();
-            }
-            if p.get("thinkingLevel").is_some() || p.get("model").is_some() {
-                rpc["thinkingLevel"] = level;
-            }
-            rpc["customModelGateway"] = self.custom_model_gateway(&n, &model).await?;
-            ensure!(
-                n.peer.request("session.updateConfig", rpc).await?["ok"] == true,
-                "config rejected"
-            );
         }
-        self.db.update::<AgentSessionRecord>(
-            Sessions,
-            id,
-            p,
-            &["model", "thinkingLevel", "approvalMode"],
-        )
+        save_config(p)
+    }
+
+    async fn update_runtime_config(&self, n: &Node, id: &str, s: &Value, p: &Value) -> Result<()> {
+        let mut rpc = p.clone();
+        rpc["sessionId"] = json!(id);
+        let mut next = s.clone();
+        for key in ["model", "thinkingLevel"] {
+            if let Some(v) = p.get(key) {
+                next[key] = v.clone();
+            }
+        }
+        let project = self.db.get(Projects, field(s, "projectId")?)?;
+        let (model, level) = self.effective_settings(&next, &project)?;
+        if p.get("model").is_some() {
+            rpc["model"] = model.clone();
+        }
+        if p.get("thinkingLevel").is_some() || p.get("model").is_some() {
+            rpc["thinkingLevel"] = level;
+        }
+        rpc["customModelGateway"] = self.custom_model_gateway(n, &model).await?;
+        ensure!(
+            n.peer.request("session.updateConfig", rpc).await?["ok"] == true,
+            "config rejected"
+        );
+        Ok(())
     }
     pub async fn delete_project(&self, id: &str) -> Result<DeleteCascadeResult> {
         self.delete_cascade(Projects, id).await
@@ -3344,6 +3422,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_reads_heal_abandoned_turns_and_preserve_locked_turns() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let owner = shared_instance(root.path())?;
+        let reader = shared_instance(root.path())?;
+        let abandoned = project_session(&owner)?;
+        let project = field(&abandoned, "projectId")?;
+        let abandoned = field(&abandoned, "id")?;
+        let live = owner
+            .db
+            .session(&json!({"scope":"project","projectId":project}), None)?;
+        let live = field(&live, "id")?;
+        let _live_turn = owner.db.try_turn_lock(live)?.unwrap();
+        owner.set_status(live, "running")?;
+
+        for status in ["starting", "running", "waiting_approval", "waiting_input"] {
+            let turn = owner.db.try_turn_lock(abandoned)?.unwrap();
+            owner.set_status(abandoned, status)?;
+            assert_eq!(reader.get_session(abandoned)?["status"], status);
+            drop(turn);
+            let rows = reader.list_sessions(Some(project))?;
+            assert_eq!(
+                rows.iter().find(|r| r["id"] == abandoned).unwrap()["status"],
+                "idle"
+            );
+            assert_eq!(
+                rows.iter().find(|r| r["id"] == live).unwrap()["status"],
+                "running"
+            );
+            assert_eq!(owner.db.get(Sessions, abandoned)?["status"], "idle");
+            owner.set_status(abandoned, status)?;
+            assert_eq!(reader.get_session(abandoned)?["status"], "idle");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn already_open_instance_recovers_running_chat_after_owner_crash() -> Result<()> {
         let root = tempfile::tempdir()?;
         let owner = shared_instance(root.path())?;
@@ -3380,7 +3494,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn config_holds_the_turn_through_flush_and_discards_a_busy_binding() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let local = shared_instance(root.path())?;
+        let other = shared_instance(root.path())?;
+        let row = project_session(&local)?;
+        let id = field(&row, "id")?;
+        let (calls, mut requests) = mpsc::unbounded_channel();
+        let proceed = CancellationToken::new();
+        let peer = attach_with(
+            &local,
+            "local",
+            Arc::new({
+                let proceed = proceed.clone();
+                move |method, params| {
+                    let proceed = proceed.clone();
+                    let calls = calls.clone();
+                    async move {
+                        calls.send(method.clone())?;
+                        match method.as_str() {
+                            "session.open" => Ok(json!({"sessionId":params["session"]["id"]})),
+                            "session.updateConfig" => {
+                                proceed.cancelled().await;
+                                Ok(json!({"ok":true}))
+                            }
+                            "session.close" => Ok(json!({"closed":true})),
+                            _ => bail!("unexpected {method}"),
+                        }
+                    }
+                    .boxed()
+                }
+            }),
+        );
+        local.open(id).await?;
+        assert_eq!(requests.try_recv()?, "session.open");
+        let flush = async {
+            assert_eq!(requests.recv().await.unwrap(), "session.updateConfig");
+            assert!(other.db.try_turn_lock(id)?.is_none());
+            let entry = json!({"type":"thinking_level_change","id":"cfg","parentId":null,"thinkingLevel":"high"}).to_string();
+            peer.request("event.jsonlAppend", json!({"sessionId":id,"lines":[entry]}))
+                .await?;
+            proceed.cancel();
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(local.config(id, json!({"thinkingLevel":"high"})), flush)?;
+        local.config(id, json!({"thinkingLevel":"medium"})).await?;
+        assert_eq!(requests.try_recv()?, "session.updateConfig");
+        let _other_turn = other.db.try_turn_lock(id)?.unwrap();
+        other.set_status(id, "running")?;
+        let saved = local.config(id, json!({"thinkingLevel":"low"})).await?;
+        assert_eq!(requests.try_recv()?, "session.close");
+        assert!(requests.try_recv().is_err());
+        assert_eq!(saved["thinkingLevel"], "low");
+        assert_eq!(other.get_session(id)?["status"], "running");
+        assert!(local.live_node(id).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn config_closes_a_side_chat_binding_after_external_promotion() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let a = shared_instance(root.path())?;
+        let b = shared_instance(root.path())?;
+        let (_peer, mut calls) = attach_role(&a, "local", true);
+        let parent = project_session(&a)?;
+        let chat = a
+            .create_side_chat(&serde_json::from_value(
+                json!({"parentSessionId":parent["id"]}),
+            )?)
+            .await?;
+        assert_eq!(calls.try_recv()?.0, "runtime.ping");
+        assert_eq!(calls.try_recv()?.0, "session.open");
+        b.promote_side_chat(&chat.id, None).await?;
+        let saved = a.config(&chat.id, json!({"thinkingLevel":"high"})).await?;
+        assert_eq!(saved["sessionKind"], "standard");
+        assert_eq!(saved["thinkingLevel"], "high");
+        assert_eq!(calls.try_recv()?.0, "session.close");
+        assert!(calls.try_recv().is_err());
+        assert!(a.live_node(&chat.id).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn switching_instances_reopens_with_the_latest_conversation() -> Result<()> {
+        check_switched_conversation(false).await
+    }
+
+    #[tokio::test]
+    async fn changing_config_after_another_instances_turn_preserves_the_active_branch() -> Result<()>
+    {
+        check_switched_conversation(true).await
+    }
+
+    async fn check_switched_conversation(change_config: bool) -> Result<()> {
         let root = tempfile::tempdir()?;
         let a = shared_instance(root.path())?;
         let b = shared_instance(root.path())?;
@@ -3420,14 +3626,33 @@ mod tests {
         );
         assert_eq!(calls_b.try_recv()?.1["text"], "B1");
         settle(pb.clone(), vec![b1.clone()]).await?;
+        if change_config {
+            let updated = a.config(id, json!({"thinkingLevel":"high"})).await?;
+            assert_eq!(updated["thinkingLevel"], "high");
+            assert_eq!(calls_a.try_recv()?.0, "session.close");
+            assert!(calls_a.try_recv().is_err());
+            assert!(!a.bindings.lock().contains_key(id));
+        }
         assert!(a.prompt(id, "A2", None, Default::default()).await?);
-        assert_eq!(calls_a.try_recv()?.0, "session.close");
+        if !change_config {
+            assert_eq!(calls_a.try_recv()?.0, "session.close");
+        }
         let (method, reopened) = calls_a.try_recv()?;
         assert_eq!(method, "session.open");
         assert_eq!(reopened["initialJsonlLines"], json!([header, a1, b1]));
         let (method, prompt) = calls_a.try_recv()?;
         assert_eq!(method, "session.prompt");
         assert_eq!(prompt["text"], "A2");
+        if change_config {
+            assert_eq!(reopened["effectiveThinkingLevel"], "high");
+            assert_eq!(prompt["effectiveThinkingLevel"], "high");
+            let leaf: Value =
+                serde_json::from_str(reopened["initialJsonlLines"][2].as_str().unwrap())?;
+            assert_eq!(leaf["parentId"], "A1");
+            let a2 = message("A2", leaf["id"].as_str());
+            settle(pa, vec![a2.clone()]).await?;
+            assert_eq!(a.history.lines(id)?, [header, a1, b1, a2]);
+        }
         Ok(())
     }
 

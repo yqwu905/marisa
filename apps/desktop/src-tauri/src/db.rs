@@ -32,6 +32,12 @@ pub fn patch(mut record: Value, changes: &Value, allowed: &[&str]) -> Result<Val
     }
     Ok(record)
 }
+pub fn session_is_active(session: &Value) -> bool {
+    matches!(
+        session["status"].as_str(),
+        Some("starting" | "running" | "waiting_approval" | "waiting_input")
+    )
+}
 pub const MAX_SUBAGENT_DEPTH: usize = 3;
 pub struct TurnLock {
     session_id: String,
@@ -157,6 +163,19 @@ impl Db {
         let lock = self.lock_file(id)?;
         tx.commit()?;
         Ok(lock)
+    }
+
+    pub fn recover_session_status(&self, turn: &TurnLock) -> Result<Value> {
+        let id = turn.session_id();
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut row = Self::read(&tx, Sessions, id)?;
+        if session_is_active(&row) {
+            row["status"] = json!("idle");
+            row = save_checked::<AgentSessionRecord>(&tx, Sessions, row)?;
+        }
+        tx.commit()?;
+        Ok(row)
     }
 
     pub fn runtime_status(

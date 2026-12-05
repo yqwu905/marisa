@@ -84,8 +84,18 @@ export function deriveSideChatTitle(prompt: string): string {
   const singleLine = prompt.replace(/\s+/g, " ").trim();
   if (!singleLine) return "Side Chat";
   const chars = Array.from(singleLine);
-  if (chars.length <= 28) return singleLine;
-  return `${chars.slice(0, 28).join("")}…`;
+  if (chars.length <= 32) return singleLine;
+  return `${chars.slice(0, 32).join("")}…`;
+}
+
+export function folderCacheKey(
+  folder: Pick<
+    ProjectFolder,
+    "id" | "locationType" | "sshServerId" | "path"
+  > | null | undefined
+): string {
+  if (!folder) return "";
+  return `${folder.id}:${folder.locationType}:${folder.sshServerId ?? ""}:${folder.path}`;
 }
 
 export function resolveTargetFolder(

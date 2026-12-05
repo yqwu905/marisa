@@ -13,8 +13,8 @@ impl Core {
             self.reserve_session(&json!({
                 "sessionKind":"side_chat", "scope":parent["scope"], "projectId":parent["projectId"],
                 "folderId":parent["folderId"], "linkedTaskId":parent["linkedTaskId"],
-                "model":input.model.as_deref().or(parent["model"].as_str()),
-                "thinkingLevel":input.thinking_level.as_deref().or(parent["thinkingLevel"].as_str()),
+                "model":input.model.as_deref().filter(|m| !m.trim().is_empty()),
+                "thinkingLevel":input.thinking_level.as_deref().filter(|v| !v.trim().is_empty()),
                 "title":input.title.as_deref().unwrap_or("Side Chat")
             }), Some(&input.parent_session_id))?
         };
@@ -89,8 +89,18 @@ impl Core {
             let mut body = msg.content;
             for call in msg.tool_calls.into_iter().flatten() {
                 let intent: String = call.intent.unwrap_or_default().chars().take(160).collect();
+                let args: String = serde_json::to_string(&call.args)?
+                    .chars()
+                    .take(240)
+                    .collect();
+                let output = if call.output.trim().is_empty() {
+                    call.diff.as_deref().unwrap_or_default()
+                } else {
+                    &call.output
+                };
+                let output: String = output.chars().take(1_200).collect();
                 body.push_str(&format!(
-                    "\n[{} {:?}] {}",
+                    "\n[{} {:?}] {} {args}\n{output}",
                     call.tool_name, call.status, intent
                 ));
             }

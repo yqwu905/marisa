@@ -634,7 +634,7 @@ async fn close_command_channel(ch: Channel<client::Msg>) -> Result<()> {
 }
 
 // Keep the SSH control half after handing an IO stream to the RPC or SFTP client.
-struct SetupChannel {
+pub(crate) struct SetupChannel {
     writer: russh::ChannelWriteHalf<client::Msg>,
     exited: CancellationToken,
     closed: CancellationToken,
@@ -687,7 +687,7 @@ impl SetupChannel {
         (channel, stream)
     }
 
-    async fn close(&self) -> Result<()> {
+    pub(crate) async fn close(&self) -> Result<()> {
         close_setup_channel(&self.writer, async {
             self.closed.cancelled().await;
             Ok(())
@@ -896,6 +896,23 @@ impl Remote {
         }
         result
     }
+    pub(crate) async fn start_side_chat_agent(
+        &self,
+        handler: Handler,
+        stop: &CancellationToken,
+    ) -> Result<(Peer, SetupChannel)> {
+        let (peer, channel, _) =
+            start_agent(&self.client, handler, stop)
+                .await
+                .inspect_err(|error| {
+                    if error.is::<UnconfirmedChannel>() {
+                        // A channel may still be running. Retire the connection that owns it.
+                        self.peer.close();
+                    }
+                })?;
+        Ok((peer, channel))
+    }
+
     pub async fn channel(&self) -> Result<Channel<client::Msg>> {
         Ok(self.client.channel_open_session().await?)
     }

@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { AgentSessionRecord, ProjectFolder } from "@marisa/shared";
+import type { AgentSessionRecord, FileEntry, ProjectFolder } from "@marisa/shared";
 import {
   deriveSideChatTitle,
+  folderCacheKey,
   isSideChatSession,
   isStandardSession,
   makeDiffPopoutId,
@@ -17,6 +18,15 @@ import {
   type TerminalInstance,
 } from "../rightPanel";
 import { parseUnifiedDiff } from "../../components/UnifiedDiffBlock";
+import { entryMatchesFileTreeFilter } from "../../components/FileTreePanel";
+import { sideChatDraftKey } from "../../components/SideChatPanel";
+import {
+  beginSessionSnapshot,
+  createSessionStatusTracker,
+  endSessionSnapshot,
+  reconcileSessionSnapshot,
+  recordSessionStatusEvent,
+} from "../../state/storeReconcile";
 
 function folder(id: string, alias: string): ProjectFolder {
   return {
@@ -29,6 +39,27 @@ function folder(id: string, alias: string): ProjectFolder {
     description: "",
     createdAt: "2026-01-01T00:00:00Z",
     updatedAt: "2026-01-01T00:00:00Z",
+  };
+}
+
+function session(overrides: Partial<AgentSessionRecord>): AgentSessionRecord {
+  return {
+    id: "sess-1",
+    projectId: "proj-1",
+    scope: "folder",
+    folderId: "f1",
+    parentSessionId: null,
+    linkedTaskId: null,
+    sessionKind: "standard",
+    title: "Session",
+    model: null,
+    thinkingLevel: null,
+    approvalMode: "smart",
+    status: "idle",
+    nodeHost: "local",
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+    ...overrides,
   };
 }
 
@@ -53,15 +84,17 @@ describe("rightPanel helpers", () => {
     });
   });
 
-  it("derives concise Side Chat titles", () => {
+  it("derives concise 32-char Side Chat titles matching Rust auto-title", () => {
     expect(deriveSideChatTitle("  检查   SSH 重连逻辑  ")).toBe(
       "检查 SSH 重连逻辑"
     );
     expect(deriveSideChatTitle("")).toBe("Side Chat");
-    const long = "这是一个非常长的问题用来验证标题截断逻辑是否正常运作不会撑破侧栏标签";
-    const derived = deriveSideChatTitle(long);
+    const exact32 = "a".repeat(32);
+    expect(deriveSideChatTitle(exact32)).toBe(exact32);
+    const over32 = "这是一个非常长的问题用来验证标题截断逻辑是否正常运作并且超过三十二个字符";
+    const derived = deriveSideChatTitle(over32);
     expect(derived.endsWith("…")).toBe(true);
-    expect(Array.from(derived).length).toBe(29);
+    expect(Array.from(derived).length).toBe(33);
   });
 
   it("resolves target folder with manual override, session binding, and fallback", () => {
@@ -80,6 +113,7 @@ describe("rightPanel helpers", () => {
     expect(resolveTargetFolder([f1, f2], { folderId: null }, null)?.id).toBe(
       "f1"
     );
+    expect(folderCacheKey(f1)).not.toBe(folderCacheKey(f2));
   });
 
   it("controls visibility across center tabs and T3-style toggle clicks", () => {
@@ -94,23 +128,16 @@ describe("rightPanel helpers", () => {
     expect(shouldShowRightPanel(true, false, "chat")).toBe(false);
     expect(shouldShowRightPanel(false, true, "chat")).toBe(false);
 
-    // Clicking active icon collapses
     expect(
       toggleRightPanelState({ open: true, panel: "diff" }, "diff", "chat")
     ).toEqual({ open: false, panel: "diff", switchToChat: false });
 
-    // Clicking another icon switches directly
     expect(
       toggleRightPanelState({ open: true, panel: "diff" }, "sidechat", "chat")
     ).toEqual({ open: true, panel: "sidechat", switchToChat: false });
 
-    // Clicking while on blocked tab returns to chat and opens target panel
     expect(
-      toggleRightPanelState(
-        { open: true, panel: "diff" },
-        "diff",
-        "settings"
-      )
+      toggleRightPanelState({ open: true, panel: "diff" }, "diff", "settings")
     ).toEqual({ open: true, panel: "diff", switchToChat: true });
   });
 
@@ -135,6 +162,81 @@ describe("rightPanel helpers", () => {
     } as Pick<AgentSessionRecord, "scope" | "sessionKind">;
     expect(isStandardSession(sub)).toBe(false);
     expect(isSideChatSession(sub)).toBe(false);
+  });
+
+  it("preserves promoted sessionKind and parentSessionId against stale snapshots", () => {
+    const tracker = createSessionStatusTracker();
+    const staleSideChat = session({
+      id: "sc-1",
+      sessionKind: "side_chat",
+      parentSessionId: "main-1",
+      title: "Side Chat",
+    });
+    const promoted = session({
+      id: "sc-1",
+      sessionKind: "standard",
+      parentSessionId: null,
+      title: "Promoted",
+    });
+
+    const lease = beginSessionSnapshot(tracker);
+    // Promotion commits after snapshot started
+    recordSessionStatusEvent(tracker, promoted.id, true);
+    const merged = reconcileSessionSnapshot(
+      tracker,
+      [promoted],
+      [staleSideChat],
+      "proj-1",
+      lease.startSeq
+    );
+    endSessionSnapshot(tracker, lease.token);
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0].sessionKind).toBe("standard");
+    expect(merged[0].parentSessionId).toBeNull();
+    expect(merged[0].title).toBe("Promoted");
+  });
+
+  it("handles prototype-named directories safely in file tree filtering", () => {
+    const map = new Map<string, FileEntry[]>();
+    const ctorDir: FileEntry = {
+      name: "constructor",
+      path: "constructor",
+      isDir: true,
+      sizeBytes: 0,
+      modifiedAt: null,
+    };
+    const protoDir: FileEntry = {
+      name: "__proto__",
+      path: "__proto__",
+      isDir: true,
+      sizeBytes: 0,
+      modifiedAt: null,
+    };
+    const toStringFile: FileEntry = {
+      name: "toString.ts",
+      path: "constructor/toString.ts",
+      isDir: false,
+      sizeBytes: 12,
+      modifiedAt: null,
+    };
+    map.set("", [ctorDir, protoDir]);
+    map.set("constructor", [toStringFile]);
+
+    expect(entryMatchesFileTreeFilter(ctorDir, map, "tostring")).toBe(true);
+    expect(entryMatchesFileTreeFilter(protoDir, map, "tostring")).toBe(false);
+  });
+
+  it("isolates Side Chat draft keys across threads and main sessions", () => {
+    expect(sideChatDraftKey(null, null)).toBe("");
+    expect(sideChatDraftKey("main-1", null)).toBe("new:main-1");
+    expect(sideChatDraftKey("main-2", null)).toBe("new:main-2");
+    expect(sideChatDraftKey("main-1", "sc-1")).not.toBe(
+      sideChatDraftKey("main-1", "sc-2")
+    );
+    expect(sideChatDraftKey("main-1", "sc-1")).not.toBe(
+      sideChatDraftKey("main-2", "sc-1")
+    );
   });
 
   it("assigns monotonic reusable terminal labels per folder", () => {
@@ -178,31 +280,60 @@ describe("rightPanel helpers", () => {
     });
   });
 
-  it("parses combined staged and unstaged unified diffs accurately", () => {
+  it("parses combined staged/unstaged diffs, +++/--- edits, and @@@ conflict hunks accurately", () => {
     const combined = [
       "diff --git a/foo.ts b/foo.ts",
       "index 111..222 100644",
       "--- a/foo.ts",
       "+++ b/foo.ts",
       "@@ -1,2 +1,2 @@",
-      "-const a = 1;",
-      "+const a = 2;",
+      "---old-marker",
+      "+++new-marker",
       " export { a };",
       "diff --git a/foo.ts b/foo.ts",
       "index 222..333 100644",
       "--- a/foo.ts",
       "+++ b/foo.ts",
       "@@ -1,2 +1,3 @@",
-      " const a = 2;",
+      " +++new-marker",
       "+const b = 3;",
       " export { a };",
     ].join("\n");
     const parsed = parseUnifiedDiff(combined);
-    const kinds = parsed.map((l) => l.kind);
-    expect(kinds.filter((k) => k === "hunk")).toHaveLength(2);
-    expect(kinds.filter((k) => k === "meta")).toHaveLength(8);
+    const delMarker = parsed.find((l) => l.text === "---old-marker");
+    const addMarker = parsed.find((l) => l.text === "+++new-marker");
+    expect(delMarker).toEqual({
+      kind: "del",
+      oldLine: 1,
+      newLine: null,
+      text: "---old-marker",
+    });
+    expect(addMarker).toEqual({
+      kind: "add",
+      oldLine: null,
+      newLine: 1,
+      text: "+++new-marker",
+    });
     const secondAdd = parsed.find((l) => l.text === "+const b = 3;");
     expect(secondAdd?.kind).toBe("add");
     expect(secondAdd?.newLine).toBe(2);
+
+    const conflict = [
+      "diff --cc conflict.txt",
+      "index 111,222..000",
+      "--- a/conflict.txt",
+      "+++ b/conflict.txt",
+      "@@@ -1,2 -1,2 +1,5 @@@",
+      "  common",
+      "++<<<<<<< HEAD",
+      " +ours",
+      "++=======",
+      "+ theirs",
+      "++>>>>>>> branch",
+    ].join("\n");
+    const parsedConflict = parseUnifiedDiff(conflict);
+    expect(parsedConflict.some((l) => l.kind === "hunk" && l.text.startsWith("@@@"))).toBe(true);
+    expect(parsedConflict.filter((l) => l.kind === "add")).toHaveLength(5);
+    expect(parsedConflict.find((l) => l.text === "  common")?.kind).toBe("context");
   });
 });

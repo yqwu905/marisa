@@ -43,7 +43,7 @@ struct Observed {
     cleaned_upload: bool,
     launches: usize,
     ports: Vec<u32>,
-    agent: Option<ChannelId>,
+    agents: HashSet<ChannelId>,
     terminated: bool,
     handle: Option<server::Handle>,
     sftp_sessions: usize,
@@ -56,6 +56,8 @@ struct Observed {
     link_stats: Vec<String>,
 }
 type Shared = Arc<Mutex<Observed>>;
+const GIT_FILE: &str = "/repo with 'quotes/a'b";
+const GIT_CONTENT: &[u8] = b"first\nsecond\n";
 struct Sftp {
     observed: Shared,
     session_id: usize,
@@ -121,6 +123,37 @@ impl russh_sftp::server::Handler for Sftp {
         };
         Ok(sftp::Attrs { id, attrs })
     }
+    async fn lstat(&mut self, id: u32, path: String) -> Result<sftp::Attrs, StatusCode> {
+        if path != GIT_FILE {
+            return Err(StatusCode::NoSuchFile);
+        }
+        Ok(sftp::Attrs {
+            id,
+            attrs: attributes(0o100000),
+        })
+    }
+    async fn fstat(&mut self, id: u32, handle: String) -> Result<sftp::Attrs, StatusCode> {
+        self.lstat(id, handle).await
+    }
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        len: u32,
+    ) -> Result<sftp::Data, StatusCode> {
+        if handle != GIT_FILE {
+            return Err(StatusCode::PermissionDenied);
+        }
+        let bytes = GIT_CONTENT
+            .get(offset as usize..)
+            .filter(|b| !b.is_empty())
+            .ok_or(StatusCode::Eof)?;
+        Ok(sftp::Data {
+            id,
+            data: bytes[..bytes.len().min(len as usize)].to_vec(),
+        })
+    }
     async fn opendir(&mut self, id: u32, path: String) -> Result<sftp::Handle, StatusCode> {
         if std::mem::take(&mut self.observed.lock().fail_next_listing) {
             return Err(StatusCode::ConnectionLost);
@@ -178,6 +211,9 @@ impl russh_sftp::server::Handler for Sftp {
         _: sftp::OpenFlags,
         _: sftp::FileAttributes,
     ) -> Result<sftp::Handle, StatusCode> {
+        if path == GIT_FILE {
+            return Ok(sftp::Handle { id, handle: path });
+        }
         if !path.starts_with("/home/test/.marisa/bin/marisa-agent.") {
             return Err(StatusCode::PermissionDenied);
         }
@@ -321,19 +357,6 @@ impl server::Handler for Host {
                     (0, b"\n")
                 } else if c.contains("'status'") {
                     (0, b"?? a'b\0")
-                } else if c.contains("'--no-index'") {
-                    ensure!(
-                        c.ends_with(r#"'/dev/null' 'a'"'"'b'"#),
-                        "unquoted Git path: {c}"
-                    );
-                    if c.contains("'--numstat'") {
-                        (1, b"2\t0\t\0/dev/null\0a'b\0")
-                    } else {
-                        (
-                            1,
-                            b"--- /dev/null\n+++ b/a'b\n@@ -0,0 +1,2 @@\n+first\n+second\n",
-                        )
-                    }
                 } else if c.contains("'--numstat'") {
                     (0, b"")
                 } else {
@@ -386,7 +409,7 @@ impl server::Handler for Host {
             "exec \"$HOME/.marisa/bin/marisa-agent\" --mode remote-agent" => {
                 let (legacy, fail_ping) = {
                     let mut observed = self.observed.lock();
-                    observed.agent = Some(id);
+                    observed.agents.insert(id);
                     observed.launches += 1;
                     (
                         observed.legacy_agent,
@@ -398,12 +421,14 @@ impl server::Handler for Host {
                 let p = rpc_peer::Peer::spawn(
                     r,
                     w,
-                    Arc::new(move |m, _| {
+                    Arc::new(move |m, p| {
                         async move {
                             ensure!(!fail_ping, "agent startup error");
+                            if m == "runtime.listModels" { return Ok(json!({"models":[]})); }
+                            if m == "session.open" { return Ok(json!({"sessionId":p["session"]["id"]})); }
                             ensure!(m == "runtime.ping", "unknown mock method");
                             let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true});
-                            if !legacy { result["agentTools"] = json!(true); result["turnIds"] = json!(true); }
+                            if !legacy { result["agentTools"] = json!(true); result["turnIds"] = json!(true); result["sideChat"] = json!(true); }
                             Ok(result)
                         }.boxed()
                     }),
@@ -470,7 +495,7 @@ impl server::Handler for Host {
                 return Ok(());
             }
         }
-        if self.observed.lock().agent == Some(id) {
+        if self.observed.lock().agents.remove(&id) {
             self.observed.lock().terminated = true;
             s.exit_status_request(id, 0)?;
             s.eof(id)?;
@@ -727,7 +752,7 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         assert_eq!(summary.branch.as_deref(), Some("main"));
         assert_eq!((summary.dirty_count, summary.total_additions), (1, 2));
         let diff = repo.file_diff("a'b", Some(14)).await?;
-        assert!(diff.truncated && diff.diff == "--- /dev/null\n");
+        assert!(diff.truncated && diff.diff == "diff --git a/a");
     }
     let terms = terminal::Terminals::default();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -742,6 +767,22 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
     while !output.contains("test-marker") {
         let (_, v) = rx.recv().await.unwrap();
         output.push_str(v["data"].as_str().unwrap())
+    }
+    if fault == SetupFault::None && method == "key" {
+        let project =
+            core.db
+                .project(None, &json!({"name":"Peers"}), &models::ApprovalMode::Auto)?;
+        let folder = core.db.folder(None, &json!({"projectId":project["id"],"alias":"remote","locationType":"ssh","sshServerId":id,"path":"/app"}))?;
+        let main = core.db.session(
+            &json!({"projectId":project["id"],"scope":"folder","folderId":folder["id"]}),
+            None,
+        )?;
+        core.open(main["id"].as_str().unwrap()).await?;
+        core.create_side_chat(&serde_json::from_value(
+            json!({"parentSessionId":main["id"]}),
+        )?)
+        .await?;
+        assert_eq!(state.lock().agents.len(), 2);
     }
     let unchanged = core
         .save_server(Some(id), json!({"notes":"updated"}))
@@ -766,6 +807,9 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
     drop(ssh_handle);
     let _ = server.await?;
     assert!(state.lock().terminated);
+    if fault == SetupFault::None {
+        assert!(state.lock().agents.is_empty());
+    }
     Ok(())
 }
 #[tokio::test]

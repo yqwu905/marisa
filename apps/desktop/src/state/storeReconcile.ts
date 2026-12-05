@@ -525,7 +525,14 @@ function mergeSessionRecordWithLive(
   if (!keepLiveStatus && !keepLiveConfig) return snap;
   return {
     ...snap,
-    ...(keepLiveStatus ? { status: live.status, title: live.title } : {}),
+    ...(keepLiveStatus
+      ? {
+          status: live.status,
+          title: live.title,
+          sessionKind: live.sessionKind,
+          parentSessionId: live.parentSessionId,
+        }
+      : {}),
     ...(keepLiveConfig
       ? {
           model: live.model,

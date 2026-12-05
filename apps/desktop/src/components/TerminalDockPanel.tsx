@@ -1,4 +1,4 @@
-import React, { Suspense } from "react";
+import React, { Suspense, useMemo } from "react";
 import { Loader2, Plus, X } from "lucide-react";
 import type { ProjectFolder } from "@marisa/shared";
 import type { TerminalInstance } from "../lib/rightPanel";
@@ -24,16 +24,24 @@ export const TerminalDockPanel: React.FC<TerminalDockPanelProps> = ({
   onCreateTerminal,
   onCloseTerminal,
 }) => {
+  const folderTerminals = useMemo(
+    () =>
+      targetFolder
+        ? terminals.filter((t) => t.folder.id === targetFolder.id)
+        : [],
+    [terminals, targetFolder]
+  );
+
   const resolvedActiveId =
-    activeTerminalId && terminals.some((t) => t.id === activeTerminalId)
+    activeTerminalId && folderTerminals.some((t) => t.id === activeTerminalId)
       ? activeTerminalId
-      : terminals[0]?.id ?? null;
+      : folderTerminals[folderTerminals.length - 1]?.id ?? null;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg)]">
-      {/* Multi-terminal tab strip */}
+      {/* Multi-terminal tab strip (scoped to targetFolder so header & keystrokes always match) */}
       <div className="flex h-8 shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--border)] bg-[var(--bg-drawer)] px-2">
-        {terminals.map((term) => {
+        {folderTerminals.map((term) => {
           const active = term.id === resolvedActiveId;
           return (
             <div
@@ -83,9 +91,9 @@ export const TerminalDockPanel: React.FC<TerminalDockPanelProps> = ({
         )}
       </div>
 
-      {/* Mounted Terminal Views (all stay mounted so PTYs persist across tab switches) */}
+      {/* Mounted Terminal Views (all folders' terminals remain mounted so PTYs persist across folder/panel switches) */}
       <div className="relative min-h-0 flex-1">
-        {terminals.length === 0 ? (
+        {folderTerminals.length === 0 && (
           <div className="flex h-full flex-col items-center justify-center gap-2.5 text-[12px] text-[var(--fg-3)]">
             {targetFolder ? (
               <button
@@ -100,35 +108,32 @@ export const TerminalDockPanel: React.FC<TerminalDockPanelProps> = ({
               <span>无目录</span>
             )}
           </div>
-        ) : (
-          terminals.map((term) => {
-            const isTermVisible = visible && term.id === resolvedActiveId;
-            return (
-              <div
-                key={term.id}
-                className={
-                  term.id === resolvedActiveId
-                    ? "flex h-full min-h-0 flex-1"
-                    : "hidden"
+        )}
+
+        {terminals.map((term) => {
+          const isSelected = term.id === resolvedActiveId;
+          const isTermVisible = visible && isSelected;
+          return (
+            <div
+              key={term.id}
+              className={isSelected ? "flex h-full min-h-0 flex-1" : "hidden"}
+            >
+              <Suspense
+                fallback={
+                  <div className="flex flex-1 items-center justify-center text-[var(--fg-3)]">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  </div>
                 }
               >
-                <Suspense
-                  fallback={
-                    <div className="flex flex-1 items-center justify-center text-[var(--fg-3)]">
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    </div>
-                  }
-                >
-                  <LazyTerminalTab
-                    folder={term.folder}
-                    compact
-                    visible={isTermVisible}
-                  />
-                </Suspense>
-              </div>
-            );
-          })
-        )}
+                <LazyTerminalTab
+                  folder={term.folder}
+                  compact
+                  visible={isTermVisible}
+                />
+              </Suspense>
+            </div>
+          );
+        })}
       </div>
     </div>
   );

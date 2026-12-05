@@ -713,7 +713,7 @@ it.each([false, true])("aborts an unfinished gateway response (headers sent: %s)
   }
 }, 10000);
 
-it("runs a custom OpenAI-compatible model through the SSH agent gateway", async () => {
+it.each(["subagent", "side_chat"] as const)("routes custom %s models through the SSH agent gateway", async kind => {
   const home = await mkdtemp(join(tmpdir(), "marisa-custom-"));
   const requests: { url: string; auth: string | undefined; token: string | string[] | undefined; body: any }[] = [];
   const gateway = createServer(async (req, res) => {
@@ -732,7 +732,7 @@ it("runs a custom OpenAI-compatible model through the SSH agent gateway", async 
   await once(gateway, "listening");
   const rt = start("remote-agent", home);
   try {
-    const p = openParams("subagent");
+    const p = openParams(kind === "side_chat" ? "folder" : "subagent");
     p.cwd = home;
     const url = "http://127.0.0.1:" + (gateway.address() as AddressInfo).port;
     const provider = "marisa-custom-test";
@@ -748,8 +748,22 @@ it("runs a custom OpenAI-compatible model through the SSH agent gateway", async 
         thinkingLevels: ["off", "low"], defaultThinkingLevel: "low",
       }],
     }] };
+    const modelB = p.session.model;
+    const providerC = "marisa-custom-next";
+    if (kind === "side_chat") {
+      p.session.sessionKind = "side_chat";
+      p.session.parentSessionId = "parent";
+      p.readOnly = true;
+      p.context.project.defaultModel = "project-default/a";
+      p.session.model = null;
+      p.effectiveModel = modelB;
+      p.effectiveThinkingLevel = "low";
+      p.customModelGateway.providers.push({ ...p.customModelGateway.providers[0]!, id: providerC,
+        baseUrl: "http://second.test/v1", models: [{ ...p.customModelGateway.providers[0]!.models[0]!, id: "new-model",
+          thinkingLevels: ["off", "low", "high"] }] });
+    }
     expect(await rt.call("runtime.ping", {})).toMatchObject({ customModels: true, agentTools: true });
-    expect(await rt.call("session.open", p)).toEqual({ sessionId: "s", model: p.session.model });
+    expect(await rt.call("session.open", p)).toEqual({ sessionId: "s", model: modelB });
     await rt.call("session.prompt", { sessionId: "s", text: "Test the custom model" });
     await rt.settled;
     expect(requests).toEqual([expect.objectContaining({
@@ -758,6 +772,16 @@ it("runs a custom OpenAI-compatible model through the SSH agent gateway", async 
       body: expect.objectContaining({ model: "test/reasoner", max_tokens: 512, reasoning_effort: "low" }),
     })]);
     expect(rt.events.some(event => event.payload.kind === "message_end" && event.payload.text === "custom SSH reply")).toBe(true);
+    if (kind === "side_chat") {
+      await vi.waitFor(() => expect(rt.events.some(e => e.payload.kind === "status_changed" && e.payload.status === "idle" && e.payload.turnId)).toBe(true));
+      await rt.call("session.prompt", { sessionId: "s", text: "Use updated parent settings",
+        effectiveModel: providerC + "/new-model", effectiveThinkingLevel: "high", customModelGateway: p.customModelGateway });
+      await vi.waitFor(() => expect(requests).toHaveLength(2));
+      expect(requests[1]).toMatchObject({
+        url: "/llm/" + providerC + "/http://second.test/v1/chat/completions", token: "custom-token",
+        body: { model: "new-model", reasoning_effort: "high" },
+      });
+    }
   } finally {
     await rt.end();
     gateway.close();

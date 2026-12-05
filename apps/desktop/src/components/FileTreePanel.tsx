@@ -13,6 +13,7 @@ import {
   Search,
 } from "lucide-react";
 import type { FileContentPreview, FileEntry, ProjectFolder } from "@marisa/shared";
+import { folderCacheKey } from "../lib/rightPanel";
 import { invokeCmd } from "../lib/tauri";
 
 interface FileTreePanelProps {
@@ -21,14 +22,38 @@ interface FileTreePanelProps {
   onPopoutFile: (folder: ProjectFolder, path: string) => void;
 }
 
+export function entryMatchesFileTreeFilter(
+  entry: FileEntry,
+  entriesByDir: ReadonlyMap<string, FileEntry[]>,
+  normalizedFilter: string
+): boolean {
+  if (!normalizedFilter) return true;
+  if (
+    entry.name.toLowerCase().includes(normalizedFilter) ||
+    entry.path.toLowerCase().includes(normalizedFilter)
+  ) {
+    return true;
+  }
+  if (!entry.isDir) return false;
+  const children = entriesByDir.get(entry.path);
+  return Boolean(
+    children &&
+      children.some((child) =>
+        entryMatchesFileTreeFilter(child, entriesByDir, normalizedFilter)
+      )
+  );
+}
+
 export const FileTreePanel: React.FC<FileTreePanelProps> = ({
   folder,
   refreshNonce,
   onPopoutFile,
 }) => {
-  const [entriesByDir, setEntriesByDir] = useState<Record<string, FileEntry[]>>({});
-  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
-  const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
+  const [entriesByDir, setEntriesByDir] = useState<Map<string, FileEntry[]>>(
+    () => new Map()
+  );
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
+  const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set());
   const [treeError, setTreeError] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState("");
 
@@ -43,13 +68,15 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
   const expandedRef = useRef(expandedDirs);
   expandedRef.current = expandedDirs;
 
-  const folderKey = folder
-    ? `${folder.id}:${folder.locationType}:${folder.sshServerId ?? ""}:${folder.path}`
-    : "";
+  const folderKey = folderCacheKey(folder);
 
   const fetchDir = useCallback(
     async (targetFolder: ProjectFolder, relPath: string, epoch: number) => {
-      setLoadingDirs((prev) => ({ ...prev, [relPath]: true }));
+      setLoadingDirs((prev) => {
+        const next = new Set(prev);
+        next.add(relPath);
+        return next;
+      });
       try {
         const list = await invokeCmd("list_directory", {
           folderId: targetFolder.id,
@@ -60,14 +87,23 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
           if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
           return a.name.localeCompare(b.name);
         });
-        setEntriesByDir((prev) => ({ ...prev, [relPath]: list }));
+        setEntriesByDir((prev) => {
+          const next = new Map(prev);
+          next.set(relPath, list);
+          return next;
+        });
         setTreeError(null);
       } catch (e) {
         if (epoch !== epochRef.current) return;
         setTreeError(e instanceof Error ? e.message : String(e));
       } finally {
         if (epoch === epochRef.current) {
-          setLoadingDirs((prev) => ({ ...prev, [relPath]: false }));
+          setLoadingDirs((prev) => {
+            if (!prev.has(relPath)) return prev;
+            const next = new Set(prev);
+            next.delete(relPath);
+            return next;
+          });
         }
       }
     },
@@ -78,9 +114,9 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
   useEffect(() => {
     const epoch = ++epochRef.current;
     fileReqSeqRef.current += 1;
-    setEntriesByDir({});
-    setExpandedDirs({});
-    setLoadingDirs({});
+    setEntriesByDir(new Map());
+    setExpandedDirs(new Set());
+    setLoadingDirs(new Set());
     setTreeError(null);
     setFilterQuery("");
     setSelectedFilePath(null);
@@ -97,25 +133,6 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
       fileReqSeqRef.current += 1;
     };
   }, [folderKey, fetchDir]);
-
-  // Refresh root + currently expanded directories on explicit refreshNonce
-  const lastRefreshRef = useRef(refreshNonce);
-  useEffect(() => {
-    if (refreshNonce === lastRefreshRef.current) return;
-    lastRefreshRef.current = refreshNonce;
-    if (!folder) return;
-    const epoch = ++epochRef.current;
-    const dirsToReload = [
-      "",
-      ...Object.keys(expandedRef.current).filter((k) => expandedRef.current[k]),
-    ];
-    for (const dir of dirsToReload) {
-      void fetchDir(folder, dir, epoch);
-    }
-    if (selectedFilePath) {
-      void openFile(selectedFilePath);
-    }
-  }, [refreshNonce, folder, fetchDir, selectedFilePath]);
 
   const openFile = useCallback(
     async (filePath: string) => {
@@ -146,32 +163,37 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
     [folder]
   );
 
+  // Refresh root + currently expanded directories on explicit refreshNonce
+  const lastRefreshRef = useRef(refreshNonce);
+  useEffect(() => {
+    if (refreshNonce === lastRefreshRef.current) return;
+    lastRefreshRef.current = refreshNonce;
+    if (!folder) return;
+    const epoch = ++epochRef.current;
+    const dirsToReload = ["", ...expandedRef.current];
+    for (const dir of dirsToReload) {
+      void fetchDir(folder, dir, epoch);
+    }
+    if (selectedFilePath) {
+      void openFile(selectedFilePath);
+    }
+  }, [refreshNonce, folder, fetchDir, openFile, selectedFilePath]);
+
   const toggleDir = (dirPath: string) => {
     if (!folder) return;
-    const willExpand = !expandedDirs[dirPath];
-    setExpandedDirs((prev) => ({ ...prev, [dirPath]: willExpand }));
-    if (willExpand && entriesByDir[dirPath] === undefined && !loadingDirs[dirPath]) {
+    const willExpand = !expandedDirs.has(dirPath);
+    setExpandedDirs((prev) => {
+      const next = new Set(prev);
+      if (willExpand) next.add(dirPath);
+      else next.delete(dirPath);
+      return next;
+    });
+    if (willExpand && !entriesByDir.has(dirPath) && !loadingDirs.has(dirPath)) {
       void fetchDir(folder, dirPath, epochRef.current);
     }
   };
 
   const normalizedFilter = filterQuery.trim().toLowerCase();
-
-  const matchesTree = useCallback(
-    (entry: FileEntry): boolean => {
-      if (!normalizedFilter) return true;
-      if (
-        entry.name.toLowerCase().includes(normalizedFilter) ||
-        entry.path.toLowerCase().includes(normalizedFilter)
-      ) {
-        return true;
-      }
-      if (!entry.isDir) return false;
-      const children = entriesByDir[entry.path];
-      return Boolean(children && children.some((child) => matchesTree(child)));
-    },
-    [entriesByDir, normalizedFilter]
-  );
 
   const previewLines = useMemo(
     () => (preview && !preview.isBinary ? preview.content.split("\n") : []),
@@ -294,9 +316,9 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
 
   /* Collapsible Directory Tree Mode */
   const renderBranch = (dirPath: string, depth: number): React.ReactNode => {
-    const entries = entriesByDir[dirPath];
+    const entries = entriesByDir.get(dirPath);
     if (!entries) {
-      if (loadingDirs[dirPath]) {
+      if (loadingDirs.has(dirPath)) {
         return (
           <div
             className="flex items-center gap-1.5 py-1 text-[11.5px] text-[var(--fg-3)]"
@@ -309,10 +331,12 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
       return null;
     }
 
-    const visible = entries.filter(matchesTree);
+    const visible = entries.filter((entry) =>
+      entryMatchesFileTreeFilter(entry, entriesByDir, normalizedFilter)
+    );
     return visible.map((entry) => {
-      const isExpanded = Boolean(expandedDirs[entry.path]);
-      const isLoading = Boolean(loadingDirs[entry.path]);
+      const isExpanded = expandedDirs.has(entry.path);
+      const isLoading = loadingDirs.has(entry.path);
       const indent = depth * 14 + 6;
 
       if (entry.isDir) {
@@ -358,8 +382,8 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
     });
   };
 
-  const rootEntries = entriesByDir[""];
-  const rootLoading = Boolean(loadingDirs[""]) && !rootEntries;
+  const rootEntries = entriesByDir.get("");
+  const rootLoading = loadingDirs.has("") && !rootEntries;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-drawer)]">

@@ -186,6 +186,9 @@ export class SessionHub {
         !isDeepStrictEqual(p.proxyConfig ?? null, live.params.proxyConfig ?? null)) {
       throw new RpcError(-32602, "Session binding changed. Close the session before reopening it.");
     }
+    if (p.effectiveModel !== undefined || p.effectiveThinkingLevel !== undefined) {
+      await this.withSession(id, bound => this.applyTurnSettings(bound, p));
+    }
     if (p.mainSessionContext !== undefined) live.params.mainSessionContext = p.mainSessionContext;
     const { pi } = live;
     return { sessionId: id, model: pi.model ? pi.model.provider + "/" + pi.model.id : null };
@@ -213,8 +216,8 @@ export class SessionHub {
     const remote = this.mode === "remote-agent";
     const runtime = await this.runtime(proxyConfig);
     syncCustomModels(runtime, params.customModelGateway ?? null);
-    const modelName = session.model ?? context.project.defaultModel;
-    const model = modelByName(runtime, modelName, !modelName?.startsWith(CUSTOM_PROVIDER_PREFIX));
+    const modelName = params.effectiveModel !== undefined ? params.effectiveModel : session.model ?? context.project.defaultModel;
+    const model = modelByName(runtime, modelName, params.effectiveModel !== undefined || !modelName?.startsWith(CUSTOM_PROVIDER_PREFIX));
     const trust = { projectTrusted: false };
     const settings = remote ? SettingsManager.inMemory({}, trust) : SettingsManager.create(cwd, this.agentDir, trust);
     // reload() resolves packages before it checks noExtensions. Give resource discovery
@@ -315,7 +318,7 @@ export class SessionHub {
       ({ session: pi } = await createAgentSession({
         cwd, agentDir: this.agentDir, settingsManager: settings, modelRuntime: runtime, sessionManager: manager,
         resourceLoader: loader, noTools: coordinator || readOnly ? "builtin" : undefined, tools: names,
-        model, thinkingLevel: thinkingLevel(session.thinkingLevel) ?? customThinkingLevel(runtime, model),
+        model, thinkingLevel: thinkingLevel(params.effectiveThinkingLevel !== undefined ? params.effectiveThinkingLevel : session.thinkingLevel) ?? customThinkingLevel(runtime, model),
       }));
       await pi.bindExtensions({ mode: "rpc", onError: error => console.error(error.error) });
       // Pi restores the tool selection from JSONL. A promoted chat starts with
@@ -375,6 +378,36 @@ export class SessionHub {
     return { accepted: true };
   }
 
+  private async applyTurnSettings({ pi, params }: Live,
+    p: Pick<Open, "effectiveModel" | "effectiveThinkingLevel" | "customModelGateway">) {
+    const runtime = pi.modelRuntime;
+    if (p.customModelGateway !== undefined) syncCustomModels(runtime, p.customModelGateway);
+    const effective = p.effectiveModel === undefined ? params.effectiveModel : p.effectiveModel;
+    const selected = effective === undefined ? params.session.model ?? params.context.project.defaultModel : effective;
+    const active = pi.model;
+    if (p.effectiveModel !== undefined || selected?.startsWith(CUSTOM_PROVIDER_PREFIX) || active?.provider.startsWith(CUSTOM_PROVIDER_PREFIX)) {
+      let current = selected ? modelByName(runtime, selected) : active && runtime.getModel(active.provider, active.id);
+      if (p.effectiveModel === null && params.effectiveModel) {
+        const provider = pi.settingsManager.getDefaultProvider();
+        const id = pi.settingsManager.getDefaultModel();
+        current = (provider && id ? runtime.getModel(provider, id) : undefined) ?? runtime.getAvailableSnapshot()[0];
+      }
+      if (!current && (selected || active)) throw new RpcError(-32602, "Select an available model before sending a prompt");
+      if (current && !isDeepStrictEqual(current, active)) await pi.setModel(current);
+    }
+    if (p.effectiveThinkingLevel !== undefined || pi.model?.provider.startsWith(CUSTOM_PROVIDER_PREFIX)) {
+      const effectiveLevel = p.effectiveThinkingLevel === undefined ? params.effectiveThinkingLevel : p.effectiveThinkingLevel;
+      const requested = effectiveLevel === undefined ? params.session.thinkingLevel : effectiveLevel;
+      const model = pi.model;
+      const level = thinkingLevel(requested) ?? customThinkingLevel(runtime, model) ??
+        (model && pi.settingsManager.getModelThinkingLevel(model.provider, model.id)) ??
+        pi.settingsManager.getDefaultThinkingLevel() ?? "medium";
+      if (pi.thinkingLevel !== level) pi.setThinkingLevel(level);
+    }
+    if (p.effectiveModel !== undefined) params.effectiveModel = p.effectiveModel;
+    if (p.effectiveThinkingLevel !== undefined) params.effectiveThinkingLevel = p.effectiveThinkingLevel;
+  }
+
   private async prompt(live: Live, p: Methods["session.prompt"]["params"]) {
     if (typeof p.text !== "string") throw new RpcError(-32602, "Expected prompt text");
     if (p.streamingBehavior !== undefined && p.streamingBehavior !== "steer" && p.streamingBehavior !== "followUp") {
@@ -383,20 +416,9 @@ export class SessionHub {
     if (p.streamingBehavior && live.params.session.scope === "subagent") {
       return this.queue(live, p.text, p.streamingBehavior);
     }
-    if (live.pi.isIdle && p.customModelGateway !== undefined) {
-      const { pi, params } = live;
-      const runtime = pi.modelRuntime;
-      syncCustomModels(runtime, p.customModelGateway);
-      const selected = params.session.model ?? params.context.project.defaultModel;
-      const active = pi.model;
-      if (selected?.startsWith(CUSTOM_PROVIDER_PREFIX) || active?.provider.startsWith(CUSTOM_PROVIDER_PREFIX)) {
-        const current = selected
-          ? modelByName(runtime, selected)
-          : active && runtime.getModel(active.provider, active.id);
-        if (!current) throw new RpcError(-32602, "Select an available model before sending a prompt");
-        if (!isDeepStrictEqual(current, active)) await pi.setModel(current);
-        pi.setThinkingLevel(thinkingLevel(params.session.thinkingLevel) ?? customThinkingLevel(runtime, current) ?? "off");
-      }
+    if ((live.pi.isIdle || p.streamingBehavior) &&
+        (p.effectiveModel !== undefined || p.effectiveThinkingLevel !== undefined || p.customModelGateway !== undefined)) {
+      await this.applyTurnSettings(live, p);
     }
     if (p.mainSessionContext !== undefined) live.params.mainSessionContext = p.mainSessionContext;
     if (p.smartApprovalModel !== undefined) live.params.smartApprovalModel = p.smartApprovalModel;
@@ -420,8 +442,12 @@ export class SessionHub {
       if (!model) throw new RpcError(-32602, "No available default model");
       await pi.setModel(model);
       params.session.model = p.model;
+      params.effectiveModel = undefined;
     }
-    if (p.thinkingLevel !== undefined) params.session.thinkingLevel = p.thinkingLevel;
+    if (p.thinkingLevel !== undefined) {
+      params.session.thinkingLevel = p.thinkingLevel;
+      params.effectiveThinkingLevel = undefined;
+    }
     if (p.model !== undefined || p.thinkingLevel !== undefined) {
       const level = thinkingLevel(params.session.thinkingLevel) ?? customThinkingLevel(pi.modelRuntime, pi.model);
       if (p.thinkingLevel !== undefined || level !== undefined) {

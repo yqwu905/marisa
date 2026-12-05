@@ -282,9 +282,27 @@ pub async fn send_session_prompt(
     session_id: String,
     text: String,
     streaming_behavior: Option<String>,
+    expected_session_kind: Option<SessionKind>,
+    request: tauri::ipc::Request<'_>,
 ) -> Reply<bool> {
-    Ok(c.prompt(&session_id, &text, streaming_behavior.as_deref())
-        .await?)
+    // Tauri's Option argument deserializer would collapse an explicit null and an omitted parent.
+    let tauri::ipc::InvokeBody::Json(args) = request.body() else {
+        return Err(anyhow::anyhow!("JSON arguments required").into());
+    };
+    let parent = args
+        .get("expectedParentSessionId")
+        .map(|v| serde_json::from_value::<Option<String>>(v.clone()))
+        .transpose()?;
+    Ok(c.prompt(
+        &session_id,
+        &text,
+        streaming_behavior.as_deref(),
+        crate::coordinator::ExpectedRole {
+            kind: expected_session_kind,
+            parent,
+        },
+    )
+    .await?)
 }
 #[tauri::command]
 pub async fn abort_session(c: App<'_>, session_id: String) -> Reply<bool> {

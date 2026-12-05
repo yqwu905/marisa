@@ -204,3 +204,58 @@ async fn copy_patch_excludes_source_edits_and_conflict_patch_is_available() -> R
         .contains("our version"));
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn untracked_snapshot_requires_a_contained_open_for_stats_and_patch() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    let f = folder(root.path());
+    let repo = Repository::new(&f, None);
+    git(root.path(), &["init"]);
+    fs::create_dir(root.path().join("docs"))?;
+    fs::write(root.path().join("docs/note"), "project")?;
+    let change = repo.changes().await?.remove("docs/note").unwrap();
+    fs::rename(root.path().join("docs"), root.path().join("original"))?;
+    fs::write(other.path().join("note"), "outside fixture")?;
+    std::os::unix::fs::symlink(other.path(), root.path().join("docs"))?;
+    assert!(repo.untracked_file("docs/note", 0).await.is_err());
+    let error = repo
+        .diff_change("docs/note", change, 1024)
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("outside fixture"));
+    assert!(repo.file_diff("docs/note", None).await.is_err());
+    let link = repo.file_diff("docs", None).await?;
+    assert!(link.diff.contains("new file mode 120000"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn untracked_patch_handles_empty_unterminated_and_invalid_utf8() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let f = folder(tmp.path());
+    let repo = Repository::new(&f, None);
+    git(tmp.path(), &["init"]);
+    fs::write(tmp.path().join("empty"), "")?;
+    fs::write(tmp.path().join("text"), "one\n文")?;
+    let mut bytes = vec![b'a'; 32767];
+    bytes.extend_from_slice("文\n文".as_bytes());
+    fs::write(tmp.path().join("split"), &bytes)?;
+    bytes.push(0xff);
+    fs::write(tmp.path().join("invalid"), bytes)?;
+    let summary = repo.summary().await?;
+    assert_eq!(summary.total_additions, 4);
+    let empty = repo.file_diff("empty", None).await?;
+    assert_eq!(
+        empty.diff,
+        "diff --git a/empty b/empty\nnew file mode 100644\n"
+    );
+    let patch = repo.file_diff("text", None).await?;
+    assert!(patch
+        .diff
+        .ends_with("@@ -0,0 +1,2 @@\n+one\n+文\n\\ No newline at end of file\n"));
+    let binary = repo.file_diff("invalid", Some(6)).await?;
+    assert!(binary.is_binary && binary.truncated && binary.diff == "diff -");
+    Ok(())
+}

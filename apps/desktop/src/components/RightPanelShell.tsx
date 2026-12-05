@@ -78,6 +78,7 @@ interface RightPanelShellProps {
 
   // Git Diff
   gitSummary: GitDiffSummary | null;
+  gitSummaryFolderKey: string;
   gitLoading: boolean;
   gitError: string | null;
   gitRefreshEpoch: number;
@@ -141,6 +142,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
   onRefreshFiles,
   onPopoutFile,
   gitSummary,
+  gitSummaryFolderKey,
   gitLoading,
   gitError,
   gitRefreshEpoch,
@@ -423,6 +425,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
           <GitDiffPanel
             folder={targetFolder}
             summary={gitSummary}
+            summaryFolderKey={gitSummaryFolderKey}
             loading={gitLoading}
             error={gitError}
             refreshEpoch={gitRefreshEpoch}

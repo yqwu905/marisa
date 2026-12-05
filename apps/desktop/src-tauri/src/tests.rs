@@ -322,12 +322,30 @@ async fn workspace_sidecar_rpc_smoke() -> Result<()> {
         serde_json::from_str::<Value>(&history[0])?["type"],
         "session"
     );
+    let side = core
+        .create_side_chat(&serde_json::from_value(json!({"parentSessionId":sid}))?)
+        .await?;
+    let side_node = core.open(&side.id).await?;
+    assert_eq!(
+        side_node.peer.request("runtime.ping", json!({})).await?["activeSessions"],
+        1
+    );
+    assert_eq!(
+        node.peer.request("runtime.ping", json!({})).await?["activeSessions"],
+        1
+    );
+    let side_closed = side_node.peer.closed();
+    drop(side_node);
     let closed = node.peer.closed();
     drop(node);
     core.update_settings(&json!({"sidecarIdleTimeoutSec":1}))?;
     core.start_reaper();
     tokio::time::timeout(Duration::from_secs(6), closed.cancelled()).await?;
+    tokio::time::timeout(Duration::from_secs(6), side_closed.cancelled()).await?;
     let _resumed = core.open(sid).await?;
+    let resumed_side = core.open(&side.id).await?;
+    let side_closed = resumed_side.peer.closed();
+    drop(resumed_side);
     assert_eq!(
         core.history
             .lines(sid)?
@@ -338,6 +356,7 @@ async fn workspace_sidecar_rpc_smoke() -> Result<()> {
     );
     assert!(core.delete_session(sid).await?.deleted);
     core.shutdown().await;
+    assert!(side_closed.is_cancelled());
     Ok(())
 }
 
@@ -549,8 +568,13 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
 
     for (max_tokens, effort) in [(768, "high"), (512, "low")] {
         assert!(
-            core.prompt(&session.id, "Reply with one line.", None)
-                .await?
+            core.prompt(
+                &session.id,
+                "Reply with one line.",
+                None,
+                Default::default()
+            )
+            .await?
         );
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut reply = false;

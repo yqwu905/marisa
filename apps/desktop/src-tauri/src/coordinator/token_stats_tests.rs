@@ -47,7 +47,6 @@ fn session(
     core.bindings.lock().insert(
         id(&s).into(),
         Binding {
-            read_only: false,
             generation: "peer".into(),
             project: id(project).into(),
             active_turn: None,
@@ -614,7 +613,7 @@ async fn stats_write_failures_preserve_history_stream_delivery_and_rpc() -> Resu
         CREATE TRIGGER no_update BEFORE UPDATE ON token_usage_events BEGIN SELECT RAISE(ABORT,'update failed'); END;")?;
     let (desktop, mut runtime) = tokio::io::duplex(8192);
     let (r, w) = tokio::io::split(desktop);
-    let peer = Peer::spawn(r, w, core.handler("peer".into()));
+    let peer = Peer::spawn(r, w, core.handler("peer".into(), false));
     let mut completion = end_params(&session, &old, 200, 100, None);
     completion["payload"]["usage"]["inputTokens"] = json!(u64::MAX);
     for (method, params) in [

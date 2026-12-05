@@ -21,6 +21,14 @@ import { effortLabel, resolveSelectedThinkingLevel } from "../lib/picker";
 
 const THINKING_LEVELS = ["off", "low", "medium", "high"];
 
+export function sideChatDraftKey(
+  mainSessionId: string | null | undefined,
+  sideChatId: string | null | undefined
+): string {
+  if (!mainSessionId) return "";
+  return sideChatId ? `side:${mainSessionId}:${sideChatId}` : `new:${mainSessionId}`;
+}
+
 interface SideChatPanelProps {
   mainSession: AgentSessionRecord | null;
   sideChats: AgentSessionRecord[];
@@ -62,10 +70,16 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   onDeleteSideChat,
   onLoadSessionMessages,
 }) => {
-  const [input, setInput] = useState("");
-  const [sending, setSending] = useState(false);
-  const [openThinkingIds, setOpenThinkingIds] = useState<Record<string, boolean>>({});
-  const [openToolOutputIds, setOpenToolOutputIds] = useState<Record<string, boolean>>({});
+  const [draftsByKey, setDraftsByKey] = useState<Map<string, string>>(
+    () => new Map()
+  );
+  const [sendingKey, setSendingKey] = useState<string | null>(null);
+  const [openThinkingIds, setOpenThinkingIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [openToolOutputIds, setOpenToolOutputIds] = useState<Set<string>>(
+    () => new Set()
+  );
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const activeSideChat =
@@ -74,6 +88,20 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
       : null) ??
     sideChats[0] ??
     null;
+
+  const draftKey = sideChatDraftKey(mainSession?.id, activeSideChat?.id);
+  const input = draftKey ? draftsByKey.get(draftKey) ?? "" : "";
+  const sending = Boolean(draftKey && sendingKey === draftKey);
+
+  const setInputForKey = (key: string, value: string) => {
+    if (!key) return;
+    setDraftsByKey((prev) => {
+      const next = new Map(prev);
+      if (value) next.set(key, value);
+      else next.delete(key);
+      return next;
+    });
+  };
 
   const messages = activeSideChat
     ? messagesBySession[activeSideChat.id] ?? []
@@ -109,14 +137,16 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
         activeSideChat.status === "waiting_input")
   );
 
-  const effectiveModelId = activeSideChat?.model ?? mainSession.model ?? null;
-  const currentModel = effectiveModelId
+  // Resolve inherited model identically to backend: sideChat -> mainSession -> project default
+  const effectiveModelId =
+    activeSideChat?.model ?? mainSession.model ?? projectModel ?? null;
+  const effectiveModel = effectiveModelId
     ? modelCatalog.get(effectiveModelId)
     : undefined;
-  const inheritedModel = projectModel ? modelCatalog.get(projectModel) : undefined;
-  const customModel = (
-    currentModel ?? (!effectiveModelId ? inheritedModel : undefined)
-  )?.custom;
+  const explicitModel = activeSideChat?.model
+    ? modelCatalog.get(activeSideChat.model)
+    : undefined;
+  const customModel = effectiveModel?.custom;
   const levels = customModel?.thinkingLevels ?? THINKING_LEVELS;
   const defaultThinking = customModel?.defaultThinkingLevel ?? "medium";
   const selectedThinking = resolveSelectedThinkingLevel(
@@ -127,13 +157,17 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
 
   const handleSubmit = async (streamingBehavior?: "steer" | "followUp") => {
     const text = input.trim();
-    if (!text || sending) return;
-    setSending(true);
-    setInput("");
+    const submitKey = draftKey;
+    const submitSideChatId = activeSideChat?.id ?? null;
+    if (!text || !submitKey || sending) return;
+    setSendingKey(submitKey);
+    setInputForKey(submitKey, "");
     try {
-      await onSendSidePrompt(text, activeSideChat?.id ?? null, streamingBehavior);
+      await onSendSidePrompt(text, submitSideChatId, streamingBehavior);
+    } catch {
+      setInputForKey(submitKey, text);
     } finally {
-      setSending(false);
+      setSendingKey((curr) => (curr === submitKey ? null : curr));
     }
   };
 
@@ -165,6 +199,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
+                    setInputForKey(sideChatDraftKey(mainSession.id, sc.id), "");
                     void onDeleteSideChat(sc.id);
                   }}
                   title="删除"
@@ -181,11 +216,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
 
       {/* Messages Stream */}
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-        {messages.length === 0 ? (
-          <div className="flex h-full items-center justify-center text-[12px] text-[var(--fg-3)]">
-            /btw
-          </div>
-        ) : (
+        {messages.length > 0 && (
           <div className="flex flex-col gap-3">
             {messages.map((msg) => {
               if (msg.role === "user") {
@@ -214,7 +245,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                 );
               }
 
-              const showThinking = Boolean(openThinkingIds[msg.id]);
+              const showThinking = openThinkingIds.has(msg.id);
               return (
                 <div key={msg.id} className="flex flex-col gap-2">
                   {msg.thinking && (
@@ -222,10 +253,12 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                       <button
                         type="button"
                         onClick={() =>
-                          setOpenThinkingIds((prev) => ({
-                            ...prev,
-                            [msg.id]: !prev[msg.id],
-                          }))
+                          setOpenThinkingIds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(msg.id)) next.delete(msg.id);
+                            else next.add(msg.id);
+                            return next;
+                          })
                         }
                         className="inline-flex items-center gap-1 text-[11px] text-[var(--fg-3)] hover:text-[var(--fg-2)]"
                       >
@@ -247,7 +280,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                   {msg.toolCalls && msg.toolCalls.length > 0 && (
                     <div className="space-y-1.5">
                       {msg.toolCalls.map((tc) => {
-                        const openOut = Boolean(openToolOutputIds[tc.toolCallId]);
+                        const openOut = openToolOutputIds.has(tc.toolCallId);
                         return (
                           <div
                             key={tc.toolCallId}
@@ -256,10 +289,15 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                             <button
                               type="button"
                               onClick={() =>
-                                setOpenToolOutputIds((prev) => ({
-                                  ...prev,
-                                  [tc.toolCallId]: !prev[tc.toolCallId],
-                                }))
+                                setOpenToolOutputIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(tc.toolCallId)) {
+                                    next.delete(tc.toolCallId);
+                                  } else {
+                                    next.add(tc.toolCallId);
+                                  }
+                                  return next;
+                                })
                               }
                               className="flex w-full items-center justify-between gap-2 text-left"
                             >
@@ -317,7 +355,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
           <textarea
             rows={2}
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => setInputForKey(draftKey, e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
@@ -335,7 +373,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                   <ModelPicker
                     variant="composer"
                     models={models}
-                    current={currentModel}
+                    current={explicitModel ?? effectiveModel}
                     value={activeSideChat.model ?? ""}
                     defaultLabel="同主会话"
                     label="切换 Side Chat 模型"

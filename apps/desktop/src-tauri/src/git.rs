@@ -61,6 +61,127 @@ struct Change {
     untracked: bool,
 }
 
+struct UntrackedFile {
+    counts: Counts,
+    mode: &'static str,
+    prefix: Vec<u8>,
+    size: u64,
+}
+
+impl UntrackedFile {
+    // Inspect the entire stream for exact stats and binary detection. Only the
+    // requested patch prefix and at most one incomplete UTF-8 character survive a read.
+    async fn inspect(
+        mut file: impl AsyncRead + Unpin,
+        mode: &'static str,
+        limit: usize,
+    ) -> Result<Self> {
+        let mut result = Self {
+            counts: Counts::default(),
+            mode,
+            prefix: Vec::new(),
+            size: 0,
+        };
+        let mut buf = [0; 32 * 1024];
+        let mut carry = 0;
+        let mut final_newline = true;
+        loop {
+            let n = file.read(&mut buf[carry..]).await?;
+            if n == 0 {
+                if carry != 0 {
+                    result.counts.binary = true;
+                }
+                break;
+            }
+            let chunk = &buf[carry..carry + n];
+            result.size += n as u64;
+            capture(&mut result.prefix, chunk, limit);
+            result.counts.additions += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
+            final_newline = chunk.last() == Some(&b'\n');
+            let end = carry + n;
+            if chunk.contains(&0) {
+                result.counts.binary = true;
+                break;
+            }
+            carry = match str::from_utf8(&buf[..end]) {
+                Ok(_) => 0,
+                Err(error) if error.error_len().is_none() => {
+                    let start = error.valid_up_to();
+                    buf.copy_within(start..end, 0);
+                    end - start
+                }
+                Err(_) => {
+                    result.counts.binary = true;
+                    break;
+                }
+            };
+        }
+        if result.counts.binary {
+            result.counts.additions = 0;
+            result.prefix.clear();
+        } else if !final_newline {
+            result.counts.additions += 1;
+        }
+        Ok(result)
+    }
+
+    fn append_patch(&self, path: &str, bytes: &mut Vec<u8>, limit: usize) -> bool {
+        let git_path = |prefix| {
+            let name = format!("{prefix}/{path}");
+            if name
+                .bytes()
+                .any(|b| b < 32 || b == 127 || b == b'"' || b == b'\\')
+            {
+                let mut quoted = String::from('"');
+                for c in name.chars() {
+                    match c {
+                        '"' | '\\' => {
+                            quoted.push('\\');
+                            quoted.push(c);
+                        }
+                        c if c.is_ascii_control() => {
+                            quoted.push_str(&format!("\\{:03o}", c as u32))
+                        }
+                        c => quoted.push(c),
+                    }
+                }
+                quoted.push('"');
+                quoted
+            } else {
+                name
+            }
+        };
+        let a = git_path("a");
+        let b = git_path("b");
+        let mut header = format!("diff --git {a} {b}\nnew file mode {}\n", self.mode);
+        if self.counts.binary {
+            header.push_str(&format!("Binary files /dev/null and {b} differ\n"));
+        } else if self.size > 0 {
+            header.push_str(&format!(
+                "--- /dev/null\n+++ {b}\n@@ -0,0 +1,{} @@\n",
+                self.counts.additions
+            ));
+        }
+        if capture(bytes, header.as_bytes(), limit) {
+            return true;
+        }
+        if self.counts.binary {
+            return false;
+        }
+        for line in self.prefix.split_inclusive(|&b| b == b'\n') {
+            if capture(bytes, b"+", limit) || capture(bytes, line, limit) {
+                return true;
+            }
+        }
+        if self.size > self.prefix.len() as u64 {
+            return true;
+        }
+        self.size > 0
+            && !self.prefix.ends_with(b"\n")
+            && capture(bytes, b"\n\\ No newline at end of file\n", limit)
+    }
+}
+
 async fn read_output(
     mut pipe: impl AsyncRead + Unpin,
     limit: usize,
@@ -77,9 +198,9 @@ async fn read_output(
     }
 }
 
-fn checked(out: ExecOutput, allow_difference: bool) -> Result<ExecOutput> {
+fn checked(out: ExecOutput) -> Result<ExecOutput> {
     ensure!(
-        out.code == 0 || (allow_difference && out.code == 1),
+        out.code == 0,
         "Git exited with {}: {}",
         out.code,
         String::from_utf8_lossy(&out.stderr).trim()
@@ -258,7 +379,6 @@ impl<'a> Repository<'a> {
     async fn changes(&self) -> Result<BTreeMap<String, Change>> {
         let prefix = complete(checked(
             self.run(&["rev-parse", "--show-prefix"], 65536).await?,
-            false,
         )?)?;
         let prefix = str::from_utf8(&prefix)?
             .strip_suffix('\n')
@@ -276,7 +396,6 @@ impl<'a> Repository<'a> {
                 METADATA_LIMIT,
             )
             .await?,
-            false,
         )?)?;
         parse_status(&raw, prefix)
     }
@@ -293,38 +412,83 @@ impl<'a> Repository<'a> {
         if matches!(format, DiffFormat::Numstat) {
             args.extend(["--numstat", "-z"]);
         }
-        if layer == Layer::Untracked {
-            args.extend(["--no-index", "--", "/dev/null"]);
-        } else {
-            args.push("--find-copies");
-            if copy_only {
-                args.push("--diff-filter=C");
-            }
-            if layer == Layer::Index {
-                args.push("--cached");
-            }
-            args.extend(["--relative", "--"]);
+        ensure!(
+            layer != Layer::Untracked,
+            "untracked files require a contained open"
+        );
+        args.push("--find-copies");
+        if copy_only {
+            args.push("--diff-filter=C");
         }
+        if layer == Layer::Index {
+            args.push("--cached");
+        }
+        args.extend(["--relative", "--"]);
         args.extend_from_slice(paths);
-        checked(self.run(&args, limit).await?, layer == Layer::Untracked)
+        checked(self.run(&args, limit).await?)
     }
 
-    async fn untracked_counts(&self, path: &str) -> Result<Counts> {
-        // Git reports an embedded repository as an opaque directory.
-        if path.ends_with('/') {
-            return Ok(Counts::default());
+    async fn untracked_file(&self, path: &str, limit: usize) -> Result<UntrackedFile> {
+        tokio::time::timeout(TIMEOUT, self.read_untracked(path, limit))
+            .await
+            .context("Untracked file read timed out")?
+    }
+
+    async fn read_untracked(&self, path: &str, limit: usize) -> Result<UntrackedFile> {
+        let relative = memory::relative(path)?;
+        if let Some(remote) = self.remote {
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let parent = remote.contained(&self.folder.path, parent).await?;
+            let entry = format!("{parent}/{name}");
+            let meta = remote.sftp.symlink_metadata(&entry).await?;
+            if meta.is_symlink() {
+                let target = remote.sftp.read_link(entry).await?;
+                return UntrackedFile::inspect(target.as_bytes(), "120000", limit).await;
+            }
+            ensure!(meta.is_regular(), "expected regular file");
+            let resolved = remote.contained(&self.folder.path, path).await?;
+            let file = remote.sftp.open(&resolved).await?;
+            let meta = file.metadata().await?;
+            ensure!(
+                meta.is_regular() && remote.contained(&self.folder.path, path).await? == resolved,
+                "file changed during open"
+            );
+            let mode = if meta.permissions.unwrap_or_default() & 0o100 != 0 {
+                "100755"
+            } else {
+                "100644"
+            };
+            return UntrackedFile::inspect(file, mode, limit).await;
         }
-        let raw = complete(
-            self.patch(
-                Layer::Untracked,
-                DiffFormat::Numstat,
-                false,
-                &[path],
-                METADATA_LIMIT,
-            )
-            .await?,
-        )?;
-        Ok(numstat(&raw)?.pop().map(|(_, c)| c).unwrap_or_default())
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(&self.folder.path, cap_std::ambient_authority())?;
+        let meta = dir.symlink_metadata(relative)?;
+        if meta.is_symlink() {
+            let target = dir.read_link_contents(relative)?;
+            return UntrackedFile::inspect(target.as_os_str().as_encoded_bytes(), "120000", limit)
+                .await;
+        }
+        ensure!(meta.is_file(), "expected regular file");
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        let file = dir.open_with(relative, &options)?.into_std();
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "expected regular file");
+        #[cfg(unix)]
+        let executable = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100 != 0;
+        #[cfg(not(unix))]
+        let executable = false;
+        UntrackedFile::inspect(
+            tokio::fs::File::from_std(file),
+            if executable { "100755" } else { "100644" },
+            limit,
+        )
+        .await
     }
 
     pub async fn summary(&self) -> Result<GitDiffSummary> {
@@ -345,7 +509,7 @@ impl<'a> Repository<'a> {
         {
             return Ok(summary);
         }
-        if checked(repo, false)?.stdout.strip_suffix(b"\n") != Some(b"true") {
+        if checked(repo)?.stdout.strip_suffix(b"\n") != Some(b"true") {
             return Ok(summary);
         }
         summary.is_git_repo = true;
@@ -362,7 +526,7 @@ impl<'a> Repository<'a> {
             let out = self.run(&args, 65536).await?;
             if out.code != 1 {
                 *field = Some(
-                    String::from_utf8(complete(checked(out, false)?)?)?
+                    String::from_utf8(complete(checked(out)?)?)?
                         .trim_end_matches('\n')
                         .into(),
                 );
@@ -384,8 +548,8 @@ impl<'a> Repository<'a> {
         }
         summary.files = stream::iter(changes.into_values())
             .map(|mut change| async move {
-                if change.untracked {
-                    let c = self.untracked_counts(&change.entry.path).await?;
+                if change.untracked && !change.entry.path.ends_with('/') {
+                    let c = self.untracked_file(&change.entry.path, 0).await?.counts;
                     change.entry.additions += c.additions;
                     change.entry.is_binary |= c.binary;
                 }
@@ -408,6 +572,10 @@ impl<'a> Repository<'a> {
             .await?
             .remove(path)
             .context("File has no changes in this folder")?;
+        self.diff_change(path, change, limit).await
+    }
+
+    async fn diff_change(&self, path: &str, change: Change, limit: usize) -> Result<GitFileDiff> {
         let entry = change.entry;
         let mut result = GitFileDiff {
             folder_id: self.folder.id.clone(),
@@ -424,6 +592,12 @@ impl<'a> Repository<'a> {
             (change.untracked, Layer::Untracked),
         ] {
             if !enabled || (layer == Layer::Untracked && path.ends_with('/')) {
+                continue;
+            }
+            if layer == Layer::Untracked {
+                let file = self.untracked_file(path, limit - bytes.len()).await?;
+                result.is_binary |= file.counts.binary;
+                result.truncated |= file.append_patch(path, &mut bytes, limit);
                 continue;
             }
             let mut paths = vec![path];

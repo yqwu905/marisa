@@ -35,6 +35,7 @@ import { UpdateModal, type BlockedActiveWorkState } from "./components/UpdateMod
 import { invokeCmd } from "./lib/tauri";
 import {
   deriveSideChatTitle,
+  folderCacheKey,
   isSideChatSession,
   isStandardSession,
   makeDiffPopoutId,
@@ -69,14 +70,24 @@ export const App: React.FC = () => {
 
   const [popoutTabs, setPopoutTabs] = useState<CenterPopoutTab[]>([]);
   const [terminals, setTerminals] = useState<TerminalInstance[]>([]);
-  const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null);
+  const [activeTerminalByFolder, setActiveTerminalByFolder] = useState<
+    Record<string, string>
+  >({});
   const [activeSideChatByMain, setActiveSideChatByMain] = useState<
     Record<string, string>
   >({});
 
-  const [gitSummary, setGitSummary] = useState<GitDiffSummary | null>(null);
-  const [gitLoading, setGitLoading] = useState(false);
-  const [gitError, setGitError] = useState<string | null>(null);
+  const [gitState, setGitState] = useState<{
+    folderKey: string;
+    summary: GitDiffSummary | null;
+    loading: boolean;
+    error: string | null;
+  }>({
+    folderKey: "",
+    summary: null,
+    loading: false,
+    error: null,
+  });
   const [gitRefreshEpoch, setGitRefreshEpoch] = useState(0);
   const gitReqSeqRef = useRef(0);
   const skipNextManualResetRef = useRef(false);
@@ -300,29 +311,37 @@ export const App: React.FC = () => {
   );
 
   const loadGitSummary = useCallback(async (folder: ProjectFolder) => {
+    const reqKey = folderCacheKey(folder);
     const seq = ++gitReqSeqRef.current;
-    setGitLoading(true);
-    setGitError(null);
+    setGitState((prev) =>
+      prev.folderKey === reqKey
+        ? { ...prev, loading: true, error: null }
+        : { folderKey: reqKey, summary: null, loading: true, error: null }
+    );
     try {
       const res = await invokeCmd("get_git_diff_summary", {
         folderId: folder.id,
       });
       if (seq !== gitReqSeqRef.current) return;
-      setGitSummary(res);
+      setGitState({
+        folderKey: reqKey,
+        summary: res,
+        loading: false,
+        error: null,
+      });
       setGitRefreshEpoch((n) => n + 1);
     } catch (e) {
       if (seq !== gitReqSeqRef.current) return;
-      setGitError(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (seq === gitReqSeqRef.current) {
-        setGitLoading(false);
-      }
+      setGitState({
+        folderKey: reqKey,
+        summary: null,
+        loading: false,
+        error: e instanceof Error ? e.message : String(e),
+      });
     }
   }, []);
 
-  const targetFolderKey = targetFolder
-    ? `${targetFolder.id}:${targetFolder.locationType}:${targetFolder.sshServerId ?? ""}:${targetFolder.path}`
-    : "";
+  const targetFolderKey = folderCacheKey(targetFolder);
   const targetSshConnected =
     !targetFolder ||
     targetFolder.locationType === "local" ||
@@ -336,21 +355,30 @@ export const App: React.FC = () => {
   );
 
   const diffPanelVisible = showRightDrawer && rightPanelState.panel === "diff";
+  const currentGitSummary =
+    gitState.folderKey === targetFolderKey ? gitState.summary : null;
+  const currentGitLoading =
+    gitState.folderKey === targetFolderKey
+      ? gitState.loading
+      : Boolean(targetFolder && (targetSshConnected || diffPanelVisible));
+  const currentGitError =
+    gitState.folderKey === targetFolderKey ? gitState.error : null;
 
   // Refresh Git Diff summary when target folder changes, diff panel opens, or a session turn finishes
   useEffect(() => {
     if (!targetFolder) {
       gitReqSeqRef.current += 1;
-      setGitSummary(null);
-      setGitError(null);
-      setGitLoading(false);
+      setGitState({ folderKey: "", summary: null, loading: false, error: null });
       return;
     }
     if (!targetSshConnected && !diffPanelVisible) {
       gitReqSeqRef.current += 1;
-      setGitSummary(null);
-      setGitError(null);
-      setGitLoading(false);
+      setGitState({
+        folderKey: targetFolderKey,
+        summary: null,
+        loading: false,
+        error: null,
+      });
       return;
     }
     void loadGitSummary(targetFolder);
@@ -362,13 +390,22 @@ export const App: React.FC = () => {
     loadGitSummary,
   ]);
 
+  const activeTerminalId = targetFolder
+    ? activeTerminalByFolder[targetFolder.id] ?? null
+    : null;
+
   const handleSelectRightPanel = (panel: RightPanelId) => {
     const next = toggleRightPanelState(rightPanelState, panel, activeTabId);
     setRightPanelState({ open: next.open, panel: next.panel });
     if (next.switchToChat) {
       setActiveTabId("chat");
     }
-    if (next.open && next.panel === "terminal" && terminals.length === 0 && targetFolder) {
+    if (
+      next.open &&
+      next.panel === "terminal" &&
+      targetFolder &&
+      !terminals.some((t) => t.folder.id === targetFolder.id)
+    ) {
       createTerminalInstance(targetFolder);
     }
   };
@@ -415,15 +452,29 @@ export const App: React.FC = () => {
       ...prev,
       { id, folder, label: nextTerminalLabel(prev, folder) },
     ]);
-    setActiveTerminalId(id);
+    setActiveTerminalByFolder((prev) => ({ ...prev, [folder.id]: id }));
   };
 
   const closeTerminalInstance = (termId: string) => {
     setTerminals((prev) => {
+      const closing = prev.find((t) => t.id === termId);
       const next = prev.filter((t) => t.id !== termId);
-      setActiveTerminalId((curr) =>
-        curr === termId ? next[next.length - 1]?.id ?? null : curr
-      );
+      if (closing) {
+        const remainingInFolder = next.filter(
+          (t) => t.folder.id === closing.folder.id
+        );
+        setActiveTerminalByFolder((curr) => {
+          if (curr[closing.folder.id] !== termId) return curr;
+          const copy = { ...curr };
+          if (remainingInFolder.length > 0) {
+            copy[closing.folder.id] =
+              remainingInFolder[remainingInFolder.length - 1].id;
+          } else {
+            delete copy[closing.folder.id];
+          }
+          return copy;
+        });
+      }
       return next;
     });
   };
@@ -448,7 +499,10 @@ export const App: React.FC = () => {
     if (panel === "terminal") {
       const existing = terminals.find((t) => t.folder.id === folder.id);
       if (existing) {
-        setActiveTerminalId(existing.id);
+        setActiveTerminalByFolder((prev) => ({
+          ...prev,
+          [folder.id]: existing.id,
+        }));
       } else {
         createTerminalInstance(folder);
       }
@@ -491,7 +545,10 @@ export const App: React.FC = () => {
       if (!rec) return;
       sid = rec.id;
     }
-    await store.sendPrompt(sid, text, streamingBehavior);
+    await store.sendPrompt(sid, text, streamingBehavior, {
+      expectedSessionKind: "side_chat",
+      expectedParentSessionId: activeSession.id,
+    });
   };
 
   const handleSendBtwFromMainChat = async (promptText: string) => {
@@ -507,7 +564,10 @@ export const App: React.FC = () => {
       promptText ? deriveSideChatTitle(promptText) : "Side Chat"
     );
     if (rec && promptText) {
-      await store.sendPrompt(rec.id, promptText);
+      await store.sendPrompt(rec.id, promptText, undefined, {
+        expectedSessionKind: "side_chat",
+        expectedParentSessionId: activeSession.id,
+      });
     }
   };
 
@@ -949,7 +1009,7 @@ export const App: React.FC = () => {
               taskCount={activeProjectTasks.length}
               terminalCount={terminals.length}
               gitDirtyCount={
-                gitSummary?.isGitRepo ? gitSummary.dirtyCount : 0
+                currentGitSummary?.isGitRepo ? currentGitSummary.dirtyCount : 0
               }
               sideChatCount={activeSideChats.length}
               sideChatRunning={sideChatRunning}
@@ -1189,9 +1249,10 @@ export const App: React.FC = () => {
               filesRefreshNonce={filesRefreshNonce}
               onRefreshFiles={() => setFilesRefreshNonce((n) => n + 1)}
               onPopoutFile={openPopoutFile}
-              gitSummary={gitSummary}
-              gitLoading={gitLoading}
-              gitError={gitError}
+              gitSummary={currentGitSummary}
+              gitSummaryFolderKey={gitState.folderKey}
+              gitLoading={currentGitLoading}
+              gitError={currentGitError}
               gitRefreshEpoch={gitRefreshEpoch}
               onRefreshGit={() => {
                 if (targetFolder) {
@@ -1201,7 +1262,15 @@ export const App: React.FC = () => {
               onPopoutDiff={(folder) => openPopoutDiff(folder)}
               terminals={terminals}
               activeTerminalId={activeTerminalId}
-              onSelectTerminal={setActiveTerminalId}
+              onSelectTerminal={(termId) => {
+                const chosen = terminals.find((t) => t.id === termId);
+                if (chosen) {
+                  setActiveTerminalByFolder((prev) => ({
+                    ...prev,
+                    [chosen.folder.id]: termId,
+                  }));
+                }
+              }}
               onCreateTerminal={createTerminalInstance}
               onCloseTerminal={closeTerminalInstance}
               mainSession={activeSession}
@@ -1319,13 +1388,19 @@ export const App: React.FC = () => {
               return prev.filter((t) => t.folder.projectId !== id);
             });
             setTerminals((prev) => {
-              const next = prev.filter((t) => t.folder.projectId !== id);
-              setActiveTerminalId((curr) =>
-                curr && next.some((t) => t.id === curr)
-                  ? curr
-                  : next[next.length - 1]?.id ?? null
+              const removedFolderIds = new Set(
+                prev
+                  .filter((t) => t.folder.projectId === id)
+                  .map((t) => t.folder.id)
               );
-              return next;
+              if (removedFolderIds.size > 0) {
+                setActiveTerminalByFolder((curr) => {
+                  const next = { ...curr };
+                  for (const fid of removedFolderIds) delete next[fid];
+                  return next;
+                });
+              }
+              return prev.filter((t) => t.folder.projectId !== id);
             });
           }}
           onAddFolder={store.addFolder}
@@ -1340,13 +1415,11 @@ export const App: React.FC = () => {
               setActiveTabId((curr) => (removedIds.has(curr) ? "chat" : curr));
               return prev.filter((t) => t.folder.id !== id);
             });
-            setTerminals((prev) => {
-              const next = prev.filter((t) => t.folder.id !== id);
-              setActiveTerminalId((curr) =>
-                curr && next.some((t) => t.id === curr)
-                  ? curr
-                  : next[next.length - 1]?.id ?? null
-              );
+            setTerminals((prev) => prev.filter((t) => t.folder.id !== id));
+            setActiveTerminalByFolder((curr) => {
+              if (!(id in curr)) return curr;
+              const next = { ...curr };
+              delete next[id];
               return next;
             });
           }}

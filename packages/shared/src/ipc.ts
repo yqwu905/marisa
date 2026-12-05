@@ -25,6 +25,7 @@ import type {
   ProjectFolderInput,
   ProjectInput,
   ProjectTask,
+  SessionKind,
   SessionStreamEvent,
   SessionTokenStats,
   ServerStatus,
@@ -171,6 +172,8 @@ export interface TauriCommandMap {
       sessionId: string;
       text: string;
       streamingBehavior?: "steer" | "followUp";
+      expectedSessionKind?: SessionKind;
+      expectedParentSessionId?: string | null;
     };
     result: boolean;
   };

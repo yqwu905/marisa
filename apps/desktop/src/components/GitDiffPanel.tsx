@@ -14,6 +14,7 @@ import type {
   GitFileStatus,
   ProjectFolder,
 } from "@marisa/shared";
+import { folderCacheKey } from "../lib/rightPanel";
 import { invokeCmd } from "../lib/tauri";
 import { UnifiedDiffBlock } from "./UnifiedDiffBlock";
 
@@ -63,6 +64,7 @@ export function gitStatusBadge(status: GitFileStatus): {
 interface GitDiffPanelProps {
   folder: ProjectFolder | null;
   summary: GitDiffSummary | null;
+  summaryFolderKey: string;
   loading: boolean;
   error: string | null;
   refreshEpoch: number;
@@ -73,32 +75,63 @@ interface GitDiffPanelProps {
 export const GitDiffPanel: React.FC<GitDiffPanelProps> = ({
   folder,
   summary,
+  summaryFolderKey,
   loading,
   error,
   refreshEpoch,
   onRefresh,
   onPopoutFile,
 }) => {
-  const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
-  const [diffByPath, setDiffByPath] = useState<Record<string, GitFileDiff>>({});
-  const [loadingDiffByPath, setLoadingDiffByPath] = useState<
-    Record<string, boolean>
-  >({});
-  const [diffErrorByPath, setDiffErrorByPath] = useState<
-    Record<string, string | null>
-  >({});
+  const folderKey = folderCacheKey(folder);
+  const matchingSummary =
+    folder && summary && summaryFolderKey === folderKey ? summary : null;
+
+  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [diffCache, setDiffCache] = useState<{
+    folderKey: string;
+    diffs: Map<string, GitFileDiff>;
+    errors: Map<string, string>;
+    loading: Set<string>;
+  }>(() => ({
+    folderKey: "",
+    diffs: new Map(),
+    errors: new Map(),
+    loading: new Set(),
+  }));
+
   const epochRef = useRef(0);
   const expandedRef = useRef(expandedPaths);
   expandedRef.current = expandedPaths;
 
-  const folderKey = folder
-    ? `${folder.id}:${folder.locationType}:${folder.sshServerId ?? ""}:${folder.path}`
-    : "";
-
   const fetchFileDiff = useCallback(
-    async (targetFolder: ProjectFolder, path: string, epoch: number) => {
-      setLoadingDiffByPath((prev) => ({ ...prev, [path]: true }));
-      setDiffErrorByPath((prev) => ({ ...prev, [path]: null }));
+    async (
+      targetFolder: ProjectFolder,
+      targetKey: string,
+      path: string,
+      epoch: number
+    ) => {
+      setDiffCache((prev) => {
+        const base =
+          prev.folderKey === targetKey
+            ? prev
+            : {
+                folderKey: targetKey,
+                diffs: new Map<string, GitFileDiff>(),
+                errors: new Map<string, string>(),
+                loading: new Set<string>(),
+              };
+        const nextLoading = new Set(base.loading);
+        nextLoading.add(path);
+        const nextErrors = new Map(base.errors);
+        nextErrors.delete(path);
+        return {
+          ...base,
+          loading: nextLoading,
+          errors: nextErrors,
+        };
+      });
       try {
         const res = await invokeCmd("get_git_file_diff", {
           folderId: targetFolder.id,
@@ -106,56 +139,84 @@ export const GitDiffPanel: React.FC<GitDiffPanelProps> = ({
           maxBytes: 256 * 1024,
         });
         if (epoch !== epochRef.current) return;
-        setDiffByPath((prev) => ({ ...prev, [path]: res }));
+        setDiffCache((prev) => {
+          if (prev.folderKey !== targetKey) return prev;
+          const nextDiffs = new Map(prev.diffs);
+          nextDiffs.set(path, res);
+          return { ...prev, diffs: nextDiffs };
+        });
       } catch (e) {
         if (epoch !== epochRef.current) return;
-        setDiffErrorByPath((prev) => ({
-          ...prev,
-          [path]: e instanceof Error ? e.message : String(e),
-        }));
+        const msg = e instanceof Error ? e.message : String(e);
+        setDiffCache((prev) => {
+          if (prev.folderKey !== targetKey) return prev;
+          const nextErrors = new Map(prev.errors);
+          nextErrors.set(path, msg);
+          return { ...prev, errors: nextErrors };
+        });
       } finally {
         if (epoch === epochRef.current) {
-          setLoadingDiffByPath((prev) => ({ ...prev, [path]: false }));
+          setDiffCache((prev) => {
+            if (prev.folderKey !== targetKey || !prev.loading.has(path)) {
+              return prev;
+            }
+            const nextLoading = new Set(prev.loading);
+            nextLoading.delete(path);
+            return { ...prev, loading: nextLoading };
+          });
         }
       }
     },
     []
   );
 
-  // Reset expanded diffs on folder change
+  // Reset expanded diffs & cache strictly when target folder changes
   useEffect(() => {
     epochRef.current += 1;
-    setExpandedPaths({});
-    setDiffByPath({});
-    setLoadingDiffByPath({});
-    setDiffErrorByPath({});
+    setExpandedPaths(new Set());
+    setDiffCache({
+      folderKey,
+      diffs: new Map(),
+      errors: new Map(),
+      loading: new Set(),
+    });
   }, [folderKey]);
 
   // Invalidate cached per-file diffs when summary refreshes and reload currently expanded files
   useEffect(() => {
     const epoch = ++epochRef.current;
-    setDiffByPath({});
-    setDiffErrorByPath({});
-    if (!folder || !summary) return;
-    const validPaths = new Set(summary.files.map((f) => f.path));
-    const openPaths = Object.keys(expandedRef.current).filter(
-      (p) => expandedRef.current[p] && validPaths.has(p)
-    );
-    for (const p of openPaths) {
-      void fetchFileDiff(folder, p, epoch);
+    setDiffCache({
+      folderKey,
+      diffs: new Map(),
+      errors: new Map(),
+      loading: new Set(),
+    });
+    if (!folder || !matchingSummary) return;
+    const validPaths = new Set(matchingSummary.files.map((f) => f.path));
+    for (const p of expandedRef.current) {
+      if (validPaths.has(p)) {
+        void fetchFileDiff(folder, folderKey, p, epoch);
+      }
     }
-  }, [refreshEpoch, folder, summary, fetchFileDiff]);
+  }, [refreshEpoch, folder, folderKey, matchingSummary, fetchFileDiff]);
 
   const toggleFile = (entry: GitDiffFileEntry) => {
-    if (!folder) return;
-    const nextOpen = !expandedPaths[entry.path];
-    setExpandedPaths((prev) => ({ ...prev, [entry.path]: nextOpen }));
+    if (!folder || !matchingSummary) return;
+    const nextOpen = !expandedPaths.has(entry.path);
+    setExpandedPaths((prev) => {
+      const next = new Set(prev);
+      if (nextOpen) next.add(entry.path);
+      else next.delete(entry.path);
+      return next;
+    });
+    const cacheMatches = diffCache.folderKey === folderKey;
     if (
       nextOpen &&
-      !diffByPath[entry.path] &&
-      !loadingDiffByPath[entry.path]
+      (!cacheMatches ||
+        (!diffCache.diffs.has(entry.path) &&
+          !diffCache.loading.has(entry.path)))
     ) {
-      void fetchFileDiff(folder, entry.path, epochRef.current);
+      void fetchFileDiff(folder, folderKey, entry.path, epochRef.current);
     }
   };
 
@@ -167,6 +228,8 @@ export const GitDiffPanel: React.FC<GitDiffPanelProps> = ({
     );
   }
 
+  const cacheMatches = diffCache.folderKey === folderKey;
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-drawer)]">
       {/* Branch & Aggregate Diff Strip */}
@@ -174,27 +237,27 @@ export const GitDiffPanel: React.FC<GitDiffPanelProps> = ({
         <div className="flex min-w-0 items-center gap-1.5 text-[var(--fg-2)]">
           <GitBranch className="h-3 w-3 shrink-0 text-[var(--fg-3)]" />
           <span className="truncate font-medium text-[var(--fg)]">
-            {summary?.isGitRepo
-              ? summary.branch ?? summary.headShortSha ?? "HEAD"
+            {matchingSummary?.isGitRepo
+              ? matchingSummary.branch ?? matchingSummary.headShortSha ?? "HEAD"
               : "Git"}
           </span>
-          {summary?.isGitRepo && (
+          {matchingSummary?.isGitRepo && (
             <span className="shrink-0 text-[var(--fg-3)]">
-              · {summary.files.length}
+              · {matchingSummary.files.length}
             </span>
           )}
         </div>
 
-        {summary?.isGitRepo && summary.files.length > 0 && (
+        {matchingSummary?.isGitRepo && matchingSummary.files.length > 0 && (
           <div className="flex shrink-0 items-center gap-1.5">
-            {summary.totalAdditions > 0 && (
+            {matchingSummary.totalAdditions > 0 && (
               <span className="text-[var(--success-text)]">
-                +{summary.totalAdditions}
+                +{matchingSummary.totalAdditions}
               </span>
             )}
-            {summary.totalDeletions > 0 && (
+            {matchingSummary.totalDeletions > 0 && (
               <span className="text-[var(--danger)]">
-                -{summary.totalDeletions}
+                -{matchingSummary.totalDeletions}
               </span>
             )}
           </div>
@@ -213,26 +276,32 @@ export const GitDiffPanel: React.FC<GitDiffPanelProps> = ({
             重试
           </button>
         </div>
-      ) : loading && !summary ? (
+      ) : loading && !matchingSummary ? (
         <div className="flex flex-1 items-center justify-center text-[var(--fg-3)]">
           <Loader2 className="h-4 w-4 animate-spin" />
         </div>
-      ) : summary && !summary.isGitRepo ? (
+      ) : matchingSummary && !matchingSummary.isGitRepo ? (
         <div className="flex flex-1 items-center justify-center text-[12px] text-[var(--fg-3)]">
           非 Git 仓库
         </div>
-      ) : !summary || summary.files.length === 0 ? (
+      ) : !matchingSummary || matchingSummary.files.length === 0 ? (
         <div className="flex flex-1 items-center justify-center text-[12px] text-[var(--fg-3)]">
           无变更
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-[var(--border)]">
-          {summary.files.map((entry) => {
+          {matchingSummary.files.map((entry) => {
             const badge = gitStatusBadge(entry.status);
-            const isOpen = Boolean(expandedPaths[entry.path]);
-            const fileDiff = diffByPath[entry.path];
-            const isLoadingDiff = Boolean(loadingDiffByPath[entry.path]);
-            const diffErr = diffErrorByPath[entry.path];
+            const isOpen = expandedPaths.has(entry.path);
+            const fileDiff = cacheMatches
+              ? diffCache.diffs.get(entry.path)
+              : undefined;
+            const isLoadingDiff = cacheMatches
+              ? diffCache.loading.has(entry.path)
+              : false;
+            const diffErr = cacheMatches
+              ? diffCache.errors.get(entry.path)
+              : undefined;
 
             return (
               <div key={entry.path} className="bg-[var(--bg)]">

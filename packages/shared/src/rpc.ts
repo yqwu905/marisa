@@ -106,6 +106,8 @@ export interface RuntimeRpcMethods {
     params: {
       readOnly?: boolean;
       mainSessionContext?: string | null;
+      effectiveModel?: string | null;
+      effectiveThinkingLevel?: string | null;
       session: AgentSessionRecord;
       rootSessionId: string;
       cwd: string | null;
@@ -123,6 +125,8 @@ export interface RuntimeRpcMethods {
       sessionId: string;
       text: string;
       mainSessionContext?: string | null;
+      effectiveModel?: string | null;
+      effectiveThinkingLevel?: string | null;
       streamingBehavior?: "steer" | "followUp";
       customModelGateway?: CustomModelGateway | null;
       smartApprovalModel?: string | null;

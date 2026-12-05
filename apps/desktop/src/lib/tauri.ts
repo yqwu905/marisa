@@ -1320,11 +1320,9 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         linkedTaskId: null,
         sessionKind: "side_chat",
         title: input.title?.trim() || "Side Chat",
-        model: input.model !== undefined ? input.model : parent.model,
+        model: input.model !== undefined ? input.model : null,
         thinkingLevel:
-          input.thinkingLevel !== undefined
-            ? input.thinkingLevel
-            : parent.thinkingLevel,
+          input.thinkingLevel !== undefined ? input.thinkingLevel : null,
         approvalMode: "ask",
         status: "idle",
         nodeHost: parent.nodeHost,
@@ -1366,6 +1364,21 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const sessionId = String(a.sessionId);
       const text = String(a.text);
       const session = mockState.sessions.find((s) => s.id === sessionId);
+      if (session) {
+        const effectiveKind = session.sessionKind ?? "standard";
+        if (
+          a.expectedSessionKind !== undefined &&
+          effectiveKind !== a.expectedSessionKind
+        ) {
+          throw new Error("Session role changed; reload before sending");
+        }
+        if (
+          a.expectedParentSessionId !== undefined &&
+          session.parentSessionId !== a.expectedParentSessionId
+        ) {
+          throw new Error("Session parent changed; reload before sending");
+        }
+      }
       const project = session
         ? mockState.projects.find((p) => p.id === session.projectId)
         : null;

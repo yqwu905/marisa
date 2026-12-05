@@ -1165,7 +1165,9 @@ async fn shutdown_rejects_session_prompt_and_terminal_admission() -> Result<()> 
     for error in [
         core.create_session(&input).await.unwrap_err(),
         core.open("session").await.err().unwrap(),
-        core.prompt("session", "hello", None).await.unwrap_err(),
+        core.prompt("session", "hello", None, Default::default())
+            .await
+            .unwrap_err(),
         core.open_terminal("folder", 80, 24).await.unwrap_err(),
     ] {
         assert_eq!(

@@ -227,7 +227,7 @@ impl Core {
                     core.config_unless_cancelled(&id, config, &stop).await?;
                 }
                 ensure!(
-                    core.prompt_admitted(&id, &prompt, None, &stop, permit)
+                    core.prompt_admitted(&id, &prompt, None, Default::default(), &stop, permit)
                         .await?,
                     "Prompt rejected"
                 );

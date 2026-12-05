@@ -7,7 +7,8 @@ export interface UnifiedDiffLine {
   text: string;
 }
 
-const HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+const STANDARD_HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+const COMBINED_HUNK_RE = /^(@@@+) (?:-(\d+)(?:,\d+)? )+\+(\d+)(?:,\d+)? \1/;
 
 export function parseUnifiedDiff(diff: string): UnifiedDiffLine[] {
   const rawLines = diff.split("\n");
@@ -15,65 +16,84 @@ export function parseUnifiedDiff(diff: string): UnifiedDiffLine[] {
   let oldNum = 0;
   let newNum = 0;
   let inHunk = false;
+  let prefixCols = 1;
 
   for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i];
     if (i === rawLines.length - 1 && line === "") {
       continue;
     }
-    if (line.startsWith("diff --git ")) {
+    if (line.startsWith("diff --git ") || line.startsWith("diff --cc ") || line.startsWith("diff --combined ")) {
       inHunk = false;
+      prefixCols = 1;
       result.push({ kind: "meta", oldLine: null, newLine: null, text: line });
       continue;
     }
-    const hunkMatch = HUNK_RE.exec(line);
-    if (hunkMatch) {
-      oldNum = Number(hunkMatch[1]);
-      newNum = Number(hunkMatch[2]);
+
+    const stdHunk = STANDARD_HUNK_RE.exec(line);
+    if (stdHunk) {
+      oldNum = Number(stdHunk[1]);
+      newNum = Number(stdHunk[2]);
       inHunk = true;
+      prefixCols = 1;
       result.push({ kind: "hunk", oldLine: null, newLine: null, text: line });
       continue;
     }
-    if (
-      !inHunk &&
-      (line.startsWith("index ") ||
-        line.startsWith("--- ") ||
-        line.startsWith("+++ ") ||
-        line.startsWith("new file mode") ||
-        line.startsWith("deleted file mode") ||
-        line.startsWith("old mode ") ||
-        line.startsWith("new mode ") ||
-        line.startsWith("rename from ") ||
-        line.startsWith("rename to ") ||
-        line.startsWith("copy from ") ||
-        line.startsWith("copy to ") ||
-        line.startsWith("similarity index") ||
-        line.startsWith("Binary files "))
-    ) {
+
+    const combHunk = COMBINED_HUNK_RE.exec(line);
+    if (combHunk) {
+      oldNum = 0;
+      newNum = Number(combHunk[3]);
+      inHunk = true;
+      prefixCols = Math.max(2, combHunk[1].length - 1);
+      result.push({ kind: "hunk", oldLine: null, newLine: null, text: line });
+      continue;
+    }
+
+    if (!inHunk) {
       result.push({ kind: "meta", oldLine: null, newLine: null, text: line });
       continue;
     }
-    if (inHunk && line.startsWith("+") && !line.startsWith("+++")) {
+
+    if (line.startsWith("\\")) {
+      result.push({ kind: "meta", oldLine: null, newLine: null, text: line });
+      continue;
+    }
+
+    if (prefixCols === 1) {
+      const marker = line[0];
+      if (marker === "+") {
+        result.push({ kind: "add", oldLine: null, newLine: newNum++, text: line });
+      } else if (marker === "-") {
+        result.push({ kind: "del", oldLine: oldNum++, newLine: null, text: line });
+      } else {
+        result.push({
+          kind: "context",
+          oldLine: oldNum++,
+          newLine: newNum++,
+          text: line,
+        });
+      }
+      continue;
+    }
+
+    // Combined diff (e.g. unmerged conflict patch with @@@ headers)
+    const prefix = line.slice(0, prefixCols);
+    const hasAdd = prefix.includes("+");
+    const hasDel = prefix.includes("-");
+    if (hasAdd && !hasDel) {
       result.push({ kind: "add", oldLine: null, newLine: newNum++, text: line });
-      continue;
-    }
-    if (inHunk && line.startsWith("-") && !line.startsWith("---")) {
-      result.push({ kind: "del", oldLine: oldNum++, newLine: null, text: line });
-      continue;
-    }
-    if (inHunk && line.startsWith("\\")) {
-      result.push({ kind: "meta", oldLine: null, newLine: null, text: line });
-      continue;
-    }
-    if (inHunk) {
+    } else if (hasDel && !hasAdd) {
+      result.push({ kind: "del", oldLine: null, newLine: null, text: line });
+    } else if (hasAdd && hasDel) {
+      result.push({ kind: "add", oldLine: null, newLine: newNum++, text: line });
+    } else {
       result.push({
         kind: "context",
-        oldLine: oldNum++,
+        oldLine: null,
         newLine: newNum++,
         text: line,
       });
-    } else {
-      result.push({ kind: "meta", oldLine: null, newLine: null, text: line });
     }
   }
 

@@ -25,6 +25,7 @@ import {
   type ProjectFolderInput,
   type ProjectInput,
   type ProjectTask,
+  type SessionKind,
   type SessionStreamEvent,
   type SessionTodoState,
   type SessionTokenStats,
@@ -216,7 +217,11 @@ export interface MarisaStore {
   sendPrompt: (
     sessionId: string,
     text: string,
-    streamingBehavior?: "steer" | "followUp"
+    streamingBehavior?: "steer" | "followUp",
+    options?: {
+      expectedSessionKind?: SessionKind;
+      expectedParentSessionId?: string | null;
+    }
   ) => Promise<void>;
   abortSession: (sessionId: string) => Promise<void>;
   updateSessionConfig: (
@@ -2104,7 +2109,15 @@ export function useMarisaStore(): MarisaStore {
   );
 
   const sendPrompt = useCallback(
-    (sessionId: string, text: string, streamingBehavior?: "steer" | "followUp") =>
+    (
+      sessionId: string,
+      text: string,
+      streamingBehavior?: "steer" | "followUp",
+      options?: {
+        expectedSessionKind?: SessionKind;
+        expectedParentSessionId?: string | null;
+      }
+    ) =>
       wrapErr(async () => {
         const optimisticId = `optimistic-user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         if (isTauriRuntime()) {
@@ -2123,7 +2136,17 @@ export function useMarisaStore(): MarisaStore {
           }));
         }
         try {
-          await invokeCmd("send_session_prompt", { sessionId, text, streamingBehavior });
+          await invokeCmd("send_session_prompt", {
+            sessionId,
+            text,
+            streamingBehavior,
+            ...(options?.expectedSessionKind !== undefined
+              ? { expectedSessionKind: options.expectedSessionKind }
+              : {}),
+            ...(options?.expectedParentSessionId !== undefined
+              ? { expectedParentSessionId: options.expectedParentSessionId }
+              : {}),
+          });
         } catch (err) {
           if (isTauriRuntime()) {
             setMessagesBySession((prev) => ({

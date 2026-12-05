@@ -608,7 +608,7 @@ impl Db {
             "parentSessionId": parent,
             "linkedTaskId": input["linkedTaskId"],
             "title": input["title"].as_str().unwrap_or("New session"),
-            "model": input["model"].as_str().or(p["defaultModel"].as_str()),
+            "model": if side_chat { input["model"].as_str() } else { input["model"].as_str().or(p["defaultModel"].as_str()) },
             "thinkingLevel": input["thinkingLevel"],
             "approvalMode": Self::approval_mode(&c, host, &requested)?,
             "status": "idle",

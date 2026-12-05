@@ -31,15 +31,59 @@ use std::{
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, OnceCell, OwnedRwLockReadGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
+#[derive(Default)]
+pub struct ExpectedRole {
+    pub kind: Option<SessionKind>,
+    pub parent: Option<Option<String>>,
+}
+impl ExpectedRole {
+    fn check(&self, session: &Value) -> Result<()> {
+        let kind = if session["sessionKind"] == "side_chat" {
+            SessionKind::SideChat
+        } else {
+            SessionKind::Standard
+        };
+        ensure!(
+            self.kind.is_none_or(|expected| expected == kind)
+                && self.parent.as_ref().is_none_or(
+                    |expected| expected.as_deref() == session["parentSessionId"].as_str()
+                ),
+            "Session role changed; reload before sending"
+        );
+        Ok(())
+    }
+}
+
+fn side_chat_title(prompt: &str) -> String {
+    // Match ECMAScript /\s+/ used by deriveSideChatTitle, including the BOM.
+    let collapsed = prompt
+        .split(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = collapsed.chars();
+    let mut title: String = chars.by_ref().take(32).collect();
+    if chars.next().is_some() {
+        title.push('…');
+    }
+    if title.is_empty() {
+        "Side Chat".into()
+    } else {
+        title
+    }
+}
+
 pub struct Node {
     pub peer: Peer,
     pub remote: Option<Arc<Remote>>,
+    remote_channel: Option<ssh::SetupChannel>,
+    read_only: bool,
+    last_used: Mutex<Instant>,
     exited: Option<watch::Receiver<bool>>,
     generation: String,
     local_model_gateway: OnceCell<(String, String)>,
 }
 struct Binding {
-    read_only: bool,
     generation: String,
     project: String,
     busy: bool,
@@ -98,9 +142,9 @@ pub struct Core {
     pub(crate) root: PathBuf,
     resources: PathBuf,
     events: Events,
-    nodes: Mutex<HashMap<String, Arc<Node>>>,
+    nodes: Mutex<HashMap<(String, bool), Arc<Node>>>,
     sftp_browsers: Mutex<SftpBrowserCache>,
-    sftp_admission: RwLock<()>,
+    transport_admission: RwLock<()>,
     local_sidecar_exits: Mutex<Vec<watch::Receiver<bool>>>,
     bindings: Mutex<HashMap<String, Binding>>,
     locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
@@ -111,7 +155,6 @@ pub struct Core {
     aborting: Mutex<HashMap<String, usize>>,
     turns: Mutex<HashMap<String, Turn>>,
     pending_timings: Mutex<PendingTimings>,
-    last_local: Mutex<Instant>,
 }
 pub fn defaults() -> AppSettings {
     AppSettings {
@@ -291,7 +334,7 @@ impl Core {
             events,
             nodes: Default::default(),
             sftp_browsers: Default::default(),
-            sftp_admission: Default::default(),
+            transport_admission: Default::default(),
             local_sidecar_exits: Default::default(),
             bindings: Default::default(),
             locks: Default::default(),
@@ -301,7 +344,6 @@ impl Core {
             approvals: Default::default(),
             aborting: Default::default(),
             turns: Default::default(),
-            last_local: Mutex::new(Instant::now()),
         }))
     }
     pub fn events(&self) -> Events {
@@ -356,43 +398,75 @@ impl Core {
         self.emit("marisa://server-status",json!({"serverId":id,"status":s["status"],"deployedAgentVersion":s["deployedAgentVersion"],"lastError":s["lastError"]}))?;
         Ok(s)
     }
-    fn handler(self: &Arc<Self>, gen: String) -> Handler {
+    fn handler(self: &Arc<Self>, gen: String, read_only: bool) -> Handler {
         let weak = Arc::downgrade(self);
         Arc::new(move |method, p| {
             let c = weak.upgrade();
             let g = gen.clone();
-            async move { c.context("desktop closed")?.callback(&g, &method, p).await }.boxed()
+            async move {
+                c.context("desktop closed")?
+                    .callback(&g, read_only, &method, p)
+                    .await
+            }
+            .boxed()
         })
     }
     pub async fn node(self: &Arc<Self>, host: &str, force: bool) -> Result<Arc<Node>> {
-        self.node_unless_cancelled(host, force, &CancellationToken::new())
+        self.node_unless_cancelled(host, false, force, &CancellationToken::new())
             .await
     }
     async fn node_unless_cancelled(
         self: &Arc<Self>,
         host: &str,
+        read_only: bool,
         force: bool,
         stop: &CancellationToken,
     ) -> Result<Arc<Node>> {
+        let _admission = self.transport_admission.read().await;
+        ensure!(
+            !self.exiting.load(Ordering::SeqCst),
+            "Marisa is shutting down"
+        );
         let lock = self.lock(format!("node/{host}"));
         let _g = tokio::select! { biased;
             _ = stop.cancelled() => bail!("Delegation aborted"),
             guard = lock.lock() => guard,
         };
         self.ensure_accepting_work()?;
-        if host == "local" {
-            *self.last_local.lock() = Instant::now()
-        }
-        let existing = self.nodes.lock().get(host).cloned();
+        // Both permissions share the host lifecycle lock. A remote Side Chat gets
+        // its own agent process and channel on the regular node's SSH connection.
+        let primary = if read_only && host != "local" {
+            Some(
+                self.start_node_locked(host, false, false, stop, None)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.start_node_locked(host, read_only, force, stop, primary.as_deref())
+            .await
+    }
+
+    async fn start_node_locked(
+        self: &Arc<Self>,
+        host: &str,
+        read_only: bool,
+        force: bool,
+        stop: &CancellationToken,
+        primary: Option<&Node>,
+    ) -> Result<Arc<Node>> {
+        let key = (host.to_owned(), read_only);
+        let existing = self.nodes.lock().get(&key).cloned();
         if let Some(n) = existing {
             if n.peer.alive() && !force {
+                *n.last_used.lock() = Instant::now();
                 return Ok(n);
             }
-            self.stop_node(host).await?;
+            self.stop_peer_and_dependents(host, read_only).await?;
         }
         let generation = db::id();
-        let handler = self.handler(generation.clone());
-        let node = if host == "local" {
+        let handler = self.handler(generation.clone(), read_only);
+        let (peer, remote, remote_channel, exited) = if host == "local" {
             let (peer, exited) =
                 sidecar::spawn(&self.root, &self.resources, handler, |started_exit| {
                     let mut list = self.local_sidecar_exits.lock();
@@ -400,13 +474,11 @@ impl Core {
                     list.push(started_exit);
                 })
                 .await?;
-            Node {
-                peer,
-                exited: Some(exited),
-                remote: None,
-                generation,
-                local_model_gateway: OnceCell::new(),
-            }
+            (peer, None, None, Some(exited))
+        } else if let Some(primary) = primary {
+            let remote = primary.remote.as_ref().context("Missing SSH connection")?;
+            let (peer, channel) = remote.start_side_chat_agent(handler, stop).await?;
+            (peer, Some(remote.clone()), Some(channel), None)
         } else {
             let s: SshServer = serde_json::from_value(self.db.get(Servers, host)?)?;
             let secret = self.vault.read(host)?;
@@ -438,16 +510,19 @@ impl Core {
             };
             self.close_sftp_browser(host).await;
             self.server_state(host,json!({"status":"connected","os":r.os,"arch":r.arch,"deployedAgentVersion":r.version,"lastError":null}))?;
-            Node {
-                peer: r.peer.clone(),
-                remote: Some(Arc::new(r)),
-                exited: None,
-                generation,
-                local_model_gateway: OnceCell::new(),
-            }
+            (r.peer.clone(), Some(Arc::new(r)), None, None)
         };
-        let n = Arc::new(node);
-        self.nodes.lock().insert(host.into(), n.clone());
+        let n = Arc::new(Node {
+            peer,
+            remote,
+            remote_channel,
+            exited,
+            generation,
+            read_only,
+            last_used: Mutex::new(Instant::now()),
+            local_model_gateway: OnceCell::new(),
+        });
+        self.nodes.lock().insert(key.clone(), n.clone());
         let weak = Arc::downgrade(self);
         let closed = n.peer.closed();
         let gen = n.generation.clone();
@@ -457,10 +532,14 @@ impl Core {
             if let Some(c) = weak.upgrade() {
                 let lock = c.lock(format!("node/{h}"));
                 let _g = lock.lock().await;
-                let current = c.nodes.lock().get(&h).is_some_and(|n| n.generation == gen);
+                let current = c
+                    .nodes
+                    .lock()
+                    .get(&key)
+                    .is_some_and(|n| n.generation == gen);
                 if current {
-                    let _ = c.stop_node(&h).await;
-                    if h != "local" {
+                    let _ = c.stop_peer_and_dependents(&h, read_only).await;
+                    if h != "local" && !read_only {
                         let _ = c.server_state(
                             &h,
                             json!({"status":"error","lastError":"SSH agent disconnected"}),
@@ -488,7 +567,7 @@ impl Core {
         let _browse_guard = tokio::time::timeout(ssh::SFTP_BROWSE_TIMEOUT, lock.lock())
             .await
             .context("Timed out waiting to browse the SSH server")?;
-        let _permit = self.sftp_admission.read().await;
+        let _permit = self.transport_admission.read().await;
         self.ensure_accepting_work()?;
         ensure!(
             !self.exiting.load(Ordering::SeqCst),
@@ -514,7 +593,7 @@ impl Core {
                     let remote = self
                         .nodes
                         .lock()
-                        .get(server_id)
+                        .get(&(server_id.to_owned(), false))
                         .filter(|node| node.peer.alive())
                         .and_then(|node| node.remote.clone());
                     if let Some(remote) = remote {
@@ -578,7 +657,7 @@ impl Core {
     }
 
     pub(crate) async fn reap_sftp_browsers(&self, now: Instant) {
-        let Ok(_permit) = self.sftp_admission.try_read() else {
+        let Ok(_permit) = self.transport_admission.try_read() else {
             return;
         };
         let expired: Vec<_> = self
@@ -620,25 +699,45 @@ impl Core {
                 let lock = c.lock("node/local".into());
                 let _g = lock.lock().await;
                 let timeout = c.settings.lock().sidecar_idle_timeout_sec;
-                let reap = timeout > 0
-                    && c.nodes.lock().get("local").is_some_and(|n| {
-                        Arc::strong_count(n) == 1
-                            && !c
-                                .bindings
-                                .lock()
-                                .values()
-                                .any(|b| b.generation == n.generation && b.busy)
-                    })
-                    && c.last_local.lock().elapsed().as_secs() >= timeout;
-                if reap {
-                    let _ = c.stop_node("local").await;
+                for read_only in [false, true] {
+                    let reap = timeout > 0
+                        && c.nodes
+                            .lock()
+                            .get(&("local".into(), read_only))
+                            .is_some_and(|n| {
+                                Arc::strong_count(n) == 1
+                                    && n.last_used.lock().elapsed().as_secs() >= timeout
+                                    && !c
+                                        .bindings
+                                        .lock()
+                                        .values()
+                                        .any(|b| b.generation == n.generation && b.busy)
+                            });
+                    if reap {
+                        let _ = c.stop_peer("local", read_only).await;
+                    }
                 }
             }
         });
     }
     async fn stop_node(&self, host: &str) -> Result<()> {
         self.close_sftp_browser(host).await;
-        let n = self.nodes.lock().get(host).cloned();
+        let side = self.stop_peer(host, true).await;
+        let primary = self.stop_peer(host, false).await;
+        side.and(primary)
+    }
+
+    async fn stop_peer_and_dependents(&self, host: &str, read_only: bool) -> Result<()> {
+        if !read_only && host != "local" {
+            self.stop_node(host).await
+        } else {
+            self.stop_peer(host, read_only).await
+        }
+    }
+
+    async fn stop_peer(&self, host: &str, read_only: bool) -> Result<()> {
+        let key = (host.to_owned(), read_only);
+        let n = self.nodes.lock().get(&key).cloned();
         if let Some(n) = n {
             n.peer.close();
             if let Some(mut exited) = n.exited.clone() {
@@ -647,7 +746,7 @@ impl Core {
                     .context("Timed out waiting for the local sidecar to exit")?
                     .context("Could not confirm local sidecar exit")?;
             }
-            self.nodes.lock().remove(host);
+            self.nodes.lock().remove(&key);
             let ids: Vec<_> = self
                 .bindings
                 .lock()
@@ -665,7 +764,14 @@ impl Core {
                     let _ = self.set_status(&id, "idle");
                 }
             }
-            if let Some(r) = &n.remote {
+            if let Some(channel) = &n.remote_channel {
+                if let Err(error) = channel.close().await {
+                    if let Some(remote) = &n.remote {
+                        remote.peer.close();
+                    }
+                    return Err(error);
+                }
+            } else if let Some(r) = &n.remote {
                 r.close().await;
             }
         }
@@ -816,7 +922,7 @@ impl Core {
                 ]
                 .iter()
                 .any(|key| old[key] != saved[key]);
-            if invalidate && self.nodes.lock().contains_key(id) {
+            if invalidate && self.nodes.lock().contains_key(&(id.to_owned(), false)) {
                 self.stop_node(id).await?;
                 return Ok(Some(self.server_state(
                     id,
@@ -1007,7 +1113,7 @@ impl Core {
 
     pub(crate) async fn shutdown_services(&self) -> Result<()> {
         {
-            let _exclusive = self.sftp_admission.write().await;
+            let _exclusive = self.transport_admission.write().await;
             let browsers = std::mem::take(&mut self.sftp_browsers.lock().browsers);
             futures_util::future::join_all(
                 browsers
@@ -1033,7 +1139,12 @@ impl Core {
                 }
             }
         }
-        let hosts: Vec<_> = self.nodes.lock().keys().cloned().collect();
+        let hosts: HashSet<_> = self
+            .nodes
+            .lock()
+            .keys()
+            .map(|(host, _)| host.clone())
+            .collect();
         for h in hosts {
             let lock = self.lock(format!("node/{h}"));
             let _lifecycle = lock.lock().await;
@@ -1111,7 +1222,7 @@ impl Core {
         };
         let nodes = self.nodes.lock();
         let remote = nodes
-            .get(host)
+            .get(&(host.to_owned(), false))
             .filter(|n| n.peer.alive())
             .and_then(|n| n.remote.as_ref())
             .filter(|r| !r.closing.is_cancelled())
@@ -1313,6 +1424,22 @@ impl Core {
         self.open_admitted(id, &CancellationToken::new()).await
     }
 
+    fn effective_settings(&self, session: &Value, project: &Value) -> Result<(Value, Value)> {
+        let parent = if session["sessionKind"] == "side_chat" {
+            self.db.get(Sessions, field(session, "parentSessionId")?)?
+        } else {
+            Value::Null
+        };
+        let model = session["model"]
+            .as_str()
+            .or(parent["model"].as_str())
+            .or(project["defaultModel"].as_str());
+        let level = session["thinkingLevel"]
+            .as_str()
+            .or(parent["thinkingLevel"].as_str());
+        Ok((json!(model), json!(level)))
+    }
+
     async fn open_admitted(
         self: &Arc<Self>,
         id: &str,
@@ -1332,7 +1459,10 @@ impl Core {
         ensure!(!self.aborting.lock().contains_key(id), "Session aborting");
         let mut s = self.db.get(Sessions, id)?;
         let host = field(&s, "nodeHost")?.to_owned();
-        let node = self.node_unless_cancelled(&host, false, stop).await?;
+        let read_only = s["sessionKind"] == "side_chat";
+        let node = self
+            .node_unless_cancelled(&host, read_only, false, stop)
+            .await?;
         let lifecycle = self.lock(format!("node/{host}"));
         let _connected = tokio::select! { biased;
             _ = stop.cancelled() => bail!("Delegation aborted"),
@@ -1341,8 +1471,8 @@ impl Core {
         ensure!(
             self.nodes
                 .lock()
-                .get(&host)
-                .is_some_and(|n| Arc::ptr_eq(n, &node)),
+                .get(&(host.clone(), read_only))
+                .is_some_and(|n| Arc::ptr_eq(n, &node) && n.read_only == read_only),
             "session disconnected"
         );
         let mode = json!(self.db.effective_mode(&host, &s["approvalMode"])?);
@@ -1388,16 +1518,11 @@ impl Core {
             );
         }
         let project_record = self.db.get(Projects, project)?;
-        let model = if s["model"].is_null() {
-            &project_record["defaultModel"]
-        } else {
-            &s["model"]
-        };
+        let (model, thinking) = self.effective_settings(&s, &project_record)?;
         let custom_gateway = stop
-            .run_until_cancelled(self.custom_model_gateway(&node, model))
+            .run_until_cancelled(self.custom_model_gateway(&node, &model))
             .await
             .context("Delegation aborted")??;
-        let read_only = s["sessionKind"] == "side_chat";
         let mut params = json!({
             "session": s,
             "rootSessionId": self.db.root_session_id(id)?,
@@ -1406,6 +1531,7 @@ impl Core {
             "initialJsonlLines": self.history.lines(id)?,
             "proxyConfig": proxy,
             "customModelGateway": custom_gateway,
+            "effectiveModel": model, "effectiveThinkingLevel": thinking,
             "smartApprovalModel": self.settings.lock().smart_approval_model,
         });
         if read_only {
@@ -1422,7 +1548,6 @@ impl Core {
         self.bindings.lock().insert(
             id.into(),
             Binding {
-                read_only,
                 generation: node.generation.clone(),
                 project: project.into(),
                 busy: false,
@@ -1493,10 +1618,17 @@ impl Core {
         id: &str,
         text: &str,
         behavior: Option<&str>,
+        expected: ExpectedRole,
     ) -> Result<bool> {
         self.ensure_accepting_work()?;
         let session = self.db.get(Sessions, id)?;
         if session["scope"] == "subagent" {
+            if expected.kind.is_some() || expected.parent.is_some() {
+                let lock = self.lock(format!("prompt/{id}"));
+                let _guard = lock.lock().await;
+                expected.check(&self.db.get(Sessions, id)?)?;
+            }
+            // Kind and parent are immutable for a subagent. Release admission before its turn manager re-enters.
             return match behavior {
                 Some(mode @ ("steer" | "followUp")) => self.queue_subagent(id, text, mode).await,
                 None => Ok(
@@ -1506,7 +1638,7 @@ impl Core {
             };
         }
         let permit = self.admit_work().await?;
-        self.prompt_admitted(id, text, behavior, &Default::default(), permit)
+        self.prompt_admitted(id, text, behavior, expected, &Default::default(), permit)
             .await
     }
     async fn prompt_admitted(
@@ -1514,6 +1646,7 @@ impl Core {
         id: &str,
         text: &str,
         behavior: Option<&str>,
+        expected: ExpectedRole,
         stop: &CancellationToken,
         _permit: OwnedRwLockReadGuard<()>,
     ) -> Result<bool> {
@@ -1526,10 +1659,14 @@ impl Core {
             _ = stop.cancelled() => bail!("Delegation aborted"),
             guard = serial.lock() => guard
         };
+        let session = self.db.get(Sessions, id)?;
+        expected.check(&session)?;
         let n = self.open_admitted(id, stop).await?;
         ensure!(!stop.is_cancelled(), "Delegation aborted");
         let session = self.db.get(Sessions, id)?;
-        let custom_gateway = self.custom_model_gateway(&n, &session["model"]).await?;
+        let project = self.db.get(Projects, field(&session, "projectId")?)?;
+        let (model, thinking) = self.effective_settings(&session, &project)?;
+        let custom_gateway = self.custom_model_gateway(&n, &model).await?;
         let smart_model = self.settings.lock().smart_approval_model.clone();
         let side_chat = session["sessionKind"] == "side_chat";
         let main_context = side_chat
@@ -1561,7 +1698,7 @@ impl Core {
             already_running
         };
         let mut p = json!({"sessionId":id,"text":text,"customModelGateway":custom_gateway,
-            "smartApprovalModel":smart_model});
+            "effectiveModel":model,"effectiveThinkingLevel":thinking,"smartApprovalModel":smart_model});
         if let Some(v) = behavior {
             p["streamingBehavior"] = json!(v)
         }
@@ -1575,21 +1712,13 @@ impl Core {
         }
         r?;
         if accepted && auto_title {
-            let title: String = text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(32)
-                .collect();
-            if !title.is_empty() {
-                self.db.update::<AgentSessionRecord>(
-                    Sessions,
-                    id,
-                    json!({"title":title.trim_end()}),
-                    &["title"],
-                )?;
-            }
+            let title = side_chat_title(text);
+            self.db.update::<AgentSessionRecord>(
+                Sessions,
+                id,
+                json!({"title":title}),
+                &["title"],
+            )?;
         }
         Ok(accepted)
     }
@@ -1688,8 +1817,21 @@ impl Core {
         if let Some(n) = self.live_node(id) {
             let mut rpc = p.clone();
             rpc["sessionId"] = json!(id);
-            let model = rpc.get("model").unwrap_or(&s["model"]);
-            rpc["customModelGateway"] = self.custom_model_gateway(&n, model).await?;
+            let mut next = s.clone();
+            for key in ["model", "thinkingLevel"] {
+                if let Some(v) = p.get(key) {
+                    next[key] = v.clone();
+                }
+            }
+            let project = self.db.get(Projects, field(&s, "projectId")?)?;
+            let (model, level) = self.effective_settings(&next, &project)?;
+            if p.get("model").is_some() {
+                rpc["model"] = model.clone();
+            }
+            if p.get("thinkingLevel").is_some() || p.get("model").is_some() {
+                rpc["thinkingLevel"] = level;
+            }
+            rpc["customModelGateway"] = self.custom_model_gateway(&n, &model).await?;
             ensure!(
                 n.peer.request("session.updateConfig", rpc).await?["ok"] == true,
                 "config rejected"
@@ -1931,7 +2073,9 @@ impl Core {
         }
         let s = self.owned(gen, id)?;
         if s["nodeHost"] == "local" {
-            *self.last_local.lock() = Instant::now();
+            if let Some(n) = self.live_node(id) {
+                *n.last_used.lock() = Instant::now();
+            }
         }
         if method == "event.jsonlAppend" {
             let lines: Vec<String> = serde_json::from_value(p["lines"].clone())?;
@@ -2101,7 +2245,30 @@ impl Core {
         self.emit("marisa://session-stream", serde_json::to_value(event)?)
     }
 
-    async fn callback(self: &Arc<Self>, gen: &str, m: &str, mut p: Value) -> Result<Value> {
+    async fn callback(
+        self: &Arc<Self>,
+        gen: &str,
+        read_only: bool,
+        m: &str,
+        mut p: Value,
+    ) -> Result<Value> {
+        if read_only && m.starts_with("host.") {
+            ensure!(
+                matches!(
+                    m,
+                    "host.project.get"
+                        | "host.folder.list"
+                        | "host.folder.get"
+                        | "host.server.list"
+                        | "host.server.get"
+                        | "host.task.list"
+                        | "host.task.get"
+                        | "host.memory.list"
+                        | "host.memory.read"
+                ),
+                "Side Chat is read-only"
+            );
+        }
         if matches!(
             m,
             "host.subagent.create" | "host.subagent.resume" | "host.subagent.steer"
@@ -2215,17 +2382,6 @@ impl Core {
                 ensure!(
                     s["projectId"] == project && s["sessionKind"] != "side_chat",
                     "Invalid session for memory mutation (Side Chat is read-only)"
-                );
-            } else {
-                // Legacy runtimes omit the caller on memory mutations. They can only
-                // write on a project binding that has no read-only sessions.
-                ensure!(
-                    !self
-                        .bindings
-                        .lock()
-                        .values()
-                        .any(|b| b.generation == gen && b.project == project && b.read_only),
-                    "Unattributed mutation on a read-only session binding"
                 );
             }
         }
@@ -2457,10 +2613,18 @@ mod tests {
     use tokio::sync::mpsc;
     // Exercise both directions of a real byte stream while the runtimes are deterministic.
     fn attach(core: &Arc<Core>, host: &str) -> (Peer, mpsc::UnboundedReceiver<(String, Value)>) {
+        attach_role(core, host, false)
+    }
+    fn attach_role(
+        core: &Arc<Core>,
+        host: &str,
+        read_only: bool,
+    ) -> (Peer, mpsc::UnboundedReceiver<(String, Value)>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let peer = attach_with(
+        let peer = attach_role_with_timeout(
             core,
             host,
+            read_only,
             Arc::new(move |m, p| {
                 let tx = tx.clone();
                 async move {
@@ -2478,6 +2642,7 @@ mod tests {
                 }
                 .boxed()
             }),
+            Duration::from_secs(120),
         );
         (peer, rx)
     }
@@ -2491,13 +2656,26 @@ mod tests {
         handler: Handler,
         timeout: Duration,
     ) -> Peer {
+        attach_role_with_timeout(core, host, false, handler, timeout)
+    }
+    fn attach_role_with_timeout(
+        core: &Arc<Core>,
+        host: &str,
+        read_only: bool,
+        handler: Handler,
+        timeout: Duration,
+    ) -> Peer {
         let (desktop, runtime) = tokio::io::duplex(131072);
         let (r, w) = tokio::io::split(desktop);
         let generation = db::id();
-        let peer = Peer::spawn_with_timeout(r, w, core.handler(generation.clone()), timeout);
+        let peer =
+            Peer::spawn_with_timeout(r, w, core.handler(generation.clone(), read_only), timeout);
         core.nodes.lock().insert(
-            host.into(),
+            (host.into(), read_only),
             Arc::new(Node {
+                read_only,
+                remote_channel: None,
+                last_used: Mutex::new(Instant::now()),
                 exited: None,
                 remote: None,
                 generation,
@@ -2509,6 +2687,80 @@ mod tests {
         Peer::spawn(r, w, handler)
     }
 
+    #[test]
+    fn side_chat_auto_title_counts_unicode_characters() {
+        assert_eq!(side_chat_title("  one  \t two "), "one two");
+        assert_eq!(side_chat_title("\u{feff}\t "), "Side Chat");
+        assert_eq!(side_chat_title(&"🙂".repeat(32)), "🙂".repeat(32));
+        assert_eq!(
+            side_chat_title(&"🙂".repeat(33)),
+            format!("{}…", "🙂".repeat(32))
+        );
+    }
+
+    #[tokio::test]
+    async fn inherited_side_chat_settings_and_tool_context_refresh_on_turn() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let (_peer, mut calls) = attach_role(&core, "local", true);
+        let provider = format!("{CUSTOM_PREFIX}{}", uuid::Uuid::new_v4());
+        let model_b = format!("{provider}/b");
+        let model_c = format!("{provider}/c");
+        let models: Vec<_> = ["b", "c"]
+            .into_iter()
+            .map(|id| {
+                json!({"id":id, "name":id,
+            "enabled":true,"contextWindow":16384,"maxTokens":512,"modalities":["text"],
+            "thinkingLevels":["off","low","high"],"defaultThinkingLevel":"low"})
+            })
+            .collect();
+        core.model_settings.save(serde_json::from_value(json!({
+            "builtinProviders":{}, "customProviders":[{
+                "id":provider, "name":"Test", "baseUrl":"http://127.0.0.1:8765/v1",
+                "enabled":true, "maxTokensField":"max_tokens", "models":models
+            }]
+        }))?)?;
+        let project = core.db.project(
+            None,
+            &json!({"name":"Fixture","defaultModel":"a"}),
+            &ApprovalMode::Auto,
+        )?;
+        let main = core.db.session(&json!({"scope":"project","projectId":project["id"],"model":model_b,"thinkingLevel":"low"}), None)?;
+        let id = field(&main, "id")?;
+        let side = core
+            .create_side_chat(&serde_json::from_value(json!({"parentSessionId":id}))?)
+            .await?;
+        assert!(side.model.is_none() && side.thinking_level.is_none());
+        assert_eq!(calls.try_recv()?.0, "runtime.ping");
+        let (_, open) = calls.try_recv()?;
+        assert_eq!(open["effectiveModel"], model_b);
+        assert_eq!(open["effectiveThinkingLevel"], "low");
+        assert_eq!(open["customModelGateway"]["providers"][0]["id"], provider);
+        core.config(id, json!({"model":model_c,"thinkingLevel":"high"}))
+            .await?;
+        let tool = |m| json!({"type":"message","message":m}).to_string();
+        core.history.append(id, &[
+            tool(json!({"role":"assistant","content":[{"type":"toolCall","id":"t","name":"read","arguments":{"path":"notes"}}]})),
+            tool(json!({"role":"toolResult","toolCallId":"t","content":[{"type":"text","text":format!("completed output {} END", "文".repeat(1500))}]})),
+        ])?;
+        core.prompt(&side.id, "result?", None, Default::default())
+            .await?;
+        let (method, prompt) = calls.try_recv()?;
+        assert_eq!(method, "session.prompt");
+        assert_eq!(prompt["effectiveModel"], model_c);
+        assert_eq!(prompt["effectiveThinkingLevel"], "high");
+        assert_eq!(prompt["customModelGateway"], open["customModelGateway"]);
+        let transcript = field(&prompt, "mainSessionContext")?;
+        assert!(
+            transcript.contains(r#"{"path":"notes"}"#) && transcript.contains("completed output")
+        );
+        assert!(!transcript.contains("END"));
+        Ok(())
+    }
     #[tokio::test]
     async fn side_chat_context_permissions_lifecycle_and_promotion() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -2517,7 +2769,8 @@ mod tests {
             root.path().into(),
             Arc::new(|_, _| Ok(())),
         )?;
-        let (peer, mut calls) = attach(&core, "local");
+        let (peer, mut calls) = attach_role(&core, "local", true);
+        let (standard, mut main_calls) = attach(&core, "local");
         let project = core
             .db
             .project(None, &json!({"name":"Fixture"}), &ApprovalMode::Auto)?;
@@ -2545,6 +2798,21 @@ mod tests {
         assert_eq!(open["readOnly"], true);
         assert_eq!(open["rootSessionId"], id.as_str());
         assert_eq!(side.parent_session_id.as_deref(), Some(main_id));
+        assert!(core
+            .prompt(
+                id,
+                "wrong parent",
+                None,
+                ExpectedRole {
+                    kind: Some(SessionKind::SideChat),
+                    parent: Some(None)
+                }
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Session role changed"));
+        assert!(calls.try_recv().is_err());
         assert!(core.create_side_chat(&input(id)).await.is_err());
         let second = core.create_side_chat(&input(main_id)).await?;
         assert_ne!(id, &second.id);
@@ -2561,7 +2829,10 @@ mod tests {
         while calls.try_recv().is_ok() {}
         core.history
             .append(main_id, &[msg("assistant", "latest")])?;
-        assert!(core.prompt(id, "  first   side\nquestion ", None).await?);
+        assert!(
+            core.prompt(id, "  first   side\nquestion ", None, Default::default())
+                .await?
+        );
         let (method, p) = calls.try_recv()?;
         assert_eq!(method, "session.prompt");
         assert_eq!(
@@ -2605,8 +2876,8 @@ mod tests {
             .is_err());
         assert!(core.memory.read(pid, "blocked.md")?.is_none());
         let approval = peer.request("host.approval.request",json!({"request":{"id":"denied","sessionId":id,"rootSessionId":id,
-            "toolCallId":"call","toolName":"edit","args":{},"cwd":"/","nodeHost":"local","source":"ask_mode","createdAt":"now"}})).await?;
-        assert_eq!(approval["approved"], false);
+            "toolCallId":"call","toolName":"edit","args":{},"cwd":"/","nodeHost":"local","source":"ask_mode","createdAt":"now"}})).await;
+        assert!(approval.unwrap_err().to_string().contains("read-only"));
         assert!(core.approval_list().is_empty());
         let question = peer
             .request(
@@ -2621,16 +2892,32 @@ mod tests {
             .await
             .is_ok());
         core.open(main_id).await?;
-        assert_eq!(calls.try_recv()?.0, "session.open");
+        assert_ne!(
+            core.live_node(main_id).unwrap().generation,
+            core.live_node(id).unwrap().generation
+        );
+        let write =
+            json!({"projectId":pid,"sessionId":main_id,"path":"standard.md","content":"ok"});
+        assert!(peer
+            .request("host.memory.write", write.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("read-only"));
+        assert!(core.memory.read(pid, "standard.md")?.is_none());
+        standard.request("host.memory.write", write).await?;
+        assert_eq!(core.memory.read(pid, "standard.md")?.as_deref(), Some("ok"));
+        assert_eq!(main_calls.try_recv()?.0, "session.open");
         core.abort(main_id).await?;
-        assert_eq!(calls.try_recv()?.1["sessionId"], main_id);
+        assert_eq!(main_calls.try_recv()?.1["sessionId"], main_id);
         assert!(calls.try_recv().is_err());
         assert_eq!(core.db.get(Sessions, id)?["status"], "running");
         core.abort(id).await?;
         assert_eq!(calls.try_recv()?.1["sessionId"], id.as_str());
         core.history
             .append(main_id, &[msg("user", &"文".repeat(30_000))])?;
-        core.prompt(id, "second side question", None).await?;
+        core.prompt(id, "second side question", None, Default::default())
+            .await?;
         let (_, p) = calls.try_recv()?;
         let context = field(&p, "mainSessionContext")?;
         assert!(context.starts_with("User: 文") && context.chars().count() <= 28_000);
@@ -2643,8 +2930,27 @@ mod tests {
         assert!(promoted.parent_session_id.is_none());
         assert_eq!(promoted.title, "Formal");
         assert!(!core.bindings.lock().contains_key(id));
-        core.prompt(id, "new task", None).await?;
-        let (_, p) = calls.try_recv()?;
+        for expected in [
+            ExpectedRole {
+                kind: Some(SessionKind::SideChat),
+                parent: None,
+            },
+            ExpectedRole {
+                kind: None,
+                parent: Some(Some(main_id.to_owned())),
+            },
+        ] {
+            assert!(core
+                .prompt(id, "stale", None, expected)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Session role changed"));
+            assert!(main_calls.try_recv().is_err());
+        }
+        core.prompt(id, "new task", None, Default::default())
+            .await?;
+        let (_, p) = main_calls.try_recv()?;
         assert!(p["readOnly"].is_null() && p["mainSessionContext"].is_null());
         assert_eq!(p["initialJsonlLines"].as_array().unwrap().len(), 1);
         let removed = core.delete_session(main_id).await?;
@@ -2665,9 +2971,10 @@ mod tests {
             tmp.path().into(),
             Arc::new(|_, _| Ok(())),
         )?;
-        let _peer = attach_with(
+        let _peer = attach_role_with_timeout(
             &core,
             "local",
+            true,
             Arc::new(|method, _| {
                 async move {
                     ensure!(method == "runtime.ping", "unexpected {method}");
@@ -2675,6 +2982,7 @@ mod tests {
                 }
                 .boxed()
             }),
+            Duration::from_secs(120),
         );
         let project = core
             .db
@@ -2709,7 +3017,7 @@ mod tests {
                 )
             };
             let core = new_core()?;
-            let (_peer, _calls) = attach(&core, "local");
+            let (_peer, _calls) = attach_role(&core, "local", true);
             let project = core
                 .db
                 .project(None, &json!({"name":"p"}), &ApprovalMode::Auto)?;
@@ -2791,7 +3099,7 @@ mod tests {
                 }
             }),
         );
-        let prompt = core.prompt(id, "hello", None);
+        let prompt = core.prompt(id, "hello", None, Default::default());
         tokio::pin!(prompt);
         tokio::select! {
             () = entering.cancelled() => {},
@@ -3068,7 +3376,7 @@ mod tests {
             if key != "secret" {
                 assert_eq!(row[key], changed);
             }
-            assert!(!core.nodes.lock().contains_key(id));
+            assert!(!core.nodes.lock().contains_key(&(id.to_owned(), false)));
             tokio::time::timeout(Duration::from_secs(2), remote.closed().cancelled()).await?;
         }
         Ok(())
@@ -3971,14 +4279,17 @@ mod tests {
             assert!(core.approval_list().is_empty());
             // The monitor still sees a running child while Pi has already closed its queue.
             assert!(core
-                .prompt(sid, "late follow-up", Some("followUp"))
+                .prompt(sid, "late follow-up", Some("followUp"), Default::default())
                 .await
                 .unwrap_err()
                 .to_string()
                 .contains("resume"));
             let (method, _) = remote_calls.recv().await.unwrap();
             assert_eq!(method, "session.followUp");
-            assert!(core.prompt(sid, "fresh", None).await.is_err());
+            assert!(core
+                .prompt(sid, "fresh", None, Default::default())
+                .await
+                .is_err());
             let line=json!({"type":"message","id":"a","timestamp":"now","message":{"role":"assistant","content":"Tests pass"}}).to_string();
             remote
                 .notify("event.jsonlAppend", json!({"sessionId":sid,"lines":[line]}))
@@ -4012,7 +4323,7 @@ mod tests {
         assert!(!core.bindings.lock()[&id].busy);
         for mode in ["steer", "followUp"] {
             assert!(core
-                .prompt(&id, "late", Some(mode))
+                .prompt(&id, "late", Some(mode), Default::default())
                 .await
                 .unwrap_err()
                 .to_string()
@@ -4281,7 +4592,7 @@ mod tests {
             } else {
                 close.send(Err(anyhow::anyhow!("close failed"))).unwrap();
                 tokio::time::timeout(Duration::from_secs(2), runtime.closed().cancelled()).await?;
-                assert!(!core.nodes.lock()["local"].peer.alive());
+                assert!(!core.nodes.lock()[&("local".into(), false)].peer.alive());
             }
         }
         Ok(())
@@ -4816,7 +5127,7 @@ mod tests {
                 }
             }),
         );
-        core.prompt(id, "work", None).await?;
+        core.prompt(id, "work", None, Default::default()).await?;
         let status = |state, turn| json!({"sessionId":id,"rootSessionId":id,"timestamp":"now","payload":{"kind":"status_changed","status":state,"turnId":turn}});
         agent.notify("event.session", status("running", 1)).await?;
         let request = |rid: &str| {
@@ -4845,7 +5156,7 @@ mod tests {
         });
         while ui.recv().await.context("events closed")?["payload"]["kind"] != "question_required" {}
         let generation = core.bindings.lock()[id].generation.clone();
-        let handler = core.handler(generation);
+        let handler = core.handler(generation, false);
         let delayed_question = handler("host.question.request".into(), question());
         let delayed_approval = handler("host.approval.request".into(), request("delayed"));
         let closing = async {
@@ -4857,7 +5168,10 @@ mod tests {
                     core.abort(id).await?;
                 }
                 "settle" => {
-                    assert!(core.prompt(id, "cross boundary", Some("followUp")).await?);
+                    assert!(
+                        core.prompt(id, "cross boundary", Some("followUp"), Default::default())
+                            .await?
+                    );
                     let gen = core.bindings.lock()[id].generation.clone();
                     core.incoming(&gen,"event.session",json!({"sessionId":id,"rootSessionId":id,"timestamp":"now","payload":{"kind":"status_changed","status":"idle"}}))?;
                 }
@@ -4928,7 +5242,8 @@ mod tests {
             )?)?);
             assert_eq!(core.db.get(Sessions, id)?["status"], "idle");
             if action == "abort" {
-                core.prompt(id, "next turn", None).await?;
+                core.prompt(id, "next turn", None, Default::default())
+                    .await?;
             }
             agent.notify("event.session", status("running", 2)).await?;
             // A reply on this stream orders the queued notification before the local DB checks.

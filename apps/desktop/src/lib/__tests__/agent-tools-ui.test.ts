@@ -28,6 +28,7 @@ import {
   createKeyedSerialQueue,
   createPendingReconcileTracker,
   createSessionStatusTracker,
+  createSettingsSyncTracker,
   endPendingSnapshot,
   endSessionSnapshot,
   pruneSessionList,
@@ -788,6 +789,196 @@ describe("Commit-bound lease release, container filtering, serialized config, an
     expect(guard.isCurrent("s-2", seqB)).toBe(true);
     guard.end("s-2");
     expect(guard.size()).toBe(0);
+  });
+
+  it("discards stale out-of-order project session recovery snapshots when a newer snapshot already applied", () => {
+    const tracker = createSessionStatusTracker();
+    const projectEpochGuard = createInFlightEpochGuard();
+
+    let sessions: AgentSessionRecord[] = [
+      makeSession("s-1", { approvalMode: "auto" }),
+      makeSession("s-2", { approvalMode: "auto" }),
+    ];
+
+    // Two concurrent error-recovery snapshots for the same project:
+    // snap1 starts first with stale s-2=auto; snap2 starts later with newer s-2=ask.
+    const epoch1 = projectEpochGuard.begin("proj-1", true);
+    const snap1 = beginSessionSnapshot(tracker);
+    const epoch2 = projectEpochGuard.begin("proj-1", true);
+    const snap2 = beginSessionSnapshot(tracker);
+
+    // Newer recovery snapshot resolves first and updates s-2 to "ask"
+    expect(projectEpochGuard.isCurrent("proj-1", epoch2)).toBe(true);
+    sessions = reconcileSessionSnapshot(
+      tracker,
+      sessions,
+      [
+        makeSession("s-1", { approvalMode: "auto" }),
+        makeSession("s-2", { approvalMode: "ask" }),
+      ],
+      "proj-1",
+      snap2.startSeq
+    );
+    projectEpochGuard.end("proj-1");
+    endSessionSnapshot(tracker, snap2.token);
+    expect(sessions.find((s) => s.id === "s-2")?.approvalMode).toBe("ask");
+
+    // Older recovery snapshot resolves late with stale s-2=auto and must be discarded
+    expect(projectEpochGuard.isCurrent("proj-1", epoch1)).toBe(false);
+    if (projectEpochGuard.isCurrent("proj-1", epoch1)) {
+      sessions = reconcileSessionSnapshot(
+        tracker,
+        sessions,
+        [
+          makeSession("s-1", { approvalMode: "auto" }),
+          makeSession("s-2", { approvalMode: "auto" }),
+        ],
+        "proj-1",
+        snap1.startSeq
+      );
+    }
+    projectEpochGuard.end("proj-1");
+    endSessionSnapshot(tracker, snap1.token);
+
+    expect(sessions.find((s) => s.id === "s-2")?.approvalMode).toBe("ask");
+    expect(projectEpochGuard.size()).toBe(0);
+  });
+
+  it("applies valid project-tree snapshots even when React runs batched updaters after finally releases epochs", () => {
+    const tracker = createSessionStatusTracker();
+    const projectEpochGuard = createInFlightEpochGuard();
+
+    // Simulate refreshAll launching refreshProjectData(proj-1) + refreshAllProjectsTree([proj-1, proj-2])
+    const activeEpoch = projectEpochGuard.begin("proj-1", true);
+    const activeSnap = beginSessionSnapshot(tracker);
+    const treeEpochs = new Map([
+      ["proj-1", projectEpochGuard.begin("proj-1", false)],
+      ["proj-2", projectEpochGuard.begin("proj-2", false)],
+    ]);
+    const treeSnap = beginSessionSnapshot(tracker);
+
+    // Non-active project proj-2 ONLY has the tree request's epoch.
+    // Precompute apply flags synchronously BEFORE queuing React updaters and running finally.
+    const entries = [
+      { projectId: "proj-1", sessions: [makeSession("s-1", { projectId: "proj-1", approvalMode: "smart" })] },
+      { projectId: "proj-2", sessions: [makeSession("s-2", { projectId: "proj-2", approvalMode: "ask" })] },
+    ];
+    const applySessionsByProject = new Map(
+      entries.map((e) => [
+        e.projectId,
+        projectEpochGuard.isCurrent(e.projectId, treeEpochs.get(e.projectId)!),
+      ])
+    );
+
+    // Queue deferred React state updater (executes later during render, AFTER finally runs!)
+    let sessionsByProject: Record<string, AgentSessionRecord[]> = {};
+    const deferredUpdater = (prev: Record<string, AgentSessionRecord[]>) => {
+      const next: Record<string, AgentSessionRecord[]> = {};
+      for (const e of entries) {
+        next[e.projectId] = applySessionsByProject.get(e.projectId)
+          ? reconcileSessionSnapshot(tracker, prev[e.projectId] ?? [], e.sessions, e.projectId, treeSnap.startSeq)
+          : prev[e.projectId] ?? [];
+      }
+      return next;
+    };
+
+    // finally runs BEFORE React invokes deferredUpdater
+    for (const pid of treeEpochs.keys()) {
+      projectEpochGuard.end(pid);
+    }
+    expect(projectEpochGuard.isCurrent("proj-2", treeEpochs.get("proj-2")!)).toBe(false);
+
+    // React now executes deferredUpdater: proj-2 MUST still be applied!
+    sessionsByProject = deferredUpdater(sessionsByProject);
+    expect(sessionsByProject["proj-1"]?.map((s) => s.id)).toEqual(["s-1"]);
+    expect(sessionsByProject["proj-2"]?.map((s) => s.id)).toEqual(["s-2"]);
+
+    // Active project refresh is still current and not cancelled by refreshAllProjectsTree
+    expect(projectEpochGuard.isCurrent("proj-1", activeEpoch)).toBe(true);
+    projectEpochGuard.end("proj-1");
+    endSessionSnapshot(tracker, treeSnap.token);
+    endSessionSnapshot(tracker, activeSnap.token);
+    expect(projectEpochGuard.size()).toBe(0);
+  });
+
+  it("prevents stale refreshAll reads from overwriting concurrent settings saves while keeping earlier successful writes when a later write fails", () => {
+    const tracker = createSettingsSyncTracker();
+
+    // Case 1: updateSettings starts -> refreshAll starts while write is in flight (reading stale value,
+    // delayed by list_models) -> updateSettings succeeds -> late refreshAll MUST be discarded.
+    const saveSeq = tracker.beginWrite();
+    const overlappingRead = tracker.beginRead();
+    tracker.endWrite();
+    expect(tracker.tryApplyWrite(saveSeq)).toBe(true);
+    expect(tracker.canApplyRead(overlappingRead)).toBe(false);
+
+    // Case 2: refreshAll starts cleanly -> updateSettings starts and succeeds before refreshAll finishes ->
+    // late refreshAll MUST be discarded.
+    const earlierRead = tracker.beginRead();
+    const newerSave = tracker.beginWrite();
+    tracker.endWrite();
+    expect(tracker.tryApplyWrite(newerSave)).toBe(true);
+    expect(tracker.canApplyRead(earlierRead)).toBe(false);
+
+    // Case 3: theme save is issued, then model save is issued before theme returns.
+    // Theme succeeds first while model is still running, then model fails ->
+    // theme applies immediately, and post-error reconcile read succeeds once model fails.
+    const themeSeq = tracker.beginWrite();
+    const failingModelSeq = tracker.beginWrite();
+    expect(failingModelSeq).toBeGreaterThan(themeSeq);
+    tracker.endWrite(); // theme finishes
+    expect(tracker.tryApplyWrite(themeSeq)).toBe(true);
+    tracker.failWrite(failingModelSeq); // model fails
+    const postErrorRead = tracker.beginRead();
+    expect(tracker.canApplyRead(postErrorRead)).toBe(true);
+
+    // Case 4: slow model save and faster theme save complete out of order.
+    const slowModel = tracker.beginWrite();
+    const fastTheme = tracker.beginWrite();
+    tracker.endWrite(); // fast theme finishes first
+    expect(tracker.tryApplyWrite(fastTheme)).toBe(true);
+    tracker.endWrite(); // slow model finishes second
+    expect(tracker.tryApplyWrite(slowModel)).toBe(false);
+    const reconcileRead = tracker.beginRead();
+    expect(tracker.canApplyRead(reconcileRead)).toBe(true);
+
+    // Case 5: theme save (seq=1) is in flight while model save (seq=2) persists to disk
+    // and fails live-agent sync BEFORE theme save returns with stale model ->
+    // model's catch read is skipped while theme is in flight, theme MUST NOT apply stale
+    // settings, and theme's fallback reconcile read MUST succeed.
+    const staleTheme = tracker.beginWrite();
+    const earlyFailModel = tracker.beginWrite();
+    tracker.failWrite(earlyFailModel); // model fails first while theme is still in flight
+    const skippedCatchRead = tracker.beginRead();
+    expect(tracker.canApplyRead(skippedCatchRead)).toBe(false);
+    tracker.endWrite(); // theme finishes second with pre-model snapshot
+    expect(tracker.tryApplyWrite(staleTheme)).toBe(false);
+    const afterStaleThemeRead = tracker.beginRead();
+    expect(tracker.canApplyRead(afterStaleThemeRead)).toBe(true);
+
+    // Case 6: reverse failure order — model save (seq=1) fails first after persisting while
+    // theme save (seq=2) is still in flight and returns second with stale model ->
+    // theme MUST reconcile from backend rather than overwriting with stale model.
+    const firstFailModel = tracker.beginWrite();
+    const secondStaleTheme = tracker.beginWrite();
+    tracker.failWrite(firstFailModel);
+    const skippedFirstCatchRead = tracker.beginRead();
+    expect(tracker.canApplyRead(skippedFirstCatchRead)).toBe(false);
+    tracker.endWrite();
+    expect(tracker.tryApplyWrite(secondStaleTheme)).toBe(false);
+    const afterSecondThemeRead = tracker.beginRead();
+    expect(tracker.canApplyRead(afterSecondThemeRead)).toBe(true);
+
+    // Case 7: two concurrent writes both succeed in issue order (Rust lock order may differ) ->
+    // final draining write reconciles from backend so UI matches authoritative persisted settings.
+    const overlapA = tracker.beginWrite();
+    const overlapB = tracker.beginWrite();
+    tracker.endWrite();
+    expect(tracker.tryApplyWrite(overlapA)).toBe(true);
+    tracker.endWrite();
+    expect(tracker.tryApplyWrite(overlapB)).toBe(false);
+    const finalDrainRead = tracker.beginRead();
+    expect(tracker.canApplyRead(finalDrainRead)).toBe(true);
   });
 });
 

@@ -121,6 +121,27 @@ export function clearDraftIfUnchanged(
   return next;
 }
 
+export function transferDraft(
+  drafts: Map<string, string>,
+  fromKey: string,
+  toKey: string
+): Map<string, string> {
+  if (!fromKey || !toKey || fromKey === toKey) return drafts;
+  const pending = drafts.get(fromKey);
+  if (!pending) return drafts;
+  const next = new Map(drafts);
+  next.delete(fromKey);
+  next.set(toKey, mergeRestoredDraft(next.get(toKey), pending));
+  return next;
+}
+
+export function isSideChatDetachedError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /role changed|expected a side chat|not a side chat|record not found|session not found|deleted/i.test(
+    msg
+  );
+}
+
 export function folderCacheKey(
   folder: Pick<
     ProjectFolder,

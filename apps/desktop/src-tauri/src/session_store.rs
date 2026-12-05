@@ -91,13 +91,20 @@ impl SessionStore {
         }
         Ok(entries)
     }
-    pub fn lines(&self, id: &str) -> Result<Vec<String>> {
+    pub fn contents(&self, id: &str) -> Result<String> {
         let _g = self.gate.lock();
         match fs::read_to_string(self.path(id)?) {
-            Ok(s) => Ok(s.split_terminator('\n').map(str::to_owned).collect()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(vec![]),
+            Ok(s) => Ok(s),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
             Err(e) => Err(e.into()),
         }
+    }
+    pub fn lines(&self, id: &str) -> Result<Vec<String>> {
+        Ok(self
+            .contents(id)?
+            .split_terminator('\n')
+            .map(str::to_owned)
+            .collect())
     }
     pub fn remove(&self, id: &str) -> Result<()> {
         let _g = self.gate.lock();

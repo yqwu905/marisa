@@ -98,7 +98,7 @@ interface RightPanelShellProps {
   activeSideChatId: string | null;
   sideChatDraftsByKey: Map<string, string>;
   onChangeSideChatDraft: (key: string, value: string) => void;
-  onClearSubmittedSideChatDraft: (key: string, expectedRaw: string) => void;
+  onTransferSideChatDraft: (fromKey: string, toKey: string) => void;
   onRestoreSideChatDraft: (key: string, failedText: string) => void;
   messagesBySession: Record<string, ChatMessageView[]>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
@@ -162,7 +162,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
   activeSideChatId,
   sideChatDraftsByKey,
   onChangeSideChatDraft,
-  onClearSubmittedSideChatDraft,
+  onTransferSideChatDraft,
   onRestoreSideChatDraft,
   messagesBySession,
   liveSpeedBySession,
@@ -456,7 +456,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
             activeSideChatId={activeSideChatId}
             draftsByKey={sideChatDraftsByKey}
             onChangeDraft={onChangeSideChatDraft}
-            onClearSubmittedDraft={onClearSubmittedSideChatDraft}
+            onTransferDraft={onTransferSideChatDraft}
             onRestoreDraft={onRestoreSideChatDraft}
             messagesBySession={messagesBySession}
             liveSpeedBySession={liveSpeedBySession}

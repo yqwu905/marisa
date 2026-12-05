@@ -47,6 +47,8 @@ fn session(
     core.bindings.lock().insert(
         id(&s).into(),
         Binding {
+            history_digest: HistoryDigest::new(""),
+            retiring: false,
             read_only: false,
             generation: "peer".into(),
             project: id(project).into(),

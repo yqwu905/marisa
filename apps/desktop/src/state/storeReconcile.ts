@@ -156,16 +156,34 @@ export function collectProjectSeedSessionIds<T extends SubagentLinkLike>(
   return seeds;
 }
 
+export function resolveDeletedSessionIds<T extends SubagentLinkLike>(
+  seedIds: Iterable<string>,
+  sources: SessionGraphSources<T>,
+  exactIds = false
+): Set<string> {
+  if (exactIds) {
+    const exact = new Set<string>();
+    for (const id of seedIds) {
+      if (id) exact.add(id);
+    }
+    return exact;
+  }
+  return collectCascadeSessionIds(seedIds, sources);
+}
+
 export function pruneSessionList(
   prev: AgentSessionRecord[],
-  removedIds: ReadonlySet<string>
+  removedIds: ReadonlySet<string>,
+  exactIds = false
 ): AgentSessionRecord[] {
   if (removedIds.size === 0 || prev.length === 0) return prev;
-  const expanded = collectCascadeSessionIds(removedIds, {
-    sessions: prev,
-    sessionsByProject: {},
-    subagentsByParent: {},
-  });
+  const expanded = exactIds
+    ? removedIds
+    : collectCascadeSessionIds(removedIds, {
+        sessions: prev,
+        sessionsByProject: {},
+        subagentsByParent: {},
+      });
   const filtered = prev.filter((s) => !expanded.has(s.id));
   return filtered.length === prev.length ? prev : filtered;
 }

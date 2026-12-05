@@ -33,6 +33,15 @@ pub fn patch(mut record: Value, changes: &Value, allowed: &[&str]) -> Result<Val
     Ok(record)
 }
 pub const MAX_SUBAGENT_DEPTH: usize = 3;
+pub struct TurnLock {
+    session_id: String,
+    _file: File,
+}
+impl TurnLock {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+}
 pub struct Db(pub(crate) Mutex<Connection>, PathBuf);
 #[derive(Clone, Copy)]
 pub enum Table {
@@ -123,7 +132,7 @@ impl Db {
         Ok(self.1.join(crate::credentials::component(id)?))
     }
 
-    fn lock_file(&self, id: &str) -> Result<Option<File>> {
+    fn lock_file(&self, id: &str) -> Result<Option<TurnLock>> {
         let file = File::options()
             .read(true)
             .write(true)
@@ -131,13 +140,16 @@ impl Db {
             .truncate(false)
             .open(self.turn_lock_path(id)?)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => Ok(Some(TurnLock {
+                session_id: id.to_owned(),
+                _file: file,
+            })),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error.into()),
         }
     }
 
-    pub fn try_turn_lock(&self, id: &str) -> Result<Option<File>> {
+    pub fn try_turn_lock(&self, id: &str) -> Result<Option<TurnLock>> {
         // Serialize file creation with deletion so a late prompt cannot recreate a deleted lock.
         let mut connection = self.0.lock();
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -315,18 +327,20 @@ impl Db {
         Ok(saved)
     }
 
-    pub fn promote_side_chat(&self, id: &str, title: Option<String>) -> Result<Value> {
+    pub fn promote_side_chat(
+        &self,
+        id: &str,
+        title: Option<String>,
+        turn: &TurnLock,
+    ) -> Result<Value> {
+        ensure!(
+            turn.session_id() == id,
+            "Turn lock belongs to another session"
+        );
         let mut connection = self.0.lock();
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut chat = Self::read(&tx, Sessions, id)?;
         ensure!(chat["sessionKind"] == "side_chat", "Expected a Side Chat");
-        ensure!(
-            !matches!(
-                chat["status"].as_str(),
-                Some("starting" | "running" | "waiting_approval" | "waiting_input")
-            ),
-            "Side Chat is busy"
-        );
         let parent = Self::read(&tx, Sessions, field(&chat, "parentSessionId")?)?;
         for key in ["model", "thinkingLevel"] {
             if chat[key].is_null() {

@@ -34,8 +34,8 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateModal, type BlockedActiveWorkState } from "./components/UpdateModal";
 import { invokeCmd } from "./lib/tauri";
 import {
-  clearDraftIfUnchanged,
   folderCacheKey,
+  isSideChatDetachedError,
   isSideChatSession,
   isStandardSession,
   makeDiffPopoutId,
@@ -47,6 +47,7 @@ import {
   shouldShowRightPanel,
   sideChatDraftKey,
   toggleRightPanelState,
+  transferDraft,
   writeStoredRightPanelState,
   type CenterPopoutTab,
   type RightPanelId,
@@ -92,15 +93,10 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const clearSubmittedSideChatDraft = useCallback(
-    (key: string, expectedRaw: string) => {
-      if (!key) return;
-      setSideChatDraftsByKey((prev) =>
-        clearDraftIfUnchanged(prev, key, expectedRaw)
-      );
-    },
-    []
-  );
+  const transferSideChatDraft = useCallback((fromKey: string, toKey: string) => {
+    if (!fromKey || !toKey || fromKey === toKey) return;
+    setSideChatDraftsByKey((prev) => transferDraft(prev, fromKey, toKey));
+  }, []);
 
   const restoreSideChatDraft = useCallback((key: string, failedText: string) => {
     if (!key || !failedText) return;
@@ -582,10 +578,26 @@ export const App: React.FC = () => {
         sid = rec.id;
       }
     }
-    await store.sendPrompt(sid, text, streamingBehavior, {
-      expectedSessionKind: "side_chat",
-      expectedParentSessionId: activeSession.id,
-    });
+    try {
+      await store.sendPrompt(sid, text, streamingBehavior, {
+        expectedSessionKind: "side_chat",
+        expectedParentSessionId: activeSession.id,
+      });
+    } catch (err) {
+      if (isSideChatDetachedError(err)) {
+        const mainId = activeSession.id;
+        setActiveSideChatByMain((prev) => {
+          if (prev[mainId] !== sid) return prev;
+          const next = { ...prev };
+          delete next[mainId];
+          return next;
+        });
+        if (activeProject) {
+          void store.refreshProjectData(activeProject.id);
+        }
+      }
+      throw err;
+    }
   };
 
   const handleSendBtwFromMainChat = async (
@@ -608,7 +620,19 @@ export const App: React.FC = () => {
           expectedSessionKind: "side_chat",
           expectedParentSessionId: mainId,
         });
-      } catch {
+      } catch (err) {
+        if (isSideChatDetachedError(err)) {
+          setActiveSideChatByMain((prev) => {
+            if (prev[mainId] !== rec.id) return prev;
+            const next = { ...prev };
+            delete next[mainId];
+            return next;
+          });
+          if (activeProject) {
+            void store.refreshProjectData(activeProject.id);
+          }
+          return false;
+        }
         restoreSideChatDraft(sideChatDraftKey(mainId, rec.id), promptText);
         return true;
       }
@@ -1327,7 +1351,7 @@ export const App: React.FC = () => {
               activeSideChatId={activeSideChatId}
               sideChatDraftsByKey={sideChatDraftsByKey}
               onChangeSideChatDraft={setSideChatDraft}
-              onClearSubmittedSideChatDraft={clearSubmittedSideChatDraft}
+              onTransferSideChatDraft={transferSideChatDraft}
               onRestoreSideChatDraft={restoreSideChatDraft}
               messagesBySession={store.messagesBySession}
               liveSpeedBySession={store.liveSpeedBySession}

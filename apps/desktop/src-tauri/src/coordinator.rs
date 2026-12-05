@@ -2,7 +2,7 @@ mod side_chats;
 mod subagents;
 use crate::{
     credentials::{self, Vault},
-    db::{self, field, Db, Table::*},
+    db::{self, field, Db, Table::*, TurnLock},
     memory::Memory,
     model_settings::{ModelSettings, CUSTOM_PREFIX},
     models::*,
@@ -92,13 +92,43 @@ pub struct Node {
     generation: String,
     local_model_gateway: OnceCell<(String, String)>,
 }
+// Tracks the bytes this runtime has seen, including exactly one LF per appended entry.
+struct HistoryDigest {
+    sha: ring::digest::Context,
+    len: usize,
+}
+impl HistoryDigest {
+    fn new(contents: &str) -> Self {
+        let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
+        sha.update(contents.as_bytes());
+        Self {
+            sha,
+            len: contents.len(),
+        }
+    }
+    fn matches(&self, contents: &str) -> bool {
+        self.len == contents.len()
+            && self.sha.clone().finish().as_ref()
+                == ring::digest::digest(&ring::digest::SHA256, contents.as_bytes()).as_ref()
+    }
+    fn append(&mut self, lines: &[String]) {
+        for line in lines {
+            self.sha.update(line.as_bytes());
+            self.sha.update(b"\n");
+            self.len += line.len() + 1;
+        }
+    }
+}
+
 struct Binding {
+    history_digest: HistoryDigest,
+    retiring: bool,
     read_only: bool,
     generation: String,
     project: String,
     busy: bool,
-    turn_lock: Option<Arc<std::fs::File>>,
-    prompt_admission: Weak<std::fs::File>,
+    turn_lock: Option<Arc<TurnLock>>,
+    prompt_admission: Weak<TurnLock>,
     active_turn: Option<u64>,
     latest_turn: u64,
     closing: bool,
@@ -114,7 +144,7 @@ struct PendingApproval {
     reply: oneshot::Sender<ApprovalDecision>,
 }
 struct Turn {
-    turn_lock: Arc<std::fs::File>,
+    turn_lock: Arc<TurnLock>,
     ready: watch::Receiver<bool>,
     ended: bool,
     stop: CancellationToken,
@@ -752,13 +782,19 @@ impl Core {
         let key = (host.to_owned(), read_only);
         let n = self.nodes.lock().get(&key).cloned();
         if let Some(n) = n {
-            n.peer.close();
-            if let Some(mut exited) = n.exited.clone() {
-                tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|done| *done))
-                    .await
-                    .context("Timed out waiting for the local sidecar to exit")?
-                    .context("Could not confirm local sidecar exit")?;
+            {
+                let _events = self.notification_gate.lock();
+                let _input = self.input_gate.lock();
+                for binding in self
+                    .bindings
+                    .lock()
+                    .values_mut()
+                    .filter(|b| b.generation == n.generation)
+                {
+                    binding.retiring = true;
+                }
             }
+            self.wait_node_exit(&n).await?;
             self.nodes.lock().remove(&key);
             let ids: Vec<_> = self
                 .bindings
@@ -786,18 +822,57 @@ impl Core {
                     let _ = self.set_status(&id, "idle");
                 }
             }
-            if let Some(channel) = &n.remote_channel {
-                if let Err(error) = channel.close().await {
-                    if let Some(remote) = &n.remote {
-                        remote.peer.close();
-                    }
-                    return Err(error);
-                }
-            } else if let Some(r) = &n.remote {
-                r.close().await;
-            }
         }
         Ok(())
+    }
+
+    async fn wait_node_exit(&self, n: &Node) -> Result<()> {
+        n.peer.close();
+        if let Some(mut exited) = n.exited.clone() {
+            tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|done| *done))
+                .await
+                .context("Timed out waiting for the local sidecar to exit")?
+                .context("Could not confirm local sidecar exit")?;
+        } else if let Some(channel) = &n.remote_channel {
+            if let Err(error) = channel.close().await {
+                if let Some(remote) = &n.remote {
+                    remote.peer.close();
+                }
+                return Err(error);
+            }
+        } else if let Some(remote) = &n.remote {
+            remote.close().await?;
+        }
+        Ok(())
+    }
+
+    // Called under the host lifecycle lock. A false result means that only
+    // retiring the entire runtime could confirm the session has stopped.
+    async fn close_session_or_retire(
+        &self,
+        host: &str,
+        n: &Node,
+        id: &str,
+        turn: &Arc<TurnLock>,
+    ) -> Result<bool> {
+        let reply = n
+            .peer
+            .request("session.close", json!({"sessionId":id}))
+            .await;
+        if reply.as_ref().is_ok_and(|v| v["closed"].is_boolean()) {
+            return Ok(true);
+        }
+        log::warn!("Retiring runtime after unconfirmed session.close for {id}: {reply:?}");
+        {
+            let _events = self.notification_gate.lock();
+            let _input = self.input_gate.lock();
+            if let Some(b) = self.bindings.lock().get_mut(id) {
+                b.retiring = true;
+                b.turn_lock = Some(turn.clone());
+            }
+        }
+        Box::pin(self.stop_peer_and_dependents(host, n.read_only)).await?;
+        Ok(false)
     }
     fn ssh_servers(&self) -> Result<Vec<SshServer>> {
         self.db
@@ -1397,7 +1472,12 @@ impl Core {
         let session = self.reserve_session(&json!(input), None)?;
         let id = field(&session, "id")?;
         if let Err(error) = self
-            .open_admitted(id, &ExpectedRole::default(), &CancellationToken::new())
+            .open_admitted(
+                id,
+                &ExpectedRole::default(),
+                &CancellationToken::new(),
+                None,
+            )
             .await
         {
             self.delete_session(id).await?;
@@ -1446,8 +1526,13 @@ impl Core {
     #[cfg(test)]
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Arc<Node>> {
         let _permit = self.admit_work().await?;
-        self.open_admitted(id, &ExpectedRole::default(), &CancellationToken::new())
-            .await
+        self.open_admitted(
+            id,
+            &ExpectedRole::default(),
+            &CancellationToken::new(),
+            None,
+        )
+        .await
     }
 
     fn effective_settings(&self, session: &Value, project: &Value) -> Result<(Value, Value)> {
@@ -1471,6 +1556,7 @@ impl Core {
         id: &str,
         expected: &ExpectedRole,
         stop: &CancellationToken,
+        turn: Option<&Arc<TurnLock>>,
     ) -> Result<Arc<Node>> {
         let lock = self.lock(format!("session/{id}"));
         let _g = tokio::select! { biased;
@@ -1488,43 +1574,71 @@ impl Core {
         expected.check(&s)?;
         let host = field(&s, "nodeHost")?.to_owned();
         let read_only = s["sessionKind"] == "side_chat";
-        let node = self
-            .node_unless_cancelled(&host, read_only, false, stop)
-            .await?;
         let lifecycle = self.lock(format!("node/{host}"));
-        let _connected = tokio::select! { biased;
-            _ = stop.cancelled() => bail!("Delegation aborted"),
-            guard = lifecycle.lock() => guard,
-        };
-        ensure!(
-            self.nodes
-                .lock()
-                .get(&(host.clone(), read_only))
-                .is_some_and(|n| Arc::ptr_eq(n, &node) && n.read_only == read_only),
-            "session disconnected"
-        );
-        let mode = json!(self.db.effective_mode(&host, &s["approvalMode"])?);
-        if mode != s["approvalMode"] {
-            s = self.db.update::<AgentSessionRecord>(
-                Sessions,
-                id,
-                json!({"approvalMode":mode}),
-                &["approvalMode"],
-            )?;
-            expected.check(&s)?;
+        let mut refresh_turn = turn.cloned();
+        let (node, _connected, contents) = loop {
+            let node = self
+                .node_unless_cancelled(&host, read_only, false, stop)
+                .await?;
+            let _connected = tokio::select! { biased;
+                _ = stop.cancelled() => bail!("Delegation aborted"),
+                guard = lifecycle.lock() => guard,
+            };
             ensure!(
-                (s["sessionKind"] == "side_chat") == read_only,
-                "Session role changed; reload before sending"
+                self.nodes
+                    .lock()
+                    .get(&(host.clone(), read_only))
+                    .is_some_and(|n| Arc::ptr_eq(n, &node) && n.read_only == read_only),
+                "session disconnected"
             );
-        }
-        if self
-            .bindings
-            .lock()
-            .get(id)
-            .is_some_and(|b| b.generation == node.generation && b.read_only == read_only)
-        {
-            return Ok(node);
-        }
+            let mode = json!(self.db.effective_mode(&host, &s["approvalMode"])?);
+            if mode != s["approvalMode"] {
+                s = self.db.update::<AgentSessionRecord>(
+                    Sessions,
+                    id,
+                    json!({"approvalMode":mode}),
+                    &["approvalMode"],
+                )?;
+                expected.check(&s)?;
+                ensure!(
+                    (s["sessionKind"] == "side_chat") == read_only,
+                    "Session role changed; reload before sending"
+                );
+            }
+            let (contents, refresh_lock) = {
+                let _events = self.notification_gate.lock();
+                let contents = self.history.contents(id)?;
+                let _input = self.input_gate.lock();
+                let mut bindings = self.bindings.lock();
+                let Some(b) = bindings
+                    .get_mut(id)
+                    .filter(|b| b.generation == node.generation && b.read_only == read_only)
+                else {
+                    break (node, _connected, contents);
+                };
+                ensure!(!b.retiring, "Runtime retirement unconfirmed");
+                if b.history_digest.matches(&contents) {
+                    return Ok(node);
+                }
+                let Some(turn) = &refresh_turn else {
+                    refresh_turn = Some(Arc::new(
+                        self.db.try_turn_lock(id)?.context("Session is busy")?,
+                    ));
+                    continue; // Re-read the file under the newly acquired lock.
+                };
+                // A stale branch's final flush and closed event must not mutate the new turn.
+                b.retiring = true;
+                b.turn_lock = Some(turn.clone());
+                (contents, turn.clone())
+            };
+            if self
+                .close_session_or_retire(&host, &node, id, &refresh_lock)
+                .await?
+            {
+                self.bindings.lock().remove(id);
+                break (node, _connected, contents);
+            }
+        };
         let project = field(&s, "projectId")?;
         let folder = s["folderId"]
             .as_str()
@@ -1561,7 +1675,7 @@ impl Core {
             "rootSessionId": self.db.root_session_id(id)?,
             "cwd": folder.as_ref().and_then(|f|f["path"].as_str()),
             "context": {"project":project_record,"folders":self.db.list(Folders,Some(project))?,"currentFolder":folder,"linkedTask":task,"memoryIndexContent":self.memory.read(project,"MEMORY.md")?.unwrap_or_default()},
-            "initialJsonlLines": self.history.lines(id)?,
+            "initialJsonlLines": contents.split_terminator('\n').collect::<Vec<_>>(),
             "proxyConfig": proxy,
             "customModelGateway": custom_gateway,
             "effectiveModel": model, "effectiveThinkingLevel": thinking,
@@ -1581,6 +1695,8 @@ impl Core {
         self.bindings.lock().insert(
             id.into(),
             Binding {
+                history_digest: HistoryDigest::new(&contents),
+                retiring: false,
                 read_only,
                 generation: node.generation.clone(),
                 project: project.into(),
@@ -1636,6 +1752,10 @@ impl Core {
         status: &str,
         expected: &ExpectedRole,
     ) -> Result<()> {
+        ensure!(
+            !self.bindings.lock().get(id).is_some_and(|b| b.retiring),
+            "Runtime retirement unconfirmed"
+        );
         let s = self.db.update_if::<AgentSessionRecord>(
             Sessions,
             id,
@@ -1719,7 +1839,9 @@ impl Core {
             Some(lock) => lock,
             None => Arc::new(self.db.try_turn_lock(id)?.context("Session is busy")?),
         };
-        let n = self.open_admitted(id, &expected, stop).await?;
+        let n = self
+            .open_admitted(id, &expected, stop, Some(&turn_lock))
+            .await?;
         ensure!(
             expected
                 .kind
@@ -1753,7 +1875,9 @@ impl Core {
             let mut bindings = self.bindings.lock();
             let binding = bindings
                 .get_mut(id)
-                .filter(|b| b.generation == n.generation && b.read_only == n.read_only)
+                .filter(|b| {
+                    !b.retiring && b.generation == n.generation && b.read_only == n.read_only
+                })
                 .context("session disconnected")?;
             let already_running = binding.busy;
             binding.prompt_admission = Arc::downgrade(&turn_lock);
@@ -1785,18 +1909,24 @@ impl Core {
         if !accepted && !already_running {
             // A lost admission reply can leave the runtime working. Confirm that
             // it closed this session before publishing a terminal state.
-            if r.as_ref()
-                .is_err_and(|e| e.is::<tokio::time::error::Elapsed>())
+            if !n.peer.alive()
+                || r.as_ref()
+                    .is_err_and(|e| e.is::<tokio::time::error::Elapsed>())
                 || r.as_ref().is_ok_and(|v| !v["accepted"].is_boolean())
             {
-                let closed = n
-                    .peer
-                    .request("session.close", json!({"sessionId":id}))
-                    .await;
-                if !closed.as_ref().is_ok_and(|v| v["closed"].is_boolean()) {
-                    n.peer.close();
+                let host = field(&session, "nodeHost")?;
+                let lifecycle = self.lock(format!("node/{host}"));
+                let _connected = lifecycle.lock().await;
+                if self
+                    .nodes
+                    .lock()
+                    .get(&(host.into(), n.read_only))
+                    .is_some_and(|current| Arc::ptr_eq(current, &n))
+                {
+                    self.close_session_or_retire(host, &n, id, &turn_lock)
+                        .await?;
+                    self.release(id);
                 }
-                self.release(id);
             }
             self.set_status(id, "error")?;
         }
@@ -1813,11 +1943,14 @@ impl Core {
         Ok(accepted)
     }
     fn live_node(&self, id: &str) -> Option<Arc<Node>> {
+        self.bound_node(id).filter(|n| n.peer.alive())
+    }
+    fn bound_node(&self, id: &str) -> Option<Arc<Node>> {
         let gen = self.bindings.lock().get(id)?.generation.clone();
         self.nodes
             .lock()
             .values()
-            .find(|n| n.generation == gen && n.peer.alive())
+            .find(|n| n.generation == gen)
             .cloned()
     }
     pub async fn abort(&self, id: &str) -> Result<bool> {
@@ -2005,7 +2138,7 @@ impl Core {
                 closed.push((child.clone(), b.read_only));
             }
             self.cancel_pending(child, "Session closing");
-            if let Some(n) = self.live_node(child) {
+            if let Some(n) = self.bound_node(child) {
                 if let Err(e) = n
                     .peer
                     .request("session.close", json!({"sessionId":child}))
@@ -2015,8 +2148,16 @@ impl Core {
                         Ok(())
                     })
                 {
-                    n.peer.close();
-                    self.release(child);
+                    let row = self.db.get(Sessions, child)?;
+                    let host = field(&row, "nodeHost")?;
+                    let lifecycle = self.lock(format!("node/{host}"));
+                    let _connected = lifecycle.lock().await;
+                    if self
+                        .bound_node(child)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &n))
+                    {
+                        Box::pin(self.stop_peer_and_dependents(host, n.read_only)).await?;
+                    }
                     self.restore_preserved_sessions(&closed);
                     return Err(e);
                 }
@@ -2174,7 +2315,7 @@ impl Core {
     fn incoming(&self, gen: &str, method: &str, p: Value) -> Result<Value> {
         let id = field(&p, "sessionId")?;
         let _events = self.notification_gate.lock();
-        if !self.bindings.lock().contains_key(id) {
+        if self.bindings.lock().get(id).is_none_or(|b| b.retiring) {
             // The close reply can precede trailing notifications on a shared node.
             return Ok(Value::Null);
         }
@@ -2187,6 +2328,9 @@ impl Core {
         if method == "event.jsonlAppend" {
             let lines: Vec<String> = serde_json::from_value(p["lines"].clone())?;
             let entries = self.history.append(id, &lines)?;
+            if let Some(b) = self.bindings.lock().get_mut(id) {
+                b.history_digest.append(&lines);
+            }
             let result = serde::Deserialize::deserialize(&p)
                 .map_err(anyhow::Error::from)
                 .and_then(|metadata| {
@@ -2297,7 +2441,7 @@ impl Core {
         let id = &event.session_id;
         let _gate = self.input_gate.lock();
         let mut bindings = self.bindings.lock();
-        let Some(b) = bindings.get_mut(id) else {
+        let Some(b) = bindings.get_mut(id).filter(|b| !b.retiring) else {
             return Ok(());
         };
         if *status == SessionStatus::Running {
@@ -3093,6 +3237,197 @@ mod tests {
             .await?
             .parent_session_id
             .is_none());
+        Ok(())
+    }
+
+    fn shared_instance(root: &std::path::Path) -> Result<Arc<Core>> {
+        Core::new(root.into(), root.into(), Arc::new(|_, _| Ok(())))
+    }
+
+    fn project_session(core: &Core) -> Result<Value> {
+        let project = core
+            .db
+            .project(None, &json!({"name":"p"}), &ApprovalMode::Auto)?;
+        core.db
+            .session(&json!({"scope":"project","projectId":project["id"]}), None)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn double_rpc_timeout_keeps_turn_lock_until_process_exit() -> Result<()> {
+        for confirm_exit in [true, false] {
+            let root = tempfile::tempdir()?;
+            let owner = shared_instance(root.path())?;
+            let other = shared_instance(root.path())?;
+            let parent = project_session(&owner)?;
+            let chat = owner.db.session(
+                &json!({"scope":"project","sessionKind":"side_chat","projectId":parent["projectId"]}),
+                parent["id"].as_str(),
+            )?;
+            let id = field(&chat, "id")?;
+            // Answer ping/open, then stay alive beyond both RPC deadlines and stdin EOF.
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    r#"
+                    read -r ping && echo "$1"
+                    read -r open && echo "$2"
+                    read -r prompt && read -r close || exit 1
+                    exec sleep 30
+                "#,
+                    "runtime",
+                    &json!({"jsonrpc":"2.0","id":"host-1","result":{"sideChat":true}}).to_string(),
+                    &json!({"jsonrpc":"2.0","id":"host-2","result":{"sessionId":id}}).to_string(),
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let generation = db::id();
+            let peer = Peer::spawn_with_timeout(
+                child.stdout.take().unwrap(),
+                child.stdin.take().unwrap(),
+                owner.handler(generation.clone(), true),
+                Duration::from_millis(250),
+            );
+            let disconnected = peer.closed();
+            let (exit, exited) = watch::channel(false);
+            owner.nodes.lock().insert(
+                ("local".into(), true),
+                Arc::new(Node {
+                    generation,
+                    peer,
+                    read_only: true,
+                    remote: None,
+                    remote_channel: None,
+                    last_used: Mutex::new(Instant::now()),
+                    exited: Some(exited),
+                    local_model_gateway: OnceCell::new(),
+                }),
+            );
+            let observe = async {
+                tokio::time::timeout(Duration::from_secs(3), disconnected.cancelled()).await?;
+                assert_eq!(other.db.get(Sessions, id)?["status"], "running");
+                assert!(other
+                    .promote_side_chat(id, None)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("busy"));
+                assert!(child.try_wait()?.is_none());
+                if confirm_exit {
+                    child.kill().await?;
+                    assert!(child.try_wait()?.is_some());
+                    exit.send_replace(true);
+                }
+                drop(exit);
+                Ok::<_, anyhow::Error>(())
+            };
+            let (prompt, checked) = tokio::join!(
+                owner.prompt(id, "question", None, Default::default()),
+                observe
+            );
+            checked?;
+            let error = prompt.unwrap_err();
+            if confirm_exit {
+                assert!(error.is::<tokio::time::error::Elapsed>());
+                assert_eq!(other.db.get(Sessions, id)?["status"], "error");
+                other.promote_side_chat(id, None).await?;
+            } else {
+                assert!(error.to_string().contains("confirm local sidecar exit"));
+                assert_eq!(other.db.get(Sessions, id)?["status"], "running");
+                assert!(other.db.try_turn_lock(id)?.is_none());
+                child.kill().await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn already_open_instance_recovers_running_chat_after_owner_crash() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let owner = shared_instance(root.path())?;
+        let parent = project_session(&owner)?;
+        let (_runtime, _calls) = attach_role(&owner, "local", true);
+        let chat = owner
+            .create_side_chat(&serde_json::from_value(
+                json!({"parentSessionId":parent["id"]}),
+            )?)
+            .await?;
+        let lock = owner.db.try_turn_lock(&chat.id)?.unwrap();
+        owner.set_status(&chat.id, "running")?;
+        let other = shared_instance(root.path())?;
+        assert!(other.promote_side_chat(&chat.id, None).await.is_err());
+        drop(lock);
+        assert_eq!(other.db.get(Sessions, &chat.id)?["status"], "running");
+        let promoted = other.promote_side_chat(&chat.id, None).await?;
+        assert!(promoted.parent_session_id.is_none());
+        let row = other.db.get(Sessions, &chat.id)?;
+        assert_eq!(row["status"], "idle");
+        assert_eq!(row["sessionKind"], "standard");
+
+        let main_id = field(&parent, "id")?;
+        let lock = owner.db.try_turn_lock(main_id)?.unwrap();
+        owner.set_status(main_id, "running")?;
+        drop(lock);
+        let (_runtime, _calls) = attach(&other, "local");
+        assert!(
+            other
+                .prompt(main_id, "recover", None, Default::default())
+                .await?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn switching_instances_reopens_with_the_latest_conversation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let a = shared_instance(root.path())?;
+        let b = shared_instance(root.path())?;
+        let (pa, mut calls_a) = attach(&a, "local");
+        let (pb, mut calls_b) = attach(&b, "local");
+        let session = project_session(&a)?;
+        let id = field(&session, "id")?;
+        let header = json!({"type":"session","id":id}).to_string();
+        let message = |text: &str, parent: Option<&str>| {
+            json!({"type":"message","id":text,
+            "parentId":parent,"message":{"role":"user","content":text}})
+            .to_string()
+        };
+        let a1 = message("A1", None);
+        let b1 = message("B1", Some("A1"));
+        let settle = |peer: Peer, lines: Vec<String>| async move {
+            let status = |s| {
+                json!({"sessionId":id,"rootSessionId":id,"timestamp":"now",
+                "payload":{"kind":"status_changed","status":s,"turnId":1}})
+            };
+            peer.request("event.session", status("running")).await?;
+            peer.request("event.jsonlAppend", json!({"sessionId":id,"lines":lines}))
+                .await?;
+            peer.request("event.session", status("idle")).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        assert!(a.prompt(id, "A1", None, Default::default()).await?);
+        assert_eq!(calls_a.try_recv()?.0, "session.open");
+        assert_eq!(calls_a.try_recv()?.1["text"], "A1");
+        settle(pa.clone(), vec![header.clone(), a1.clone()]).await?;
+        a.open(id).await?;
+        assert!(calls_a.try_recv().is_err());
+        assert!(b.prompt(id, "B1", None, Default::default()).await?);
+        assert_eq!(
+            calls_b.try_recv()?.1["initialJsonlLines"],
+            json!([header, a1])
+        );
+        assert_eq!(calls_b.try_recv()?.1["text"], "B1");
+        settle(pb.clone(), vec![b1.clone()]).await?;
+        assert!(a.prompt(id, "A2", None, Default::default()).await?);
+        assert_eq!(calls_a.try_recv()?.0, "session.close");
+        let (method, reopened) = calls_a.try_recv()?;
+        assert_eq!(method, "session.open");
+        assert_eq!(reopened["initialJsonlLines"], json!([header, a1, b1]));
+        let (method, prompt) = calls_a.try_recv()?;
+        assert_eq!(method, "session.prompt");
+        assert_eq!(prompt["text"], "A2");
         Ok(())
     }
 
@@ -5188,13 +5523,11 @@ mod tests {
                 let disposed = disposed.clone();
                 let close_count = close_count.clone();
                 let peer_slot = peer_slot.clone();
-                let closed_events = closed_events.clone();
                 let parent_id = parent_id.clone();
                 move |method, params| {
                     let disposed = disposed.clone();
                     let close_count = close_count.clone();
                     let peer_slot = peer_slot.clone();
-                    let closed_events = closed_events.clone();
                     let parent_id = parent_id.clone();
                     async move {
                         match method.as_str() {
@@ -5204,7 +5537,7 @@ mod tests {
                                 // Deliver runtime's `status_changed: closed` notification before replying or stalling.
                                 let peer =
                                     peer_slot.lock().clone().context("missing runtime peer")?;
-                                peer.notify(
+                                peer.request(
                                     "event.session",
                                     json!({
                                         "sessionId": sid,
@@ -5214,13 +5547,6 @@ mod tests {
                                     }),
                                 )
                                 .await?;
-                                // Ensure the coordinator actually persisted `closed` before the close finishes/stalls.
-                                for _ in 0..50 {
-                                    if closed_events.lock().contains(&sid) {
-                                        break;
-                                    }
-                                    tokio::time::sleep(Duration::from_millis(5)).await;
-                                }
                                 if close_count.fetch_add(1, Ordering::SeqCst) == 0 {
                                     Ok(json!({"closed":true}))
                                 } else {
@@ -5234,7 +5560,7 @@ mod tests {
                     .boxed()
                 }
             }),
-            Duration::from_millis(300),
+            Duration::from_secs(1),
         );
         *peer_slot.lock() = Some(runtime.clone());
 

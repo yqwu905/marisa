@@ -45,7 +45,6 @@ import {
   beginPendingSnapshot,
   beginSessionSnapshot,
   captureStatusSeq,
-  collectCascadeSessionIds,
   collectFolderSeedSessionIds,
   collectProjectSeedSessionIds,
   createCommitBoundReleaseQueue,
@@ -58,6 +57,7 @@ import {
   isSessionDeleted,
   isSessionRecordDeleted,
   pruneSessionList,
+  resolveDeletedSessionIds,
   pruneSubagentsByParent,
   reconcileFolderSnapshot,
   reconcilePendingSnapshot,
@@ -802,13 +802,17 @@ export function useMarisaStore(): MarisaStore {
   const evictSessionsCascade = useCallback(
     (
       seedIds: Iterable<string>,
-      options?: { folderId?: string; projectId?: string }
+      options?: { folderId?: string; projectId?: string; exactIds?: boolean }
     ) => {
-      const deletedIds = collectCascadeSessionIds(seedIds, {
-        sessions: sessionsRef.current,
-        sessionsByProject: sessionsByProjectRef.current,
-        subagentsByParent: subagentsByParentRef.current,
-      });
+      const deletedIds = resolveDeletedSessionIds(
+        seedIds,
+        {
+          sessions: sessionsRef.current,
+          sessionsByProject: sessionsByProjectRef.current,
+          subagentsByParent: subagentsByParentRef.current,
+        },
+        Boolean(options?.exactIds)
+      );
       if (deletedIds.size === 0 && !options?.folderId && !options?.projectId) {
         return;
       }
@@ -823,12 +827,13 @@ export function useMarisaStore(): MarisaStore {
 
       if (deletedIds.size === 0) return;
 
-      setSessions((prev) => pruneSessionList(prev, deletedIds));
+      const exact = Boolean(options?.exactIds);
+      setSessions((prev) => pruneSessionList(prev, deletedIds, exact));
       setSessionsByProject((prev) => {
         let changed = false;
         const next: Record<string, AgentSessionRecord[]> = {};
         for (const [pid, list] of Object.entries(prev)) {
-          const pruned = pruneSessionList(list, deletedIds);
+          const pruned = pruneSessionList(list, deletedIds, exact);
           if (pruned !== list) changed = true;
           next[pid] = pruned;
         }
@@ -2103,9 +2108,38 @@ export function useMarisaStore(): MarisaStore {
     (sessionId: string) =>
       wrapErr(async () => {
         const res = await invokeCmd("delete_session", { sessionId });
-        evictSessionsCascade([sessionId, ...res.deletedSessionIds]);
+        // SQLite returns the exact authoritative set of deleted sessions; do not expand
+        // through stale client-side parentSessionId links or a concurrently promoted Side Chat
+        // could be tombstoned as deleted.
+        const exactDeleted = new Set<string>([
+          sessionId,
+          ...res.deletedSessionIds,
+        ]);
+        const survivingProjects = new Set<string>();
+        const recordSurviving = (list: readonly AgentSessionRecord[]) => {
+          for (const s of list) {
+            if (
+              s.parentSessionId &&
+              exactDeleted.has(s.parentSessionId) &&
+              !exactDeleted.has(s.id)
+            ) {
+              survivingProjects.add(s.projectId);
+            }
+          }
+        };
+        recordSurviving(sessionsRef.current);
+        for (const list of Object.values(sessionsByProjectRef.current)) {
+          recordSurviving(list);
+        }
+        evictSessionsCascade(exactDeleted, { exactIds: true });
+        if (
+          activeProjectRef.current &&
+          survivingProjects.has(activeProjectRef.current)
+        ) {
+          void refreshProjectData(activeProjectRef.current);
+        }
       }),
-    [evictSessionsCascade, wrapErr]
+    [evictSessionsCascade, refreshProjectData, wrapErr]
   );
 
   const sendPrompt = useCallback(

@@ -20,7 +20,12 @@ impl Core {
         };
         let id = field(&chat, "id")?;
         if let Err(error) = self
-            .open_admitted(id, &ExpectedRole::default(), &CancellationToken::new())
+            .open_admitted(
+                id,
+                &ExpectedRole::default(),
+                &CancellationToken::new(),
+                None,
+            )
             .await
         {
             self.delete_session(id).await?;
@@ -36,7 +41,7 @@ impl Core {
     ) -> Result<AgentSessionRecord> {
         let _permit = self.admit_work().await?;
         let _deletion = self.deletion_lock.lock().await;
-        let _turn = self.db.try_turn_lock(id)?.context("Side Chat is busy")?;
+        let turn = Arc::new(self.db.try_turn_lock(id)?.context("Side Chat is busy")?);
         let prompt = self.lock(format!("prompt/{id}"));
         let _prompt = prompt.lock().await;
         let session = self.lock(format!("session/{id}"));
@@ -46,28 +51,21 @@ impl Core {
         let s = self.db.get(Sessions, id)?;
         ensure!(s["sessionKind"] == "side_chat", "Expected a Side Chat");
         ensure!(
-            !matches!(
-                s["status"].as_str(),
-                Some("starting" | "running" | "waiting_approval" | "waiting_input")
-            ) && !self.bindings.lock().get(id).is_some_and(|b| b.busy),
+            !self.bindings.lock().get(id).is_some_and(|b| b.busy),
             "Side Chat is busy"
         );
-        if let Some(n) = self.live_node(id) {
-            let reply = n
-                .peer
-                .request("session.close", json!({"sessionId":id}))
-                .await;
-            if !reply.as_ref().is_ok_and(|v| v["closed"].is_boolean()) {
-                // A lost reply may mean the read-only runtime still owns this id.
-                n.peer.close();
-                self.release(id);
-                reply?;
-                bail!("Invalid session.close response");
-            }
+        let host = field(&s, "nodeHost")?;
+        let lifecycle = self.lock(format!("node/{host}"));
+        let _connected = lifecycle.lock().await;
+        if let Some(n) = self.bound_node(id) {
+            ensure!(
+                self.close_session_or_retire(host, &n, id, &turn).await?,
+                "Runtime retired after unconfirmed session.close"
+            );
         }
         self.release(id);
         Ok(serde_json::from_value(
-            self.db.promote_side_chat(id, title)?,
+            self.db.promote_side_chat(id, title, &turn)?,
         )?)
     }
 

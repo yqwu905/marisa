@@ -44,6 +44,7 @@ struct Observed {
     launches: usize,
     ports: Vec<u32>,
     agents: HashSet<ChannelId>,
+    agent_close_gate: Option<(CancellationToken, CancellationToken)>,
     terminated: bool,
     handle: Option<server::Handle>,
     sftp_sessions: usize,
@@ -386,6 +387,7 @@ impl server::Handler for Host {
                         async move {
                             ensure!(!fail_ping, "agent startup error");
                             if m == "runtime.listModels" { return Ok(json!({"models":[]})); }
+                            if m == "session.prompt" { return Ok(json!({"accepted":true})); }
                             if m == "session.open" { return Ok(json!({"sessionId":p["session"]["id"]})); }
                             ensure!(m == "runtime.ping", "unknown mock method");
                             let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true});
@@ -457,6 +459,11 @@ impl server::Handler for Host {
             }
         }
         if self.observed.lock().agents.remove(&id) {
+            let gate = self.observed.lock().agent_close_gate.take();
+            if let Some((received, proceed)) = gate {
+                received.cancel();
+                proceed.cancelled().await;
+            }
             self.observed.lock().terminated = true;
             s.exit_status_request(id, 0)?;
             s.eof(id)?;
@@ -477,6 +484,7 @@ enum SetupFault {
     Chmod,
     Disconnect,
     WithholdClose,
+    DelayAgentClose,
 }
 
 // A forced SSH transport shutdown can surface as an aborted or reset socket
@@ -713,6 +721,101 @@ fn contained_read_interpreters_agree_on_literal_paths_modes_and_symlinks() -> Re
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn contained_read_falls_back_to_perl_when_python3_shim_fails() -> Result<()> {
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+        process::Command,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let bin = tmp.path().join("bin");
+    let root = tmp.path().join("repo");
+    fs::create_dir(&bin)?;
+    fs::create_dir(&root)?;
+    symlink("/bin/sh", bin.join("sh"))?;
+    let perl = Command::new("/bin/sh")
+        .args(["-c", "command -v perl"])
+        .output()?;
+    ensure!(perl.status.success(), "test requires perl");
+    symlink(std::str::from_utf8(&perl.stdout)?.trim(), bin.join("perl"))?;
+    fs::write(
+        bin.join("python3"),
+        "#!/bin/sh\necho broken shim >&2\nexit 1\n",
+    )?;
+    fs::set_permissions(bin.join("python3"), fs::Permissions::from_mode(0o755))?;
+    fs::write(root.join("file"), "data")?;
+    symlink("file", root.join("link"))?;
+    let run = |name| {
+        Command::new("/bin/sh")
+            .env("PATH", &bin)
+            .args([
+                "-c",
+                &ssh::contained_read_command(root.to_str().unwrap(), name),
+            ])
+            .output()
+    };
+    let regular = run("file")?;
+    assert!(regular.status.success() && regular.stderr.is_empty());
+    assert_eq!(regular.stdout, b"100644\ndata");
+    let link = run("link")?;
+    assert!(!link.status.success() && link.stdout.is_empty());
+    Ok(())
+}
+
+async fn check_disconnect_lock(
+    core: &Arc<coordinator::Core>,
+    root: &std::path::Path,
+    id: &str,
+    state: &Shared,
+) -> Result<()> {
+    let other = coordinator::Core::new(root.into(), root.into(), Arc::new(|_, _| Ok(())))?;
+    let project = core
+        .db
+        .project(None, &json!({"name":"peers"}), &models::ApprovalMode::Auto)?;
+    let folder = core.db.folder(None, &json!({"projectId":project["id"],"alias":"remote","locationType":"ssh","sshServerId":id,"path":"/app"}))?;
+    let main = core.db.session(
+        &json!({"projectId":project["id"],"scope":"folder","folderId":folder["id"]}),
+        None,
+    )?;
+    let chat = core
+        .create_side_chat(&serde_json::from_value(
+            json!({"parentSessionId":main["id"]}),
+        )?)
+        .await?;
+    assert!(
+        core.prompt(&chat.id, "turn", None, Default::default())
+            .await?
+    );
+    let received = CancellationToken::new();
+    let proceed = CancellationToken::new();
+    state.lock().agent_close_gate = Some((received.clone(), proceed.clone()));
+    let probe = async {
+        received.cancelled().await;
+        assert_eq!(
+            other.db.get(db::Table::Sessions, &chat.id)?["status"],
+            "running"
+        );
+        assert!(other
+            .promote_side_chat(&chat.id, None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("busy"));
+        proceed.cancel();
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(core.disconnect(id), probe)?;
+    assert_eq!(
+        other.db.get(db::Table::Sessions, &chat.id)?["status"],
+        "idle"
+    );
+    other.promote_side_chat(&chat.id, None).await?;
+    Ok(())
+}
+
 async fn run(method: &str, fault: SetupFault) -> Result<()> {
     let fail_ping = fault == SetupFault::Ping;
     let stall_upload = fault == SetupFault::Upload;
@@ -860,7 +963,7 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
             assert_eq!(observed.upload, b"packaged fixture");
             assert_eq!(observed.launches, 1);
         }
-        remote.close().await;
+        remote.close().await?;
         check_fixture_disconnect(server.await?)?;
         return Ok(());
     }
@@ -872,6 +975,11 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         if reuse_legacy || fail_ping { 2 } else { 1 }
     );
     assert_eq!(state.lock().closed_chmod, stall_chmod);
+    if fault == SetupFault::DelayAgentClose {
+        Box::pin(check_disconnect_lock(&core, root.path(), id, &state)).await?;
+        check_fixture_disconnect(server.await?)?;
+        return Ok(());
+    }
     if reconnect {
         assert_eq!(state.lock().sftp_sessions, 2);
         assert_eq!(state.lock().upload, b"packaged fixture");
@@ -982,6 +1090,14 @@ async fn run(method: &str, fault: SetupFault) -> Result<()> {
         assert!(state.lock().agents.is_empty());
     }
     Ok(())
+}
+#[tokio::test]
+async fn remote_disconnect_keeps_turn_lock_until_channel_close() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        run("key", SetupFault::DelayAgentClose),
+    )
+    .await?
 }
 #[tokio::test]
 async fn legacy_ssh_agent_is_redeployed_before_gateway_and_pty_use() -> Result<()> {

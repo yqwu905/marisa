@@ -18,7 +18,7 @@ import { ToolCallIntent } from "./ToolCallIntent";
 import { ModelPicker } from "./ModelPicker";
 import { OptionPicker } from "./OptionPicker";
 import { effortLabel, resolveSelectedThinkingLevel } from "../lib/picker";
-import { sideChatDraftKey } from "../lib/rightPanel";
+import { isSideChatDetachedError, sideChatDraftKey } from "../lib/rightPanel";
 
 export { sideChatDraftKey };
 
@@ -30,7 +30,7 @@ interface SideChatPanelProps {
   activeSideChatId: string | null;
   draftsByKey: Map<string, string>;
   onChangeDraft: (key: string, value: string) => void;
-  onClearSubmittedDraft: (key: string, expectedRaw: string) => void;
+  onTransferDraft: (fromKey: string, toKey: string) => void;
   onRestoreDraft: (key: string, failedText: string) => void;
   messagesBySession: Record<string, ChatMessageView[]>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
@@ -59,7 +59,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   activeSideChatId,
   draftsByKey,
   onChangeDraft,
-  onClearSubmittedDraft,
+  onTransferDraft,
   onRestoreDraft,
   messagesBySession,
   liveSpeedBySession,
@@ -162,21 +162,44 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
     const submitKey = draftKey;
     if (!text || !submitKey || sending) return;
     markSending(submitKey, true);
+    onChangeDraft(submitKey, "");
     let targetSideChatId = activeSideChat?.id ?? null;
     let targetKey = submitKey;
     try {
       if (!targetSideChatId) {
-        const created = await onCreateSideChat();
-        if (!created) return;
+        let created: AgentSessionRecord | null = null;
+        try {
+          created = await onCreateSideChat();
+        } catch {
+          onRestoreDraft(submitKey, text);
+          return;
+        }
+        if (!created) {
+          onRestoreDraft(submitKey, text);
+          return;
+        }
         targetSideChatId = created.id;
         targetKey = sideChatDraftKey(mainSession.id, targetSideChatId);
         markSending(targetKey, true);
+        onTransferDraft(submitKey, targetKey);
       }
-      onClearSubmittedDraft(submitKey, rawInput);
       try {
         await onSendSidePrompt(text, targetSideChatId, streamingBehavior);
-      } catch {
-        onRestoreDraft(targetKey, text);
+      } catch (err) {
+        if (isSideChatDetachedError(err)) {
+          const fallbackChat =
+            sideChats.find((s) => s.id !== targetSideChatId) ?? null;
+          const fallbackKey = sideChatDraftKey(
+            mainSession.id,
+            fallbackChat?.id ?? null
+          );
+          if (fallbackKey !== targetKey) {
+            onTransferDraft(targetKey, fallbackKey);
+          }
+          onRestoreDraft(fallbackKey, text);
+        } else {
+          onRestoreDraft(targetKey, text);
+        }
       }
     } finally {
       markSending(submitKey, false);

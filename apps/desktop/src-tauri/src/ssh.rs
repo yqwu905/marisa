@@ -688,11 +688,13 @@ impl SetupChannel {
     }
 
     pub(crate) async fn close(&self) -> Result<()> {
-        close_setup_channel(&self.writer, async {
-            self.closed.cancelled().await;
-            Ok(())
-        })
-        .await
+        tokio::select! { biased;
+            _ = self.closed.cancelled() => Ok(()),
+            result = close_setup_channel(&self.writer, async {
+                self.closed.cancelled().await;
+                Ok(())
+            }) => result,
+        }
     }
 }
 
@@ -924,7 +926,7 @@ impl Remote {
         .await
         .context("Timed out opening the SSH directory browser")?
     }
-    pub async fn close(&self) {
+    pub async fn close(&self) -> Result<()> {
         self.closing.cancel();
         self.pty_tasks.close();
         self.peer.close();
@@ -939,8 +941,8 @@ impl Remote {
         {
             log::warn!("SSH agent or PTY did not finish within the shutdown grace period");
         }
+        let agent_closed = self.process.close().await;
         let _ = tokio::time::timeout(grace, async {
-            let _ = self.process.writer.close().await;
             let _ = self.sftp.close().await;
             let _ = self.sftp_channel.writer.close().await;
         })
@@ -951,6 +953,7 @@ impl Remote {
                 .disconnect(Disconnect::ByApplication, "Marisa disconnected", "en"),
         )
         .await;
+        agent_closed
     }
     pub async fn exec_output(
         &self,
@@ -1125,10 +1128,11 @@ close STDOUT or die "close: $!";
 "#;
     let python = quote(PYTHON);
     let perl = quote(PERL);
+    let probe = quote("import os,stat,sys; sys.exit(0 if all(hasattr(os,k) for k in ('O_NOFOLLOW','O_NONBLOCK','O_DIRECTORY','fchdir')) else 1)");
     let script = format!(
-        "if command -v python3 >/dev/null 2>&1; then exec python3 -EsS -c {python} \"$@\"; \
-        elif command -v perl >/dev/null 2>&1; then exec perl -e {perl} -- \"$@\"; \
-        elif command -v python >/dev/null 2>&1; then exec python -EsS -c {python} \"$@\"; \
+        "if python3 -EsS -c {probe} >/dev/null 2>&1; then exec python3 -EsS -c {python} \"$@\"; \
+        elif perl -MFcntl=O_RDONLY,O_NOFOLLOW,O_NONBLOCK,O_DIRECTORY -e 1 >/dev/null 2>&1; then exec perl -e {perl} -- \"$@\"; \
+        elif python -EsS -c {probe} >/dev/null 2>&1; then exec python -EsS -c {python} \"$@\"; \
         else echo 'Contained file read requires python3, perl, or python' >&2; exit 127; fi"
     );
     format!(

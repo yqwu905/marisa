@@ -4,6 +4,7 @@ import {
   clearDraftIfUnchanged,
   deriveSideChatTitle,
   folderCacheKey,
+  isSideChatDetachedError,
   isSideChatSession,
   isStandardSession,
   makeDiffPopoutId,
@@ -16,6 +17,7 @@ import {
   RIGHT_PANEL_STORAGE_KEYS,
   shouldShowRightPanel,
   toggleRightPanelState,
+  transferDraft,
   writeStoredRightPanelState,
   type TerminalInstance,
 } from "../rightPanel";
@@ -26,9 +28,11 @@ import {
   beginSessionSnapshot,
   createSessionStatusTracker,
   endSessionSnapshot,
+  pruneSessionList,
   reconcileSessionSnapshot,
   recordSessionsDeleted,
   recordSessionStatusEvent,
+  resolveDeletedSessionIds,
 } from "../../state/storeReconcile";
 
 function folder(id: string, alias: string): ProjectFolder {
@@ -274,6 +278,61 @@ describe("rightPanel helpers", () => {
     expect(merged[0].parentSessionId).toBeNull();
   });
 
+  it("does not tombstone a concurrently promoted Side Chat when deleting its former parent using exact backend IDs", () => {
+    const tracker = createSessionStatusTracker();
+    const cachedParent = session({
+      id: "main-1",
+      sessionKind: "standard",
+      parentSessionId: null,
+      title: "Main",
+    });
+    const staleCachedSideChat = session({
+      id: "sc-1",
+      sessionKind: "side_chat",
+      parentSessionId: "main-1",
+      title: "Side Chat",
+    });
+    const freshPromoted = session({
+      id: "sc-1",
+      sessionKind: "standard",
+      parentSessionId: null,
+      title: "Promoted Elsewhere",
+    });
+
+    // Backend atomic delete_session only deleted main-1 (sc-1 survived promotion).
+    const deletedIds = resolveDeletedSessionIds(
+      ["main-1"],
+      {
+        sessions: [cachedParent, staleCachedSideChat],
+        sessionsByProject: { "proj-1": [cachedParent, staleCachedSideChat] },
+        subagentsByParent: {},
+      },
+      true
+    );
+    expect(Array.from(deletedIds)).toEqual(["main-1"]);
+    recordSessionsDeleted(tracker, deletedIds);
+    const afterPrune = pruneSessionList(
+      [cachedParent, staleCachedSideChat],
+      deletedIds,
+      true
+    );
+    expect(afterPrune.map((s) => s.id)).toEqual(["sc-1"]);
+
+    // Subsequent fresh snapshot reflects the promoted chat and must stay visible.
+    const lease = beginSessionSnapshot(tracker);
+    const merged = reconcileSessionSnapshot(
+      tracker,
+      afterPrune,
+      [freshPromoted],
+      "proj-1",
+      lease.startSeq
+    );
+    endSessionSnapshot(tracker, lease.token);
+    expect(merged.map((s) => s.id)).toEqual(["sc-1"]);
+    expect(merged[0].sessionKind).toBe("standard");
+    expect(merged[0].parentSessionId).toBeNull();
+  });
+
   it("handles prototype-named directories safely in file tree filtering", () => {
     const map = new Map<string, FileEntry[]>();
     const ctorDir: FileEntry = {
@@ -342,6 +401,23 @@ describe("rightPanel helpers", () => {
       "original"
     );
     expect(preservedEdited.get("side:main-1:sc-1")).toBe("edited while creating");
+
+    // Text typed under pre-creation key transfers cleanly to the newly created Side Chat key
+    const midCreate = new Map<string, string>([["new:main-1", "typed during create"]]);
+    const transferred = transferDraft(midCreate, "new:main-1", "side:main-1:sc-1");
+    expect(transferred.has("new:main-1")).toBe(false);
+    expect(transferred.get("side:main-1:sc-1")).toBe("typed during create");
+    expect(
+      mergeRestoredDraft(transferred.get("side:main-1:sc-1"), "failed first prompt")
+    ).toBe("failed first prompt\ntyped during create");
+
+    // Detached/promoted errors are recognized so drafts return to a visible composer
+    expect(
+      isSideChatDetachedError(new Error("Session role changed; reload before sending"))
+    ).toBe(true);
+    expect(isSideChatDetachedError(new Error("Expected a Side Chat"))).toBe(true);
+    expect(isSideChatDetachedError(new Error("sessions record not found"))).toBe(true);
+    expect(isSideChatDetachedError(new Error("upstream 502 bad gateway"))).toBe(false);
   });
 
   it("assigns monotonic reusable terminal labels per folder", () => {

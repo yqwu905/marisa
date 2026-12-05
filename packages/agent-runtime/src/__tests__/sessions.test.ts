@@ -106,16 +106,24 @@ it("starts and cancels ChatGPT OAuth in the local sidecar", async () => {
 const model = "claude-haiku-4-5";
 type ToolUse = { name: string; input: Record<string, unknown> };
 const edit: ToolUse = { name: "edit", input: { path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] } };
-function anthropicStream(tool?: ToolUse) {
+function anthropicStream(tool?: ToolUse | ToolUse[], text = "done") {
   const events: [string, object][] = [
     ["message_start", { message: { id: "msg", type: "message", role: "assistant", model, content: [],
       stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 0 } } }],
-    ["content_block_start", { index: 0, content_block: tool ? { type: "tool_use", id: "tool-id", name: tool.name, input: {} } : { type: "text", text: "" } }],
-    ["content_block_delta", { index: 0, delta: tool ? { type: "input_json_delta", partial_json: JSON.stringify(tool.input) } : { type: "text_delta", text: "done" } }],
-    ["content_block_stop", { index: 0 }],
+  ];
+  for (const [index, part] of (Array.isArray(tool) ? tool : [tool]).entries()) {
+    events.push(
+      ["content_block_start", { index, content_block: part
+        ? { type: "tool_use", id: index ? "tool-" + index : "tool-id", name: part.name, input: {} } : { type: "text", text: "" } }],
+      ["content_block_delta", { index, delta: part
+        ? { type: "input_json_delta", partial_json: JSON.stringify(part.input) } : { type: "text_delta", text } }],
+      ["content_block_stop", { index }],
+    );
+  }
+  events.push(
     ["message_delta", { delta: { stop_reason: tool ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 6 } }],
     ["message_stop", {}],
-  ];
+  );
   return events.map(([type, data]) => "event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n").join("");
 }
 
@@ -546,6 +554,57 @@ it("changes the model and mode of an in-flight classification over session RPC",
     await rt.settled;
     expect(await readFile(join(home, "sample.txt"), "utf8")).toBe("after");
     expect(rt.inputTurns).toEqual([1]);
+  } finally {
+    if (rt.child.exitCode === null && !rt.child.signalCode) rt.child.kill("SIGKILL");
+    await rt.exited;
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 12000);
+
+it.each([false, true])("rechecks a smart-approved tool before Pi executes its parallel batch (approve=%s)", async approved => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-batch-"));
+  const target = join(home, "result.txt");
+  const intent = "Write the result.";
+  let prompted = false;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (body.includes("Review this proposed coding tool action")) {
+      res.end(anthropicStream(undefined, JSON.stringify({ decision: "allow", reason: "workspace output" })));
+    } else {
+      res.end(anthropicStream(prompted ? undefined : [
+        { name: "bash", input: { command: "printf approved > result.txt", intent } },
+        { name: "bash", input: { command: "echo ../" } },
+      ]));
+      prompted = true;
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const rt = start("remote-agent", home, {}, false);
+  try {
+    const p = openParams("folder");
+    p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.session.approvalMode = "smart";
+    p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
+      llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+    await writeFile(target, "original");
+    await rt.call("session.open", p);
+    await rt.call("session.prompt", { sessionId: "s", text: "run both tools" });
+    await vi.waitFor(() => expect(rt.approval).toMatchObject({ toolCallId: "tool-1", source: "smart_escalated" }));
+    expect(await readFile(target, "utf8")).toBe("original");
+    await rt.call("session.updateConfig", { sessionId: "s", approvalMode: "ask" });
+    await rt.call("approval.resolve", { requestId: rt.approval.id, approved: true, approvedByUser: true });
+    await vi.waitFor(() => expect(rt.approval).toMatchObject({ toolCallId: "tool-id", source: "ask_mode", intent }));
+    expect(await readFile(target, "utf8")).toBe("original");
+    await rt.call("approval.resolve", { requestId: rt.approval.id, approved, approvedByUser: approved });
+    await rt.settled;
+    expect(rt.inputTurns).toEqual([1, 1]);
+    expect(await readFile(target, "utf8")).toBe(approved ? "approved" : "original");
   } finally {
     if (rt.child.exitCode === null && !rt.child.signalCode) rt.child.kill("SIGKILL");
     await rt.exited;

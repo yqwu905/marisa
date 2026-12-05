@@ -7,8 +7,9 @@ import {
   createAgentSession, createBashToolDefinition, createEditToolDefinition, createFindToolDefinition,
   createGrepToolDefinition, createLsToolDefinition, createReadToolDefinition, createWriteToolDefinition,
   DefaultResourceLoader, defineTool, getAgentDir, ModelRuntime,
-  SessionManager, SettingsManager, type AgentSession, type FileEntry,
+  SessionManager, SettingsManager, type AgentSession, type FileEntry, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import type { TSchema } from "typebox";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { MessageTokenUsage, RuntimeRpcMethods, SessionEventPayload } from "@marisa/shared";
 import { ApprovalPolicy, modelClassifier } from "./approval.js";
@@ -252,11 +253,21 @@ export class SessionHub {
       payload: payload.kind === "status_changed" && turnId !== undefined ? { ...payload, turnId } : payload,
     });
     const coordinator = session.scope === "project";
+    let pi: AgentSession | undefined;
+    const approval = new ApprovalPolicy(this.host, { sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
+      modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn, session.approvalMode);
+    const guarded = <Params extends TSchema, Details, State>(tool: ToolDefinition<Params, Details, State>) => defineTool({
+      ...tool,
+      async execute(id, input, signal, update, ctx) {
+        await approval.verifyBeforeExecute(id, signal, { name: tool.name, args: input });
+        return tool.execute(id, input, signal, update, ctx);
+      },
+    });
     const nativeTools = coordinator ? [] : [
       defineTool(createReadToolDefinition(cwd, { autoResizeImages: settings.getImageAutoResize() })),
-      defineTool(createWriteToolDefinition(cwd)),
-      defineTool(createEditToolDefinition(cwd)),
-      defineTool(createBashToolDefinition(cwd, remote ? { spawnHook: bashProxyHook(proxyConfig) } : {
+      guarded(createWriteToolDefinition(cwd)),
+      guarded(createEditToolDefinition(cwd)),
+      guarded(createBashToolDefinition(cwd, remote ? { spawnHook: bashProxyHook(proxyConfig) } : {
         commandPrefix: settings.getShellCommandPrefix(), shellPath: settings.getShellPath(),
       })),
       defineTool(createGrepToolDefinition(cwd)),
@@ -268,9 +279,6 @@ export class SessionHub {
     const tools = [...nativeTools, ...marisaTools(this.host, session), questions.tool(this.host, {
       sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
     }, currentTurn)];
-    let pi: AgentSession | undefined;
-    const approval = new ApprovalPolicy(this.host, { sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
-      modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn, session.approvalMode);
     const loader = new DefaultResourceLoader({
       cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
       additionalSkillPaths: session.scope !== "project" && existsSync(skillDir) ? [skillDir] : [],
@@ -316,6 +324,8 @@ export class SessionHub {
           live.acceptingQueue = true;
         }
         if (event.type === "agent_end") live.acceptingQueue = false;
+        if (event.type === "tool_execution_end") approval.clearPrepared(event.toolCallId);
+        if (event.type === "agent_end" || event.type === "agent_settled") approval.clearPrepared();
         flush();
         if (event.type === "tool_execution_end" && event.isError && event.toolName === "ask_user_question") {
           const result = questions.validationResult(event.toolCallId);
@@ -348,7 +358,7 @@ export class SessionHub {
   private updateApprovalModel(live: Live, model: Open["smartApprovalModel"]) {
     if (model === undefined || model === live.params.smartApprovalModel) return;
     live.params.smartApprovalModel = model;
-    if (live.params.session.approvalMode === "smart") live.approval.restartClassifiers();
+    live.approval.restartClassifiers();
   }
 
   private async prompt(live: Live, p: Methods["session.prompt"]["params"]) {

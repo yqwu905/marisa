@@ -354,6 +354,7 @@ export interface ApprovalRequest {
 }
 
 export interface ApprovalDecision {
+  approvedByUser?: boolean;
   requestId: string;
   approved: boolean;
   reason?: string | null;

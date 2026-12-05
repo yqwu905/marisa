@@ -37,14 +37,7 @@ pub async fn get_settings(c: App<'_>) -> Reply<AppSettings> {
 }
 #[tauri::command]
 pub async fn update_settings(c: App<'_>, settings: Value) -> Reply<AppSettings> {
-    if settings.get("smartApprovalModel").is_none() {
-        return Ok(c.update_settings(&settings)?);
-    }
-    let (saved, model_changed) = c.save_settings(&settings)?;
-    if model_changed {
-        c.sync_smart_approval_model().await;
-    }
-    Ok(saved)
+    Ok(c.save_runtime_settings(&settings).await?)
 }
 #[tauri::command]
 pub async fn list_models(c: App<'_>) -> Reply<Vec<ModelCatalogItem>> {

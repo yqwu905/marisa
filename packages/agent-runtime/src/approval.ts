@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -85,6 +86,9 @@ export function modelClassifier(runtime: ModelRuntime, selectModel: () => Model<
 export class ApprovalPolicy {
   private pending = new Map<string, (decision: ApprovalDecision) => void>();
 
+  private policyVersion = 0;
+  private prepared = new Map<string, { call: ToolCall; version: number; mode: ApprovalMode; approvedByUser: boolean }>();
+
   private classifiers = new Set<AbortController>();
 
   constructor(private host: HostClient, private context: Context, private classify: Classifier, private currentTurn: () => number, private mode: ApprovalMode) {}
@@ -96,7 +100,30 @@ export class ApprovalPolicy {
   }
 
   restartClassifiers() {
+    this.policyVersion++;
     for (const controller of this.classifiers) controller.abort();
+  }
+
+  clearPrepared(toolCallId?: string) {
+    if (toolCallId === undefined) this.prepared.clear();
+    else this.prepared.delete(toolCallId);
+  }
+
+  async verifyBeforeExecute(toolCallId: string, signal?: AbortSignal, executing?: { name: string; args: unknown }) {
+    while (true) {
+      signal?.throwIfAborted();
+      const entry = this.prepared.get(toolCallId);
+      if (!entry) throw new Error("Tool call has no active approval");
+      if (executing && (executing.name !== entry.call.toolName || !isDeepStrictEqual(executing.args, splitToolArguments(entry.call.input).args))) {
+        throw new Error("Prepared approval does not match this tool call");
+      }
+      if (entry.approvedByUser || entry.version === this.policyVersion || this.mode === "auto") {
+        this.prepared.delete(toolCallId);
+        return;
+      }
+      const result = await this.check(entry.call, signal);
+      if (result?.block) throw new Error(result.reason || "Approval denied");
+    }
   }
 
   resolve(decision: ApprovalDecision) {
@@ -109,13 +136,18 @@ export class ApprovalPolicy {
   async check(call: ToolCall, signal?: AbortSignal): Promise<ToolCallEventResult | undefined> {
     if (!["bash", "write", "edit"].includes(call.toolName)) return;
     try {
+      this.prepared.delete(call.toolCallId);
       const turnId = this.currentTurn();
       const { args, intent } = splitToolArguments(call.input);
       const action = { ...call, input: args };
       while (true) {
         signal?.throwIfAborted();
         const mode = this.mode;
-        if (mode === "auto") return;
+        const version = this.policyVersion;
+        const prepare = (approvedByUser = false): undefined => {
+          this.prepared.set(call.toolCallId, { call, version, mode, approvedByUser });
+        };
+        if (mode === "auto") return prepare();
         let riskSummary: string | null = null;
         if (mode === "smart") {
           riskSummary = obviousRisk(action, this.context.cwd) ?? null;
@@ -135,7 +167,7 @@ export class ApprovalPolicy {
                   .finally(() => judgeSignal.removeEventListener("abort", abort));
               });
               judgeSignal.throwIfAborted();
-              if (verdict.decision === "allow") return;
+              if (verdict.decision === "allow") return prepare();
               riskSummary = verdict.reason;
             } catch {
               signal?.throwIfAborted();
@@ -161,7 +193,7 @@ export class ApprovalPolicy {
           if (decision.requestId !== request.id || decision.approved !== true) {
             return { block: true, reason: decision.reason || "Approval denied" };
           }
-          return;
+          return prepare(decision.approvedByUser === true);
         } finally {
           this.pending.delete(request.id);
           cancel.abort();

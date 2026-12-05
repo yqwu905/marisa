@@ -51,6 +51,8 @@ fn session(
             project: id(project).into(),
             active_turn: None,
             latest_turn: 0,
+            policy_unconfirmed: false,
+            smart_approval_model_gen: 1,
             busy: false,
             closing: false,
         },

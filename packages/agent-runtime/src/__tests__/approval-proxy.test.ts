@@ -95,6 +95,27 @@ it("discards a completed allow if the policy changes before the verdict is consu
   expect(call.mock.calls[0][1].request.source).toBe("ask_mode");
 });
 
+it("invalidates a prepared classification after changing the smart model", async () => {
+  const judge = vi.fn<Classifier>()
+    .mockResolvedValueOnce({ decision: "allow", reason: "safe" })
+    .mockResolvedValueOnce({ decision: "escalate", reason: "review" });
+  const { instance, call } = policy(judge, false);
+  await instance.check(tool);
+  instance.restartClassifiers();
+  await expect(instance.verifyBeforeExecute(tool.toolCallId)).rejects.toThrow("UI decision");
+  expect(judge).toHaveBeenCalledTimes(2);
+  expect(call.mock.calls[0][1].request.source).toBe("smart_escalated");
+});
+
+it("keeps a prepared approval bound to its tool, arguments and a single execution", async () => {
+  const { instance } = policy();
+  await instance.check(tool);
+  await expect(instance.verifyBeforeExecute(tool.toolCallId, undefined, { name: "write", args: tool.input })).rejects.toThrow("does not match");
+  await expect(instance.verifyBeforeExecute(tool.toolCallId, undefined, { name: "bash", args: { command: "ls" } })).rejects.toThrow("does not match");
+  await instance.verifyBeforeExecute(tool.toolCallId, undefined, { name: "bash", args: tool.input });
+  await expect(instance.verifyBeforeExecute(tool.toolCallId, undefined, { name: "bash", args: tool.input })).rejects.toThrow("no active approval");
+});
+
 it("keeps turn cancellation authoritative during a switch to auto", async () => {
   const { instance, call } = policy(() => new Promise(() => {}));
   const turn = new AbortController();

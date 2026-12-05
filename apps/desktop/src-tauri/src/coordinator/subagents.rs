@@ -211,12 +211,6 @@ impl Core {
             let _turn = turn_lock;
             let _cleanup = cleanup;
             let run = async {
-                let child = core.db.get(Sessions, &id)?;
-                let inherit = json!("auto");
-                if json!(core.session_approval_mode(&child, &inherit)?) != child["approvalMode"] {
-                    // apply_config reads the live parent policy again under the child lock.
-                    config["approvalMode"] = inherit;
-                }
                 if config != json!({}) {
                     ensure!(!stop.is_cancelled(), "Subagent aborted");
                     core.config_unless_cancelled(&id, config, &stop).await?;

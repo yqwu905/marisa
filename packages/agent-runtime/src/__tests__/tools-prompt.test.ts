@@ -22,6 +22,9 @@ it("routes every tool through its typed host callback and supplies session-owned
     ["server_list", {}, "server.list", project], ["server_get", { serverIdOrName: "server" }, "server.get", project],
     ["project_get", {}, "project.get", project], ["folder_list", {}, "folder.list", project],
     ["folder_get", { folderIdOrAlias: "source" }, "folder.get", project],
+    ["session_list", { folderIdOrAlias: "source", scope: "folder", limit: 20 }, "session.list", owner],
+    ["session_read", { sessionId: "target-s", maxMessages: 10, includeToolCalls: false }, "session.read",
+      { ...project, callerSessionId: "s", sessionId: "target-s", maxMessages: 10, includeToolCalls: false }],
     ["task_list", { status: "blocked", parentTaskId: null }, "task.list", project],
     ["task_get", { taskIdOrKey: "t1" }, "task.get", project], ["task_create", { ...fields, title: "t" }, "task.create", owner],
     ["task_update", { taskIdOrKey: "t", appendNote: "progress", status: "done" }, "task.update",
@@ -36,16 +39,27 @@ it("routes every tool through its typed host callback and supplies session-owned
   for (const [name, args, method, expected] of cases) {
     const tool = tools.find(t => t.name === name)!;
     expect(tool.parameters.additionalProperties).toBe(false);
-    expect((await tool.execute("tc", { ...args, unknown: "discard", sessionId: "wrong", projectId: "wrong" }, undefined, undefined, {} as never)).details).toEqual({ reply: true });
-    expect(call).toHaveBeenLastCalledWith("host." + method, name === "task_update" ? expected : { ...args, ...expected }, undefined);
+    const input = name === "session_read"
+      ? { ...args, unknown: "discard", callerSessionId: "wrong", projectId: "wrong" }
+      : { ...args, unknown: "discard", sessionId: "wrong", projectId: "wrong" };
+    expect((await tool.execute("tc", input, undefined, undefined, {} as never)).details).toEqual({ reply: true });
+    expect(call).toHaveBeenLastCalledWith("host." + method, name === "task_update" || name === "session_read" ? expected : { ...args, ...expected }, undefined);
   }
+  const sessionListTool = tools.find(t => t.name === "session_list")!;
+  const sessionReadTool = tools.find(t => t.name === "session_read")!;
+  await expect(sessionListTool.execute("tc", { folderIdOrAlias: "source", currentFolderOnly: true }, undefined, undefined, {} as never)).rejects.toThrow("cannot combine");
+  await expect(sessionListTool.execute("tc", { currentFolderOnly: true }, undefined, undefined, {} as never)).rejects.toThrow("does not belong to a folder");
+  await expect(sessionReadTool.execute("tc", { sessionId: "   " }, undefined, undefined, {} as never)).rejects.toThrow("blank");
   expect(tools.find(t => t.name === "subagent")?.executionMode).toBe("parallel");
   for (const scope of ["folder", "subagent"] as const) {
     const { session } = openParams(scope);
     const names = (nodeHost: string) => marisaTools({} as HostClient, { ...session, nodeHost }, turn, guard).map(t => t.name);
     expect(names("local")).toEqual([...cases.map(c => c[0]), "server_bash", "subagent"]);
     expect(names("ssh-1")).toEqual([...cases.map(c => c[0]), "subagent"]);
-    expect(marisaTools({} as HostClient, { ...session, nodeHost: "local" }, turn, guard, true).map(t => t.name)).not.toContain("server_bash");
+    const readOnlyTools = marisaTools({} as HostClient, { ...session, nodeHost: "local" }, turn, guard, true).map(t => t.name);
+    expect(readOnlyTools).not.toContain("server_bash");
+    expect(readOnlyTools).toContain("session_list");
+    expect(readOnlyTools).toContain("session_read");
   }
 });
 

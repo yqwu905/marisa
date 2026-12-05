@@ -6,12 +6,13 @@ import type { HostClient } from "../host-client.js";
 import { tool } from "./definition.js";
 import type { guardedTools } from "../approval.js";
 import { serverBashTool } from "./server-bash.js";
+import { sessionTools } from "./sessions.js";
 import { subagentTool } from "./subagent.js";
 import { taskTools } from "./tasks.js";
 import { withToolIntent } from "./intent.js";
 
 const readOnlyNames = new Set(["server_list", "server_get", "project_get", "folder_list", "folder_get",
-  "task_list", "task_get", "memory_list", "memory_read"]);
+  "session_list", "session_read", "task_list", "task_get", "memory_list", "memory_read"]);
 
 export function marisaTools(host: HostClient, session: AgentSessionRecord, currentTurn: () => number, guarded: ReturnType<typeof guardedTools>, readOnly = false): ToolDefinition<any>[] {
   const project = { projectId: session.projectId };
@@ -25,6 +26,7 @@ export function marisaTools(host: HostClient, session: AgentSessionRecord, curre
     tool("folder_list", "List project folders.", empty, (_, s) => host.call("host.folder.list", project, s)),
     tool("folder_get", "Read a folder and its host.", Type.Object({ folderIdOrAlias: str }, { additionalProperties: false }),
       ({ folderIdOrAlias }, s) => host.call("host.folder.get", { ...project, folderIdOrAlias }, s)),
+    ...sessionTools(host, session),
     ...taskTools(host, session),
     tool("memory_list", "List project memory files.", empty, (_, s) => host.call("host.memory.list", project, s)),
     tool("memory_read", "Read a project-relative memory file.", Type.Object({ path: str }, { additionalProperties: false }),

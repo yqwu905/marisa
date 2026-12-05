@@ -1,6 +1,7 @@
 import type {
   AgentSessionRecord,
   AskUserQuestionRequest, AskUserQuestionResponse, SessionTodoState, SessionStatus, SubagentSummaryRecord,
+  SessionContextResult, SessionScope, SessionSummaryRecord,
   ApprovalDecision,
   ApprovalMode,
   ApprovalRequest,
@@ -208,6 +209,38 @@ export interface HostCallbackRpcMethods {
   "host.folder.get": {
     params: { projectId: string; folderIdOrAlias: string };
     result: { folder: ProjectFolder | null; server: SshServerPublicInfo | null };
+  };
+  "host.session.list": {
+    params: {
+      projectId: string;
+      sessionId: string;
+      folderIdOrAlias?: string;
+      currentFolderOnly?: boolean;
+      scope?: SessionScope;
+      includeSubagents?: boolean;
+      includeSideChats?: boolean;
+      query?: string;
+      limit?: number;
+    };
+    result: {
+      sessions: SessionSummaryRecord[];
+      total: number;
+      truncated: boolean;
+    };
+  };
+  "host.session.read": {
+    params: {
+      projectId: string;
+      callerSessionId: string;
+      sessionId: string;
+      from?: "start" | "end";
+      offset?: number;
+      maxMessages?: number;
+      maxChars?: number;
+      includeToolCalls?: boolean;
+      includeThinking?: boolean;
+    };
+    result: SessionContextResult;
   };
   "host.task.list": {
     params: {

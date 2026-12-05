@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod notification_tests;
 mod server_bash;
+mod session_context;
 mod side_chats;
 mod subagents;
 use crate::{
@@ -3705,6 +3706,8 @@ impl Core {
                         | "host.folder.get"
                         | "host.server.list"
                         | "host.server.get"
+                        | "host.session.list"
+                        | "host.session.read"
                         | "host.task.list"
                         | "host.task.get"
                         | "host.memory.list"
@@ -3906,6 +3909,8 @@ impl Core {
                     .flatten();
                 json!({"folder":f,"server":server})
             }
+            "host.session.list" => self.list_project_sessions(gen, project, &p)?,
+            "host.session.read" => self.read_project_session(gen, project, &p)?,
             "host.task.list" => {
                 let mut rows = self.tasks(project, p["status"].as_str(), p["folderId"].as_str())?;
                 if let Some(parent) = p.get("parentTaskId") {

@@ -1076,7 +1076,7 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     p.readOnly = true;
     await rt.call("session.open", p);
     const allowed = [...(project ? [] : ["read", "grep", "find", "ls"]), "server_list", "server_get", "project_get", "folder_list",
-      "folder_get", "task_list", "task_get", "memory_list", "memory_read"].sort();
+      "folder_get", "session_list", "session_read", "task_list", "task_get", "memory_list", "memory_read"].sort();
     for (let turn = 1; turn <= 2; turn++) {
       await rt.call("session.prompt", { sessionId: "s", text: "question " + turn,
         ...(turn === 2 ? { mainSessionContext: "parent snapshot two" } : {}) });

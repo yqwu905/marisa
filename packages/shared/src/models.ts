@@ -402,6 +402,55 @@ export interface SubagentSummaryRecord {
   latestSummary?: string | null;
 }
 
+export interface SessionSummaryRecord {
+  session: AgentSessionRecord;
+  folderAlias: string | null;
+  isCurrent: boolean;
+  messageCount: number;
+  latestSummary?: string | null;
+}
+
+export interface SessionContextToolCall {
+  toolName: string;
+  status: "running" | "done" | "error";
+  intent?: string | null;
+  args?: string | null;
+  output?: string | null;
+  diff?: string | null;
+  isError?: boolean;
+}
+
+export interface SessionContextMessage {
+  index: number;
+  role: "user" | "assistant" | "system";
+  text: string;
+  thinking?: string | null;
+  toolCalls?: SessionContextToolCall[];
+  timestamp: string;
+}
+
+export interface SessionLinkedTaskSummary {
+  id: string;
+  key: string;
+  title: string;
+  status: TaskStatus;
+}
+
+export interface SessionContextResult {
+  session: AgentSessionRecord;
+  folderAlias: string | null;
+  linkedTask: SessionLinkedTaskSummary | null;
+  todos: SessionTodoState;
+  totalMessages: number;
+  returnedCount: number;
+  rangeStart: number;
+  rangeEnd: number;
+  hasMoreBefore: boolean;
+  hasMoreAfter: boolean;
+  truncated: boolean;
+  messages: SessionContextMessage[];
+}
+
 export interface ApprovalRequest {
   targetFingerprint?: string;
   id: string;

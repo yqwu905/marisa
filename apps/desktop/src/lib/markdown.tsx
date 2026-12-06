@@ -15,6 +15,7 @@ import rehypeKatex from "rehype-katex";
 import rehypeHighlight from "rehype-highlight";
 import { Check, Copy, Image as ImageIcon } from "lucide-react";
 import { invokeCmd } from "./tauri";
+import { copyText } from "./browserCompat";
 import {
   rehypeScopeFootnotes,
   remarkSafeHtml,
@@ -112,22 +113,17 @@ const MarkdownCodeBlock: React.FC<React.ComponentPropsWithoutRef<"pre">> = ({
   }, []);
 
   const handleCopy = useCallback(() => {
-    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
-      return;
-    }
-    void navigator.clipboard
-      .writeText(rawCode)
-      .then(() => {
-        setCopied(true);
-        if (timerRef.current !== null) {
-          window.clearTimeout(timerRef.current);
-        }
-        timerRef.current = window.setTimeout(() => {
-          setCopied(false);
-          timerRef.current = null;
-        }, 1500);
-      })
-      .catch(() => {});
+    void copyText(rawCode).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+      timerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        timerRef.current = null;
+      }, 1500);
+    });
   }, [rawCode]);
 
   return (

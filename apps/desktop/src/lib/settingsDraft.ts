@@ -1,4 +1,132 @@
-import type { AppSettings } from "@marisa/shared";
+import type {
+  AppSettings,
+  UpdateWebHostConfigInput,
+  WebHostStatus,
+} from "@marisa/shared";
+
+export const DEFAULT_WEB_HOST_LISTEN_ADDR = "127.0.0.1";
+export const DEFAULT_WEB_HOST_PORT = 14200;
+
+export interface WebHostDraft {
+  listenAddr: string;
+  port: number;
+  passwordInput: string;
+  clearPassword: boolean;
+  dirtyListenAddr?: boolean;
+  dirtyPort?: boolean;
+}
+
+export function extractWebHostDraft(
+  status: WebHostStatus | null | undefined
+): WebHostDraft {
+  return {
+    listenAddr: status?.listenAddr || DEFAULT_WEB_HOST_LISTEN_ADDR,
+    port: status?.port || DEFAULT_WEB_HOST_PORT,
+    passwordInput: "",
+    clearPassword: false,
+    dirtyListenAddr: false,
+    dirtyPort: false,
+  };
+}
+
+export function mergeWebHostDraftOnStatusChange(
+  draft: WebHostDraft,
+  prevStatus: WebHostStatus | null | undefined,
+  nextStatus: WebHostStatus | null | undefined
+): WebHostDraft {
+  if (!nextStatus) return draft;
+  if (!prevStatus) {
+    return extractWebHostDraft(nextStatus);
+  }
+  let changed = false;
+  const next: WebHostDraft = { ...draft };
+  if (
+    !draft.dirtyListenAddr &&
+    prevStatus.listenAddr !== nextStatus.listenAddr &&
+    draft.listenAddr.trim() === prevStatus.listenAddr.trim()
+  ) {
+    next.listenAddr = nextStatus.listenAddr;
+    changed = true;
+  }
+  if (
+    !draft.dirtyPort &&
+    prevStatus.port !== nextStatus.port &&
+    draft.port === prevStatus.port
+  ) {
+    next.port = nextStatus.port;
+    changed = true;
+  }
+  if (
+    prevStatus.hasPassword !== nextStatus.hasPassword &&
+    draft.passwordInput.length === 0 &&
+    !nextStatus.hasPassword &&
+    draft.clearPassword
+  ) {
+    next.clearPassword = false;
+    changed = true;
+  }
+  return changed ? next : draft;
+}
+
+export function hasUnsavedWebHostDraft(
+  draft: WebHostDraft,
+  status: WebHostStatus | null | undefined
+): boolean {
+  if (!status) return false;
+  return (
+    draft.listenAddr.trim() !== status.listenAddr.trim() ||
+    draft.port !== status.port ||
+    draft.passwordInput.length > 0 ||
+    (draft.clearPassword && status.hasPassword)
+  );
+}
+
+export function buildWebHostConfigInput(
+  draft: WebHostDraft,
+  enabled: boolean
+): UpdateWebHostConfigInput {
+  const input: UpdateWebHostConfigInput = {
+    enabled,
+    listenAddr: draft.listenAddr.trim(),
+    port: draft.port,
+  };
+  if (draft.passwordInput.length > 0) {
+    input.password = draft.passwordInput;
+  } else if (draft.clearPassword) {
+    input.password = "";
+  }
+  return input;
+}
+
+export function buildWebHostStopInput(
+  status: WebHostStatus | null | undefined
+): UpdateWebHostConfigInput {
+  return {
+    enabled: false,
+    listenAddr: status?.listenAddr || DEFAULT_WEB_HOST_LISTEN_ADDR,
+    port: status?.port || DEFAULT_WEB_HOST_PORT,
+  };
+}
+
+export function reconcileWebHostDraftAfterSave(
+  current: WebHostDraft,
+  submitted: WebHostDraft,
+  nextStatus: WebHostStatus
+): WebHostDraft {
+  const listenUnchanged = current.listenAddr === submitted.listenAddr;
+  const portUnchanged = current.port === submitted.port;
+  const passwordUnchanged =
+    current.passwordInput === submitted.passwordInput &&
+    current.clearPassword === submitted.clearPassword;
+  return {
+    listenAddr: listenUnchanged ? nextStatus.listenAddr : current.listenAddr,
+    port: portUnchanged ? nextStatus.port : current.port,
+    passwordInput: passwordUnchanged ? "" : current.passwordInput,
+    clearPassword: passwordUnchanged ? false : current.clearPassword,
+    dirtyListenAddr: listenUnchanged ? false : true,
+    dirtyPort: portUnchanged ? false : true,
+  };
+}
 
 export type GeneralSettingsDraft = Pick<
   AppSettings,

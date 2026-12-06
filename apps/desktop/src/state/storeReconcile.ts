@@ -964,3 +964,52 @@ export function createSettingsSyncTracker(): SettingsSyncTracker {
     },
   };
 }
+
+export interface ProjectSessionsSnapshotResult {
+  applied: boolean;
+  sessions: AgentSessionRecord[];
+  clearActiveSession: boolean;
+}
+
+export function applyProjectSessionsSnapshot(params: {
+  guard: InFlightEpochGuard;
+  tracker: SessionStatusTracker;
+  projectId: string;
+  sessionEpoch: number;
+  startSeq: number;
+  incoming: AgentSessionRecord[];
+  currentSessions: AgentSessionRecord[];
+  activeProjectId: string | null;
+  activeSessionId: string | null;
+}): ProjectSessionsSnapshotResult {
+  if (params.tracker.deletedSeqByProject.has(params.projectId)) {
+    return {
+      applied: false,
+      sessions: [],
+      clearActiveSession: false,
+    };
+  }
+  if (!params.guard.isCurrent(params.projectId, params.sessionEpoch)) {
+    return {
+      applied: false,
+      sessions: params.currentSessions,
+      clearActiveSession: false,
+    };
+  }
+  const reconciled = reconcileSessionSnapshot(
+    params.tracker,
+    params.currentSessions,
+    params.incoming,
+    params.projectId,
+    params.startSeq
+  );
+  const clearActiveSession =
+    params.activeProjectId === params.projectId &&
+    params.activeSessionId !== null &&
+    !reconciled.some((s) => s.id === params.activeSessionId);
+  return {
+    applied: true,
+    sessions: reconciled,
+    clearActiveSession,
+  };
+}

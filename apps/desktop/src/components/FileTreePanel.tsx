@@ -15,6 +15,7 @@ import {
 import type { FileContentPreview, FileEntry, ProjectFolder } from "@marisa/shared";
 import { folderCacheKey } from "../lib/rightPanel";
 import { invokeCmd } from "../lib/tauri";
+import { copyText } from "../lib/browserCompat";
 
 interface FileTreePanelProps {
   folder: ProjectFolder | null;
@@ -202,9 +203,10 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
 
   const handleCopy = async () => {
     if (!preview || preview.isBinary) return;
-    await navigator.clipboard.writeText(preview.content);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
+    if (await copyText(preview.content)) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    }
   };
 
   if (!folder) {

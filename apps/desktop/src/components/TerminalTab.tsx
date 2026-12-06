@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
+import { RotateCw } from "lucide-react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { TAURI_EVENTS, type ProjectFolder, type SubscriptionCli } from "@marisa/shared";
-import { invokeCmd, listenEvent } from "../lib/tauri";
+import { invokeCmd, isWebHostRuntime, listenEvent } from "../lib/tauri";
+import { subscribeWebTerminalError } from "../lib/webClient";
 
 type TerminalTabProps =
   | { folder: ProjectFolder; subscription?: never; compact?: boolean; visible?: boolean }
@@ -38,6 +40,8 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
   const fitRef = useRef<(() => void) | null>(null);
   const [statusText, setStatusText] = useState("连接中…");
   const [statusError, setStatusError] = useState(false);
+  const [terminalClosed, setTerminalClosed] = useState(false);
+  const [reconnectNonce, setReconnectNonce] = useState(0);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -45,8 +49,10 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
 
     setStatusText("连接中…");
     setStatusError(false);
+    setTerminalClosed(false);
 
     let terminalId: string | null = null;
+    let closed = false;
     let disposed = false;
     const unlisteners: Array<() => void> = [];
     const pendingOutputById = new Map<string, string[]>();
@@ -72,7 +78,7 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
       if (disposed) return;
       if (el.clientWidth === 0 || el.clientHeight === 0) return;
       fitAddon.fit();
-      if (terminalId) {
+      if (terminalId && !closed) {
         void invokeCmd("resize_terminal", {
           terminalId,
           cols: term.cols,
@@ -95,9 +101,31 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
     const resizeObserver = new ResizeObserver(syncFit);
     resizeObserver.observe(el);
 
+    const reportWriteError = (message: string) => {
+      if (disposed || closed) return;
+      setStatusError(true);
+      setStatusText(`输入失败: ${message}`);
+    };
+
+    const unsubWebTermError = isWebHostRuntime()
+      ? subscribeWebTerminalError((evt) => {
+          if (terminalId && evt.terminalId === terminalId) {
+            reportWriteError(evt.error);
+          }
+        })
+      : () => {};
+
     const dataDisposable = term.onData((data) => {
-      if (terminalId) {
-        void invokeCmd("write_terminal", { terminalId, data }).catch(() => {});
+      if (terminalId && !closed) {
+        void invokeCmd("write_terminal", { terminalId, data })
+          .then((ok) => {
+            if (ok === false) {
+              reportWriteError("终端连接已断开");
+            }
+          })
+          .catch((err) => {
+            reportWriteError(err instanceof Error ? err.message : String(err));
+          });
       }
     });
 
@@ -131,10 +159,16 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
             if (disposed) return;
             if (terminalId === null) {
               pendingCloseById.set(evt.terminalId, evt.exitCode);
-            } else if (evt.terminalId === terminalId) {
-              setStatusText(`已退出 (${evt.exitCode ?? "-"})`);
+            } else if (evt.terminalId === terminalId && !closed) {
+              closed = true;
+              setTerminalClosed(true);
+              setStatusText(
+                evt.exitCode === null ? "已断开" : `已退出 (${evt.exitCode})`
+              );
               term.writeln(
-                `\r\n\x1b[90m[exit: ${evt.exitCode ?? "unknown"}]\x1b[0m`
+                evt.exitCode === null
+                  ? `\r\n\x1b[90m[disconnected]\x1b[0m`
+                  : `\r\n\x1b[90m[exit: ${evt.exitCode}]\x1b[0m`
               );
             }
           })
@@ -163,13 +197,21 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
 
         if (pendingCloseById.has(info.id)) {
           const exitCode = pendingCloseById.get(info.id) ?? null;
-          setStatusText(`已退出 (${exitCode ?? "-"})`);
-          term.writeln(`\r\n\x1b[90m[exit: ${exitCode ?? "unknown"}]\x1b[0m`);
+          closed = true;
+          setTerminalClosed(true);
+          setStatusText(exitCode === null ? "已断开" : `已退出 (${exitCode})`);
+          term.writeln(
+            exitCode === null
+              ? `\r\n\x1b[90m[disconnected]\x1b[0m`
+              : `\r\n\x1b[90m[exit: ${exitCode}]\x1b[0m`
+          );
         }
         pendingCloseById.clear();
       } catch (e) {
         if (disposed) return;
         const msg = e instanceof Error ? e.message : String(e);
+        closed = true;
+        setTerminalClosed(true);
         setStatusText(`失败: ${msg}`);
         setStatusError(true);
         term.writeln(`\x1b[31m${msg}\x1b[0m`);
@@ -182,16 +224,25 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
       themeObserver.disconnect();
       resizeObserver.disconnect();
       dataDisposable.dispose();
+      unsubWebTermError();
       while (unlisteners.length > 0) {
         const fn = unlisteners.pop();
         fn?.();
       }
-      if (terminalId) {
+      if (terminalId && !closed) {
         void invokeCmd("close_terminal", { terminalId }).catch(() => {});
       }
       term.dispose();
     };
-  }, [folder?.id, folder?.locationType, folder?.sshServerId, folder?.path, subscription, compact]);
+  }, [
+    folder?.id,
+    folder?.locationType,
+    folder?.sshServerId,
+    folder?.path,
+    subscription,
+    compact,
+    reconnectNonce,
+  ]);
 
   useEffect(() => {
     if (!visible) return;
@@ -203,9 +254,9 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-[var(--bg)]">
-      {(!compact || statusError) && (
+      {(!compact || statusError || terminalClosed) && (
         <div
-          className={`flex shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--bg)] text-[11.5px] ${
+          className={`flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg)] text-[11.5px] ${
             compact ? "h-7 px-2.5" : "h-9 px-3.5 text-[12px]"
           } ${statusError ? "text-[var(--danger)]" : "text-[var(--fg-2)]"}`}
         >
@@ -213,6 +264,16 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
             {folder ? `${folder.alias} · ` : null}
             {statusText}
           </span>
+          {terminalClosed && (
+            <button
+              type="button"
+              onClick={() => setReconnectNonce((n) => n + 1)}
+              className="orca-btn-ghost h-6 shrink-0 gap-1 px-2 text-[11px]"
+            >
+              <RotateCw className="h-3 w-3" />
+              重连
+            </button>
+          )}
         </div>
       )}
       <div ref={containerRef} className="min-h-0 flex-1 p-1.5" />

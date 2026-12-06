@@ -444,7 +444,9 @@ async fn local_terminal_accepts_input_resize_and_reports_exit() -> Result<()> {
         tx.send((name.to_string(), v))?;
         Ok(())
     });
-    let info = terms.open(folder, None, 80, 24, events).await?;
+    let info = terms
+        .open(crate::db::id(), folder, None, 80, 24, events)
+        .await?;
     terms.resize(&info.id, 79, 23).await?;
     terms
         .write(&info.id, "printf 'PTY-%s\\n' ready; exit 3\n".into())

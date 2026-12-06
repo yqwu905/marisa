@@ -34,12 +34,13 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub(super) async fn listen(
     host: Arc<WebHostManager>,
     listener: TcpListener,
-    stop: CancellationToken,
+    accept_stop: CancellationToken,
+    conn_stop: CancellationToken,
+    tasks: TaskTracker,
 ) {
-    let tasks = TaskTracker::new();
     loop {
         let socket = tokio::select! { biased;
-            _ = stop.cancelled() => break,
+            _ = accept_stop.cancelled() => break,
             socket = listener.accept() => socket,
         };
         let (stream, peer) = match socket {
@@ -50,7 +51,7 @@ pub(super) async fn listen(
             }
         };
         let host = host.clone();
-        let stopping = stop.clone();
+        let stopping = conn_stop.clone();
         let upgrades = tasks.clone();
         tasks.spawn(async move {
             let cancel = stopping.clone();
@@ -78,9 +79,6 @@ pub(super) async fn listen(
             }
         });
     }
-    drop(listener);
-    tasks.close();
-    tasks.wait().await;
 }
 
 fn json_response(status: StatusCode, data: Value) -> HttpResponse {
@@ -193,7 +191,15 @@ impl HttpContext {
             return error(StatusCode::NOT_FOUND, "Unknown endpoint");
         }
         if method == Method::GET || method == Method::HEAD {
-            return self.host.assets.serve(method, req.uri()).await;
+            return self
+                .host
+                .assets
+                .serve(
+                    method,
+                    req.uri(),
+                    auth::distinct_header(req.headers(), "host").ok().flatten(),
+                )
+                .await;
         }
         empty(StatusCode::METHOD_NOT_ALLOWED)
     }
@@ -202,45 +208,50 @@ impl HttpContext {
         struct Login {
             password: String,
         }
+        let Ok(admission) = self.host.login_admission.clone().try_acquire_owned() else {
+            return limited(1);
+        };
         let direct = auth::direct_host(req.headers());
+        let old_cookie = auth::cookie_key(req.headers());
         let input: Login = match body(req, 4096).await {
             Ok(input) => input,
             Err(response) => return response,
         };
-        // Serialize attempts so parallel guesses cannot bypass the sliding window.
-        let _gate = self.host.login_gate.lock().await;
-        let stored = {
-            let mut auth = self.host.auth.lock();
-            if let Some(seconds) = auth.retry_after(self.ip) {
-                return limited(seconds);
-            }
-            auth.password.clone()
+        let worker = tokio::select! {
+            _ = self.stop.cancelled() => return unauthorized(),
+            permit = self.host.login_workers.clone().acquire_owned() => permit.expect("login workers stay open"),
         };
-        let valid = if let Some(hash) = stored.clone() {
-            tokio::task::spawn_blocking(move || auth::verify_password(&hash, &input.password))
-                .await
-                .unwrap_or(false)
-        } else {
-            true
-        };
-        let mut auth = self.host.auth.lock();
-        if self.stop.is_cancelled() || stored != auth.password || (stored.is_none() && !direct) {
-            return unauthorized();
-        }
-        if !valid {
-            auth.fail(self.ip);
-            if let Some(seconds) = auth.retry_after(self.ip) {
-                return limited(seconds);
+        let host = self.host.clone();
+        let stop = self.stop.clone();
+        let ip = self.ip;
+        // The blocking job owns both permits even if the HTTP request disconnects.
+        tokio::task::spawn_blocking(move || {
+            let (_admission, _worker) = (admission, worker);
+            let stored = {
+                let mut auth = host.auth.lock();
+                if stop.is_cancelled() { return unauthorized(); }
+                if let Err(seconds) = auth.begin_attempt(ip) { return limited(seconds); }
+                auth.password.clone()
+            };
+            let valid = stored.as_ref().is_none_or(|hash| auth::verify_password(hash, &input.password));
+            let mut auth = host.auth.lock();
+            auth.end_attempt(ip);
+            if stop.is_cancelled() || stored != auth.password || (stored.is_none() && !direct) {
+                return unauthorized();
             }
-            return error(StatusCode::UNAUTHORIZED, "密码错误");
-        }
-        let mut res = json_response(
-            StatusCode::OK,
-            json!({"ok":true,"authenticated":true,"passwordRequired":stored.is_some(),"version":self.host.core.updater.state().current_version}),
-        );
-        res.headers_mut()
-            .insert(header::SET_COOKIE, auth.issue(self.ip).parse().unwrap());
-        res
+            if !valid {
+                auth.fail(ip);
+                if let Some(seconds) = auth.retry_after(ip) { return limited(seconds); }
+                return error(StatusCode::UNAUTHORIZED, "密码错误");
+            }
+            auth.revoke_cookie(old_cookie);
+            let mut res = json_response(
+                StatusCode::OK,
+                json!({"ok":true,"authenticated":true,"passwordRequired":stored.is_some(),"version":host.core.updater.state().current_version}),
+            );
+            res.headers_mut().insert(header::SET_COOKIE, auth.issue(ip).parse().unwrap());
+            res
+        }).await.unwrap_or_else(|_| empty(StatusCode::INTERNAL_SERVER_ERROR))
     }
     async fn invoke(&self, req: Request<Incoming>) -> HttpResponse {
         #[derive(Deserialize)]
@@ -276,6 +287,14 @@ impl HttpContext {
         {
             Ok(Dispatch::Data(data)) => {
                 json_response(StatusCode::OK, json!({"ok":true,"data":data}))
+            }
+            Ok(Dispatch::DataWithResyncSeq(data, seq)) => {
+                let mut res = json_response(StatusCode::OK, json!({"ok":true,"data":data}));
+                res.headers_mut().insert(
+                    header::HeaderName::from_static("x-marisa-resync-seq"),
+                    header::HeaderValue::from_str(&seq.to_string()).unwrap(),
+                );
+                res
             }
             Ok(Dispatch::Forbidden) => error(StatusCode::FORBIDDEN, "该操作仅支持在桌面端执行"),
             Ok(Dispatch::Unknown) => error(
@@ -329,12 +348,29 @@ enum TerminalFrame {
     },
 }
 
-async fn terminal_frame(host: &WebHostManager, client: &str, identity: &Identity, text: &str) {
+async fn terminal_frame(
+    host: &WebHostManager,
+    client: &str,
+    identity: &Identity,
+    text: &str,
+) -> Option<Value> {
     match serde_json::from_str::<TerminalFrame>(text) {
-        Ok(TerminalFrame::TerminalWrite { terminal_id, data })
-            if host.authorized_client(client, identity, Some(&terminal_id)) =>
-        {
-            let _ = host.core.write_terminal(&terminal_id, data).await;
+        Ok(TerminalFrame::TerminalWrite { terminal_id, data }) => {
+            if !host.authorized_client(client, identity, Some(&terminal_id)) {
+                return Some(json!({
+                    "type": "terminal_error",
+                    "terminalId": terminal_id,
+                    "error": "终端连接已断开"
+                }));
+            }
+            if let Err(err) = host.core.write_terminal(&terminal_id, data).await {
+                return Some(json!({
+                    "type": "terminal_error",
+                    "terminalId": terminal_id,
+                    "error": format!("{err:#}")
+                }));
+            }
+            None
         }
         Ok(TerminalFrame::TerminalResize {
             terminal_id,
@@ -342,8 +378,9 @@ async fn terminal_frame(host: &WebHostManager, client: &str, identity: &Identity
             rows,
         }) if host.authorized_client(client, identity, Some(&terminal_id)) => {
             let _ = host.core.resize_terminal(&terminal_id, cols, rows).await;
+            None
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -376,6 +413,7 @@ async fn websocket(
         Client {
             identity: identity.clone(),
             terminals: Default::default(),
+            resync_seq: 0,
         },
     );
     host.notify();
@@ -409,19 +447,35 @@ async fn websocket(
             }
             event = events.recv() => match event {
                 Ok(e) if matches!(e.name.as_str(), "marisa://notification-clicked" | "marisa://web-host-status") => continue,
+                Ok(e) if matches!(e.name.as_str(), "marisa://terminal-output" | "marisa://terminal-closed") && !host.forward_terminal_event(&id, &e) => continue,
                 Ok(e) => frame(json!({"type":"event", "event":e.name, "payload":e.payload})),
-                Err(broadcast::error::RecvError::Lagged(_)) => frame(json!({"type":"resync"})),
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let (resync_seq, active_terminal_ids) = host.client_resync(&id);
+                    frame(json!({
+                        "type": "resync",
+                        "resyncSeq": resync_seq,
+                        "activeTerminalIds": active_terminal_ids,
+                    }))
+                }
                 Err(_) => break,
             },
             incoming = ws.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         host.auth.lock().touch(&identity);
-                        tokio::select! {
+                        let reply = tokio::select! {
                             _ = stop.cancelled() => continue,
                             _ = identity.revoked.cancelled() => continue,
                             result = timeout(Duration::from_secs(60), terminal_frame(&host, &id, &identity, &text)) => {
-                                if result.is_err() { break; }
+                                match result {
+                                    Ok(reply) => reply,
+                                    Err(_) => break,
+                                }
+                            }
+                        };
+                        if let Some(err_frame) = reply {
+                            if !identity.revoked.is_cancelled() && !send(&mut ws, frame(err_frame)).await {
+                                break;
                             }
                         }
                     }

@@ -19,6 +19,7 @@ import {
 } from "../lib/modelOptions";
 import { effortLabel } from "../lib/picker";
 import { invokeCmd } from "../lib/tauri";
+import { randomId } from "../lib/browserCompat";
 import { OptionPicker } from "./OptionPicker";
 import { ProviderIcon } from "./ProviderIcon";
 import { CodexSignIn, SubscriptionTerminal } from "./SubscriptionSignIn";
@@ -118,7 +119,7 @@ export function ModelSettingsPanel({
   );
 
   function addProvider() {
-    const id = "marisa-custom-" + crypto.randomUUID();
+    const id = "marisa-custom-" + randomId();
     setCustom((items) => [
       ...items,
       {
@@ -579,7 +580,7 @@ function CustomProviderEditor({
                 onChange({
                   requestHeaders: [
                     ...provider.requestHeaders,
-                    { id: crypto.randomUUID(), name: "" },
+                    { id: randomId(), name: "" },
                   ],
                 });
                 setMessage(undefined);

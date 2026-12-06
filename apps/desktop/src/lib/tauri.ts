@@ -46,6 +46,8 @@ import {
   type TokenStatsTimeGranularity,
   type TokenUsageCounts,
   type UpdateState,
+  type UpdateWebHostConfigInput,
+  type WebHostStatus,
   type WorkspacePathCandidate,
   type WorkspacePathSearchKind,
   type WorkspacePathSearchResult,
@@ -53,6 +55,7 @@ import {
 import { EMPTY_MODEL_SETTINGS } from "./modelOptions";
 import { sanitizeLinkHref } from "./markdownPipeline";
 import { computeZonedTimeBucket, parseStrictRfc3339Ms } from "./tokenFormat";
+import { webInvoke, webListenEvent } from "./webClient";
 
 export function isTauriRuntime(): boolean {
   return (
@@ -61,10 +64,22 @@ export function isTauriRuntime(): boolean {
   );
 }
 
+export function isWebHostRuntime(): boolean {
+  if (isTauriRuntime()) return false;
+  if (typeof document === "undefined") return false;
+  return (
+    document.querySelector('meta[name="marisa-web-host"][content="1"]') !== null
+  );
+}
+
+export function hasLiveBackend(): boolean {
+  return isTauriRuntime() || isWebHostRuntime();
+}
+
 /**
  * Strongly typed wrapper for Tauri #[tauri::command] calls.
- * When running outside Tauri (e.g., standalone `vite dev` UI preview), falls back
- * to an in-memory mock backend so the entire UI remains inspectable and testable.
+ * Routes to Tauri IPC in desktop mode, HTTP/WS Web Host API in web mode,
+ * and falls back to an in-memory mock backend for standalone `vite dev` preview & tests.
  */
 export async function invokeCmd<K extends keyof TauriCommandMap>(
   command: K,
@@ -75,6 +90,9 @@ export async function invokeCmd<K extends keyof TauriCommandMap>(
       command,
       args as Record<string, unknown>
     );
+  }
+  if (isWebHostRuntime()) {
+    return webInvoke(command, args);
   }
   return mockInvoke(command, args);
 }
@@ -103,6 +121,9 @@ export async function listenEvent<K extends keyof TauriEventPayloadMap>(
     return listen<TauriEventPayloadMap[K]>(eventName, (event) => {
       handler(event.payload);
     });
+  }
+  if (isWebHostRuntime()) {
+    return webListenEvent(eventName, handler);
   }
   let listeners = mockEventListeners.get(eventName);
   if (!listeners) {
@@ -233,6 +254,7 @@ const hoursAgo = (h: number) => new Date(mockNowMs - h * 3600_000).toISOString()
 
 const mockState: {
   settings: AppSettings;
+  webHostStatus: WebHostStatus;
   servers: SshServer[];
   projects: Project[];
   folders: ProjectFolder[];
@@ -261,6 +283,20 @@ const mockState: {
     sidebarProjectMode: "all",
     notifyOnApproval: true,
     notifyOnCompletion: true,
+    webHostEnabled: false,
+    webHostListenAddr: "127.0.0.1",
+    webHostPort: 14200,
+  },
+  webHostStatus: {
+    enabled: false,
+    running: false,
+    listenAddr: "127.0.0.1",
+    port: 14200,
+    boundAddr: null,
+    urls: [],
+    hasPassword: false,
+    connectedClients: 0,
+    lastError: null,
   },
   servers: [
     {
@@ -640,6 +676,62 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         ...(a.settings as Partial<AppSettings>),
       };
       return { ...mockState.settings } as TauriCommandMap[K]["result"];
+    }
+    case "get_web_host_status":
+      return {
+        ...mockState.webHostStatus,
+        urls: [...mockState.webHostStatus.urls],
+      } as TauriCommandMap[K]["result"];
+    case "save_web_host_config": {
+      const input = a.input as UpdateWebHostConfigInput;
+      const addr = input.listenAddr.trim() || "127.0.0.1";
+      const normalized = addr.toLowerCase() === "localhost" ? "127.0.0.1" : addr;
+      const port = Number(input.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error("无效端口");
+      }
+      const hasPassword =
+        input.password === undefined
+          ? mockState.webHostStatus.hasPassword
+          : input.password.length > 0;
+      const isIpv6 = normalized.includes(":");
+      const boundAddr = input.enabled
+        ? isIpv6
+          ? `[${normalized}]:${port}`
+          : `${normalized}:${port}`
+        : null;
+      const urls = input.enabled
+        ? normalized === "0.0.0.0"
+          ? [`http://127.0.0.1:${port}`]
+          : normalized === "::"
+            ? [`http://[::1]:${port}`]
+            : [`http://${boundAddr}`]
+        : [];
+      mockState.settings = {
+        ...mockState.settings,
+        webHostEnabled: input.enabled,
+        webHostListenAddr: normalized,
+        webHostPort: port,
+      };
+      mockState.webHostStatus = {
+        enabled: input.enabled,
+        running: input.enabled,
+        listenAddr: normalized,
+        port,
+        boundAddr,
+        urls,
+        hasPassword,
+        connectedClients: input.enabled ? mockState.webHostStatus.connectedClients : 0,
+        lastError: null,
+      };
+      emitMockEvent(TAURI_EVENTS.WEB_HOST_STATUS, {
+        ...mockState.webHostStatus,
+        urls: [...mockState.webHostStatus.urls],
+      });
+      return {
+        ...mockState.webHostStatus,
+        urls: [...mockState.webHostStatus.urls],
+      } as TauriCommandMap[K]["result"];
     }
     case "get_pending_notification_click":
       return null as TauriCommandMap[K]["result"];

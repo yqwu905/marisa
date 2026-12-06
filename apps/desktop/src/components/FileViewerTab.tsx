@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Check, Copy, Loader2, RefreshCw } from "lucide-react";
 import type { FileContentPreview, ProjectFolder } from "@marisa/shared";
 import { invokeCmd } from "../lib/tauri";
+import { copyText } from "../lib/browserCompat";
 
 interface FileViewerTabProps {
   folder: ProjectFolder;
@@ -52,9 +53,10 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({ folder, path }) => {
 
   const handleCopy = async () => {
     if (!preview || preview.isBinary) return;
-    await navigator.clipboard.writeText(preview.content);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
+    if (await copyText(preview.content)) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    }
   };
 
   return (

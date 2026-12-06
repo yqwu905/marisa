@@ -670,11 +670,12 @@ impl Core {
         force: bool,
         expected_tag: Option<&str>,
         expected_sha256: Option<&str>,
+        shutdown: impl std::future::Future<Output = Result<()>>,
     ) -> Result<InstallUpdateResult> {
         let mut claim =
             self.updater
                 .claim_install(&self.settings.lock(), expected_tag, expected_sha256)?;
-        let result = self.launch_update(&mut claim, force).await;
+        let result = self.launch_update(&mut claim, force, shutdown).await;
         let settings = self.settings.lock();
         let mut inner = self.updater.inner.lock();
         if inner.state.revision == claim.revision {
@@ -699,6 +700,7 @@ impl Core {
         &self,
         claim: &mut InstallClaim,
         force: bool,
+        shutdown: impl std::future::Future<Output = Result<()>>,
     ) -> Result<InstallUpdateResult> {
         use UpdateInstallKind::*;
         let _cache_guard = self.updater.lock_cache().await?;
@@ -737,8 +739,7 @@ impl Core {
             }
             Manual => anyhow::bail!("This release requires manual installation"),
         };
-        self.handoff_update(claim, force, command, self.shutdown_services())
-            .await
+        self.handoff_update(claim, force, command, shutdown).await
     }
 
     async fn handoff_update(
@@ -918,11 +919,22 @@ fn open_installer_guard(root: &Path) -> io::Result<fs::File> {
 fn spawn_guarded_installer(root: &Path, version: &str, mut command: Command) -> Result<()> {
     crate::credentials::atomic(&root.join(INSTALL_VERSION), version.as_bytes())?;
     let result = open_installer_guard(root).and_then(|guard| {
-        command
-            .stdin(Stdio::from(guard))
+        #[cfg(unix)]
+        let stdin = guard.try_clone()?;
+        #[cfg(not(unix))]
+        let stdin = guard;
+        let child = command
+            .stdin(Stdio::from(stdin))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn();
+        // A concurrently forked PTY can briefly hold a duplicate before exec.
+        // Release the shared open-file-description lock on a failed handoff.
+        #[cfg(unix)]
+        if child.is_err() {
+            guard.unlock()?;
+        }
+        child
     });
     if result.is_err() {
         clear_install_version(root).context("Could not clear the failed installation marker")?;

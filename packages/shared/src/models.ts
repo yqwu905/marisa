@@ -816,6 +816,43 @@ export interface AppSettings {
   sidebarProjectMode: SidebarProjectMode;
   notifyOnApproval: boolean;
   notifyOnCompletion: boolean;
+  webHostEnabled?: boolean;
+  webHostListenAddr?: string;
+  webHostPort?: number;
+}
+
+export interface WebHostStatus {
+  enabled: boolean;
+  running: boolean;
+  listenAddr: string;
+  port: number;
+  boundAddr: string | null;
+  urls: string[];
+  hasPassword: boolean;
+  connectedClients: number;
+  lastError: string | null;
+}
+
+export interface UpdateWebHostConfigInput {
+  enabled: boolean;
+  listenAddr: string;
+  port: number;
+  /** undefined = keep existing password; "" = clear password (passwordless); non-empty = set new password */
+  password?: string;
+}
+
+export type StateChangeScope =
+  | "projects"
+  | "folders"
+  | "sessions"
+  | "servers"
+  | "tasks"
+  | "settings"
+  | "models";
+
+export interface StateChangedEvent {
+  scope: StateChangeScope;
+  projectId?: string | null;
 }
 
 export type UpdateStatus =

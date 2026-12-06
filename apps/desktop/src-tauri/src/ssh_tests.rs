@@ -1307,7 +1307,9 @@ async fn run_inner(method: &str, fault: SetupFault) -> Result<()> {
         tx.send((name.to_string(), v))?;
         Ok(())
     });
-    let terminal = terms.open(folder, Some(remote), 80, 25, events).await?;
+    let terminal = terms
+        .open(crate::db::id(), folder, Some(remote), 80, 25, events)
+        .await?;
     terms.resize(&terminal.id, 90, 35).await?;
     terms.write(&terminal.id, "test-marker".into()).await?;
     let mut output = String::new();

@@ -16,6 +16,7 @@ pub const CLEAR_COOKIE: &str = "marisa_session=; HttpOnly; SameSite=Strict; Path
 const ITERATIONS: NonZeroU32 = NonZeroU32::new(100_000).unwrap();
 const IDLE: Duration = Duration::from_secs(86400);
 const LIFETIME: Duration = Duration::from_secs(7 * 86400);
+const MAX_FAILURES: usize = 10;
 const WINDOW: Duration = Duration::from_secs(300);
 
 pub fn hash_password(password: &str) -> String {
@@ -72,7 +73,7 @@ fn token_key(token: &str) -> Option<Key> {
         .try_into()
         .ok()
 }
-fn cookie_key(headers: &HeaderMap) -> Option<Key> {
+pub(super) fn cookie_key(headers: &HeaderMap) -> Option<Key> {
     for value in headers.get_all(header::COOKIE) {
         for kv in value.to_str().ok()?.split(';') {
             if let Some(token) = kv.trim().strip_prefix("marisa_session=") {
@@ -99,6 +100,7 @@ pub struct Auth {
     pub password: Option<String>,
     guest: Identity,
     sessions: HashMap<Key, Session>,
+    pending: HashMap<IpAddr, usize>,
     failures: HashMap<IpAddr, VecDeque<Instant>>,
 }
 
@@ -175,15 +177,38 @@ impl Auth {
         format!("marisa_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800")
     }
     pub fn logout(&mut self, headers: &HeaderMap) {
-        if let Some(s) = cookie_key(headers).and_then(|key| self.sessions.remove(&key)) {
+        self.revoke_cookie(cookie_key(headers));
+    }
+    pub(super) fn revoke_cookie(&mut self, key: Option<Key>) {
+        if let Some(s) = key.and_then(|key| self.sessions.remove(&key)) {
             s.grant.revoked.cancel();
+        }
+    }
+    pub fn begin_attempt(&mut self, ip: IpAddr) -> Result<(), u64> {
+        if let Some(seconds) = self.retry_after(ip) {
+            return Err(seconds);
+        }
+        let failures = self.failures.get(&ip).map_or(0, VecDeque::len);
+        let pending = self.pending.entry(ip).or_default();
+        if failures + *pending >= MAX_FAILURES {
+            return Err(1);
+        }
+        *pending += 1;
+        Ok(())
+    }
+    pub fn end_attempt(&mut self, ip: IpAddr) {
+        let pending = self.pending.get_mut(&ip).expect("attempt was admitted");
+        *pending -= 1;
+        if *pending == 0 {
+            self.pending.remove(&ip);
         }
     }
     pub fn retry_after(&mut self, ip: IpAddr) -> Option<u64> {
         let now = Instant::now();
         let attempts = self.failures.get_mut(&ip)?;
         attempts.retain(|t| now.duration_since(*t) < WINDOW);
-        (attempts.len() >= 10).then(|| (WINDOW - now.duration_since(attempts[0])).as_secs() + 1)
+        (attempts.len() >= MAX_FAILURES)
+            .then(|| (WINDOW - now.duration_since(attempts[0])).as_secs() + 1)
     }
     pub fn fail(&mut self, ip: IpAddr) {
         if self.failures.len() >= 1024 && !self.failures.contains_key(&ip) {
@@ -306,6 +331,24 @@ mod tests {
         assert_eq!(auth.sessions.len(), 128);
         assert!(auth.authenticate(&h).is_none() && grant.revoked.is_cancelled());
     }
+    #[test]
+    fn concurrent_attempts_reserve_the_remaining_ip_budget_before_hashing() {
+        let mut auth = Auth::default();
+        let ip = [127, 0, 0, 1].into();
+        for _ in 0..8 {
+            auth.fail(ip);
+        }
+        assert_eq!(auth.begin_attempt(ip), Ok(()));
+        assert_eq!(auth.begin_attempt(ip), Ok(()));
+        assert_eq!(auth.begin_attempt(ip), Err(1));
+        assert_eq!(auth.begin_attempt([127, 0, 0, 2].into()), Ok(()));
+        for _ in 0..2 {
+            auth.end_attempt(ip);
+            auth.fail(ip);
+        }
+        assert!(auth.begin_attempt(ip).is_err_and(|seconds| seconds >= 299));
+    }
+
     #[test]
     fn origin_checks_authority_and_default_port() {
         for (host, origin, expected) in [

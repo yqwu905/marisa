@@ -1,5 +1,4 @@
 use crate::{
-    db::id,
     models::*,
     ssh::{quote, Remote},
     Events,
@@ -17,10 +16,14 @@ use std::{
     sync::Arc,
 };
 
+use tokio::sync::mpsc;
+
+const INPUT_CAPACITY: usize = 64;
+
 enum Handle {
     Local {
         master: Box<dyn portable_pty::MasterPty + Send>,
-        writer: Box<dyn Write + Send>,
+        writer: mpsc::Sender<String>,
         killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
     },
     Remote(
@@ -72,9 +75,13 @@ impl Terminals {
     pub fn active_count(&self) -> usize {
         self.0.lock().len()
     }
+    pub fn has(&self, id: &str) -> bool {
+        self.0.lock().contains_key(id)
+    }
 
     pub async fn open(
         &self,
+        id: String,
         f: ProjectFolder,
         remote: Option<&Remote>,
         cols: u16,
@@ -82,7 +89,6 @@ impl Terminals {
         events: Events,
     ) -> Result<TerminalSessionInfo> {
         let size = size(cols, rows)?;
-        let id = id();
         let info = TerminalSessionInfo {
             id: id.clone(),
             folder_id: f.id,
@@ -147,6 +153,7 @@ impl Terminals {
 
     pub fn open_subscription(
         &self,
+        id: String,
         provider: SubscriptionCli,
         cols: u16,
         rows: u16,
@@ -155,7 +162,7 @@ impl Terminals {
         let home = dirs::home_dir().context("home directory unavailable")?;
         let cmd = CommandBuilder::new(provider.resolve(&home)?);
         let info = TerminalSessionInfo {
-            id: id(),
+            id,
             folder_id: String::new(),
             location_type: FolderLocationType::Local,
             node_host: "local".into(),
@@ -176,7 +183,21 @@ impl Terminals {
     ) -> Result<()> {
         let pair = portable_pty::native_pty_system().openpty(size)?;
         let mut read = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
+        let mut writer = pair.master.take_writer()?;
+        let (input, mut queue) = mpsc::channel::<String>(INPUT_CAPACITY);
+        std::thread::Builder::new()
+            .name("marisa-pty-input".into())
+            .spawn(move || {
+                while let Some(data) = queue.blocking_recv() {
+                    if writer
+                        .write_all(data.as_bytes())
+                        .and_then(|_| writer.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
         cmd.cwd(&info.cwd);
         cmd.env("TERM", "xterm-256color");
         let mut child = pair.slave.spawn_command(cmd)?;
@@ -187,7 +208,7 @@ impl Terminals {
             id.clone(),
             Handle::Local {
                 master: pair.master,
-                writer,
+                writer: input,
                 killer,
             },
         );
@@ -216,18 +237,35 @@ impl Terminals {
         );
     }
     pub async fn write(&self, id: &str, data: String) -> Result<bool> {
-        let remote = {
-            let mut reg = self.0.lock();
-            match reg.get_mut(id).context("terminal not found")? {
-                Handle::Remote(ch, _) => ch.clone(),
-                Handle::Local { writer, .. } => {
-                    writer.write_all(data.as_bytes())?;
-                    writer.flush()?;
-                    return Ok(true);
-                }
+        enum Target {
+            Local(mpsc::Sender<String>),
+            Remote(Arc<russh::ChannelWriteHalf<client::Msg>>),
+        }
+        let target = {
+            let reg = self.0.lock();
+            match reg.get(id).context("terminal not found")? {
+                Handle::Remote(ch, _) => Target::Remote(ch.clone()),
+                Handle::Local { writer, .. } => Target::Local(writer.clone()),
             }
         };
-        remote.data_bytes(data).await?;
+        match target {
+            Target::Local(writer) => {
+                writer
+                    .send_timeout(data, std::time::Duration::from_millis(250))
+                    .await
+                    .map_err(|err| match err {
+                        mpsc::error::SendTimeoutError::Timeout(_) => {
+                            anyhow::anyhow!("terminal input queue is full")
+                        }
+                        mpsc::error::SendTimeoutError::Closed(_) => {
+                            anyhow::anyhow!("terminal input is closed")
+                        }
+                    })?;
+            }
+            Target::Remote(remote) => {
+                remote.data_bytes(data).await?;
+            }
+        }
         Ok(true)
     }
     pub async fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<bool> {
@@ -248,7 +286,12 @@ impl Terminals {
     pub async fn close(&self, id: &str) -> Result<bool> {
         let h = self.0.lock().remove(id);
         match h {
-            Some(Handle::Local { mut killer, .. }) => killer.kill()?,
+            Some(Handle::Local {
+                writer, mut killer, ..
+            }) => {
+                drop(writer);
+                killer.kill()?;
+            }
             Some(Handle::Remote(ch, stop)) => {
                 stop.cancel();
                 let _ = ch.eof().await;
@@ -331,4 +374,82 @@ async fn wait_success(ch: &mut russh::Channel<client::Msg>) -> Result<()> {
         }
     })
     .await?
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn full_local_input_does_not_block_close_or_shutdown() -> Result<()> {
+        for shutdown in [false, true] {
+            let terms = Terminals::default();
+            let id = crate::db::id();
+            let info = TerminalSessionInfo {
+                id: id.clone(),
+                folder_id: String::new(),
+                location_type: FolderLocationType::Local,
+                node_host: "local".into(),
+                cwd: "/".into(),
+                cols: 80,
+                rows: 24,
+            };
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "stty raw -echo && printf ready && exec sleep 10"]);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            terms.open_local(
+                &info,
+                size(80, 24)?,
+                cmd,
+                Arc::new(move |e, v| {
+                    tx.send((e.to_owned(), v))?;
+                    Ok(())
+                }),
+            )?;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut output = String::new();
+                while !output.contains("ready") {
+                    let (_, v) = rx.recv().await.context("PTY closed before ready")?;
+                    output.push_str(v["data"].as_str().unwrap_or(""));
+                }
+                anyhow::Ok(())
+            })
+            .await??;
+            let start = std::time::Instant::now();
+            terms.write(&id, "x".repeat(4 * 1024 * 1024)).await?;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if matches!(terms.0.lock().get(&id), Some(Handle::Local {writer, ..}) if writer.capacity() == INPUT_CAPACITY) { break; }
+                    tokio::task::yield_now().await;
+                }
+            }).await?;
+            for _ in 0..INPUT_CAPACITY {
+                terms.write(&id, "x".into()).await?;
+            }
+            assert!(terms
+                .write(&id, "x".into())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("full"));
+            if shutdown {
+                terms.shutdown().await;
+            } else {
+                assert!(terms.close(&id).await?);
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            assert_eq!(terms.active_count(), 0);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some((name, _)) = rx.recv().await {
+                    if name == "marisa://terminal-closed" {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+                anyhow::bail!("missing PTY exit")
+            })
+            .await??;
+        }
+        Ok(())
+    }
 }

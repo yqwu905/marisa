@@ -5,7 +5,10 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hyper::header;
 use reqwest::{RequestBuilder, Response};
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeSet, HashSet},
+    time::Duration,
+};
 use tokio::time::timeout;
 use tokio_tungstenite::{
     tungstenite::{protocol::Role, Message},
@@ -173,6 +176,12 @@ async fn anonymous_http_static_and_invoke_contract() -> Result<()> {
         assert_eq!(res.status(), 200);
         assert_eq!(res.headers()[header::CACHE_CONTROL], "no-cache");
         assert_eq!(res.headers()["x-frame-options"], "DENY");
+        let csp = res.headers()["content-security-policy"].to_str()?;
+        assert!(csp.contains(&format!(
+            "connect-src 'self' ws://127.0.0.1:{0} wss://127.0.0.1:{0};",
+            f.port
+        )));
+        assert!(csp.ends_with("script-src 'self'"));
         let html = res.text().await?;
         assert!(html.contains(r#"<meta name="marisa-web-host" content="1"></HEAD>"#));
         let head = f.client.head(format!("{}{path}", f.base)).send().await?;
@@ -539,16 +548,131 @@ async fn logout_reclaims_terminal_and_preserves_another_login() -> Result<()> {
 #[tokio::test]
 async fn slow_subscriber_receives_resync_before_replay() -> Result<()> {
     let f = Fixture::new(None).await?;
-    let (mut ws, _) = f.socket(None).await?;
-    // A missed burst should trigger a single resync before replay resumes.
-    for i in 0..2100 {
-        (f.host.core.events())("marisa://test", json!(i))?;
+    let folder = f.folder()?;
+    let (mut ws, client) = f.socket(None).await?;
+    let result: Result<()> = async {
+        let exited = f
+            .invoke(
+                "open_terminal",
+                json!({"folderId": folder, "cols": 80, "rows": 24}),
+            )
+            .header("X-Marisa-Web-Client-Id", &client)
+            .send()
+            .await?;
+        assert_eq!(exited.headers()["x-marisa-resync-seq"], "0");
+        let exited_id = parse(exited).await?["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let live = f
+            .invoke(
+                "open_terminal",
+                json!({"folderId": folder, "cols": 80, "rows": 24}),
+            )
+            .header("X-Marisa-Web-Client-Id", &client)
+            .send()
+            .await?;
+        assert_eq!(live.headers()["x-marisa-resync-seq"], "0");
+        let live_id = parse(live).await?["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Exit the first terminal without yielding to the current-thread runtime,
+        // then overflow the broadcast buffer so its terminal-closed event is
+        // evicted before the WebSocket task consumes it.
+        let mut probe = f.host.hub.0.subscribe();
+        f.host
+            .core
+            .write_terminal(&exited_id, "exit\r".into())
+            .await?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_closed = false;
+        while std::time::Instant::now() < deadline {
+            match probe.try_recv() {
+                Ok(ev)
+                    if ev.name == "marisa://terminal-closed"
+                        && ev.payload["terminalId"] == exited_id =>
+                {
+                    saw_closed = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        assert!(saw_closed, "expected PTY to emit terminal-closed");
+        assert!(!f.host.core.has_terminal(&exited_id));
+        assert!(
+            f.host
+                .state
+                .lock()
+                .clients
+                .get(&client)
+                .unwrap()
+                .terminals
+                .contains_key(&exited_id),
+            "WS task should not have consumed terminal-closed before lag burst"
+        );
+
+        for i in 0..2200 {
+            (f.host.core.events())("marisa://test", json!(i))?;
+        }
+        let resync = timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = next_frame(&mut ws).await?;
+                if frame["type"] == "event"
+                    && frame["event"] == "marisa://terminal-closed"
+                    && frame["payload"]["terminalId"] == exited_id
+                {
+                    anyhow::bail!("terminal-closed should have been dropped by broadcast lag");
+                }
+                if frame["type"] == "resync" {
+                    return Ok(frame);
+                }
+            }
+        })
+        .await??;
+        assert_eq!(resync["resyncSeq"], 1);
+        let active: Vec<&str> = resync["activeTerminalIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(!active.contains(&exited_id.as_str()));
+        assert!(active.contains(&live_id.as_str()));
+        assert!(
+            !f.host
+                .state
+                .lock()
+                .clients
+                .get(&client)
+                .unwrap()
+                .terminals
+                .contains_key(&exited_id),
+            "resync should prune exited terminal from client ownership"
+        );
+        let after_resync = f
+            .invoke(
+                "open_terminal",
+                json!({"folderId": folder, "cols": 80, "rows": 24}),
+            )
+            .header("X-Marisa-Web-Client-Id", &client)
+            .send()
+            .await?;
+        assert_eq!(after_resync.headers()["x-marisa-resync-seq"], "1");
+        assert_eq!(parse(after_resync).await?["ok"], true);
+        Ok(())
     }
-    assert_eq!(next_frame(&mut ws).await?["type"], "resync");
+    .await;
 
     drop(ws);
     f.host.shutdown().await;
-    Ok(())
+    result
 }
 
 #[tokio::test]
@@ -736,22 +860,315 @@ async fn development_proxy_preserves_query_head_and_embedded_fallback() -> Resul
     });
     for path in ["/__open-in-editor", "/src-tauri/Cargo.toml", "/.git/config"] {
         assert_eq!(
-            proxy.serve(&Method::GET, &path.parse()?).await.status(),
+            proxy
+                .serve(&Method::GET, &path.parse()?, None)
+                .await
+                .status(),
             StatusCode::NOT_FOUND
         );
     }
     let uri = "/@vite/client?v=123".parse()?;
-    let res = proxy.serve(&Method::GET, &uri).await;
+    let res = proxy.serve(&Method::GET, &uri, None).await;
     assert_eq!(res.into_body().collect().await?.to_bytes(), "vite");
-    let res = proxy.serve(&Method::HEAD, &uri).await;
+    let res = proxy.serve(&Method::HEAD, &uri, None).await;
     assert_eq!(res.headers()[header::CONTENT_LENGTH], "4");
     assert!(res.into_body().collect().await?.to_bytes().is_empty());
     backend.await?;
-    let fallback = proxy.serve(&Method::GET, &"/".parse()?).await;
+    let fallback = proxy.serve(&Method::GET, &"/".parse()?, None).await;
     assert_eq!(fallback.status(), StatusCode::OK);
     assert!(
         std::str::from_utf8(&fallback.into_body().collect().await?.to_bytes())?
             .contains("fallback")
     );
+    Ok(())
+}
+
+impl Fixture {
+    fn folder(&self) -> Result<String> {
+        let project = self.host.core.db.project(
+            None,
+            &json!({"name":"PTY"}),
+            &crate::models::ApprovalMode::Ask,
+        )?;
+        let folder = self.host.core.db.folder(None,&json!({"projectId":project["id"],"alias":"tmp","locationType":"local","path":self.dir.path()}))?;
+        Ok(crate::db::field(&folder, "id")?.to_owned())
+    }
+
+    async fn terminal(&self, folder: &str, cookie: &str, client: &str) -> Result<String> {
+        let reply = parse(
+            self.invoke(
+                "open_terminal",
+                json!({"folderId":folder, "cols":80, "rows":24}),
+            )
+            .header(header::COOKIE, cookie)
+            .header("X-Marisa-Web-Client-Id", client)
+            .send()
+            .await?,
+        )
+        .await?;
+        Ok(reply["data"]["id"]
+            .as_str()
+            .with_context(|| format!("opening PTY: {reply}"))?
+            .to_owned())
+    }
+}
+
+#[tokio::test]
+async fn terminal_streams_match_source_only_on_the_owning_socket() -> Result<()> {
+    let f = Fixture::new(Some("pty")).await?;
+    let folder = f.folder()?;
+    let cookie = f.login("pty").await?;
+    let other = f.login("pty").await?;
+    let mut source = f.host.hub.0.subscribe();
+    let mut sockets = Vec::new();
+    for grant in [&cookie, &cookie, &other] {
+        sockets.push((f.socket(Some(grant)).await?, grant));
+    }
+
+    let desktop = f
+        .host
+        .core
+        .open_terminal(crate::db::id(), &folder, 80, 24)
+        .await?;
+    let mut web = Vec::new();
+    for ((_, client), grant) in &sockets {
+        web.push(f.terminal(&folder, grant, client).await?);
+    }
+    for id in web.iter().chain([&desktop.id]) {
+        f.host
+            .core
+            .write_terminal(id, format!("echo {id}\r"))
+            .await?;
+        f.host.core.write_terminal(id, "exit\r".into()).await?;
+    }
+    // Record every source frame, including the prompt and the final close. A
+    // common marker then delimits the same interval on all three real sockets.
+    let mut expected: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut closed = HashSet::new();
+    timeout(Duration::from_secs(10), async {
+        while closed.len() < 4 {
+            let event = source.recv().await?;
+            if !matches!(
+                event.name.as_str(),
+                "marisa://terminal-output" | "marisa://terminal-closed"
+            ) {
+                continue;
+            }
+            let id = event.payload["terminalId"].as_str().unwrap().to_owned();
+            if event.name == "marisa://terminal-closed" {
+                closed.insert(id.clone());
+            }
+            expected
+                .entry(id)
+                .or_default()
+                .push(json!({"type":"event", "event":event.name, "payload":event.payload}));
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    (f.host.core.events())("marisa://stream-test-end", Value::Null)?;
+    for (((mut socket, _), _), id) in sockets.into_iter().zip(web) {
+        let mut got = Vec::new();
+        loop {
+            let frame = next_frame(&mut socket).await?;
+            if frame["event"] == "marisa://stream-test-end" {
+                break;
+            }
+            got.push(frame);
+        }
+        assert_eq!(got, expected[&id]);
+        assert!(got.iter().any(|v| v["event"] == "marisa://terminal-output"
+            && v["payload"]["data"].as_str().unwrap().contains(&id)));
+        socket.close(None).await?;
+    }
+    f.host.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn relogin_revokes_only_the_cookie_it_replaces() -> Result<()> {
+    let f = Fixture::new(Some("test")).await?;
+    let old = f.login("test").await?;
+    let other = f.login("test").await?;
+    let (mut first, _) = f.socket(Some(&old)).await?;
+    let (mut tab, _) = f.socket(Some(&old)).await?;
+    let (mut independent, _) = f.socket(Some(&other)).await?;
+    let res = f
+        .post("/api/auth/login", json!({"password":"test"}))
+        .header(header::COOKIE, &old)
+        .send()
+        .await?
+        .error_for_status()?;
+    let new = res.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap();
+    for socket in [&mut first, &mut tab] {
+        assert_eq!(next_frame(socket).await?["type"], "auth_revoked");
+        assert!(matches!(
+            timeout(Duration::from_secs(2), socket.next()).await?,
+            Some(Ok(Message::Close(_))) | None
+        ));
+    }
+    for (cookie, status) in [(old.as_str(), 401), (new, 200), (other.as_str(), 200)] {
+        assert_eq!(
+            f.invoke("get_settings", json!({}))
+                .header(header::COOKIE, cookie)
+                .send()
+                .await?
+                .status(),
+            status
+        );
+    }
+    (f.host.core.events())("marisa://still-connected", Value::Null)?;
+    assert_eq!(
+        next_frame(&mut independent).await?["event"],
+        "marisa://still-connected"
+    );
+    f.host.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn excess_login_is_rejected_while_admitted_requests_are_waiting() -> Result<()> {
+    let f = Fixture::new(Some("test")).await?;
+    let workers = f.host.login_workers.acquire_many(4).await?;
+    let mut waiting = Vec::new();
+    for _ in 0..20 {
+        waiting.push(tokio::spawn(
+            f.post("/api/auth/login", json!({"password":"wrong"}))
+                .send(),
+        ));
+    }
+    timeout(Duration::from_secs(3), async {
+        while f.host.login_admission.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let excess = timeout(
+        Duration::from_secs(2),
+        f.post("/api/auth/login", json!({"password":"test"})).send(),
+    )
+    .await??;
+    assert_eq!(excess.status(), 429);
+    assert_eq!(excess.headers()[header::RETRY_AFTER], "1");
+    drop(workers);
+    let mut rejected = 0;
+    for task in waiting {
+        match task.await??.status().as_u16() {
+            429 => rejected += 1,
+            401 => (),
+            other => panic!("unexpected login response {other}"),
+        }
+    }
+    assert_eq!(rejected, 11);
+    f.host.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_same_port_wildcard_rebind_keeps_session_socket_and_terminal() -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let f = Fixture::new(Some("rollback")).await?;
+    let cookie = f.login("rollback").await?;
+    let (mut socket, client) = f.socket(Some(&cookie)).await?;
+    let terminal = f.terminal(&f.folder()?, &cookie, &client).await?;
+    // An IPv6-only wildcard occupies the requested port even after the IPv4
+    // accept loop has released it, and allows the IPv4 listener to be restored.
+    let v6 = tokio::net::TcpSocket::new_v6()?;
+    let only_v6: libc::c_int = 1;
+    // SAFETY: v6 owns a live socket and the option points to an initialized int.
+    let rc = unsafe {
+        libc::setsockopt(
+            v6.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            (&only_v6 as *const libc::c_int).cast(),
+            std::mem::size_of_val(&only_v6) as _,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    v6.bind(format!("[::]:{}", f.port).parse()?)?;
+    let _occupied = v6.listen(1)?;
+    let mut change = config(true, f.port, Some("uncommitted"));
+    change.listen_addr = "::".into();
+    let error = f.host.configure(change).await.unwrap_err();
+    assert_eq!(
+        f.host.status().bound_addr,
+        Some(format!("127.0.0.1:{}", f.port)),
+        "{error:#}"
+    );
+    let (mut fresh, _) = f.socket(Some(&cookie)).await?;
+    fresh.close(None).await?;
+    socket.send(Message::text(json!({"type":"terminal_write","terminalId":terminal,"data":"printf 'restored-%s\\n' pty\r"}).to_string())).await?;
+    let mut output = String::new();
+    while !output.contains("restored-pty") {
+        let frame = next_frame(&mut socket).await?;
+        assert_eq!(frame["type"], "event");
+        if frame["event"] == "marisa://terminal-output" {
+            assert_eq!(frame["payload"]["terminalId"], terminal);
+            output.push_str(frame["payload"]["data"].as_str().unwrap());
+        }
+    }
+    f.host.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_folder_emits_sessions_change_and_unknown_ws_terminal_write_returns_error(
+) -> Result<()> {
+    let f = Fixture::new(None).await?;
+    let folder = f.folder()?;
+    let project_id = f.host.core.folder(&folder)?.project_id;
+    let create = f
+        .invoke(
+            "create_session",
+            json!({"input":{"projectId":project_id,"scope":"folder","folderId":folder}}),
+        )
+        .send()
+        .await?;
+    assert_eq!(create.status(), 200);
+    assert_eq!(parse(create).await?["ok"], true);
+    let (mut ws, _) = f.socket(None).await?;
+
+    let removed = f
+        .invoke("remove_folder", json!({"id": folder}))
+        .send()
+        .await?;
+    assert_eq!(removed.status(), 200);
+    let body = parse(removed).await?;
+    assert_eq!(body["ok"], true);
+    assert_eq!(
+        body["data"]["deletedSessionIds"].as_array().unwrap().len(),
+        1
+    );
+
+    let mut scopes = Vec::new();
+    while scopes.len() < 2 {
+        let frame = next_frame(&mut ws).await?;
+        assert_eq!(frame["type"], "event");
+        if frame["event"] == "marisa://state-changed" {
+            scopes.push(frame["payload"]["scope"].as_str().unwrap().to_owned());
+        }
+    }
+    assert!(scopes.contains(&"folders".to_owned()));
+    assert!(scopes.contains(&"sessions".to_owned()));
+
+    ws.send(Message::text(
+        json!({"type":"terminal_write","terminalId":"missing-term","data":"ls\n"}).to_string(),
+    ))
+    .await?;
+    let err_frame = next_frame(&mut ws).await?;
+    assert_eq!(err_frame["type"], "terminal_error");
+    assert_eq!(err_frame["terminalId"], "missing-term");
+    assert!(!err_frame["error"].as_str().unwrap().is_empty());
+
+    drop(ws);
+    f.host.shutdown().await;
     Ok(())
 }

@@ -1702,6 +1702,7 @@ impl Core {
 
     pub async fn open_terminal(
         self: &Arc<Self>,
+        terminal_id: String,
         folder_id: &str,
         cols: u16,
         rows: u16,
@@ -1710,19 +1711,27 @@ impl Core {
         let folder = self.folder(folder_id)?;
         let remote = self.remote(&folder).await?;
         self.terminals
-            .open(folder, remote.as_deref(), cols, rows, self.events())
+            .open(
+                terminal_id,
+                folder,
+                remote.as_deref(),
+                cols,
+                rows,
+                self.events(),
+            )
             .await
     }
 
     pub async fn open_subscription_terminal(
         self: &Arc<Self>,
+        terminal_id: String,
         provider: crate::terminal::SubscriptionCli,
         cols: u16,
         rows: u16,
     ) -> Result<TerminalSessionInfo> {
         let _permit = self.admit_work().await?;
         self.terminals
-            .open_subscription(provider, cols, rows, self.events())
+            .open_subscription(terminal_id, provider, cols, rows, self.events())
     }
 
     pub async fn write_terminal(&self, id: &str, data: String) -> Result<bool> {
@@ -1735,6 +1744,10 @@ impl Core {
 
     pub async fn close_terminal(&self, id: &str) -> Result<bool> {
         self.terminals.close(id).await
+    }
+
+    pub fn has_terminal(&self, id: &str) -> bool {
+        self.terminals.has(id)
     }
 
     #[cfg(test)]
@@ -4071,13 +4084,10 @@ pub(crate) struct UpdateShutdown<'a> {
 impl UpdateShutdown<'_> {
     pub(crate) fn try_exclusive_instance(&mut self) -> Result<bool> {
         use std::fs::TryLockError;
-        let mut file = self.core.instance_lock.lock();
-        // Open the replacement before dropping our shared handle so an open error
-        // cannot leave this running instance unregistered.
-        *file = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(self.core.root.join("instance.lock"))?;
+        let file = self.core.instance_lock.lock();
+        // A forked child may still hold a duplicate until exec. Unlock this
+        // instance's file description explicitly before acquiring exclusive access.
+        file.unlock()?;
         match file.try_lock() {
             Ok(()) => {
                 self.exclusive_instance = true;
@@ -4175,6 +4185,23 @@ pub(super) mod tests {
     use super::*;
     use serde_json::json;
     use tokio::sync::mpsc;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inherited_copy_of_instance_fd_does_not_block_update() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = Core::new(
+            dir.path().into(),
+            dir.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let _inherited = core.instance_lock.lock().try_clone()?;
+        assert!(core
+            .pause_work_for_update()
+            .await
+            .try_exclusive_instance()?);
+        Ok(())
+    }
+
     // Exercise both directions of a real byte stream while the runtimes are deterministic.
     pub(crate) fn attach(
         core: &Arc<Core>,

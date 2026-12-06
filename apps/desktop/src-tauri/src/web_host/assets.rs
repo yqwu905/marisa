@@ -1,9 +1,13 @@
 use anyhow::{ensure, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{header, Method, Response, StatusCode, Uri};
 use percent_encoding::percent_decode_str;
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::{Arc, LazyLock},
+};
 
 pub type HttpResponse = Response<Full<Bytes>>;
 pub struct Asset {
@@ -21,6 +25,7 @@ impl<F: Fn(&str) -> Option<Asset> + Send + Sync> WebAssetProvider for F {
 
 pub struct Assets {
     embedded: Arc<dyn WebAssetProvider>,
+    bundled_paths: Option<HashSet<String>>,
     #[cfg(debug_assertions)]
     dev: Option<(reqwest::Client, reqwest::Url)>,
 }
@@ -99,6 +104,7 @@ impl Assets {
     ) -> Result<Self> {
         Ok(Self {
             embedded,
+            bundled_paths: None,
             #[cfg(debug_assertions)]
             dev: if let Some(url) = _dev_url {
                 Some((
@@ -116,8 +122,26 @@ impl Assets {
     }
 
     pub fn desktop(app: tauri::AppHandle) -> Result<Self> {
-        let url = app.config().build.dev_url.clone();
-        Self::new(
+        let url = app
+            .config()
+            .build
+            .dev_url
+            .clone()
+            .filter(|_| tauri::is_dev());
+        // Tauri dev mode reads individual files from frontendDist. Its bundled
+        // resolver instead falls back to index.html for every unknown path.
+        let from_disk = url.is_some()
+            && matches!(
+                app.config().build.frontend_dist,
+                Some(tauri::utils::config::FrontendDist::Directory(_))
+            );
+        let bundled_paths = (!from_disk).then(|| {
+            app.asset_resolver()
+                .iter()
+                .map(|(key, _)| key.trim_start_matches('/').to_owned())
+                .collect::<HashSet<_>>()
+        });
+        let mut assets = Self::new(
             Arc::new(move |path: &str| {
                 let asset = app.asset_resolver().get(path.to_owned())?;
                 Some(Asset {
@@ -126,14 +150,18 @@ impl Assets {
                 })
             }),
             url,
-        )
+        )?;
+        assets.bundled_paths = bundled_paths;
+        Ok(assets)
     }
 
-    pub async fn serve(&self, method: &Method, uri: &Uri) -> HttpResponse {
+    pub async fn serve(&self, method: &Method, uri: &Uri, host: Option<&str>) -> HttpResponse {
         let Ok(path) = clean_path(uri.path()) else {
             return empty(StatusCode::BAD_REQUEST);
         };
-        let route = std::path::Path::new(&path).extension().is_none();
+        let route = path != "assets"
+            && !path.starts_with("assets/")
+            && std::path::Path::new(&path).extension().is_none();
         #[cfg(debug_assertions)]
         if let Some((client, base)) = &self.dev {
             let mut url = base.clone();
@@ -156,6 +184,8 @@ impl Assets {
             }
             if route || path == "index.html" {
                 request = request.header(header::ACCEPT, "text/html,*/*");
+            } else {
+                request = request.header(header::ACCEPT, "application/octet-stream");
             }
             if let Ok(response) = request.send().await {
                 let status = response.status();
@@ -173,15 +203,29 @@ impl Assets {
                     .get(header::CONTENT_LENGTH)
                     .and_then(|value| value.to_str().ok()?.parse().ok());
                 if let Ok(bytes) = response.bytes().await {
-                    return render(method, &path, Asset { bytes, mime }, length);
+                    if !route && !path.ends_with(".html") && is_html(&mime) {
+                        return empty(StatusCode::NOT_FOUND);
+                    }
+                    return render(method, &path, Asset { bytes, mime }, length, host, true);
                 }
             }
         }
-        let key = if route { "index.html" } else { &path };
+        let exact = self
+            .bundled_paths
+            .as_ref()
+            .is_some_and(|paths| paths.contains(&path));
+        let key = if route && !exact { "index.html" } else { &path };
+        if self
+            .bundled_paths
+            .as_ref()
+            .is_some_and(|paths| !paths.contains(key))
+        {
+            return empty(StatusCode::NOT_FOUND);
+        }
         match self.embedded.resolve(key) {
             Some(asset) if key.ends_with(".html") || !is_html(&asset.mime) => {
                 let length = asset.bytes.len() as u64;
-                render(method, &path, asset, Some(length))
+                render(method, &path, asset, Some(length), host, false)
             }
             _ => empty(StatusCode::NOT_FOUND),
         }
@@ -191,6 +235,7 @@ impl Assets {
 pub fn empty(status: StatusCode) -> HttpResponse {
     Response::builder()
         .status(status)
+        .header(header::CACHE_CONTROL, "no-store")
         .body(Full::new(Bytes::new()))
         .unwrap()
 }
@@ -200,7 +245,14 @@ fn is_html(mime: &str) -> bool {
         .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/html"))
 }
 const MARKER: &str = r#"<meta name="marisa-web-host" content="1">"#;
-fn render(method: &Method, path: &str, asset: Asset, source_length: Option<u64>) -> HttpResponse {
+fn render(
+    method: &Method,
+    path: &str,
+    asset: Asset,
+    source_length: Option<u64>,
+    host: Option<&str>,
+    dev: bool,
+) -> HttpResponse {
     let mut res = Response::builder()
         .header(header::CONTENT_TYPE, &asset.mime)
         .header("X-Content-Type-Options", "nosniff");
@@ -214,10 +266,14 @@ fn render(method: &Method, path: &str, asset: Asset, source_length: Option<u64>)
             .windows(7)
             .position(|w| w.eq_ignore_ascii_case(b"</head>"))
             .unwrap_or(0);
-        bytes = Bytes::from(format!("{}{MARKER}{}", &html[..offset], &html[offset..]));
-        res = res.header(header::CACHE_CONTROL, "no-cache")
-            .header("X-Frame-Options", "DENY").header("Referrer-Policy", "same-origin")
-            .header("Content-Security-Policy", "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src 'self' 'unsafe-inline'");
+        let html = format!("{}{MARKER}{}", &html[..offset], &html[offset..]);
+        let policy = content_security_policy(&html, host, dev);
+        bytes = Bytes::from(html);
+        res = res
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header("X-Frame-Options", "DENY")
+            .header("Referrer-Policy", "same-origin")
+            .header("Content-Security-Policy", policy);
     } else if path.starts_with("assets/") {
         res = res.header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
     }
@@ -230,4 +286,125 @@ fn render(method: &Method, path: &str, asset: Asset, source_length: Option<u64>)
         res = res.header(header::CONTENT_LENGTH, bytes.len());
     }
     res.body(Full::new(bytes)).unwrap()
+}
+
+fn websocket_authority(host: &str) -> Option<&str> {
+    let authority: hyper::http::uri::Authority = host.parse().ok()?;
+    let name = authority.host();
+    let ipv6 = name
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|s| s.parse::<std::net::Ipv6Addr>().is_ok());
+    if !ipv6
+        && !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return None;
+    }
+    if host != name
+        && host
+            .strip_prefix(name)?
+            .strip_prefix(':')?
+            .parse::<u16>()
+            .is_err()
+    {
+        return None;
+    }
+    Some(host)
+}
+
+fn content_security_policy(html: &str, host: Option<&str>, dev: bool) -> String {
+    let mut connect = "'self'".to_owned();
+    if let Some(host) = host.and_then(websocket_authority) {
+        connect.push_str(&format!(" ws://{host} wss://{host}"));
+    }
+    let mut script = "'self'".to_owned();
+    if dev {
+        script.push_str(" 'unsafe-inline'");
+    } else {
+        // Scan trusted bundled markup, consuming comments and quoted attributes
+        // so script-like text in either does not authorize extra code.
+        static TAGS: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r#"(?is)<!--.*?-->|<script((?:[\t\n\r /](?:[^>'"]|'[^']*'|"[^"]*")*)?)>"#,
+                r#"(.*?)</script\s*>|<[a-z][\w:-]*(?:[^>'"]|'[^']*'|"[^"]*")*>"#
+            ))
+            .unwrap()
+        });
+        static ATTRIBUTES: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r#"(?i)([^\s=/>]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?"#).unwrap()
+        });
+        for tag in TAGS.captures_iter(html) {
+            let Some(code) = tag.get(2) else { continue };
+            if ATTRIBUTES
+                .captures_iter(&tag[1])
+                .any(|attr| attr[1].eq_ignore_ascii_case("src"))
+            {
+                continue;
+            }
+            let code = code.as_str().replace("\r\n", "\n").replace('\r', "\n");
+            let hash = ring::digest::digest(&ring::digest::SHA256, code.as_bytes());
+            script.push_str(&format!(" 'sha256-{}'", STANDARD.encode(hash)));
+        }
+    }
+    format!("default-src 'self'; connect-src {connect}; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src {script}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn embedded_manifest_rejects_tauri_fallback_and_html_hashes_match() {
+        let html = "<head><!-- <script>fake</script> --><script>abc</script><SCRIPT data-hint='src=x'>\r\nx\r\n</SCRIPT><script src='/app.js'>ignored</script></head>";
+        let mut assets = Assets::new(
+            Arc::new(move |path: &str| {
+                // Reproduce AssetResolver's SPA fallback with its requested file MIME.
+                Some(Asset {
+                    bytes: Bytes::from_static(html.as_bytes()),
+                    mime: if path.ends_with(".html") {
+                        "text/html"
+                    } else {
+                        "text/javascript"
+                    }
+                    .into(),
+                })
+            }),
+            None,
+        )
+        .unwrap();
+        assets.bundled_paths = Some(HashSet::from(["index.html".into()]));
+        for method in [Method::GET, Method::HEAD] {
+            for missing in [
+                "/assets/missing-chunk.js",
+                "/assets/no-extension",
+                "/missing.html",
+                "/missing.json",
+            ] {
+                let res = assets
+                    .serve(&method, &missing.parse().unwrap(), Some("host.test:81"))
+                    .await;
+                assert_eq!(res.status(), StatusCode::NOT_FOUND, "{missing}");
+                assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+            }
+            let res = assets
+                .serve(&method, &"/settings".parse().unwrap(), Some("[::1]:81"))
+                .await;
+            assert_eq!(res.status(), 200);
+            let csp = res.headers()["content-security-policy"].to_str().unwrap();
+            let second = STANDARD.encode(ring::digest::digest(&ring::digest::SHA256, b"\nx\n"));
+            assert_eq!(csp.split("; ").find(|s| s.starts_with("script-src")).unwrap(), format!("script-src 'self' 'sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=' 'sha256-{second}'"));
+            assert!(csp.contains("connect-src 'self' ws://[::1]:81 wss://[::1]:81;"));
+        }
+        for invalid in [
+            "*.example",
+            "local;script-src",
+            "user@host",
+            "host:65536",
+            "host:",
+        ] {
+            assert!(websocket_authority(invalid).is_none(), "{invalid}");
+        }
+    }
 }

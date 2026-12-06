@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 pub enum Dispatch {
     Data(Value),
+    DataWithResyncSeq(Value, u64),
     Forbidden,
     Unknown,
 }
@@ -149,21 +150,25 @@ pub async fn invoke(
                 .await?
         }
         "open_terminal" | "open_subscription_terminal" => {
-            ensure!(
-                host.authorized_client(client_id, identity, None),
-                "终端需要有效的网页连接"
-            );
             let cols = arg(args, "cols")?;
             let rows = arg(args, "rows")?;
+            let reservation = host.reserve_terminal(client_id, identity)?;
+            let id = reservation.terminal.clone();
+            let resync_seq = reservation.resync_seq;
             let info = if command == "open_terminal" {
-                commands::open_terminal(c, arg(args, "folderId")?, cols, rows).await
+                c.open_terminal(id, &arg::<String>(args, "folderId")?, cols, rows)
+                    .await?
             } else {
-                commands::open_subscription_terminal(c, arg(args, "provider")?, cols, rows).await
+                c.open_subscription_terminal(id, arg(args, "provider")?, cols, rows)
+                    .await?
+            };
+            // A disconnect during SSH setup may have already tried to close this ID.
+            if !host.authorized_client(client_id, identity, None) {
+                c.close_terminal(&info.id).await?;
+                anyhow::bail!("终端连接已断开");
             }
-            .map_err(|e| e.0)?;
-            host.register_terminal(client_id, identity, &info.id)
-                .await?;
-            json!(info)
+            reservation.commit();
+            return Ok(Dispatch::DataWithResyncSeq(json!(info), resync_seq));
         }
         "write_terminal" | "resize_terminal" | "close_terminal" => {
             let id: String = arg(args, "terminalId")?;
@@ -174,13 +179,7 @@ pub async fn invoke(
             match command {
                 "write_terminal" => call!(write_terminal, "terminalId", "data"),
                 "resize_terminal" => call!(resize_terminal, "terminalId", "cols", "rows"),
-                _ => {
-                    let result = call!(close_terminal, "terminalId");
-                    if let Some(client) = host.state.lock().clients.get_mut(client_id) {
-                        client.terminals.remove(&id);
-                    }
-                    result
-                }
+                _ => call!(close_terminal, "terminalId"),
             }
         }
         _ => return Ok(Dispatch::Unknown),

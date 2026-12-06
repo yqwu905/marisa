@@ -102,7 +102,10 @@ pub async fn open_subscription_terminal(
     cols: u16,
     rows: u16,
 ) -> Reply<TerminalSessionInfo> {
-    Ok(c.open_subscription_terminal(provider, cols, rows).await?)
+    Ok(
+        c.open_subscription_terminal(crate::db::id(), provider, cols, rows)
+            .await?,
+    )
 }
 #[tauri::command]
 pub fn get_model_settings(c: App<'_>) -> Reply<Value> {
@@ -252,7 +255,10 @@ pub async fn update_folder(c: App<'_>, id: String, input: Value) -> Reply<Projec
 pub async fn remove_folder(c: App<'_>, id: String) -> Reply<DeleteCascadeResult> {
     let project_id = c.folder(&id).ok().map(|f| f.project_id);
     let result: DeleteCascadeResult = c.remove_folder(&id).await?;
-    c.emit_state_changed(StateChangeScope::Folders, project_id);
+    c.emit_state_changed(StateChangeScope::Folders, project_id.clone());
+    if !result.deleted_session_ids.is_empty() {
+        c.emit_state_changed(StateChangeScope::Sessions, project_id);
+    }
     Ok(result)
 }
 #[tauri::command]
@@ -542,7 +548,8 @@ pub async fn open_terminal(
     cols: u16,
     rows: u16,
 ) -> Reply<TerminalSessionInfo> {
-    Ok(c.open_terminal(&folder_id, cols, rows).await?)
+    Ok(c.open_terminal(crate::db::id(), &folder_id, cols, rows)
+        .await?)
 }
 #[tauri::command]
 pub async fn write_terminal(c: App<'_>, terminal_id: String, data: String) -> Reply<bool> {
@@ -581,12 +588,12 @@ pub async fn cancel_update_download(c: App<'_>) -> Reply<UpdateState> {
 #[tauri::command]
 pub async fn install_update(
     app: tauri::AppHandle,
-    c: App<'_>,
+    host: State<'_, Arc<crate::web_host::WebHostManager>>,
     force: Option<bool>,
     expected_tag: Option<String>,
     expected_sha256: Option<String>,
 ) -> Reply<InstallUpdateResult> {
-    let result = c
+    let result = host
         .install_update(
             force.unwrap_or(false),
             expected_tag.as_deref(),

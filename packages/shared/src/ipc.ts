@@ -37,11 +37,14 @@ import type {
   SshPathCompletionResult,
   SshServer,
   SshServerInput,
+  StateChangedEvent,
   TaskStatus,
   TerminalOutputEvent,
   TerminalSessionInfo,
   UpdateState,
   UpdateTaskInput,
+  UpdateWebHostConfigInput,
+  WebHostStatus,
   WorkspacePathSearchKind,
   WorkspacePathSearchResult,
 } from "./models.js";
@@ -61,6 +64,8 @@ export const TAURI_EVENTS = {
   UPDATE_STATUS: "marisa://update-status",
   TOKEN_USAGE_UPDATED: "marisa://token-usage-updated",
   NOTIFICATION_CLICKED: "marisa://notification-clicked",
+  WEB_HOST_STATUS: "marisa://web-host-status",
+  STATE_CHANGED: "marisa://state-changed",
 } as const;
 
 export interface NotificationClickedEvent {
@@ -106,6 +111,11 @@ export interface TauriCommandMap {
   // Settings & Models
   get_settings: { args: Record<string, never>; result: AppSettings };
   update_settings: { args: { settings: Partial<AppSettings> }; result: AppSettings };
+  get_web_host_status: { args: Record<string, never>; result: WebHostStatus };
+  save_web_host_config: {
+    args: { input: UpdateWebHostConfigInput };
+    result: WebHostStatus;
+  };
   get_pending_notification_click: {
     args: Record<string, never>;
     result: NotificationClickedEvent | null;
@@ -308,4 +318,6 @@ export type TauriEventPayloadMap = {
   [TAURI_EVENTS.UPDATE_STATUS]: UpdateState;
   [TAURI_EVENTS.TOKEN_USAGE_UPDATED]: TokenUsageUpdatedEvent;
   [TAURI_EVENTS.NOTIFICATION_CLICKED]: NotificationClickedEvent;
+  [TAURI_EVENTS.WEB_HOST_STATUS]: WebHostStatus;
+  [TAURI_EVENTS.STATE_CHANGED]: StateChangedEvent;
 };

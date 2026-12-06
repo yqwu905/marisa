@@ -1,7 +1,8 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import type { CodexLoginStatus, SubscriptionCli } from "@marisa/shared";
-import { invokeCmd } from "../lib/tauri";
+import { invokeCmd, isWebHostRuntime } from "../lib/tauri";
+import { randomId } from "../lib/browserCompat";
 import { acquireNotificationModalBlock } from "../lib/notifications";
 
 const TerminalTab = lazy(() => import("./TerminalTab"));
@@ -15,7 +16,7 @@ export function CodexSignIn({ onComplete, onClose }: { onComplete: () => Promise
   const [error, setError] = useState("");
 
   useEffect(() => {
-    const id = crypto.randomUUID();
+    const id = randomId();
     loginId.current = id;
     let disposed = false;
     let started = false;
@@ -34,7 +35,11 @@ export function CodexSignIn({ onComplete, onClose }: { onComplete: () => Promise
           timer = setTimeout(() => void poll("status"), 750);
           if (result.url && !opened) {
             opened = true;
-            await invokeCmd("codex_login", { request: { action: "open", id } });
+            if (isWebHostRuntime()) {
+              window.open(result.url, "_blank", "noopener,noreferrer");
+            } else {
+              await invokeCmd("codex_login", { request: { action: "open", id } });
+            }
           }
         }
       } catch (failure) {
@@ -59,6 +64,10 @@ export function CodexSignIn({ onComplete, onClose }: { onComplete: () => Promise
     if (!id) return;
     setError("");
     try {
+      if (isWebHostRuntime() && state.status === "pending" && state.url) {
+        window.open(state.url, "_blank", "noopener,noreferrer");
+        return;
+      }
       await invokeCmd("codex_login", { request: { action: "open", id } });
     } catch (failure) {
       setError(String(failure));

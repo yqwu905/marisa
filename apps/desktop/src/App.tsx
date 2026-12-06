@@ -6,6 +6,7 @@ import {
   FileText,
   GitBranch,
   Loader2,
+  LogOut,
   MessageSquare,
   Plus,
   Settings,
@@ -24,7 +25,14 @@ import {
   type ThemeMode,
   type UpdateState,
 } from "@marisa/shared";
-import { invokeCmd, listenEvent } from "./lib/tauri";
+import { invokeCmd, isWebHostRuntime, listenEvent } from "./lib/tauri";
+import {
+  getWebAuthSnapshot,
+  getWebConnectionSnapshot,
+  logoutWebHost,
+  subscribeWebAuth,
+  subscribeWebConnection,
+} from "./lib/webClient";
 import {
   evaluateNotificationNavigation,
   executeVerifiedNotificationNavigation,
@@ -83,6 +91,36 @@ const LazyGitDiffTab = React.lazy(() => import("./components/GitDiffTab"));
 type CenterTabId = "chat" | "tasks" | "settings" | "token-stats" | string;
 
 export const App: React.FC = () => {
+  const webMode = isWebHostRuntime();
+  const [webAuth, setWebAuth] = useState(() => getWebAuthSnapshot());
+  const [webConnection, setWebConnection] = useState(() =>
+    getWebConnectionSnapshot()
+  );
+  useEffect(() => {
+    if (!webMode) return;
+    const unsubAuth = subscribeWebAuth(setWebAuth);
+    const unsubConn = subscribeWebConnection(setWebConnection);
+    return () => {
+      unsubAuth();
+      unsubConn();
+    };
+  }, [webMode]);
+
+  const [webLogoutError, setWebLogoutError] = useState<string | null>(null);
+  const [webLoggingOut, setWebLoggingOut] = useState(false);
+  const handleWebLogout = useCallback(async () => {
+    if (webLoggingOut) return;
+    setWebLoggingOut(true);
+    setWebLogoutError(null);
+    try {
+      await logoutWebHost();
+    } catch (err) {
+      setWebLogoutError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWebLoggingOut(false);
+    }
+  }, [webLoggingOut]);
+
   const store = useMarisaStore();
   const [rightPanelState, setRightPanelState] = useState<RightPanelVisibilityState>(
     () => readStoredRightPanelState()
@@ -1289,7 +1327,7 @@ export const App: React.FC = () => {
           )}
 
           {/* GitHub Update Notification Banner */}
-          {store.updateState && (
+          {!webMode && store.updateState && (
             <UpdateBanner
               updateState={store.updateState}
               dismissedTag={dismissedUpdateTag}
@@ -1589,6 +1627,8 @@ export const App: React.FC = () => {
                     onSaveModels={store.saveModelSettings}
                     onRefreshModels={store.refreshModels}
                     updateState={store.updateState}
+                    webHostStatus={store.webHostStatus}
+                    onSaveWebHostConfig={store.saveWebHostConfig}
                     onSaveSettings={store.updateSettings}
                     onCheckForUpdates={async () => {
                       await store.checkForUpdates(false);
@@ -1809,13 +1849,54 @@ export const App: React.FC = () => {
 
         <div className="flex shrink-0 items-center gap-3">
           {activeProject && <span>{activeProject.name}</span>}
-          <button
-            type="button"
-            onClick={() => setUpdateModalOpen(true)}
-            className="transition hover:text-[var(--fg)]"
-          >
-            v{store.updateState?.currentVersion ?? "0.5.0"}
-          </button>
+          {webMode && (
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  webConnection === "connected"
+                    ? "bg-[var(--success)]"
+                    : webConnection === "connecting" ||
+                        webConnection === "reconnecting"
+                      ? "bg-[var(--working)]"
+                      : "bg-[var(--danger)]"
+                }`}
+              />
+              <span>
+                {webConnection === "reconnecting"
+                  ? "重连中…"
+                  : webConnection === "disconnected"
+                    ? "已断开"
+                    : "Web"}
+              </span>
+            </span>
+          )}
+          {webMode && webAuth.passwordRequired && (
+            <>
+              {webLogoutError && (
+                <span className="text-[var(--danger)]">{webLogoutError}</span>
+              )}
+              <button
+                type="button"
+                disabled={webLoggingOut}
+                onClick={() => void handleWebLogout()}
+                className="inline-flex items-center gap-1 transition hover:text-[var(--fg)] disabled:opacity-50"
+              >
+                <LogOut className="h-3 w-3" />
+                退出
+              </button>
+            </>
+          )}
+          {webMode ? (
+            <span>v{store.updateState?.currentVersion ?? webAuth.version ?? "0.5.0"}</span>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setUpdateModalOpen(true)}
+              className="transition hover:text-[var(--fg)]"
+            >
+              v{store.updateState?.currentVersion ?? "0.5.0"}
+            </button>
+          )}
         </div>
       </footer>
 
@@ -1904,7 +1985,7 @@ export const App: React.FC = () => {
       )}
 
       {/* Software Update Modal */}
-      {updateModalOpen && (
+      {!webMode && updateModalOpen && (
         <UpdateModal
           updateState={
             store.updateState ??

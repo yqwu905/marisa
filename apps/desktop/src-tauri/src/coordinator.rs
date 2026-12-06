@@ -206,6 +206,9 @@ pub struct Core {
 }
 pub fn defaults() -> AppSettings {
     AppSettings {
+        web_host_enabled: false,
+        web_host_listen_addr: default_web_host_listen_addr(),
+        web_host_port: default_web_host_port(),
         default_upstream_proxy_mode: ProxyMode::System,
         default_upstream_proxy_url: None,
         default_approval_mode: ApprovalMode::Smart,
@@ -416,6 +419,32 @@ impl Core {
     }
     pub fn update_settings(&self, patch: &Value) -> Result<AppSettings> {
         Ok(self.save_settings(patch)?.0)
+    }
+
+    pub fn save_web_host_settings(
+        &self,
+        enabled: bool,
+        listen_addr: String,
+        port: u16,
+    ) -> Result<AppSettings> {
+        let mut settings = self.settings.lock();
+        let mut next = settings.clone();
+        next.web_host_enabled = enabled;
+        next.web_host_listen_addr = listen_addr;
+        next.web_host_port = port;
+        credentials::atomic(
+            &self.root.join("settings.json"),
+            &serde_json::to_vec_pretty(&next)?,
+        )?;
+        *settings = next.clone();
+        Ok(next)
+    }
+
+    pub fn emit_state_changed(&self, scope: StateChangeScope, project_id: Option<String>) {
+        let _ = self.emit(
+            "marisa://state-changed",
+            json!(StateChangedEvent { scope, project_id }),
+        );
     }
 
     pub fn save_settings(&self, patch: &Value) -> Result<(AppSettings, bool)> {
@@ -1477,7 +1506,14 @@ impl Core {
     pub fn folder(&self, id: &str) -> Result<ProjectFolder> {
         Ok(serde_json::from_value(self.db.get(Folders, id)?)?)
     }
-    pub async fn codex_login(self: &Arc<Self>, mut request: Value) -> Result<Value> {
+    pub async fn codex_login(self: &Arc<Self>, request: Value) -> Result<Value> {
+        self.codex_login_with_browser_open(request, true).await
+    }
+    pub async fn codex_login_with_browser_open(
+        self: &Arc<Self>,
+        mut request: Value,
+        open_in_host_browser: bool,
+    ) -> Result<Value> {
         let _permit = self.admit_work().await?;
         let open = match request["action"].as_str() {
             Some("open") => true,
@@ -1507,7 +1543,9 @@ impl Core {
                     && url.password().is_none(),
                 "Unexpected ChatGPT authorization URL"
             );
-            crate::browser::open(url.as_str())?;
+            if open_in_host_browser {
+                crate::browser::open(url.as_str())?;
+            }
         }
         Ok(result)
     }

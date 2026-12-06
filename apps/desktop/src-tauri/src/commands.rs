@@ -9,10 +9,36 @@ use anyhow::Context;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tauri::State;
-type App<'a> = State<'a, Arc<Core>>;
+use tauri::{
+    ipc::{CommandArg, CommandItem, InvokeError},
+    Runtime, State,
+};
+/// The same typed business commands serve both IPC and the embedded HTTP adapter.
+#[derive(Clone, Copy)]
+pub struct App<'a>(pub &'a Arc<Core>);
+impl std::ops::Deref for App<'_> {
+    type Target = Arc<Core>;
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+impl<'a, R: Runtime> CommandArg<'a, R> for App<'a> {
+    fn from_command(item: CommandItem<'a, R>) -> Result<Self, InvokeError> {
+        Ok(Self(State::<Arc<Core>>::from_command(item)?.inner()))
+    }
+}
+#[derive(Clone, Copy)]
+pub struct JsonArgs<'a>(pub &'a Value);
+impl<'a, R: Runtime> CommandArg<'a, R> for JsonArgs<'a> {
+    fn from_command(item: CommandItem<'a, R>) -> Result<Self, InvokeError> {
+        match item.message.payload() {
+            tauri::ipc::InvokeBody::Json(args) => Ok(Self(args)),
+            _ => Err("JSON arguments required".into()),
+        }
+    }
+}
 #[derive(Debug)]
-pub struct Error(anyhow::Error);
+pub struct Error(pub(crate) anyhow::Error);
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
         Self(e)
@@ -57,7 +83,9 @@ pub async fn get_settings(c: App<'_>) -> Reply<AppSettings> {
 }
 #[tauri::command]
 pub async fn update_settings(c: App<'_>, settings: Value) -> Reply<AppSettings> {
-    Ok(c.save_runtime_settings(&settings).await?)
+    let result: AppSettings = c.save_runtime_settings(&settings).await?;
+    c.emit_state_changed(StateChangeScope::Settings, None);
+    Ok(result)
 }
 #[tauri::command]
 pub async fn list_models(c: App<'_>) -> Reply<Vec<ModelCatalogItem>> {
@@ -85,7 +113,9 @@ pub fn save_model_settings(
     c: App<'_>,
     input: crate::model_settings::SaveModelSettingsInput,
 ) -> Reply<Value> {
-    Ok(c.model_settings.save(input)?)
+    let result: Value = c.model_settings.save(input)?;
+    c.emit_state_changed(StateChangeScope::Models, None);
+    Ok(result)
 }
 #[tauri::command]
 pub async fn discover_provider_models(
@@ -101,15 +131,21 @@ pub async fn list_servers(c: App<'_>) -> Reply<Vec<SshServer>> {
 }
 #[tauri::command]
 pub async fn create_server(c: App<'_>, input: SshServerInput) -> Reply<SshServer> {
-    take(c.save_server(None, json!(input)).await?)
+    let result: SshServer = take(c.save_server(None, json!(input)).await?)?;
+    c.emit_state_changed(StateChangeScope::Servers, None);
+    Ok(result)
 }
 #[tauri::command]
 pub async fn update_server(c: App<'_>, id: String, input: Value) -> Reply<SshServer> {
-    take(c.save_server(Some(&id), input).await?)
+    let result: SshServer = take(c.save_server(Some(&id), input).await?)?;
+    c.emit_state_changed(StateChangeScope::Servers, None);
+    Ok(result)
 }
 #[tauri::command]
 pub async fn delete_server(c: App<'_>, id: String) -> Reply<bool> {
-    Ok(c.delete_server(&id).await?)
+    let result: bool = c.delete_server(&id).await?;
+    c.emit_state_changed(StateChangeScope::Servers, None);
+    Ok(result)
 }
 #[tauri::command]
 pub async fn complete_ssh_directory(
@@ -139,7 +175,7 @@ pub async fn deploy_server_agent(c: App<'_>, id: String, force: Option<bool>) ->
 }
 #[tauri::command]
 pub async fn discover_ssh_config_hosts(c: App<'_>) -> Reply<SshConfigDiscoveryResult> {
-    let core = c.inner().clone();
+    let core = c.0.clone();
     Ok(
         tokio::task::spawn_blocking(move || core.discover_ssh_config_hosts())
             .await
@@ -153,12 +189,15 @@ pub async fn import_ssh_config_hosts(
     conflict_strategy: Option<SshImportConflictStrategy>,
     overwrite_policy: Option<bool>,
 ) -> Reply<ImportSshServersResult> {
-    Ok(c.import_ssh_config_hosts(
-        inputs,
-        conflict_strategy.unwrap_or_default(),
-        overwrite_policy.unwrap_or(false),
-    )
-    .await?)
+    let result: ImportSshServersResult = c
+        .import_ssh_config_hosts(
+            inputs,
+            conflict_strategy.unwrap_or_default(),
+            overwrite_policy.unwrap_or(false),
+        )
+        .await?;
+    c.emit_state_changed(StateChangeScope::Servers, None);
+    Ok(result)
 }
 #[tauri::command]
 pub async fn list_projects(c: App<'_>) -> Reply<Vec<Project>> {
@@ -176,15 +215,22 @@ pub async fn create_project(c: App<'_>, input: ProjectInput) -> Reply<Project> {
         c.db.delete(Projects, id)?;
         return Err(e.into());
     }
-    take(p)
+    let result: Project = take(p)?;
+    c.emit_state_changed(StateChangeScope::Projects, Some(result.id.clone()));
+    Ok(result)
 }
 #[tauri::command]
 pub async fn update_project(c: App<'_>, id: String, input: Value) -> Reply<Project> {
-    take(c.db.project(Some(&id), &input, &c.settings.lock().default_approval_mode)?)
+    let result: Project =
+        take(c.db.project(Some(&id), &input, &c.settings.lock().default_approval_mode)?)?;
+    c.emit_state_changed(StateChangeScope::Projects, Some(id));
+    Ok(result)
 }
 #[tauri::command]
 pub async fn delete_project(c: App<'_>, id: String) -> Reply<DeleteCascadeResult> {
-    Ok(c.delete_project(&id).await?)
+    let result: DeleteCascadeResult = c.delete_project(&id).await?;
+    c.emit_state_changed(StateChangeScope::Projects, Some(id));
+    Ok(result)
 }
 #[tauri::command]
 pub async fn list_folders(c: App<'_>, project_id: String) -> Reply<Vec<ProjectFolder>> {
@@ -192,15 +238,22 @@ pub async fn list_folders(c: App<'_>, project_id: String) -> Reply<Vec<ProjectFo
 }
 #[tauri::command]
 pub async fn add_folder(c: App<'_>, input: ProjectFolderInput) -> Reply<ProjectFolder> {
-    take(c.save_folder(None, &json!(input))?)
+    let result: ProjectFolder = take(c.save_folder(None, &json!(input))?)?;
+    c.emit_state_changed(StateChangeScope::Folders, Some(result.project_id.clone()));
+    Ok(result)
 }
 #[tauri::command]
 pub async fn update_folder(c: App<'_>, id: String, input: Value) -> Reply<ProjectFolder> {
-    take(c.save_folder(Some(&id), &input)?)
+    let result: ProjectFolder = take(c.save_folder(Some(&id), &input)?)?;
+    c.emit_state_changed(StateChangeScope::Folders, Some(result.project_id.clone()));
+    Ok(result)
 }
 #[tauri::command]
 pub async fn remove_folder(c: App<'_>, id: String) -> Reply<DeleteCascadeResult> {
-    Ok(c.remove_folder(&id).await?)
+    let project_id = c.folder(&id).ok().map(|f| f.project_id);
+    let result: DeleteCascadeResult = c.remove_folder(&id).await?;
+    c.emit_state_changed(StateChangeScope::Folders, project_id);
+    Ok(result)
 }
 #[tauri::command]
 pub async fn list_tasks(
@@ -229,7 +282,13 @@ pub async fn update_task(
 }
 #[tauri::command]
 pub async fn delete_task(c: App<'_>, task_id: String) -> Reply<bool> {
-    Ok(c.db.delete(Tasks, &task_id)?)
+    let project_id =
+        c.db.get(Tasks, &task_id)
+            .ok()
+            .and_then(|v| v["projectId"].as_str().map(str::to_owned));
+    let result: bool = c.db.delete(Tasks, &task_id)?;
+    c.emit_state_changed(StateChangeScope::Tasks, project_id);
+    Ok(result)
 }
 #[tauri::command]
 pub async fn list_memory_files(c: App<'_>, project_id: String) -> Reply<Vec<MemoryFileEntry>> {
@@ -270,17 +329,25 @@ pub async fn list_sessions(c: App<'_>, project_id: String) -> Reply<Vec<AgentSes
 }
 #[tauri::command]
 pub async fn create_session(c: App<'_>, input: CreateSessionInput) -> Reply<AgentSessionRecord> {
-    Ok(c.create_session(&input).await?)
+    let result: AgentSessionRecord = c.create_session(&input).await?;
+    c.emit_state_changed(StateChangeScope::Sessions, Some(result.project_id.clone()));
+    Ok(result)
 }
 #[tauri::command]
 pub async fn delete_session(
     c: App<'_>,
     session_id: String,
     expected_session_kind: Option<SessionKind>,
-    request: tauri::ipc::Request<'_>,
+    request: JsonArgs<'_>,
 ) -> Reply<DeleteCascadeResult> {
+    let project_id =
+        c.db.get(Sessions, &session_id)
+            .ok()
+            .and_then(|v| v["projectId"].as_str().map(str::to_owned));
     let role = expected_role(expected_session_kind, &request)?;
-    Ok(c.delete_session_checked(&session_id, &role).await?)
+    let result: DeleteCascadeResult = c.delete_session_checked(&session_id, &role).await?;
+    c.emit_state_changed(StateChangeScope::Sessions, project_id);
+    Ok(result)
 }
 #[tauri::command]
 pub async fn get_session_messages(c: App<'_>, session_id: String) -> Reply<Vec<ChatMessageView>> {
@@ -302,14 +369,9 @@ pub async fn get_global_token_stats(
 ) -> Reply<GlobalTokenStatsResponse> {
     Ok(c.db.global_token_stats(query.unwrap_or_default())?)
 }
-fn expected_role(
-    kind: Option<SessionKind>,
-    request: &tauri::ipc::Request<'_>,
-) -> Reply<ExpectedRole> {
+fn expected_role(kind: Option<SessionKind>, request: &JsonArgs<'_>) -> Reply<ExpectedRole> {
     // Tauri's Option argument deserializer would collapse an explicit null and an omitted parent.
-    let tauri::ipc::InvokeBody::Json(args) = request.body() else {
-        return Err(anyhow::anyhow!("JSON arguments required").into());
-    };
+    let args = request.0;
     let parent = args
         .get("expectedParentSessionId")
         .map(|v| serde_json::from_value::<Option<String>>(v.clone()))
@@ -326,7 +388,7 @@ pub async fn send_session_prompt(
     expected_session_kind: Option<SessionKind>,
     references: Option<Vec<PromptReference>>,
     skill: Option<PromptSkillInvocation>,
-    request: tauri::ipc::Request<'_>,
+    request: JsonArgs<'_>,
 ) -> Reply<bool> {
     let role = expected_role(expected_session_kind, &request)?;
     let behavior = streaming_behavior.as_deref();
@@ -368,18 +430,18 @@ pub async fn recap_session_title(
 pub async fn update_session_config(
     c: App<'_>,
     session_id: String,
-    request: tauri::ipc::Request<'_>,
+    request: JsonArgs<'_>,
 ) -> Reply<AgentSessionRecord> {
-    let tauri::ipc::InvokeBody::Json(body) = request.body() else {
-        return Err(anyhow::anyhow!("JSON arguments required").into());
-    };
+    let body = request.0;
     let mut p = json!({});
     for k in ["model", "thinkingLevel", "approvalMode"] {
         if let Some(v) = body.get(k) {
             p[k] = v.clone()
         }
     }
-    take(c.config(&session_id, p).await?)
+    let result: AgentSessionRecord = take(c.config(&session_id, p).await?)?;
+    c.emit_state_changed(StateChangeScope::Sessions, Some(result.project_id.clone()));
+    Ok(result)
 }
 #[tauri::command]
 pub async fn list_pending_questions(c: App<'_>) -> Reply<Vec<AskUserQuestionRequest>> {
@@ -548,7 +610,9 @@ pub async fn open_update_release_page(c: App<'_>) -> Reply<bool> {
 
 #[tauri::command]
 pub async fn create_side_chat(c: App<'_>, input: CreateSideChatInput) -> Reply<AgentSessionRecord> {
-    Ok(c.create_side_chat(&input).await?)
+    let result: AgentSessionRecord = c.create_side_chat(&input).await?;
+    c.emit_state_changed(StateChangeScope::Sessions, Some(result.project_id.clone()));
+    Ok(result)
 }
 #[tauri::command]
 pub async fn promote_side_chat(
@@ -556,7 +620,9 @@ pub async fn promote_side_chat(
     session_id: String,
     title: Option<String>,
 ) -> Reply<AgentSessionRecord> {
-    Ok(c.promote_side_chat(&session_id, title).await?)
+    let result: AgentSessionRecord = c.promote_side_chat(&session_id, title).await?;
+    c.emit_state_changed(StateChangeScope::Sessions, Some(result.project_id.clone()));
+    Ok(result)
 }
 #[tauri::command]
 pub async fn get_git_diff_summary(c: App<'_>, folder_id: String) -> Reply<GitDiffSummary> {
@@ -578,4 +644,19 @@ pub async fn get_git_file_diff(
     Ok(crate::git::Repository::new(&folder, remote.as_deref())
         .file_diff(&path, max_bytes)
         .await?)
+}
+
+#[tauri::command]
+pub async fn get_web_host_status(
+    host: State<'_, Arc<crate::web_host::WebHostManager>>,
+) -> Reply<WebHostStatus> {
+    Ok(host.status())
+}
+
+#[tauri::command]
+pub async fn save_web_host_config(
+    host: State<'_, Arc<crate::web_host::WebHostManager>>,
+    input: UpdateWebHostConfigInput,
+) -> Reply<WebHostStatus> {
+    Ok(host.configure(input).await?)
 }

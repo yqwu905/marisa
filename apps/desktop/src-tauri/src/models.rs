@@ -1049,6 +1049,12 @@ pub fn default_sidebar_project_mode() -> SidebarProjectMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub web_host_enabled: bool,
+    #[serde(default = "default_web_host_listen_addr")]
+    pub web_host_listen_addr: String,
+    #[serde(default = "default_web_host_port")]
+    pub web_host_port: u16,
     pub default_upstream_proxy_mode: ProxyMode,
     pub default_upstream_proxy_url: Option<String>,
     pub default_approval_mode: ApprovalMode,
@@ -1418,4 +1424,54 @@ pub enum PromptReference {
 pub struct PromptSkillInvocation {
     pub id: Option<String>,
     pub name: String,
+}
+
+pub fn default_web_host_listen_addr() -> String {
+    "127.0.0.1".into()
+}
+pub fn default_web_host_port() -> u16 {
+    14200
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebHostStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub listen_addr: String,
+    pub port: u16,
+    pub bound_addr: Option<String>,
+    pub urls: Vec<String>,
+    pub has_password: bool,
+    pub connected_clients: usize,
+    pub last_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateWebHostConfigInput {
+    pub enabled: bool,
+    pub listen_addr: String,
+    pub port: u16,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateChangeScope {
+    Projects,
+    Folders,
+    Sessions,
+    Servers,
+    Tasks,
+    Settings,
+    Models,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateChangedEvent {
+    pub scope: StateChangeScope,
+    pub project_id: Option<String>,
 }

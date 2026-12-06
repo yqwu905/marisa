@@ -22,6 +22,7 @@ mod terminal;
 mod token_stats;
 mod token_usage;
 mod updater;
+mod web_host;
 use coordinator::Core;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
@@ -40,14 +41,15 @@ pub fn run() {
             let root = dirs::home_dir()
                 .ok_or("home directory unavailable")?
                 .join(".marisa");
+            let hub = web_host::EventHub::new();
             let core = Core::new_with_version(
                 root,
                 app.path().resource_dir()?,
                 app.package_info().version.to_string(),
-                Arc::new(move |event, p| {
+                hub.events(Arc::new(move |event, p| {
                     handle.emit(event, p)?;
                     Ok(())
-                }),
+                })),
                 Some(notifications::desktop_notifier(app.handle().clone())),
             )?;
             let reaper = core.clone();
@@ -55,6 +57,13 @@ pub fn run() {
                 reaper.start_reaper();
                 reaper.start_update_checker();
             });
+            let host = web_host::WebHostManager::new(
+                core.clone(),
+                hub,
+                web_host::assets::Assets::desktop(app.handle().clone())?,
+            );
+            app.manage(host.clone());
+            tauri::async_runtime::spawn(async move { host.start_if_enabled().await });
             app.manage(core);
             notifications::register_clicks(app.handle());
             Ok(())
@@ -64,6 +73,8 @@ pub fn run() {
             commands::get_pending_notification_click,
             commands::ack_notification_click,
             commands::get_settings,
+            commands::get_web_host_status,
+            commands::save_web_host_config,
             commands::update_settings,
             commands::get_update_state,
             commands::check_for_updates,
@@ -140,7 +151,11 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 let core = app.state::<Arc<Core>>();
-                tauri::async_runtime::block_on(core.shutdown());
+                let host = app.state::<Arc<web_host::WebHostManager>>();
+                tauri::async_runtime::block_on(async {
+                    host.shutdown().await;
+                    core.shutdown().await;
+                });
             }
         });
 }

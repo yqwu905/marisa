@@ -100,45 +100,6 @@ export function selectStaleTurnSessionsAfterResync(
   return stale;
 }
 
-/**
- * Collect confirmed post-resync session statuses from the single latest applied `list_sessions`
- * snapshot per project (strictly newer than `startFetchSeq`). Projects without a fresh snapshot
- * are omitted so unrefreshed cache entries are never treated as confirmed and losing snapshots
- * can neither overwrite fresher statuses nor keep deleted sessions alive.
- */
-export function collectConfirmedResyncStatuses<
-  T extends { id: string; status: string }
->(params: {
-  projectIds: readonly string[];
-  startFetchSeq: number;
-  latestByProject: Readonly<
-    Record<string, { sessions: readonly T[]; fetchedSeq: number }>
-  >;
-}): {
-  confirmedStatuses: Map<string, T["status"]>;
-  confirmedProjectIds: Set<string>;
-  allProjectsConfirmed: boolean;
-} {
-  const confirmedStatuses = new Map<string, T["status"]>();
-  const confirmedProjectIds = new Set<string>();
-  for (const pid of params.projectIds) {
-    const snap = params.latestByProject[pid];
-    if (!snap || snap.fetchedSeq <= params.startFetchSeq) continue;
-    confirmedProjectIds.add(pid);
-    for (const s of snap.sessions) {
-      confirmedStatuses.set(s.id, s.status);
-    }
-  }
-  const allProjectsConfirmed = params.projectIds.every((pid) =>
-    confirmedProjectIds.has(pid)
-  );
-  return {
-    confirmedStatuses,
-    confirmedProjectIds,
-    allProjectsConfirmed,
-  };
-}
-
 export function isOptimisticUserMessage(msg: ChatMessageView): boolean {
   return msg.role === "user" && msg.id.startsWith("optimistic-user-");
 }

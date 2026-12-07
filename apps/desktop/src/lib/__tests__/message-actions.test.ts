@@ -8,7 +8,6 @@ import type {
 } from "@marisa/shared";
 import {
   bindMessageEntryId,
-  collectConfirmedResyncStatuses,
   evaluateHistoryLoadGuard,
   resolveAssistantMessageActions,
   resolvePersistedForkTarget,
@@ -666,48 +665,6 @@ describe("resolvePersistedForkTarget & bindMessageEntryId", () => {
       isConfirmedInactive: (sid) => confirmedInactive.has(sid),
     });
     expect(stale).toEqual(["finished-offline", "usage-only-speed"]);
-
-    // Collecting confirmed resync statuses reads strictly the latest applied snapshot per project
-    // newer than startFetchSeq, skipping unrefreshed projects and excluding sessions omitted by the winner.
-    const confirmed = collectConfirmedResyncStatuses({
-      projectIds: ["proj-1", "proj-2", "proj-failed"],
-      startFetchSeq: 5,
-      latestByProject: {
-        "proj-1": {
-          fetchedSeq: 7,
-          sessions: [
-            { id: "s1", status: "idle" },
-            { id: "s-new", status: "idle" },
-          ],
-        },
-        "proj-2": {
-          fetchedSeq: 6,
-          sessions: [{ id: "s2", status: "idle" }],
-        },
-        "proj-failed": {
-          fetchedSeq: 4, // predates startFetchSeq -> must NOT be treated as confirmed
-          sessions: [{ id: "s-stale", status: "running" }],
-        },
-      },
-    });
-    expect(confirmed.allProjectsConfirmed).toBe(false);
-    expect(confirmed.confirmedProjectIds.has("proj-1")).toBe(true);
-    expect(confirmed.confirmedProjectIds.has("proj-2")).toBe(true);
-    expect(confirmed.confirmedProjectIds.has("proj-failed")).toBe(false);
-    expect(confirmed.confirmedStatuses.get("s1")).toBe("idle");
-    expect(confirmed.confirmedStatuses.get("s-new")).toBe("idle");
-    expect(confirmed.confirmedStatuses.has("s-deleted")).toBe(false);
-    expect(confirmed.confirmedStatuses.has("s-stale")).toBe(false);
-
-    const allConfirmed = collectConfirmedResyncStatuses({
-      projectIds: ["proj-1", "proj-2"],
-      startFetchSeq: 5,
-      latestByProject: {
-        "proj-1": { fetchedSeq: 7, sessions: [{ id: "s1", status: "idle" }] },
-        "proj-2": { fetchedSeq: 6, sessions: [{ id: "s2", status: "idle" }] },
-      },
-    });
-    expect(allConfirmed.allProjectsConfirmed).toBe(true);
   });
 });
 

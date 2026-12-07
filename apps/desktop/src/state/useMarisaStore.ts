@@ -73,7 +73,6 @@ import { createSerializedSettingsUpdater } from "../lib/settingsDraft";
 import { estimateTokensFromText } from "../lib/tokenFormat";
 import {
   bindMessageEntryId,
-  collectConfirmedResyncStatuses,
   evaluateHistoryLoadGuard,
   isOptimisticUserMessage,
   resolvePersistedForkTarget,
@@ -419,6 +418,24 @@ export function useMarisaStore(): MarisaStore {
   const latestConfirmedSessionsByProjectRef = useRef<
     Record<string, { sessions: AgentSessionRecord[]; fetchedSeq: number }>
   >({});
+  const pendingResyncRef = useRef<{
+    resyncSeq: number;
+    startFetchSeq: number;
+    prevProjectBySession: Map<string, string>;
+    confirmedProjects: Set<string>;
+    confirmedSessionIdsByProject: Map<string, Set<string>>;
+    reloadedSessions: Set<string>;
+    expectedProjects: Set<string> | null;
+    confirmedDeletedAll: boolean;
+  } | null>(null);
+  const onProjectSessionsAppliedRef = useRef<
+    | ((
+        projectId: string,
+        reconciled: AgentSessionRecord[],
+        fetchedSeq: number
+      ) => void)
+    | null
+  >(null);
   const [recappingTitleBySession, setRecappingTitleBySession] = useState<
     Record<string, boolean>
   >({});
@@ -734,6 +751,13 @@ export function useMarisaStore(): MarisaStore {
       scheduleCommitBoundRelease(() => {
         endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
       });
+      if (sessionSnapshot?.applied && sessPayload !== null) {
+        onProjectSessionsAppliedRef.current?.(
+          projectId,
+          sessionSnapshot.sessions,
+          sessPayload.fetchedSeq
+        );
+      }
     } finally {
       sessionSnapshotEpochRef.current.end(projectId);
       folderSnapshotEpochRef.current.end(projectId);
@@ -846,6 +870,11 @@ export function useMarisaStore(): MarisaStore {
           ])
         );
         const nextSessionsRef: Record<string, AgentSessionRecord[]> = {};
+        const appliedProjects: Array<{
+          projectId: string;
+          reconciled: AgentSessionRecord[];
+          fetchedSeq: number;
+        }> = [];
         let updatedActiveSessions: {
           projectId: string;
           reconciled: AgentSessionRecord[];
@@ -873,6 +902,11 @@ export function useMarisaStore(): MarisaStore {
               fetchedSeq: e.sessions.fetchedSeq,
             };
             nextSessionsRef[e.projectId] = reconciled;
+            appliedProjects.push({
+              projectId: e.projectId,
+              reconciled,
+              fetchedSeq: e.sessions.fetchedSeq,
+            });
             if (activeProjectRef.current === e.projectId) {
               updatedActiveSessions = {
                 projectId: e.projectId,
@@ -955,6 +989,13 @@ export function useMarisaStore(): MarisaStore {
         scheduleCommitBoundRelease(() => {
           endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
         });
+        for (const item of appliedProjects) {
+          onProjectSessionsAppliedRef.current?.(
+            item.projectId,
+            item.reconciled,
+            item.fetchedSeq
+          );
+        }
       } finally {
         for (const pid of epochs.keys()) {
           sessionSnapshotEpochRef.current.end(pid);
@@ -1086,6 +1127,7 @@ export function useMarisaStore(): MarisaStore {
         scheduleCommitBoundRelease(() => {
           endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
         });
+        onProjectSessionsAppliedRef.current?.(projectId, reconciled, fetchedSeq);
         return reconciled;
       } finally {
         sessionSnapshotEpochRef.current.end(projectId);
@@ -1099,20 +1141,15 @@ export function useMarisaStore(): MarisaStore {
 
   const refreshAllInternal = useCallback(async (): Promise<{
     ok: boolean;
-    confirmedStatuses: Map<string, AgentSessionRecord["status"]>;
-    confirmedProjectIds: Set<string>;
-    allProjectsConfirmed: boolean;
+    projectIds: string[];
     confirmedDeletedAll: boolean;
   }> => {
     const failedResult = {
       ok: false,
-      confirmedStatuses: new Map<string, AgentSessionRecord["status"]>(),
-      confirmedProjectIds: new Set<string>(),
-      allProjectsConfirmed: false,
+      projectIds: [] as string[],
       confirmedDeletedAll: false,
     };
     const refreshSeq = ++refreshAllSeqRef.current;
-    const startFetchSeq = sessionFetchSeqRef.current;
     const settingsRead = settingsSyncTrackerRef.current.beginRead();
     const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
     const approvalSnap = beginPendingSnapshot(approvalTrackerRef.current);
@@ -1191,16 +1228,9 @@ export function useMarisaStore(): MarisaStore {
         if (refreshSeq !== refreshAllSeqRef.current) {
           return failedResult;
         }
-        const confirmed = collectConfirmedResyncStatuses({
-          projectIds: liveProjects.map((p) => p.id),
-          startFetchSeq,
-          latestByProject: latestConfirmedSessionsByProjectRef.current,
-        });
         return {
           ok: true,
-          confirmedStatuses: confirmed.confirmedStatuses,
-          confirmedProjectIds: confirmed.confirmedProjectIds,
-          allProjectsConfirmed: confirmed.allProjectsConfirmed,
+          projectIds: liveProjects.map((p) => p.id),
           confirmedDeletedAll: false,
         };
       } else {
@@ -1221,9 +1251,7 @@ export function useMarisaStore(): MarisaStore {
         setActiveSessionId(null);
         return {
           ok: true,
-          confirmedStatuses: new Map(),
-          confirmedProjectIds: new Set(),
-          allProjectsConfirmed: true,
+          projectIds: [],
           confirmedDeletedAll: true,
         };
       }
@@ -1369,6 +1397,189 @@ export function useMarisaStore(): MarisaStore {
       guard.end(sessionId);
     }
   }, [getHistoryLoadGuard]);
+
+  const clearStaleTurnStateForSessions = useCallback((staleTurnIds: string[]) => {
+    if (staleTurnIds.length === 0) return;
+    const staleSet = new Set(staleTurnIds);
+    for (const sid of staleTurnIds) {
+      delete activeTurnAssistantIdsRef.current[sid];
+      delete speedTrackersRef.current[sid];
+    }
+    const nextStreaming = { ...streamingMessageIdBySessionRef.current };
+    let streamingChanged = false;
+    for (const sid of staleTurnIds) {
+      if (sid in nextStreaming) {
+        delete nextStreaming[sid];
+        streamingChanged = true;
+      }
+    }
+    if (streamingChanged) {
+      streamingMessageIdBySessionRef.current = nextStreaming;
+      setStreamingMessageIdBySession((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const sid of staleSet) {
+          if (sid in next) {
+            delete next[sid];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+    const nextLiveSpeed = { ...liveSpeedBySessionRef.current };
+    let speedChanged = false;
+    for (const sid of staleTurnIds) {
+      if (sid in nextLiveSpeed) {
+        delete nextLiveSpeed[sid];
+        speedChanged = true;
+      }
+    }
+    if (speedChanged) {
+      liveSpeedBySessionRef.current = nextLiveSpeed;
+      setLiveSpeedBySession((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const sid of staleSet) {
+          if (sid in next) {
+            delete next[sid];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, []);
+
+  const finalizePendingResyncIfComplete = useCallback(
+    (pending: NonNullable<typeof pendingResyncRef.current>) => {
+      if (pendingResyncRef.current !== pending) return;
+      if (!pending.confirmedDeletedAll) {
+        if (!pending.expectedProjects) return;
+        for (const pid of pending.expectedProjects) {
+          if (!pending.confirmedProjects.has(pid)) return;
+        }
+      }
+      const allConfirmedSessionIds = new Set<string>();
+      for (const ids of pending.confirmedSessionIdsByProject.values()) {
+        for (const sid of ids) {
+          allConfirmedSessionIds.add(sid);
+        }
+      }
+      // Every expected project is confirmed (or server confirmed 0 projects): sweep any remaining
+      // pre-reconnect turn/status entries for sessions absent from all confirmed projects.
+      for (const sid of Object.keys(liveSessionStatusRef.current)) {
+        if ((liveTurnTouchSeqRef.current[sid] ?? 0) > pending.resyncSeq) continue;
+        if (pending.confirmedDeletedAll || !allConfirmedSessionIds.has(sid)) {
+          delete liveSessionStatusRef.current[sid];
+        }
+      }
+      const remainingCandidates = new Set<string>([
+        ...Object.keys(streamingMessageIdBySessionRef.current),
+        ...Object.keys(activeTurnAssistantIdsRef.current),
+        ...Object.keys(speedTrackersRef.current),
+        ...Object.keys(liveSpeedBySessionRef.current),
+      ]);
+      const orphanStaleIds = selectStaleTurnSessionsAfterResync({
+        candidateSessionIds: remainingCandidates,
+        resyncSeq: pending.resyncSeq,
+        touchSeqBySession: liveTurnTouchSeqRef.current,
+        isConfirmedInactive: (sid) =>
+          pending.confirmedDeletedAll || !allConfirmedSessionIds.has(sid),
+      });
+      clearStaleTurnStateForSessions(orphanStaleIds);
+      pendingResyncRef.current = null;
+    },
+    [clearStaleTurnStateForSessions]
+  );
+
+  const reconcilePendingResyncForProject = useCallback(
+    (
+      projectId: string,
+      reconciled: AgentSessionRecord[],
+      fetchedSeq: number
+    ) => {
+      const pending = pendingResyncRef.current;
+      if (!pending || fetchedSeq <= pending.startFetchSeq) return;
+      const freshStatuses = new Map<string, AgentSessionRecord["status"]>();
+      const projectSessionIds = new Set<string>();
+      for (const s of reconciled) {
+        freshStatuses.set(s.id, s.status);
+        projectSessionIds.add(s.id);
+      }
+      pending.confirmedSessionIdsByProject.set(projectId, projectSessionIds);
+      pending.confirmedProjects.add(projectId);
+
+      // Clear pre-reconnect live status overrides for sessions belonging to this confirmed project.
+      for (const sid of Object.keys(liveSessionStatusRef.current)) {
+        if ((liveTurnTouchSeqRef.current[sid] ?? 0) > pending.resyncSeq) continue;
+        if (
+          freshStatuses.has(sid) ||
+          pending.prevProjectBySession.get(sid) === projectId
+        ) {
+          delete liveSessionStatusRef.current[sid];
+        }
+      }
+
+      const candidateSessionIds = new Set<string>([
+        ...Object.keys(streamingMessageIdBySessionRef.current),
+        ...Object.keys(activeTurnAssistantIdsRef.current),
+        ...Object.keys(speedTrackersRef.current),
+        ...Object.keys(liveSpeedBySessionRef.current),
+      ]);
+      const staleTurnIds = selectStaleTurnSessionsAfterResync({
+        candidateSessionIds,
+        resyncSeq: pending.resyncSeq,
+        touchSeqBySession: liveTurnTouchSeqRef.current,
+        isConfirmedInactive: (sid) => {
+          const freshStatus = freshStatuses.get(sid);
+          if (freshStatus !== undefined) {
+            return !isSessionActiveStatus(freshStatus);
+          }
+          return pending.prevProjectBySession.get(sid) === projectId;
+        },
+      });
+      clearStaleTurnStateForSessions(staleTurnIds);
+
+      const reloadIds = new Set<string>();
+      const activeSid = activeSessionRef.current;
+      if (activeSid && freshStatuses.has(activeSid)) {
+        reloadIds.add(activeSid);
+        for (const s of reconciled) {
+          if (
+            s.parentSessionId === activeSid &&
+            isSideChatSession(s) &&
+            messagesBySessionRef.current[s.id] !== undefined
+          ) {
+            reloadIds.add(s.id);
+          }
+        }
+      }
+      for (const sid of staleTurnIds) {
+        if (
+          freshStatuses.has(sid) &&
+          messagesBySessionRef.current[sid] !== undefined
+        ) {
+          reloadIds.add(sid);
+        }
+      }
+      for (const sid of reloadIds) {
+        if (pending.reloadedSessions.has(sid)) continue;
+        if (!getHistoryLoadGuard(sid).skipLoad) {
+          pending.reloadedSessions.add(sid);
+          void loadSessionMessages(sid).catch(() => {});
+        }
+      }
+      finalizePendingResyncIfComplete(pending);
+    },
+    [
+      clearStaleTurnStateForSessions,
+      finalizePendingResyncIfComplete,
+      getHistoryLoadGuard,
+      loadSessionMessages,
+    ]
+  );
+  onProjectSessionsAppliedRef.current = reconcilePendingResyncForProject;
 
   const loadSessionTodos = useCallback(async (sessionId: string) => {
     const guard = todoEpochGuardRef.current;
@@ -2792,131 +3003,29 @@ export function useMarisaStore(): MarisaStore {
           }
           // Invalidate pre-reconnect in-flight list_sessions requests so none can apply post-resync.
           sessionSnapshotEpochRef.current.invalidateMany(knownProjectIds);
+          const pending = {
+            resyncSeq,
+            startFetchSeq: sessionFetchSeqRef.current,
+            prevProjectBySession,
+            confirmedProjects: new Set<string>(),
+            confirmedSessionIdsByProject: new Map<string, Set<string>>(),
+            reloadedSessions: new Set<string>(),
+            expectedProjects: null as Set<string> | null,
+            confirmedDeletedAll: false,
+          };
+          pendingResyncRef.current = pending;
           setSkillsRevision((r) => r + 1);
           setMcpRevision((r) => r + 1);
           historyLoadedBySessionRef.current.clear();
           void refreshAllInternal().then((resyncResult) => {
-            if (disposed || !resyncResult.ok) return;
-            const isSessionConfirmedByResync = (sid: string): boolean => {
-              if (
-                resyncResult.confirmedDeletedAll ||
-                resyncResult.allProjectsConfirmed ||
-                resyncResult.confirmedStatuses.has(sid)
-              ) {
-                return true;
-              }
-              const prevProjectId = prevProjectBySession.get(sid);
-              return Boolean(
-                prevProjectId &&
-                  resyncResult.confirmedProjectIds.has(prevProjectId)
-              );
-            };
-            // Clear pre-reconnect live status overrides only for sessions whose status was
-            // freshly confirmed by this resync (preserving post-reconnect stream events).
-            for (const sid of Object.keys(liveSessionStatusRef.current)) {
-              if ((liveTurnTouchSeqRef.current[sid] ?? 0) > resyncSeq) continue;
-              if (isSessionConfirmedByResync(sid)) {
-                delete liveSessionStatusRef.current[sid];
-              }
+            if (disposed || pendingResyncRef.current !== pending) return;
+            if (!resyncResult.ok) {
+              pendingResyncRef.current = null;
+              return;
             }
-            const candidateSessionIds = new Set<string>([
-              ...Object.keys(streamingMessageIdBySessionRef.current),
-              ...Object.keys(activeTurnAssistantIdsRef.current),
-              ...Object.keys(speedTrackersRef.current),
-              ...Object.keys(liveSpeedBySessionRef.current),
-            ]);
-            const staleTurnIds = selectStaleTurnSessionsAfterResync({
-              candidateSessionIds,
-              resyncSeq,
-              touchSeqBySession: liveTurnTouchSeqRef.current,
-              isConfirmedInactive: (sid) => {
-                if (resyncResult.confirmedDeletedAll) return true;
-                const freshStatus = resyncResult.confirmedStatuses.get(sid);
-                if (freshStatus !== undefined) {
-                  return !isSessionActiveStatus(freshStatus);
-                }
-                return isSessionConfirmedByResync(sid);
-              },
-            });
-            if (staleTurnIds.length > 0) {
-              const staleSet = new Set(staleTurnIds);
-              for (const sid of staleTurnIds) {
-                delete activeTurnAssistantIdsRef.current[sid];
-                delete speedTrackersRef.current[sid];
-              }
-              const nextStreaming = {
-                ...streamingMessageIdBySessionRef.current,
-              };
-              let streamingChanged = false;
-              for (const sid of staleTurnIds) {
-                if (sid in nextStreaming) {
-                  delete nextStreaming[sid];
-                  streamingChanged = true;
-                }
-              }
-              if (streamingChanged) {
-                streamingMessageIdBySessionRef.current = nextStreaming;
-                setStreamingMessageIdBySession((prev) => {
-                  let changed = false;
-                  const next = { ...prev };
-                  for (const sid of staleSet) {
-                    if (sid in next) {
-                      delete next[sid];
-                      changed = true;
-                    }
-                  }
-                  return changed ? next : prev;
-                });
-              }
-              const nextLiveSpeed = { ...liveSpeedBySessionRef.current };
-              let speedChanged = false;
-              for (const sid of staleTurnIds) {
-                if (sid in nextLiveSpeed) {
-                  delete nextLiveSpeed[sid];
-                  speedChanged = true;
-                }
-              }
-              if (speedChanged) {
-                liveSpeedBySessionRef.current = nextLiveSpeed;
-                setLiveSpeedBySession((prev) => {
-                  let changed = false;
-                  const next = { ...prev };
-                  for (const sid of staleSet) {
-                    if (sid in next) {
-                      delete next[sid];
-                      changed = true;
-                    }
-                  }
-                  return changed ? next : prev;
-                });
-              }
-            }
-            const reloadIds = new Set<string>();
-            const activeSid = activeSessionRef.current;
-            if (activeSid && resyncResult.confirmedStatuses.has(activeSid)) {
-              reloadIds.add(activeSid);
-              for (const s of sessionsRef.current) {
-                if (
-                  s.parentSessionId === activeSid &&
-                  isSideChatSession(s) &&
-                  resyncResult.confirmedStatuses.has(s.id) &&
-                  messagesBySessionRef.current[s.id] !== undefined
-                ) {
-                  reloadIds.add(s.id);
-                }
-              }
-            }
-            for (const sid of staleTurnIds) {
-              if (
-                resyncResult.confirmedStatuses.has(sid) &&
-                messagesBySessionRef.current[sid] !== undefined
-              ) {
-                reloadIds.add(sid);
-              }
-            }
-            for (const sid of reloadIds) {
-              void loadSessionMessages(sid).catch(() => {});
-            }
+            pending.expectedProjects = new Set(resyncResult.projectIds);
+            pending.confirmedDeletedAll = resyncResult.confirmedDeletedAll;
+            finalizePendingResyncIfComplete(pending);
           });
         })
       : () => {};
@@ -2924,12 +3033,13 @@ export function useMarisaStore(): MarisaStore {
     return () => {
       disposed = true;
       queueStateSyncRef.current = null;
+      pendingResyncRef.current = null;
       if (timer !== null) clearTimeout(timer);
       unsubResync();
     };
   }, [
     fetchProjectSessions,
-    loadSessionMessages,
+    finalizePendingResyncIfComplete,
     refreshAllInternal,
     refreshAllProjectsTree,
     refreshProjectData,
@@ -4197,73 +4307,10 @@ export function useMarisaStore(): MarisaStore {
               )?.[0] ??
               activeProjectRef.current;
             if (targetProjectId && !statusTrackerRef.current.deletedSeqByProject.has(targetProjectId)) {
-              const sessionEpoch = sessionSnapshotEpochRef.current.begin(targetProjectId, true);
-              const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
-              let releaseDeferred = false;
               try {
-                const sess = await invokeCmd("list_sessions", { projectId: targetProjectId });
-                if (sessionSnapshotEpochRef.current.isCurrent(targetProjectId, sessionEpoch)) {
-                  if (activeProjectRef.current === targetProjectId) {
-                    setSessions((prev) =>
-                      reconcileSessionSnapshot(
-                        statusTrackerRef.current,
-                        prev,
-                        sess,
-                        targetProjectId,
-                        statusSnap.startSeq
-                      )
-                    );
-                    const folderAliasById = new Map(
-                      (foldersByProjectRef.current[targetProjectId] ?? []).map((f) => [
-                        f.id,
-                        f.alias,
-                      ])
-                    );
-                    setSubagentsByParent((prev) =>
-                      reconcileSubagentsByParentSnapshot(
-                        statusTrackerRef.current,
-                        prev,
-                        sess,
-                        folderAliasById,
-                        targetProjectId,
-                        statusSnap.startSeq,
-                        isSessionActiveStatus,
-                        (subSession, folderAlias, completed) => ({
-                          subSession,
-                          folderAlias,
-                          prompt: subSession.title,
-                          completed,
-                        })
-                      )
-                    );
-                  }
-                  setSessionsByProject((prev) => {
-                    if (statusTrackerRef.current.deletedSeqByProject.has(targetProjectId)) {
-                      return prev;
-                    }
-                    return {
-                      ...prev,
-                      [targetProjectId]: reconcileSessionSnapshot(
-                        statusTrackerRef.current,
-                        prev[targetProjectId] ?? [],
-                        sess,
-                        targetProjectId,
-                        statusSnap.startSeq
-                      ),
-                    };
-                  });
-                  releaseDeferred = true;
-                  scheduleCommitBoundRelease(() => {
-                    endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
-                  });
-                }
+                await fetchProjectSessions(targetProjectId);
               } catch {
                 // Keep the original config error as the surfaced failure.
-              } finally {
-                sessionSnapshotEpochRef.current.end(targetProjectId);
-                if (!releaseDeferred) {
-                  endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
-                }
               }
             }
             throw err;
@@ -4291,7 +4338,7 @@ export function useMarisaStore(): MarisaStore {
           });
         })
       ),
-    [scheduleCommitBoundRelease, syncSessionProjection, wrapErr]
+    [fetchProjectSessions, syncSessionProjection, wrapErr]
   );
 
   const respondQuestion = useCallback(

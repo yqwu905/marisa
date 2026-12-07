@@ -91,7 +91,7 @@ async fn spawn_candidates(
         }
     }
     anyhow::bail!(
-        "Install an updated local marisa-agent with agentTools, turnIds, approvalRecheck, codexLogin and serverBash support. Attempts: {}",
+        "Install an updated local marisa-agent with agentTools, turnIds, approvalRecheck, codexLogin, serverBash, mcp and skillsConfig support. Attempts: {}",
         failures.join(", ")
     )
 }
@@ -126,7 +126,7 @@ async fn start(
         let status = tokio::select! {
             result = child.wait() => result,
             () = stop.cancelled() => {
-                match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+                match tokio::time::timeout(Duration::from_secs(6), child.wait()).await {
                     Ok(result) => result,
                     Err(_) => {
                         let _ = child.start_kill();
@@ -156,12 +156,14 @@ async fn start(
                 && r["turnIds"] == true
                 && r["codexLogin"] == true
                 && r["approvalRecheck"] == true
+                && r["mcp"] == true
+                && r["skillsConfig"] == true
                 && r["serverBash"] == true
             {
                 let supports_session_title = r["sessionTitle"] == true;
                 return Ok((guard.0.take().unwrap(), exited, supports_session_title));
             }
-            "Update the local marisa-agent binary to a version with agentTools, turnIds, approvalRecheck, codexLogin and serverBash support and reconnect"
+            "Update the local marisa-agent binary to a version with agentTools, turnIds, approvalRecheck, codexLogin, serverBash, mcp and skillsConfig support and reconnect"
         }
         _ => "local sidecar failed runtime.ping",
     };
@@ -189,14 +191,22 @@ mod tests {
         let packaged = root.path().join("agents").join(&name);
         let missing_login = root.path().join("missing-login");
         let missing_recheck = root.path().join("missing-recheck");
+        let missing_skills = root.path().join("missing-skills");
         for (path, server_bash, codex_login, recheck) in [
-            (&cached, false, true, true),
+            (&cached, true, true, true),
+            (&missing_skills, true, true, true),
             (&packaged, true, true, true),
             (&missing_login, true, false, true),
             (&missing_recheck, true, true, false),
         ] {
             std::fs::create_dir_all(path.parent().unwrap())?;
-            let reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"turnIds":true,"codexLogin":codex_login,"serverBash":server_bash,"approvalRecheck":recheck}});
+            let mut reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"turnIds":true,"codexLogin":codex_login,"serverBash":server_bash,"approvalRecheck":recheck}});
+            if path != &cached {
+                reply["result"]["mcp"] = json!(true);
+            }
+            if path != &missing_skills {
+                reply["result"]["skillsConfig"] = json!(true);
+            }
             std::fs::write(
                 path,
                 format!("#!/bin/sh\nread -r ping\necho '{reply}'\ncat >/dev/null\n"),
@@ -218,6 +228,7 @@ mod tests {
         for (bin, expected_processes) in [
             (cached, 1),
             (missing_login, 1),
+            (missing_skills, 1),
             (missing_recheck, 1),
             (root.path().join("missing"), 0),
         ] {

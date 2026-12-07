@@ -6,7 +6,8 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 type Object = Map<String, Value>;
@@ -107,6 +108,14 @@ fn parse_entry(name: &str, value: &Value) -> Result<McpServerEntryConfig> {
         None => McpTransportType::Stdio,
         _ => bail!("不支持的 MCP 传输类型"),
     };
+    let incompatible: &[&str] = match transport {
+        McpTransportType::Http => &["command", "args", "cwd", "env"],
+        McpTransportType::Stdio => &["url", "headers", "oauth", "auth"],
+    };
+    ensure!(
+        !incompatible.iter().any(|key| raw.contains_key(*key)),
+        "不可混用 stdio 和 HTTP 传输字段"
+    );
     let timeout = field::<f64>(raw, "timeout")?;
     ensure!(
         timeout.is_none_or(|s| (1.0..=3600.0).contains(&s)),
@@ -242,8 +251,39 @@ fn form_config(input: &SaveMcpServerInput, servers: &Object) -> Result<Value> {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let same_endpoint = raw.get("url").and_then(Value::as_str) == input.url.as_deref()
-        && (raw.contains_key("url") == (input.transport == McpTransportType::Http));
+    let old_url = raw
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(|url| http_url(url).ok());
+    let new_url = if input.transport == McpTransportType::Http {
+        input.url.as_deref().map(http_url).transpose()?
+    } else {
+        None
+    };
+    if let Some(new) = &new_url {
+        if raw.contains_key("url")
+            && !input.allow_cross_origin_headers
+            && old_url
+                .as_ref()
+                .is_none_or(|old| old.origin() != new.origin())
+        {
+            let carried = raw
+                .get("headers")
+                .and_then(Value::as_object)
+                .is_some_and(|headers| {
+                    input.headers.iter().any(|(name, value)| {
+                        headers.iter().any(|(old_name, old_value)| {
+                            name.eq_ignore_ascii_case(old_name) && old_value.as_str() == Some(value)
+                        })
+                    })
+                });
+            ensure!(
+                !carried,
+                "HTTP 来源已改变，请清除或更换原请求头，或明确允许跨来源发送"
+            );
+        }
+    }
+    let same_endpoint = old_url == new_url && raw.contains_key("url") == new_url.is_some();
     if !same_endpoint {
         for key in ["auth", "oauth", "toolExposure"] {
             raw.remove(key);
@@ -303,6 +343,57 @@ fn form_config(input: &SaveMcpServerInput, servers: &Object) -> Result<Value> {
     Ok(value)
 }
 
+fn revision(raw: &str) -> String {
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, raw.as_bytes()))
+}
+
+// Pi's proper-lockfile acquires a directory at the canonical auth path plus ".lock".
+// Its async writer renews the mtime and considers a lock stale after 30 seconds.
+struct AuthLock(PathBuf);
+
+impl AuthLock {
+    fn acquire(auth: &Path) -> Result<Self> {
+        let mut lock = auth.as_os_str().to_owned();
+        lock.push(".lock");
+        let lock = PathBuf::from(lock);
+        let stale = Duration::from_secs(30);
+        let deadline = Instant::now() + stale + Duration::from_secs(1);
+        loop {
+            match fs::create_dir(&lock) {
+                Ok(()) => return Ok(Self(lock)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    match fs::symlink_metadata(&lock) {
+                        Ok(m)
+                            if m.is_dir()
+                                && m.modified()?.elapsed().unwrap_or_default() > stale =>
+                        {
+                            match fs::remove_dir(&lock) {
+                                Ok(()) => continue,
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                        _ => (),
+                    }
+                    ensure!(Instant::now() < deadline, "等待 MCP 凭据锁超时");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+impl Drop for AuthLock {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_dir(&self.0) {
+            log::warn!("Could not release MCP credentials lock: {e}");
+        }
+    }
+}
+
 impl McpSettings {
     pub fn from_path(path: PathBuf) -> Self {
         Self { path }
@@ -337,6 +428,7 @@ impl McpSettings {
         McpSettingsOverview {
             config_path: self.path.to_string_lossy().into_owned(),
             exists,
+            revision: revision(&raw_json),
             raw_json,
             servers,
             errors,
@@ -362,15 +454,66 @@ impl McpSettings {
         Ok(self.overview(true, text))
     }
     pub fn save_mcp_server(&self, input: SaveMcpServerInput) -> Result<McpSettingsOverview> {
-        self.edit(|doc| {
-            let servers = &mut doc.mcp_servers;
-            let config = form_config(&input, servers)?;
-            if let Some(old) = &input.original_name {
-                servers.remove(old);
+        let _lock = self.lock(true)?;
+        let mut doc = document(&self.read()?.1)?;
+        let config = form_config(&input, &doc.mcp_servers)?;
+        let previous = input
+            .original_name
+            .as_ref()
+            .and_then(|old| doc.mcp_servers.remove(old));
+        let new_url = config["url"].as_str().map(http_url).transpose()?;
+        doc.mcp_servers.insert(input.name.clone(), config);
+        if let (Some(old), Some(url), Some(previous)) = (&input.original_name, new_url, previous) {
+            let old_ns = old.replace('-', "_");
+            let new_ns = input.name.replace('-', "_");
+            let old_url = previous["url"].as_str().and_then(|url| http_url(url).ok());
+            if old_ns != new_ns && old_url.as_ref() == Some(&url) {
+                return self.write_renamed(
+                    &doc,
+                    format!("mcp__{old_ns}|{url}"),
+                    format!("mcp__{new_ns}|{url}"),
+                );
             }
-            servers.insert(input.name, config);
-            Ok(())
-        })
+        }
+        self.write(&doc)
+    }
+
+    fn write_renamed(
+        &self,
+        doc: &ConfigFile,
+        old: String,
+        new: String,
+    ) -> Result<McpSettingsOverview> {
+        let path = self.path.with_file_name("mcp-auth.json");
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => path,
+            Err(e) => return Err(e.into()),
+        };
+        let _auth_lock = AuthLock::acquire(&path)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.write(doc),
+            Err(e) => return Err(e.into()),
+        };
+        let mut states: Object = serde_json::from_slice(&bytes)?;
+        let Some(state) = states.get(&old).cloned() else {
+            return self.write(doc);
+        };
+        ensure!(!states.contains_key(&new), "目标服务器已有 OAuth 凭据");
+        // Keep the original grant usable until the renamed config is durable.
+        states.insert(new, state);
+        credentials::atomic(&path, &serde_json::to_vec_pretty(&states)?)?;
+        let result = match self.write(doc) {
+            Ok(result) => result,
+            Err(error) => {
+                credentials::atomic(&path, &bytes).context("恢复原 MCP 凭据失败")?;
+                return Err(error);
+            }
+        };
+        states.remove(&old);
+        credentials::atomic(&path, &serde_json::to_vec_pretty(&states)?)?;
+        Ok(result)
     }
     pub fn delete_mcp_server(&self, name: &str) -> Result<McpSettingsOverview> {
         self.edit(|doc| {
@@ -414,6 +557,12 @@ impl McpSettings {
         let _lock = self.lock(true)?;
         let (_, raw) = self.read()?;
         let mut doc = if input.mode == McpImportMode::Replace {
+            ensure!(
+                input
+                    .expected_revision
+                    .is_none_or(|expected| expected == revision(&raw)),
+                "MCP 配置版本冲突，请刷新后重试"
+            );
             // Recover other top-level fields whenever the old object is still readable.
             let mut extra: Object =
                 serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_default();
@@ -457,8 +606,103 @@ mod tests {
     ) -> Result<McpSettingsOverview> {
         settings.import_mcp_json(ImportMcpJsonInput {
             json: data.to_string(),
+            expected_revision: None,
             mode,
         })
+    }
+
+    #[test]
+    fn carried_headers_require_consent_for_cross_origin_drafts_and_saves() -> Result<()> {
+        for (headers, consent, expected) in [
+            (json!({"AUTHORIZATION":"test"}), false, false),
+            (json!({}), false, true),
+            (json!({"authorization":"replacement"}), false, true),
+            (json!({"authorization":"test"}), true, true),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let settings = McpSettings::from_path(dir.path().join("mcp.json"));
+            let before = import(
+                &settings,
+                json!({"server":{"url":"https://old.example/mcp","headers":{"Authorization":"test"}}}),
+                McpImportMode::Replace,
+            )?;
+            let form: SaveMcpServerInput = serde_json::from_value(
+                json!({"name":"server","originalName":"server",
+                "transport":"http","url":"https://other.example/mcp","headers":headers,"allowCrossOriginHeaders":consent,
+                "enabled":true,"exposure":"direct"}),
+            )?;
+            let draft = TestMcpServerInput {
+                name: "server".into(),
+                server: Some(form.clone()),
+            };
+            assert_eq!(settings.resolve_test_config(&draft).is_ok(), expected);
+            assert_eq!(settings.save_mcp_server(form).is_ok(), expected);
+            if !expected {
+                assert_eq!(fs::read_to_string(&settings.path)?, before.raw_json);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replace_matches_current_revision_under_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings = McpSettings::from_path(dir.path().join("mcp.json"));
+        let stale = settings.get_mcp_settings()?.revision;
+        let latest = import(
+            &settings,
+            json!({"concurrent":{"command":"cat"}}),
+            McpImportMode::Merge,
+        )?;
+        let replace = |revision| {
+            settings.import_mcp_json(ImportMcpJsonInput {
+                json: "{}".into(),
+                mode: McpImportMode::Replace,
+                expected_revision: Some(revision),
+            })
+        };
+        assert!(replace(stale).unwrap_err().to_string().contains("冲突"));
+        assert_eq!(fs::read_to_string(&settings.path)?, latest.raw_json);
+        assert!(replace(latest.revision)?.servers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rename_migrates_only_matching_oauth_grant_and_rejects_collisions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings = McpSettings::from_path(dir.path().join("mcp.json"));
+        let auth = settings.path.with_file_name("mcp-auth.json");
+        let original = import(
+            &settings,
+            json!({"old-name":{"url":"https://EXAMPLE.org:443"}}),
+            McpImportMode::Merge,
+        )?;
+        let form: SaveMcpServerInput =
+            serde_json::from_value(json!({"name":"new-name","originalName":"old-name",
+            "transport":"http","url":"https://example.org/","enabled":true,"exposure":"direct"}))?;
+        let old = "mcp__old_name|https://example.org/";
+        let new = "mcp__new_name|https://example.org/";
+        let collision = json!({(old):{"token":"old"},(new):{"token":"new"}});
+        fs::write(&auth, collision.to_string())?;
+        assert!(settings.save_mcp_server(form.clone()).is_err());
+        assert_eq!(fs::read_to_string(&auth)?, collision.to_string());
+        assert_eq!(fs::read_to_string(&settings.path)?, original.raw_json);
+        fs::write(
+            &auth,
+            json!({(old):{"token":"old"},"unrelated":{}}).to_string(),
+        )?;
+        settings.save_mcp_server(form)?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&auth)?)?,
+            json!({(new):{"token":"old"},"unrelated":{}})
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&auth)?.permissions().mode() & 0o777, 0o600);
+        }
+        assert!(!dir.path().join("mcp-auth.json.lock").exists());
+        Ok(())
     }
 
     #[test]
@@ -555,6 +799,17 @@ mod tests {
             json!({"my_server":{"command":"conflict"}}),
             json!({"invalid.name":{"command":"bad"}}),
             json!({"bad":{"command":" "}}),
+            json!({"bad":{"command":"cat","url":"https://example.org"}}),
+            json!({"bad":{"type":"stdio","command":"cat","url":"https://example.org"}}),
+            json!({"bad":{"type":"http","command":"cat","url":"https://example.org"}}),
+            json!({"bad":{"command":"cat","headers":{}}}),
+            json!({"bad":{"command":"cat","oauth":{}}}),
+            json!({"bad":{"command":"cat","auth":{}}}),
+            json!({"bad":{"url":"https://example.org","env":{}}}),
+            json!({"bad":{"url":"https://example.org","args":[]}}),
+            json!({"bad":{"url":"https://example.org","cwd":"."}}),
+            json!({"bad":{"command":"cat","timeout":0.999}}),
+            json!({"bad":{"command":"cat","timeout":3600.001}}),
             json!({"bad":{"command":"ok","env":{"a=b":"c"}}}),
             json!({"bad":{"command":"ok","timeout":3601}}),
             json!({"bad":{"command":"ok","protocol":"old"}}),

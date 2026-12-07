@@ -83,11 +83,17 @@ export interface CustomModelGateway {
   llmGatewayToken: string;
 }
 
+export interface SessionSkillEntry {
+  name: string;
+  description: string;
+  filePath: string;
+  baseDir: string;
+  disableModelInvocation: boolean;
+}
+
 export interface SessionSkillsConfig {
-  /** Additional local skill directories/files beyond Pi's built-in defaults (e.g. ~/.marisa/skills, ~/.claude/skills, custom paths). */
-  extraPaths: string[];
-  /** Canonical file paths of user skills disabled in Settings. */
-  disabledPaths: string[];
+  /** Validated, containment-checked, enabled user skills in priority order. */
+  skills: SessionSkillEntry[];
 }
 
 export interface SessionMcpConfig {
@@ -110,7 +116,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -122,7 +128,6 @@ export interface RuntimeRpcMethods {
       name: string;
       /** Raw Pi mcp.json server entry object (stdio or streamable HTTP). */
       config: Record<string, unknown>;
-      cwd?: string | null;
       configPath?: string | null;
     };
     result: McpConnectionTestResult;

@@ -1526,6 +1526,22 @@ mod tests {
             "skills/global.md",
             "---\ndescription: 'Global skill'\n---\nGlobal.",
         )?;
+        for name in ["review", "manual"] {
+            write(&core.root, &format!("skills/{name}.md"),
+                "---\ndescription: Manual user skill\ndisable-model-invocation: true\n---\nUser instructions.")?;
+        }
+        let config = core.skills_settings.session_skills_config()?;
+        assert!(["review", "manual", "global"]
+            .iter()
+            .all(|name| config.skills.iter().any(|entry| entry.name == *name)));
+        assert!(
+            config
+                .skills
+                .iter()
+                .find(|entry| entry.name == "manual")
+                .unwrap()
+                .disable_model_invocation
+        );
         write(
             &preferred,
             "source.txt",
@@ -1581,6 +1597,18 @@ mod tests {
         let review = skills.iter().find(|skill| skill.name == "review").unwrap();
         assert_eq!(review.scope, SkillScope::Folder);
         assert_eq!(review.description, "Preferred skill");
+        assert_eq!(
+            skills.iter().filter(|skill| skill.name == "review").count(),
+            1
+        );
+        assert!(skills
+            .iter()
+            .any(|skill| skill.name == "manual" && skill.scope == SkillScope::User));
+        assert!(core
+            .expand_prompt(&session, "/manual", &[], None)
+            .await?
+            .text
+            .contains("User instructions."));
         assert!(skills
             .iter()
             .any(|skill| skill.name == "global" && skill.scope == SkillScope::User));

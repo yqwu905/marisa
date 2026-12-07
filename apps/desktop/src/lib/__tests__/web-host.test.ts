@@ -312,6 +312,7 @@ describe("SettingsView Web Host section & WebLoginCard", () => {
     onGetMcpSettings: async () => ({
       configPath: "",
       exists: false,
+      revision: "rev-0",
       servers: [],
       errors: [],
       rawJson: "",
@@ -319,6 +320,7 @@ describe("SettingsView Web Host section & WebLoginCard", () => {
     onSaveMcpServer: async () => ({
       configPath: "",
       exists: false,
+      revision: "rev-0",
       servers: [],
       errors: [],
       rawJson: "",
@@ -326,6 +328,7 @@ describe("SettingsView Web Host section & WebLoginCard", () => {
     onDeleteMcpServer: async () => ({
       configPath: "",
       exists: false,
+      revision: "rev-0",
       servers: [],
       errors: [],
       rawJson: "",
@@ -333,6 +336,7 @@ describe("SettingsView Web Host section & WebLoginCard", () => {
     onSetMcpServerEnabled: async () => ({
       configPath: "",
       exists: false,
+      revision: "rev-0",
       servers: [],
       errors: [],
       rawJson: "",
@@ -340,6 +344,7 @@ describe("SettingsView Web Host section & WebLoginCard", () => {
     onImportMcpJson: async () => ({
       configPath: "",
       exists: false,
+      revision: "rev-0",
       servers: [],
       errors: [],
       rawJson: "",

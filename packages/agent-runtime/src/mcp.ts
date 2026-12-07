@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { addAbortListener } from "node:events";
 import {
   createMcpExtension, createToolSearchExtension, type LoadedMcpConfig, type ModelRuntime,
@@ -21,9 +22,44 @@ function credentials(agentDir: string) {
   return new McpOAuthCredentialStore(new FileAuthStorageBackend(join(agentDir, "mcp-auth.json")), agentDir);
 }
 
+function globalServerConfig(name: string, raw: unknown, agentDir: string) {
+  if (isRecord(raw)) {
+    const stdio = raw.type === "stdio" || ["command", "args", "cwd", "env"].some(key => Object.hasOwn(raw, key));
+    const http = raw.type === "http" || raw.type === "streamable-http" ||
+      ["url", "headers", "oauth", "auth"].some(key => Object.hasOwn(raw, key));
+    if (stdio && http) return `server "${name}": cannot mix stdio and HTTP fields`;
+    if ("timeout" in raw && (typeof raw.timeout !== "number" || !Number.isFinite(raw.timeout) || raw.timeout < 1 || raw.timeout > 3600)) {
+      return `server "${name}": timeout must be between 1 and 3600 seconds`;
+    }
+  }
+  const config = validateMcpServerConfig(name, raw);
+  if (typeof config !== "string" && "command" in config) {
+    const cwd = config.cwd ?? ".";
+    const expanded = cwd === "~" ? homedir() : cwd.startsWith("~/") ? join(homedir(), cwd.slice(2)) : cwd;
+    config.cwd = resolve(agentDir, expanded);
+  }
+  return config;
+}
+
+// Shutdown may race Pi's initialize handshake. Close the transport immediately and
+// let every caller await the same process-group cleanup, including its SIGKILL escalation.
+function abortableTransport(signal: AbortSignal, ...args: Parameters<typeof createDefaultTransport>) {
+  signal.throwIfAborted();
+  const transport = createDefaultTransport(...args);
+  if ("url" in args[0].config) return transport;
+  const close = transport.close.bind(transport);
+  let closing: Promise<void> | undefined;
+  const listener = addAbortListener(signal, () => { void transport.close().catch(() => {}); });
+  transport.close = () => {
+    listener[Symbol.dispose]();
+    return closing ??= close();
+  };
+  return transport;
+}
+
 // Read only the selected global file. Project mcp.json can start processes and must
 // never participate in this loader, even when the session has a project cwd.
-export function loadGlobalMcpConfig(path: string): LoadedMcpConfig {
+export function loadGlobalMcpConfig(path: string, agentDir: string): LoadedMcpConfig {
   const result: LoadedMcpConfig = { servers: [], errors: [], autoEnableCodemode: false };
   try {
     const doc: unknown = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
@@ -32,7 +68,7 @@ export function loadGlobalMcpConfig(path: string): LoadedMcpConfig {
     }
     const namespaces = new Set<string>();
     for (const [name, raw] of Object.entries(doc.mcpServers ?? {})) {
-      const config = validateMcpServerConfig(name, raw);
+      const config = globalServerConfig(name, raw, agentDir);
       if (typeof config === "string") { result.errors.push(config); continue; }
       const namespace = name.replaceAll("-", "_");
       if (namespaces.has(namespace)) { result.errors.push("Conflicting MCP namespace: " + name); continue; }
@@ -49,9 +85,10 @@ export function loadGlobalMcpConfig(path: string): LoadedMcpConfig {
   return result;
 }
 
-export function mcpExtensions(agentDir: string, configPath?: string | null) {
+export function mcpExtensions(agentDir: string, shutdown: AbortSignal, configPath?: string | null) {
   return [createToolSearchExtension(), createMcpExtension({
-    loadConfig: () => loadGlobalMcpConfig(configPath ?? join(agentDir, "mcp.json")),
+    loadConfig: () => loadGlobalMcpConfig(configPath ?? join(agentDir, "mcp.json"), agentDir),
+    createTransport: (...args) => abortableTransport(shutdown, ...args),
     logPath: join(agentDir, "mcp.log"), credentials: credentials(agentDir),
   })];
 }
@@ -66,21 +103,21 @@ export async function testMcpConnection(params: TestParams, agentDir: string, ge
   let cancel: Disposable | undefined;
   let stderr: (() => string) | undefined;
   try {
-    const config = validateMcpServerConfig(name, params.config);
+    const config = globalServerConfig(name, params.config, agentDir);
     if (typeof config === "string") throw new Error(config);
     const seconds = Math.min(config.timeout ?? 15, 30);
+    const signal = AbortSignal.any([shutdown, AbortSignal.timeout(Math.ceil(seconds * 1000))]);
     connection = new McpServerConnection({
       entry: { name, config: { ...config, timeout: seconds }, source: params.configPath ?? join(agentDir, "mcp.json"), scope: "global" },
-      cwd: params.cwd ?? agentDir, credentials: credentials(agentDir),
+      cwd: agentDir, credentials: credentials(agentDir),
       providerToken: async provider => (await (await getRuntime()).getAuth(provider))?.auth.apiKey,
       createTransport: (...args) => {
-        const transport = createDefaultTransport(...args);
+        const transport = abortableTransport(signal, ...args);
         if ("stderr" in transport) stderr = () => String(transport.stderr ?? "").trim().slice(-2000);
         return transport;
       },
       onTools: () => {},
     });
-    const signal = AbortSignal.any([shutdown, AbortSignal.timeout(seconds * 1000)]);
     signal.throwIfAborted();
     await Promise.race([connection.getClient(), new Promise<never>((_, reject) => {
       cancel = addAbortListener(signal, () => reject(signal.reason));

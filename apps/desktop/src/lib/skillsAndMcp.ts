@@ -21,6 +21,9 @@ export interface ArgRow {
 
 export interface McpServerDraft {
   originalName: string | null;
+  originalUrl: string | null;
+  originalHeaders: Record<string, string>;
+  allowCrossOriginHeaders: boolean;
   name: string;
   transport: McpTransportType;
   enabled: boolean;
@@ -147,6 +150,9 @@ export function keyValueRowsToRecord(
 export function createEmptyMcpServerDraft(): McpServerDraft {
   return {
     originalName: null,
+    originalUrl: null,
+    originalHeaders: {},
+    allowCrossOriginHeaders: false,
     name: "",
     transport: "stdio",
     enabled: true,
@@ -169,6 +175,9 @@ export function createEmptyMcpServerDraft(): McpServerDraft {
 export function mcpServerToDraft(server: McpServerEntryConfig): McpServerDraft {
   return {
     originalName: server.name,
+    originalUrl: server.transport === "http" ? server.url ?? null : null,
+    originalHeaders: server.transport === "http" ? { ...(server.headers ?? {}) } : {},
+    allowCrossOriginHeaders: false,
     name: server.name,
     transport: server.transport,
     enabled: server.enabled,
@@ -189,6 +198,37 @@ export function mcpServerToDraft(server: McpServerEntryConfig): McpServerDraft {
     authProvider: server.authProvider ?? null,
     toolExposureCount: server.toolExposureCount ?? 0,
   };
+}
+
+export function getHttpOrigin(rawUrl?: string | null): string | null {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function hasInheritedHeadersAcrossOrigin(draft: McpServerDraft): boolean {
+  if (!draft.originalName || draft.transport !== "http") return false;
+  const prevOrigin = getHttpOrigin(draft.originalUrl);
+  const nextOrigin = getHttpOrigin(draft.url);
+  if (!prevOrigin || !nextOrigin || prevOrigin === nextOrigin) return false;
+  const prevEntries = Object.entries(draft.originalHeaders);
+  if (prevEntries.length === 0) return false;
+  return draft.headers.some((row) => {
+    const key = row.key.trim().toLowerCase();
+    if (!key) return false;
+    return prevEntries.some(
+      ([origKey, origVal]) =>
+        origKey.trim().toLowerCase() === key && origVal === row.value
+    );
+  });
 }
 
 export function normalizeMcpNamespace(name: string): string {
@@ -218,8 +258,8 @@ export function buildSaveMcpServerInput(
   const trimmedTimeout = draft.timeout.trim();
   if (trimmedTimeout) {
     const parsed = Number(trimmedTimeout);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 3600) {
-      return { input: null, error: "超时需为 1–3600 秒的整数" };
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 3600) {
+      return { input: null, error: "超时需在 1–3600 秒之间" };
     }
     timeout = parsed;
   }
@@ -239,9 +279,7 @@ export function buildSaveMcpServerInput(
     if (envError) {
       return { input: null, error: envError };
     }
-    const args = draft.args
-      .map((row) => row.value)
-      .filter((arg) => arg.length > 0);
+    const args = draft.args.map((row) => row.value);
     return {
       input: {
         originalName: draft.originalName,
@@ -280,6 +318,9 @@ export function buildSaveMcpServerInput(
   if (headersError) {
     return { input: null, error: headersError };
   }
+  if (hasInheritedHeadersAcrossOrigin(draft) && !draft.allowCrossOriginHeaders) {
+    return { input: null, error: "地址源已变更，请清除或确认沿用原请求头" };
+  }
   return {
     input: {
       originalName: draft.originalName,
@@ -292,6 +333,7 @@ export function buildSaveMcpServerInput(
       protocol,
       url,
       headers,
+      ...(draft.allowCrossOriginHeaders ? { allowCrossOriginHeaders: true } : {}),
     },
     error: null,
   };
@@ -320,5 +362,80 @@ export function formatMcpEndpoint(server: McpServerEntryConfig): string {
   if (server.transport === "http") {
     return server.url ?? "";
   }
-  return [server.command ?? "", ...(server.args ?? [])].filter(Boolean).join(" ");
+  return [
+    server.command ?? "",
+    ...(server.args ?? []).map((arg) => (arg === "" ? '""' : arg)),
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+export function shouldSyncSkillsPathsDraft(
+  panelKind: "empty" | "new" | "detail" | "paths",
+  pathsDirty: boolean
+): boolean {
+  return !pathsDirty && panelKind !== "paths";
+}
+
+export function reconcileSkillSaveCompletion(params: {
+  originSkillId: string;
+  originSelectionSeq: number;
+  currentSelectionSeq: number;
+  currentSkillId: string | null;
+  currentRelPath: string | null;
+  originEditorVersion: number;
+  currentEditorVersion: number;
+}): { applyLoadedContent: boolean; showSavedNotice: boolean } {
+  const stillSameTarget =
+    params.currentSelectionSeq === params.originSelectionSeq &&
+    params.currentSkillId === params.originSkillId &&
+    params.currentRelPath === null;
+  if (!stillSameTarget) {
+    return { applyLoadedContent: false, showSavedNotice: false };
+  }
+  return {
+    applyLoadedContent: true,
+    showSavedNotice: params.currentEditorVersion === params.originEditorVersion,
+  };
+}
+
+export function reconcileMcpSaveCompletion(params: {
+  originSelectionSeq: number;
+  currentSelectionSeq: number;
+  originDraftVersion: number;
+  currentDraftVersion: number;
+}): "ignore" | "replace_draft" | "update_origin_only" {
+  if (params.currentSelectionSeq !== params.originSelectionSeq) {
+    return "ignore";
+  }
+  if (params.currentDraftVersion === params.originDraftVersion) {
+    return "replace_draft";
+  }
+  return "update_origin_only";
+}
+
+export function reconcileMcpDeleteCompletion(params: {
+  deletingName: string;
+  currentPanelMode:
+    | { kind: "empty" }
+    | { kind: "new" }
+    | { kind: "edit"; serverName: string }
+    | { kind: "json" };
+}): boolean {
+  return (
+    params.currentPanelMode.kind === "edit" &&
+    params.currentPanelMode.serverName === params.deletingName
+  );
+}
+
+export function reconcileMcpJsonApplyCompletion(params: {
+  originSelectionSeq: number;
+  currentSelectionSeq: number;
+  originJsonVersion: number;
+  currentJsonVersion: number;
+}): boolean {
+  return (
+    params.currentSelectionSeq === params.originSelectionSeq &&
+    params.currentJsonVersion === params.originJsonVersion
+  );
 }

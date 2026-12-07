@@ -1086,6 +1086,7 @@ export interface McpServerEntryConfig {
 export interface McpSettingsOverview {
   configPath: string;
   exists: boolean;
+  revision: string;
   servers: McpServerEntryConfig[];
   errors: string[];
   rawJson: string;
@@ -1106,6 +1107,7 @@ export interface SaveMcpServerInput {
   env?: Record<string, string>;
   url?: string | null;
   headers?: Record<string, string>;
+  allowCrossOriginHeaders?: boolean;
 }
 
 export interface SetMcpServerEnabledInput {
@@ -1116,6 +1118,7 @@ export interface SetMcpServerEnabledInput {
 export interface ImportMcpJsonInput {
   json: string;
   mode: "merge" | "replace";
+  expectedRevision?: string | null;
 }
 
 export interface McpToolSummary {

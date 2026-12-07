@@ -267,6 +267,7 @@ describe("desktop notification settings and draft isolation", () => {
         onGetMcpSettings: async () => ({
           configPath: "",
           exists: false,
+          revision: "rev-0",
           servers: [],
           errors: [],
           rawJson: "",
@@ -274,6 +275,7 @@ describe("desktop notification settings and draft isolation", () => {
         onSaveMcpServer: async () => ({
           configPath: "",
           exists: false,
+          revision: "rev-0",
           servers: [],
           errors: [],
           rawJson: "",
@@ -281,6 +283,7 @@ describe("desktop notification settings and draft isolation", () => {
         onDeleteMcpServer: async () => ({
           configPath: "",
           exists: false,
+          revision: "rev-0",
           servers: [],
           errors: [],
           rawJson: "",
@@ -288,6 +291,7 @@ describe("desktop notification settings and draft isolation", () => {
         onSetMcpServerEnabled: async () => ({
           configPath: "",
           exists: false,
+          revision: "rev-0",
           servers: [],
           errors: [],
           rawJson: "",
@@ -295,6 +299,7 @@ describe("desktop notification settings and draft isolation", () => {
         onImportMcpJson: async () => ({
           configPath: "",
           exists: false,
+          revision: "rev-0",
           servers: [],
           errors: [],
           rawJson: "",

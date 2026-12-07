@@ -105,7 +105,9 @@ enum NodeStop {
 }
 
 struct Binding {
-    extensions_gen: u64,
+    owner: Weak<Core>,
+    runtime_skills_gen: Option<u64>,
+    runtime_mcp_gen: Option<u64>,
     history_digest: HistoryDigest,
     retiring: bool,
     retire_error: bool,
@@ -176,7 +178,8 @@ pub struct Core {
     pub model_settings: Arc<ModelSettings>,
     pub skills_settings: Arc<SkillsSettings>,
     pub mcp_settings: Arc<McpSettings>,
-    runtime_extensions_gen: AtomicU64,
+    runtime_skills_gen: AtomicU64,
+    runtime_mcp_gen: AtomicU64,
     pub updater: crate::updater::Updater,
     work_admission: Arc<RwLock<()>>,
     prompt_expansion_stop: Mutex<CancellationToken>,
@@ -377,7 +380,8 @@ impl Core {
                 skills_settings.agent_dir.join("mcp.json"),
             )),
             skills_settings,
-            runtime_extensions_gen: AtomicU64::new(1),
+            runtime_skills_gen: AtomicU64::new(1),
+            runtime_mcp_gen: AtomicU64::new(1),
             db,
             vault: Vault::new(&root)?,
             memory: Memory::new(&root)?,
@@ -387,8 +391,7 @@ impl Core {
             settings: Mutex::new(settings),
             smart_approval_model_gen: AtomicU64::new(1),
             policy_trees: Default::default(),
-            model_settings: Arc::new(ModelSettings::new(&root)?),
-            updater: crate::updater::Updater::new(&root, version, events.clone()),
+            model_settings: Arc::new(ModelSettings::new(&root)?),            updater: crate::updater::Updater::new(&root, version, events.clone()),
             work_admission: Default::default(),
             prompt_expansion_stop: Default::default(),
             deleting_container: Default::default(),
@@ -452,9 +455,76 @@ impl Core {
         Ok(next)
     }
 
+    fn extensions_stale(&self, binding: &Binding) -> bool {
+        binding
+            .runtime_skills_gen
+            .is_some_and(|gen| gen != self.runtime_skills_gen.load(Ordering::Acquire))
+            || binding
+                .runtime_mcp_gen
+                .is_some_and(|gen| gen != self.runtime_mcp_gen.load(Ordering::Acquire))
+    }
+
+    fn retire_if_idle(&self, id: &str, binding: &Binding) {
+        if binding.busy || binding.retiring || binding.closing || !self.extensions_stale(binding) {
+            return;
+        }
+        let Some(core) = binding.owner.upgrade() else {
+            return;
+        };
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            if let Err(error) = core.retire_idle_extensions(&id).await {
+                log::warn!("Could not retire stale runtime session {id}: {error:#}");
+            }
+        });
+    }
+
+    async fn retire_idle_extensions(&self, id: &str) -> Result<()> {
+        // Match admission's lock order. A settings change can race both open and
+        // prompt, so check the binding again after the entire admission finishes.
+        let _prompt = self.lock(format!("prompt/{id}")).lock_owned().await;
+        let _session = self.lock(format!("session/{id}")).lock_owned().await;
+        let _node = self.lock("node/local".into()).lock_owned().await;
+        let Some(node) = self.bound_node(id) else {
+            return Ok(());
+        };
+        {
+            let _events = self.notification_gate.lock();
+            let _input = self.input_gate.lock();
+            let mut bindings = self.bindings.lock();
+            let Some(b) = bindings.get_mut(id) else {
+                return Ok(());
+            };
+            if b.generation != node.generation
+                || b.busy
+                || b.retiring
+                || b.closing
+                || !self.extensions_stale(b)
+            {
+                return Ok(());
+            }
+            b.retiring = true;
+        }
+        if self
+            .close_session_or_retire("local", &node, id, None)
+            .await?
+        {
+            self.bindings.lock().remove(id);
+        }
+        Ok(())
+    }
+
     pub fn emit_state_changed(&self, scope: StateChangeScope, project_id: Option<String>) {
-        if matches!(scope, StateChangeScope::Skills | StateChangeScope::Mcp) {
-            self.runtime_extensions_gen.fetch_add(1, Ordering::AcqRel);
+        let generation = match scope {
+            StateChangeScope::Skills => Some(&self.runtime_skills_gen),
+            StateChangeScope::Mcp => Some(&self.runtime_mcp_gen),
+            _ => None,
+        };
+        if let Some(generation) = generation {
+            generation.fetch_add(1, Ordering::AcqRel);
+            for (id, binding) in self.bindings.lock().iter() {
+                self.retire_if_idle(id, binding);
+            }
         }
         let _ = self.emit(
             "marisa://state-changed",
@@ -942,7 +1012,7 @@ impl Core {
     async fn wait_node_exit(&self, n: &Node) -> Result<()> {
         n.peer.close();
         if let Some(mut exited) = n.exited.clone() {
-            tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|done| *done))
+            tokio::time::timeout(Duration::from_secs(8), exited.wait_for(|done| *done))
                 .await
                 .context("Timed out waiting for the local sidecar to exit")?
                 .context("Could not confirm local sidecar exit")?;
@@ -1410,7 +1480,7 @@ impl Core {
             let tracked = std::mem::take(&mut *self.local_sidecar_exits.lock());
             for mut exited in tracked {
                 if !*exited.borrow() {
-                    tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|done| *done))
+                    tokio::time::timeout(Duration::from_secs(8), exited.wait_for(|done| *done))
                         .await
                         .context("Timed out waiting for local sidecar process to exit")?
                         .context("Could not confirm local sidecar exit")?;
@@ -1844,7 +1914,10 @@ impl Core {
         let host = field(&s, "nodeHost")?.to_owned();
         let read_only = s["sessionKind"] == "side_chat";
         let lifecycle = self.lock(format!("node/{host}"));
-        let extensions_gen = self.runtime_extensions_gen.load(Ordering::Acquire);
+        let runtime_skills_gen =
+            (host == "local").then(|| self.runtime_skills_gen.load(Ordering::Acquire));
+        let runtime_mcp_gen =
+            (host == "local" && !read_only).then(|| self.runtime_mcp_gen.load(Ordering::Acquire));
         let mut refresh_turn = turn.cloned();
         let (node, _connected, contents) = loop {
             let node = self
@@ -1874,8 +1947,7 @@ impl Core {
                 };
                 ensure!(!b.retiring, "Runtime retirement unconfirmed");
                 ensure!(!b.closing, "Session closing");
-                let stale =
-                    host == "local" && !read_only && b.extensions_gen != extensions_gen && !b.busy;
+                let stale = !b.busy && self.extensions_stale(b);
                 if !stale && b.history_digest.matches(&contents) {
                     (contents, Some(b.policy_unconfirmed))
                 } else {
@@ -1998,7 +2070,9 @@ impl Core {
         self.bindings.lock().insert(
             id.into(),
             Binding {
-                extensions_gen,
+                owner: Arc::downgrade(self),
+                runtime_mcp_gen,
+                runtime_skills_gen,
                 history_digest: HistoryDigest::new(&contents),
                 retiring: false,
                 retire_error: false,
@@ -2025,6 +2099,9 @@ impl Core {
         };
         if matches!(&result, Some(Ok(v)) if v["sessionId"] == id) {
             self.confirm_model(id, &node, model_gen);
+            if let Some(b) = self.bindings.lock().get(id) {
+                self.retire_if_idle(id, b);
+            }
             return Ok(node);
         }
         self.release(id);
@@ -2083,6 +2160,7 @@ impl Core {
                     b.active_turn = None;
                     b.turn_lock = None;
                     b.notification_turn = None;
+                    self.retire_if_idle(id, b);
                 }
                 _ => {}
             }
@@ -2264,6 +2342,7 @@ impl Core {
                     if let Some(b) = self.bindings.lock().get_mut(id) {
                         b.turn_lock = None;
                         b.busy = false;
+                        self.retire_if_idle(id, b);
                     }
                     return Err(error);
                 }
@@ -3753,6 +3832,9 @@ impl Core {
             b.notification_turn = Some(NotificationTurn::default());
         }
         b.closing |= *status == SessionStatus::Closed;
+        if settled {
+            self.retire_if_idle(id, b);
+        }
         drop(bindings);
         if *status == SessionStatus::Closed {
             self.pending_timings.lock().remove(id);
@@ -4670,49 +4752,89 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn extension_changes_reopen_idle_local_session_on_next_use() -> Result<()> {
+    async fn mcp_changes_close_idle_sessions_and_defer_busy_ones_until_settled() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let idle = project_session(&core)?;
+        let active = project_session(&core)?;
+        let idle_id = field(&idle, "id")?;
+        let active_id = field(&active, "id")?;
+        let (_peer, mut calls) = attach(&core, "local");
+        core.open(idle_id).await?;
+        let node = core.open(active_id).await?;
+        for _ in 0..2 {
+            let (method, open) = calls.try_recv()?;
+            assert_eq!(method, "session.open");
+            assert_eq!(open["skillsConfig"]["skills"], json!([]));
+            assert_eq!(
+                open["mcpConfig"]["configPath"],
+                json!(root.path().join("pi-agent/mcp.json"))
+            );
+        }
+        let status = |status: &str| {
+            core.incoming(&node.generation, "event.session",
+            json!({"sessionId":active_id,"rootSessionId":active_id,"timestamp":"now","payload":{"kind":"status_changed","status":status,"turnId":1}}))
+        };
+        status("running")?;
+        core.emit_state_changed(StateChangeScope::Mcp, None);
+        let next = tokio::time::timeout(Duration::from_secs(2), calls.recv())
+            .await?
+            .unwrap();
+        assert_eq!(next, ("session.close".into(), json!({"sessionId":idle_id})));
+        core.open(active_id).await?;
+        assert!(calls.try_recv().is_err());
+        assert!(core.bindings.lock().get(active_id).unwrap().busy);
+        status("idle")?;
+        let next = tokio::time::timeout(Duration::from_secs(2), calls.recv())
+            .await?
+            .unwrap();
+        assert_eq!(
+            next,
+            ("session.close".into(), json!({"sessionId":active_id}))
+        );
+        core.open(active_id).await?;
+        assert_eq!(calls.try_recv()?.0, "session.open");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_side_chat_refreshes_skills_and_ignores_mcp_changes() -> Result<()> {
         use crate::commands::{self, App};
         let root = tempfile::tempdir()?;
         let core = shared_instance(root.path())?;
-        let session = project_session(&core)?;
-        let id = field(&session, "id")?;
-        let (_peer, mut calls) = attach(&core, "local");
+        let parent = project_session(&core)?;
+        let chat = core.db.session(
+            &json!({"scope":"project","sessionKind":"side_chat","projectId":parent["projectId"]}),
+            parent["id"].as_str(),
+        )?;
+        let id = field(&chat, "id")?;
+        let (_peer, mut calls) = attach_role(&core, "local", true);
         core.open(id).await?;
-        let (method, open) = calls.try_recv()?;
-        assert_eq!(method, "session.open");
-        assert_eq!(open["skillsConfig"]["disabledPaths"], json!([]));
-        assert_eq!(
-            open["mcpConfig"]["configPath"],
-            json!(root.path().join("pi-agent/mcp.json"))
-        );
-        let item = commands::create_skill(
-            App(&core),
-            serde_json::from_value(json!({"name":"fixture","description":"test","body":"body"}))?,
-        )
-        .await
-        .map_err(|e| e.0)?;
-        commands::set_skill_enabled(
-            App(&core),
-            SetSkillEnabledInput {
-                id: item.id.clone(),
-                enabled: false,
-            },
-        )
-        .await
-        .map_err(|e| e.0)?;
-        core.open(id).await?;
-        assert_eq!(calls.try_recv()?.0, "session.close");
-        let (method, open) = calls.try_recv()?;
-        assert_eq!(method, "session.open");
-        assert_eq!(open["skillsConfig"]["disabledPaths"], json!([item.id]));
-        core.bindings.lock().get_mut(id).unwrap().busy = true;
-        commands::save_mcp_server(App(&core),serde_json::from_value(json!({"name":"test","transport":"stdio","command":"cat","exposure":"direct","enabled":true}))?).await.map_err(|e| e.0)?;
+        assert_eq!(calls.try_recv()?.0, "runtime.ping");
+        assert_eq!(calls.try_recv()?.1["skillsConfig"]["skills"], json!([]));
+        core.emit_state_changed(StateChangeScope::Mcp, None);
         core.open(id).await?;
         assert!(calls.try_recv().is_err());
-        core.bindings.lock().get_mut(id).unwrap().busy = false;
+        let item = commands::create_skill(App(&core), serde_json::from_value(
+            json!({"name":"fixture","description":"test","body":"body","disableModelInvocation":true}))?)
+            .await.map_err(|e| e.0)?;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                .await?
+                .unwrap()
+                .0,
+            "session.close"
+        );
         core.open(id).await?;
-        assert_eq!(calls.try_recv()?.0, "session.close");
-        assert_eq!(calls.try_recv()?.0, "session.open");
+        assert_eq!(calls.try_recv()?.0, "runtime.ping");
+        let (method, open) = calls.try_recv()?;
+        assert_eq!(method, "session.open");
+        assert_eq!(open["skillsConfig"]["skills"][0]["filePath"], item.id);
+        assert_eq!(
+            open["skillsConfig"]["skills"][0]["disableModelInvocation"],
+            true
+        );
+        assert!(open.get("mcpConfig").is_none());
         Ok(())
     }
 
@@ -4727,6 +4849,7 @@ pub(super) mod tests {
                 async move {
             assert_eq!(method,"runtime.testMcpServer");
             assert_eq!(params["config"]["command"],"cat");
+            assert!(params.get("cwd").is_none());
             assert!(params["configPath"].as_str().unwrap().ends_with("mcp.json"));
             Ok(json!({"name":params["name"],"status":"needs_auth","tools":[],"hasResources":false,"durationMs":8}))
         }.boxed()

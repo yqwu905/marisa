@@ -289,7 +289,6 @@ export class ApprovalPolicy {
     if (!mcp && !["bash", "write", "edit", "server_bash"].includes(call.toolName)) return;
     try {
       const hints = mcp ? this.getToolAnnotations?.(call.toolName) : undefined;
-      if (hints?.readOnlyHint === true) return;
       this.prepared.delete(call.toolCallId);
       call = structuredClone(call);
       const turnId = this.currentTurn();
@@ -318,7 +317,7 @@ export class ApprovalPolicy {
         if (mode === "auto") return prepare();
         let riskSummary: string | null = null;
         if (mode === "smart") {
-          riskSummary = mcp ? (hints?.destructiveHint ? "MCP tool declares a destructive action." : null) : obviousRisk(action, cwd, !!target && (target.nodeHost !== "local" || this.context.nodeHost !== "local")) ?? null;
+          riskSummary = mcp ? (hints?.destructiveHint === true ? "MCP tool declares a destructive action." : null) : obviousRisk(action, cwd, !!target && (target.nodeHost !== "local" || this.context.nodeHost !== "local")) ?? null;
           if (!riskSummary) {
             const change = new AbortController();
             this.classifiers.add(change);

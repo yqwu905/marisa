@@ -89,6 +89,10 @@ fn read_text(dir: &Dir, path: &Path) -> Result<String> {
         options.custom_flags(libc::O_NONBLOCK);
     }
     let file = dir.open_with(path, &options)?;
+    bounded_text(file)
+}
+
+fn bounded_text(file: cap_std::fs::File) -> Result<String> {
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= MAX_BYTES,
@@ -202,21 +206,71 @@ fn discover_files(dir: &Dir) -> Vec<PathBuf> {
     files
 }
 
+fn eligible_support_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|path| {
+        path.split(std::path::is_separator).all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part != "node_modules"
+                && part != "SKILL.md"
+        })
+    })
+}
+
+fn support_parent(root: &Dir, path: &Path) -> Result<Dir> {
+    ensure!(eligible_support_path(path), "无效的附属文件路径");
+    let mut dir = root.try_clone()?.into_std_file();
+    for part in path.parent().context("缺少父目录")?.components() {
+        dir = cap_primitives::fs::open_dir_nofollow(&dir, Path::new(part.as_os_str()))?;
+    }
+    Ok(Dir::from_std_file(dir))
+}
+
+fn read_support(root: &Dir, path: &Path) -> Result<String> {
+    let parent = support_parent(root, path)?;
+    let name = path.file_name().context("缺少文件名")?;
+    ensure!(parent.symlink_metadata(name)?.is_file(), "需要常规附属文件");
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .read(true)
+        ._cap_fs_ext_follow(cap_primitives::fs::FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    bounded_text(parent.open_with(name, &options)?)
+}
+
 fn supporting(dir: &Dir) -> Vec<String> {
     let mut out = Vec::new();
     let mut pending = entries(dir, Path::new("."));
     pending.reverse();
     while let Some(path) = pending.pop() {
-        let Ok(meta) = dir.symlink_metadata(&path) else {
+        let path = path.strip_prefix(".").unwrap_or(&path);
+        let Ok(parent) = support_parent(dir, path) else {
+            continue;
+        };
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let Ok(meta) = parent.symlink_metadata(name) else {
             continue;
         };
         if meta.is_dir() {
-            pending.extend(entries(dir, &path).into_iter().rev());
-        } else if meta.is_file() && path != Path::new("./SKILL.md") {
+            if let Ok(child) =
+                cap_primitives::fs::open_dir_nofollow(&parent.into_std_file(), Path::new(name))
+            {
+                pending.extend(
+                    entries(&Dir::from_std_file(child), Path::new("."))
+                        .into_iter()
+                        .rev()
+                        .filter_map(|entry| Some(path.join(entry.file_name()?))),
+                );
+            }
+        } else if meta.is_file() {
             out.push(
-                path.strip_prefix(".")
-                    .unwrap_or(&path)
-                    .to_string_lossy()
+                path.to_string_lossy()
                     .replace(std::path::MAIN_SEPARATOR, "/"),
             );
             if out.len() == 64 {
@@ -321,20 +375,20 @@ impl SkillsSettings {
     pub fn session_skills_config(&self) -> Result<SessionSkillsConfig> {
         let _lock = self.lock(false)?;
         let stored = self.load()?;
-        let (sources, _) = self.user_skill_sources(&stored);
-        Ok(SessionSkillsConfig {
-            extra_paths: sources
-                .into_iter()
-                .filter(|(kind, p)| {
-                    matches!(
-                        kind,
-                        SkillSourceKind::Marisa | SkillSourceKind::Claude | SkillSourceKind::Custom
-                    ) && p.exists()
-                })
-                .map(|(_, p)| string(&p))
-                .collect(),
-            disabled_paths: stored.disabled_paths.into_iter().collect(),
-        })
+        let mut skills = Vec::new();
+        self.scan(&stored, false, |item, _| {
+            let base = Path::new(&item.id)
+                .parent()
+                .expect("canonical skill file has a parent");
+            skills.push(SessionSkillEntry {
+                name: item.name.clone(),
+                description: item.description.clone(),
+                file_path: item.id.clone(),
+                base_dir: string(base),
+                disable_model_invocation: item.disable_model_invocation,
+            });
+        });
+        Ok(SessionSkillsConfig { skills })
     }
     fn owned_root(&self, file: &Path) -> Option<(PathBuf, PathBuf)> {
         for root in [self.root.join("skills"), self.agent_dir.join("skills")] {
@@ -395,7 +449,20 @@ impl SkillsSettings {
                     vec![PathBuf::from(path.file_name().unwrap())],
                 )
             } else {
-                let Ok(dir) = open_dir(&path) else { continue };
+                let Some(parent) = path.parent() else {
+                    continue;
+                };
+                let Some(name) = path.file_name() else {
+                    continue;
+                };
+                let Ok(dir) = open_dir(parent).and_then(|p| {
+                    Ok(Dir::from_std_file(cap_primitives::fs::open_dir_nofollow(
+                        &p.into_std_file(),
+                        Path::new(name),
+                    )?))
+                }) else {
+                    continue;
+                };
                 let files = discover_files(&dir);
                 (dir, path, files)
             };
@@ -508,7 +575,12 @@ impl SkillsSettings {
                 Path::new(main.file_name().unwrap()),
             ),
         };
-        let content = read_text(&open_canonical_dir(&base)?, relative)?;
+        let dir = open_canonical_dir(&base)?;
+        let content = if relative_path.is_some() {
+            read_support(&dir, relative)?
+        } else {
+            read_text(&dir, relative)?
+        };
         if relative_path.is_some() {
             ensure!(
                 !content
@@ -738,8 +810,9 @@ mod tests {
         assert!(!off.skills[0].enabled && off.skills[1].shadowed_by.is_none());
         assert_eq!(off.skills[2].shadowed_by, Some(string(&pi)));
         let session = settings.session_skills_config()?;
-        assert_eq!(session.disabled_paths, [marisa.id.clone()]);
-        assert_eq!(session.extra_paths.len(), 3);
+        assert_eq!(session.skills.len(), 1);
+        assert_eq!(session.skills[0].file_path, string(&pi.canonicalize()?));
+        assert_eq!(session.skills[0].name, "review");
         let on = toggle(true)?;
         assert!(on.skills[0].enabled);
         assert!(settings.delete_skill(&on.skills[5].id).is_err());
@@ -769,7 +842,9 @@ mod tests {
         for (file, text) in [
             ("notes/a.txt", "support"),
             ("z.txt", "more"),
-            (".private", "secret"),
+            (".env", "secret"),
+            ("notes/.token", "secret"),
+            ("notes/SKILL.md", "skip"),
             ("node_modules/dep", "skip"),
             ("binary", "\0"),
         ] {
@@ -788,7 +863,17 @@ mod tests {
         let support = settings.read_skill_content(&item.id, Some("notes/a.txt"))?;
         assert_eq!(support.content, "support");
         assert!(!support.editable);
-        for p in ["../another", "/absolute", "binary"] {
+        for p in [
+            "../another",
+            "/absolute",
+            "binary",
+            ".env",
+            "notes/.token",
+            "notes/./a.txt",
+            "node_modules/dep",
+            "SKILL.md",
+            "notes/SKILL.md",
+        ] {
             assert!(settings.read_skill_content(&item.id, Some(p)).is_err());
         }
         assert!(settings
@@ -828,7 +913,7 @@ mod tests {
         })?;
         assert!(settings.delete_skill(&item.id)?);
         assert!(!Path::new(&item.base_dir).exists());
-        assert!(settings.session_skills_config()?.disabled_paths.is_empty());
+        assert!(settings.session_skills_config()?.skills.is_empty());
         Ok(())
     }
 
@@ -843,9 +928,8 @@ mod tests {
         write(&marker, "---\ndescription: private\n---\nsecret")?;
         symlink(outside.path(), root.path().join("skills"))?;
         assert!(settings.create_skill(create_input("escape")).is_err());
-        let linked = settings.get_skills_overview()?.skills.remove(0);
-        assert!(!linked.editable && !linked.deletable);
-        assert!(settings.delete_skill(&linked.id).is_err());
+        assert!(settings.get_skills_overview()?.skills.is_empty());
+        assert!(settings.session_skills_config()?.skills.is_empty());
         fs::remove_file(root.path().join("skills"))?;
         let item = settings.create_skill(create_input("safe"))?;
         symlink(outside.path(), Path::new(&item.base_dir).join("linked"))?;
@@ -855,6 +939,20 @@ mod tests {
         assert!(settings.get_skills_overview()?.skills[0]
             .supporting_files
             .is_empty());
+        let base = Path::new(&item.base_dir);
+        write(&base.join("docs/public.md"), "public")?;
+        symlink("docs/public.md", base.join("alias"))?;
+        symlink("docs", base.join("alias-dir"))?;
+        symlink(&marker, root.path().join("skills/escaped.md"))?;
+        assert_eq!(settings.get_skills_overview()?.skills.len(), 1);
+        assert_eq!(
+            settings.get_skills_overview()?.skills[0].supporting_files,
+            ["docs/public.md"]
+        );
+        assert_eq!(settings.session_skills_config()?.skills.len(), 1);
+        for alias in ["alias", "alias-dir/public.md"] {
+            assert!(settings.read_skill_content(&item.id, Some(alias)).is_err());
+        }
         assert!(settings.delete_skill(&item.id)?);
         assert!(marker.exists());
         Ok(())

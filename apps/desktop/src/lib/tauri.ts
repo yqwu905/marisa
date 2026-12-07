@@ -283,7 +283,12 @@ const mockState: {
   modelSettings: ModelSettings;
   updateState: UpdateState;
   tokenEvents: MockTokenUsageEvent[];
-  managedSkills: Array<ManagedSkillItem & { content: string }>;
+  managedSkills: Array<
+    ManagedSkillItem & {
+      content: string;
+      supportingContents?: Record<string, string>;
+    }
+  >;
   skillExtraPaths: string[];
   mcpServers: McpServerEntryConfig[];
 } = {
@@ -299,9 +304,12 @@ const mockState: {
       disableModelInvocation: false,
       editable: true,
       deletable: true,
-      supportingFiles: [],
+      supportingFiles: ["checklist.md"],
       content:
         "---\nname: commit\ndescription: Inspect git diff and craft a clean commit.\n---\n\n# Commit\n\nReview staged and unstaged changes before committing.\n",
+      supportingContents: {
+        "checklist.md": "# Checklist\n\n- Verify tests pass\n- Keep commit message concise\n",
+      },
     },
   ],
   skillExtraPaths: [],
@@ -710,6 +718,266 @@ function checkedMockFolder(folder: ProjectFolder, previous?: ProjectFolder): Pro
     throw new Error("A folder with this alias already exists in the project");
   }
   return { ...folder, alias, path };
+}
+
+const MOCK_MCP_NAME_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+function mockRevisionHash(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((i & 0xff) << 8);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+}
+
+function mockHttpOrigin(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("无效的 HTTP URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("HTTP URL 必须使用 http 或 https");
+  }
+  return parsed.origin;
+}
+
+function buildMockMcpOverview(): McpSettingsOverview {
+  const servers = [...mockState.mcpServers].sort((x, y) =>
+    x.name.localeCompare(y.name)
+  );
+  const mcpServersObj: Record<string, unknown> = {};
+  for (const s of servers) {
+    mcpServersObj[s.name] =
+      s.transport === "http"
+        ? {
+            url: s.url,
+            ...(s.headers && Object.keys(s.headers).length > 0
+              ? { headers: s.headers }
+              : {}),
+            enabled: s.enabled,
+            exposure: s.exposure,
+            ...(s.description ? { description: s.description } : {}),
+            ...(s.timeout != null ? { timeout: s.timeout } : {}),
+            ...(s.protocol && s.protocol !== "auto" ? { protocol: s.protocol } : {}),
+          }
+        : {
+            command: s.command,
+            ...(s.args && s.args.length > 0 ? { args: s.args } : {}),
+            ...(s.cwd ? { cwd: s.cwd } : {}),
+            ...(s.env && Object.keys(s.env).length > 0 ? { env: s.env } : {}),
+            enabled: s.enabled,
+            exposure: s.exposure,
+            ...(s.description ? { description: s.description } : {}),
+            ...(s.timeout != null ? { timeout: s.timeout } : {}),
+            ...(s.protocol && s.protocol !== "auto" ? { protocol: s.protocol } : {}),
+          };
+  }
+  const rawJson = JSON.stringify({ mcpServers: mcpServersObj }, null, 2) + "\n";
+  return {
+    configPath: "~/.pi/agent/mcp.json",
+    exists: true,
+    revision: mockRevisionHash(rawJson),
+    servers,
+    errors: [],
+    rawJson,
+  };
+}
+
+function validateMockMcpFormInput(
+  input: SaveMcpServerInput,
+  existingServers: McpServerEntryConfig[]
+): McpServerEntryConfig {
+  if (!MOCK_MCP_NAME_RE.test(input.name)) {
+    throw new Error("服务器名只允许 1 至 128 个字母、数字、下划线或连字符");
+  }
+  const previous = input.originalName
+    ? existingServers.find((s) => s.name === input.originalName)
+    : undefined;
+  if (input.originalName && !previous) {
+    throw new Error("原服务器不存在");
+  }
+  const targetNs = input.name.replace(/-/g, "_");
+  for (const other of existingServers) {
+    if (other.name === input.originalName) continue;
+    if (other.name.replace(/-/g, "_") === targetNs) {
+      throw new Error("服务器名称或命名空间已存在");
+    }
+  }
+  if (
+    input.timeout != null &&
+    (!Number.isFinite(input.timeout) || input.timeout < 1 || input.timeout > 3600)
+  ) {
+    throw new Error("超时必须在 1 至 3600 秒之间");
+  }
+  if (input.transport === "stdio") {
+    const command = input.command?.trim() ?? "";
+    if (!command || command.includes("\0")) {
+      throw new Error("无效的 command");
+    }
+    return {
+      name: input.name,
+      transport: "stdio",
+      enabled: input.enabled,
+      exposure: input.exposure,
+      description: input.description ?? null,
+      timeout: input.timeout ?? null,
+      protocol: input.protocol ?? "auto",
+      command,
+      args: input.args ?? [],
+      cwd: input.cwd ?? null,
+      env: input.env ?? {},
+      url: null,
+      headers: {},
+    };
+  }
+  const url = input.url?.trim() ?? "";
+  if (!url) throw new Error("缺少 url");
+  const nextOrigin = mockHttpOrigin(url);
+  const headers = input.headers ?? {};
+  if (previous && previous.transport === "http" && previous.url) {
+    const prevOrigin = mockHttpOrigin(previous.url);
+    const prevEntries = Object.entries(previous.headers ?? {});
+    if (prevOrigin !== nextOrigin && prevEntries.length > 0 && !input.allowCrossOriginHeaders) {
+      const carriesInherited = Object.entries(headers).some(([k, v]) =>
+        prevEntries.some(
+          ([pk, pv]) => pk.toLowerCase() === k.toLowerCase() && pv === v
+        )
+      );
+      if (carriesInherited) {
+        throw new Error("目标地址源已变更，不能自动发送原请求头，请清除请求头或明确确认沿用");
+      }
+    }
+  }
+  return {
+    name: input.name,
+    transport: "http",
+    enabled: input.enabled,
+    exposure: input.exposure,
+    description: input.description ?? null,
+    timeout: input.timeout ?? null,
+    protocol: input.protocol ?? "auto",
+    command: null,
+    args: [],
+    cwd: null,
+    env: {},
+    url,
+    headers,
+    hasOAuth: previous?.url === url ? previous.hasOAuth : false,
+    authProvider: previous?.url === url ? previous.authProvider : null,
+    toolExposureCount: previous?.url === url ? previous.toolExposureCount : 0,
+  };
+}
+
+function parseMockMcpJsonEntry(name: string, raw: unknown): McpServerEntryConfig {
+  if (!MOCK_MCP_NAME_RE.test(name)) {
+    throw new Error(`${name}: 服务器名无效`);
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`${name}: 服务器配置必须是对象`);
+  }
+  const obj = raw as Record<string, unknown>;
+  const typ = typeof obj.type === "string" ? obj.type : undefined;
+  if (typ === "sse") {
+    throw new Error(`${name}: 不支持旧版 SSE 传输，请使用流式 HTTP URL`);
+  }
+  const hasStdioFields = ["command", "args", "cwd", "env"].some((k) => k in obj);
+  const hasHttpFields = ["url", "headers", "oauth", "auth"].some((k) => k in obj);
+  let transport: "stdio" | "http";
+  if (typ === "http" || typ === "streamable-http") {
+    transport = "http";
+  } else if (typ === "stdio") {
+    transport = "stdio";
+  } else if (typ !== undefined) {
+    throw new Error(`${name}: 不支持的 MCP 传输类型`);
+  } else if ("url" in obj && "command" in obj) {
+    throw new Error(`${name}: 不能同时配置 command 和 url`);
+  } else if ("url" in obj) {
+    transport = "http";
+  } else {
+    transport = "stdio";
+  }
+  if (transport === "stdio" && hasHttpFields) {
+    throw new Error(`${name}: stdio 配置不能包含 HTTP 字段`);
+  }
+  if (transport === "http" && hasStdioFields) {
+    throw new Error(`${name}: HTTP 配置不能包含 stdio 字段`);
+  }
+  const timeout =
+    obj.timeout === undefined
+      ? null
+      : typeof obj.timeout === "number" && Number.isFinite(obj.timeout) && obj.timeout >= 1 && obj.timeout <= 3600
+      ? obj.timeout
+      : (() => {
+          throw new Error(`${name}: 超时必须在 1 至 3600 秒之间`);
+        })();
+  const exposure =
+    obj.exposure === undefined
+      ? "codemode"
+      : obj.exposure === "direct" ||
+        obj.exposure === "deferred" ||
+        obj.exposure === "codemode" ||
+        obj.exposure === "hidden"
+      ? obj.exposure
+      : (() => {
+          throw new Error(`${name}: 无效的 exposure`);
+        })();
+  if (transport === "http") {
+    if (typeof obj.url !== "string" || !obj.url.trim()) {
+      throw new Error(`${name}: 缺少 url`);
+    }
+    mockHttpOrigin(obj.url);
+    return {
+      name,
+      transport: "http",
+      enabled: obj.enabled !== false,
+      exposure,
+      description: typeof obj.description === "string" ? obj.description : null,
+      timeout,
+      protocol: obj.protocol === "2026-07-28" ? "2026-07-28" : "auto",
+      command: null,
+      args: [],
+      cwd: null,
+      env: {},
+      url: obj.url,
+      headers:
+        obj.headers && typeof obj.headers === "object" && !Array.isArray(obj.headers)
+          ? (obj.headers as Record<string, string>)
+          : {},
+      hasOAuth: "oauth" in obj,
+      authProvider:
+        obj.auth && typeof obj.auth === "object" && typeof (obj.auth as Record<string, unknown>).provider === "string"
+          ? String((obj.auth as Record<string, unknown>).provider)
+          : null,
+    };
+  }
+  if (typeof obj.command !== "string" || !obj.command.trim()) {
+    throw new Error(`${name}: 缺少 command`);
+  }
+  return {
+    name,
+    transport: "stdio",
+    enabled: obj.enabled !== false,
+    exposure,
+    description: typeof obj.description === "string" ? obj.description : null,
+    timeout,
+    protocol: obj.protocol === "2026-07-28" ? "2026-07-28" : "auto",
+    command: obj.command.trim(),
+    args: Array.isArray(obj.args) ? obj.args.map(String) : [],
+    cwd: typeof obj.cwd === "string" ? obj.cwd : null,
+    env:
+      obj.env && typeof obj.env === "object" && !Array.isArray(obj.env)
+        ? (obj.env as Record<string, string>)
+        : {},
+    url: null,
+    headers: {},
+  };
 }
 
 async function mockInvoke<K extends keyof TauriCommandMap>(
@@ -2020,7 +2288,9 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const overview: SkillsOverview = {
         marisaSkillsDir: "~/.marisa/skills",
         piSkillsDir: "~/.pi/agent/skills",
-        skills: mockState.managedSkills.map(({ content: _c, ...item }) => item),
+        skills: mockState.managedSkills.map(
+          ({ content: _c, supportingContents: _sc, ...item }) => item
+        ),
         extraPaths: mockState.skillExtraPaths.map((path) => ({
           path,
           resolvedPath: path,
@@ -2034,12 +2304,49 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     case "read_skill_content": {
       const id = String(a.id);
       const found = mockState.managedSkills.find((s) => s.id === id);
-      if (!found) throw new Error("Skill not found");
+      if (!found) throw new Error("未找到用户技能");
+      const relPath =
+        typeof a.relativePath === "string" && a.relativePath.length > 0
+          ? a.relativePath
+          : null;
+      if (relPath !== null) {
+        const parts = relPath.split("/");
+        if (
+          relPath.startsWith("/") ||
+          relPath.includes("\\") ||
+          relPath.includes("\0") ||
+          relPath === "SKILL.md" ||
+          parts.some(
+            (part) =>
+              !part ||
+              part === "." ||
+              part === ".." ||
+              part.startsWith(".") ||
+              part === "node_modules"
+          )
+        ) {
+          throw new Error("无效的附属文件路径");
+        }
+        const supportingText = found.supportingContents?.[relPath];
+        if (
+          !found.supportingFiles.includes(relPath) ||
+          supportingText === undefined
+        ) {
+          throw new Error("附属文件不存在");
+        }
+        const content: SkillFileContent = {
+          id: found.id,
+          filePath: `${found.baseDir}/${relPath}`,
+          content: supportingText,
+          editable: false,
+        };
+        return content as TauriCommandMap[K]["result"];
+      }
       const content: SkillFileContent = {
         id: found.id,
         filePath: found.filePath,
         content: found.content,
-        editable: found.editable && !a.relativePath,
+        editable: found.editable,
       };
       return content as TauriCommandMap[K]["result"];
     }
@@ -2060,7 +2367,10 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         "",
         input.body,
       ].join("\n");
-      const created: ManagedSkillItem & { content: string } = {
+      const created: ManagedSkillItem & {
+        content: string;
+        supportingContents?: Record<string, string>;
+      } = {
         id,
         name: input.name,
         description: input.description,
@@ -2073,15 +2383,16 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         deletable: true,
         supportingFiles: [],
         content: fm,
+        supportingContents: {},
       };
       mockState.managedSkills.push(created);
-      const { content: _c, ...item } = created;
+      const { content: _c, supportingContents: _sc, ...item } = created;
       return item as TauriCommandMap[K]["result"];
     }
     case "update_skill": {
       const input = a.input as UpdateSkillInput;
       const found = mockState.managedSkills.find((s) => s.id === input.id);
-      if (!found) throw new Error("Skill not found");
+      if (!found) throw new Error("未找到用户技能");
       found.content = input.content;
       const descMatch = /^description:\s*(.+)$/m.exec(input.content);
       if (descMatch) {
@@ -2090,7 +2401,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       found.disableModelInvocation = /^disable-model-invocation:\s*true\s*$/m.test(
         input.content
       );
-      const { content: _c, ...item } = found;
+      const { content: _c, supportingContents: _sc, ...item } = found;
       return item as TauriCommandMap[K]["result"];
     }
     case "delete_skill": {
@@ -2111,110 +2422,130 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       return mockInvoke("get_skills_overview", {}) as Promise<TauriCommandMap[K]["result"]>;
     }
     case "get_mcp_settings": {
-      const mcpServersObj: Record<string, unknown> = {};
-      for (const s of mockState.mcpServers) {
-        mcpServersObj[s.name] =
-          s.transport === "http"
-            ? {
-                url: s.url,
-                headers: s.headers,
-                enabled: s.enabled,
-                exposure: s.exposure,
-                ...(s.description ? { description: s.description } : {}),
-                ...(s.timeout ? { timeout: s.timeout } : {}),
-                ...(s.protocol && s.protocol !== "auto" ? { protocol: s.protocol } : {}),
-              }
-            : {
-                command: s.command,
-                args: s.args,
-                cwd: s.cwd ?? undefined,
-                env: s.env,
-                enabled: s.enabled,
-                exposure: s.exposure,
-                ...(s.description ? { description: s.description } : {}),
-                ...(s.timeout ? { timeout: s.timeout } : {}),
-                ...(s.protocol && s.protocol !== "auto" ? { protocol: s.protocol } : {}),
-              };
-      }
-      const overview: McpSettingsOverview = {
-        configPath: "~/.pi/agent/mcp.json",
-        exists: true,
-        servers: [...mockState.mcpServers].sort((x, y) => x.name.localeCompare(y.name)),
-        errors: [],
-        rawJson: JSON.stringify({ mcpServers: mcpServersObj }, null, 2) + "\n",
-      };
+      const overview = buildMockMcpOverview();
       return overview as TauriCommandMap[K]["result"];
     }
     case "save_mcp_server": {
       const input = a.input as SaveMcpServerInput;
+      const nextEntry = validateMockMcpFormInput(input, mockState.mcpServers);
       const removeName = input.originalName ?? input.name;
       mockState.mcpServers = mockState.mcpServers.filter(
         (s) => s.name !== removeName && s.name !== input.name
       );
-      mockState.mcpServers.push({
-        name: input.name,
-        transport: input.transport,
-        enabled: input.enabled,
-        exposure: input.exposure,
-        description: input.description ?? null,
-        timeout: input.timeout ?? 60,
-        protocol: input.protocol ?? "auto",
-        command: input.command ?? null,
-        args: input.args ?? [],
-        cwd: input.cwd ?? null,
-        env: input.env ?? {},
-        url: input.url ?? null,
-        headers: input.headers ?? {},
-      });
-      return mockInvoke("get_mcp_settings", {}) as Promise<TauriCommandMap[K]["result"]>;
+      mockState.mcpServers.push(nextEntry);
+      return buildMockMcpOverview() as TauriCommandMap[K]["result"];
     }
     case "delete_mcp_server": {
       const name = String(a.name);
+      if (!mockState.mcpServers.some((s) => s.name === name)) {
+        throw new Error("服务器不存在");
+      }
       mockState.mcpServers = mockState.mcpServers.filter((s) => s.name !== name);
-      return mockInvoke("get_mcp_settings", {}) as Promise<TauriCommandMap[K]["result"]>;
+      return buildMockMcpOverview() as TauriCommandMap[K]["result"];
     }
     case "set_mcp_server_enabled": {
       const input = a.input as SetMcpServerEnabledInput;
       const found = mockState.mcpServers.find((s) => s.name === input.name);
-      if (found) found.enabled = input.enabled;
-      return mockInvoke("get_mcp_settings", {}) as Promise<TauriCommandMap[K]["result"]>;
+      if (!found) throw new Error("服务器不存在");
+      found.enabled = input.enabled;
+      return buildMockMcpOverview() as TauriCommandMap[K]["result"];
     }
     case "import_mcp_json": {
       const input = a.input as ImportMcpJsonInput;
-      const parsed = JSON.parse(input.json) as Record<string, unknown>;
-      const map = (
-        typeof parsed.mcpServers === "object" && parsed.mcpServers !== null
-          ? parsed.mcpServers
-          : parsed
-      ) as Record<string, Record<string, unknown>>;
-      if (input.mode === "replace") {
-        mockState.mcpServers = [];
+      const currentOverview = buildMockMcpOverview();
+      if (
+        input.mode === "replace" &&
+        input.expectedRevision &&
+        input.expectedRevision !== currentOverview.revision
+      ) {
+        throw new Error("MCP 配置已被其他客户端更新，请刷新后再替换");
       }
-      for (const [name, raw] of Object.entries(map)) {
-        const isHttp = typeof raw.url === "string";
-        mockState.mcpServers = mockState.mcpServers.filter((s) => s.name !== name);
-        mockState.mcpServers.push({
-          name,
-          transport: isHttp ? "http" : "stdio",
-          enabled: raw.enabled !== false,
-          exposure: (raw.exposure as McpServerEntryConfig["exposure"]) ?? "direct",
-          description: typeof raw.description === "string" ? raw.description : null,
-          timeout: typeof raw.timeout === "number" ? raw.timeout : 60,
-          protocol: raw.protocol === "2026-07-28" ? "2026-07-28" : "auto",
-          command: typeof raw.command === "string" ? raw.command : null,
-          args: Array.isArray(raw.args) ? raw.args.map(String) : [],
-          cwd: typeof raw.cwd === "string" ? raw.cwd : null,
-          env: (raw.env as Record<string, string>) ?? {},
-          url: typeof raw.url === "string" ? raw.url : null,
-          headers: (raw.headers as Record<string, string>) ?? {},
-        });
+      const parsed = JSON.parse(input.json.replace(/^\uFEFF/, "")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("无效的 JSON 对象");
       }
-      return mockInvoke("get_mcp_settings", {}) as Promise<TauriCommandMap[K]["result"]>;
+      const rootObj = parsed as Record<string, unknown>;
+      const rawMap =
+        "mcpServers" in rootObj ? rootObj.mcpServers : rootObj;
+      if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) {
+        throw new Error("mcpServers 必须是对象");
+      }
+      const nextServers: McpServerEntryConfig[] =
+        input.mode === "replace" ? [] : [...mockState.mcpServers];
+      for (const [name, raw] of Object.entries(rawMap as Record<string, unknown>)) {
+        const entry = parseMockMcpJsonEntry(name, raw);
+        const existingIdx = nextServers.findIndex((s) => s.name === name);
+        if (existingIdx >= 0) nextServers.splice(existingIdx, 1);
+        nextServers.push(entry);
+      }
+      const seenNamespaces = new Set<string>();
+      for (const s of nextServers) {
+        const ns = s.name.replace(/-/g, "_");
+        if (seenNamespaces.has(ns)) {
+          throw new Error(`${s.name}: 服务器命名空间冲突`);
+        }
+        seenNamespaces.add(ns);
+      }
+      mockState.mcpServers = nextServers;
+      return buildMockMcpOverview() as TauriCommandMap[K]["result"];
     }
     case "test_mcp_server": {
       const input = a.input as TestMcpServerInput;
+      let target: McpServerEntryConfig;
+      if (input.server) {
+        if (input.name !== input.server.name) {
+          throw new Error("测试名称与表单不匹配");
+        }
+        target = validateMockMcpFormInput(input.server, mockState.mcpServers);
+      } else {
+        const existing = mockState.mcpServers.find((s) => s.name === input.name);
+        if (!existing) throw new Error("服务器不存在");
+        target = existing;
+      }
+      if (target.transport === "http") {
+        const url = target.url ?? "";
+        const hasAuthHeader = Object.keys(target.headers ?? {}).some(
+          (k) => k.toLowerCase() === "authorization"
+        );
+        if (/fail|invalid|unreachable/i.test(url)) {
+          const res: McpConnectionTestResult = {
+            name: target.name,
+            status: "failed",
+            tools: [],
+            hasResources: false,
+            error: `无法连接到 ${url}`,
+            durationMs: 18,
+          };
+          return res as TauriCommandMap[K]["result"];
+        }
+        if ((/oauth|auth/i.test(url) || target.hasOAuth) && !hasAuthHeader) {
+          const res: McpConnectionTestResult = {
+            name: target.name,
+            status: "needs_auth",
+            tools: [],
+            hasResources: false,
+            error: "需要 OAuth 认证",
+            durationMs: 24,
+          };
+          return res as TauriCommandMap[K]["result"];
+        }
+      } else {
+        const cmd = target.command ?? "";
+        if (!cmd || /^(missing|fail|invalid)/i.test(cmd)) {
+          const res: McpConnectionTestResult = {
+            name: target.name,
+            status: "failed",
+            tools: [],
+            hasResources: false,
+            error: `命令不可执行: ${cmd || "(空)"}`,
+            stderrTail: `spawn ${cmd} ENOENT`,
+            durationMs: 12,
+          };
+          return res as TauriCommandMap[K]["result"];
+        }
+      }
       const res: McpConnectionTestResult = {
-        name: input.name,
+        name: target.name,
         status: "connected",
         tools: [
           {

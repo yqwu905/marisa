@@ -26,6 +26,8 @@ import type {
 import { copyText } from "../lib/browserCompat";
 import {
   filterSkills,
+  reconcileSkillSaveCompletion,
+  shouldSyncSkillsPathsDraft,
   skillSourceLabel,
   validateSkillName,
 } from "../lib/skillsAndMcp";
@@ -42,6 +44,18 @@ export interface SkillsPanelProps {
   onDeleteSkill: (id: string) => Promise<boolean>;
   onSetSkillEnabled: (input: SetSkillEnabledInput) => Promise<SkillsOverview>;
   onSaveExtraPaths: (input: SaveSkillPathsInput) => Promise<SkillsOverview>;
+  initialState?: {
+    overview?: SkillsOverview | null;
+    loading?: boolean;
+    panelMode?:
+      | { kind: "empty" }
+      | { kind: "new" }
+      | { kind: "detail"; skillId: string }
+      | { kind: "paths" };
+    loadedFile?: SkillFileContent | null;
+    editorDraft?: string;
+    pathsDraft?: string[];
+  };
 }
 
 type PanelMode =
@@ -81,21 +95,32 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
   onDeleteSkill,
   onSetSkillEnabled,
   onSaveExtraPaths,
+  initialState,
 }) => {
-  const [overview, setOverview] = useState<SkillsOverview | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [overview, setOverview] = useState<SkillsOverview | null>(
+    () => initialState?.overview ?? null
+  );
+  const [loading, setLoading] = useState(
+    () => initialState?.loading ?? initialState?.overview === undefined
+  );
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [query, setQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<"all" | SkillSourceKind>("all");
-  const [panelMode, setPanelMode] = useState<PanelMode>({ kind: "empty" });
+  const [panelMode, setPanelMode] = useState<PanelMode>(
+    () => initialState?.panelMode ?? { kind: "empty" }
+  );
 
   // Selected skill editor / supporting file viewer state
   const [activeRelPath, setActiveRelPath] = useState<string | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
-  const [loadedFile, setLoadedFile] = useState<SkillFileContent | null>(null);
-  const [editorDraft, setEditorDraft] = useState("");
+  const [loadedFile, setLoadedFile] = useState<SkillFileContent | null>(
+    () => initialState?.loadedFile ?? null
+  );
+  const [editorDraft, setEditorDraft] = useState(
+    () => initialState?.editorDraft ?? initialState?.loadedFile?.content ?? ""
+  );
   const [savingEdit, setSavingEdit] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -111,7 +136,9 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
   const [createError, setCreateError] = useState<string | null>(null);
 
   // Custom paths state
-  const [pathsDraft, setPathsDraft] = useState<string[]>([]);
+  const [pathsDraft, setPathsDraft] = useState<string[]>(
+    () => initialState?.pathsDraft ?? []
+  );
   const [newPathInput, setNewPathInput] = useState("");
   const [savingPaths, setSavingPaths] = useState(false);
   const [pathsError, setPathsError] = useState<string | null>(null);
@@ -119,10 +146,16 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
 
   const loadSeqRef = useRef(0);
   const readSeqRef = useRef(0);
+  const selectionSeqRef = useRef(0);
+  const editorVersionRef = useRef(0);
+  const pathsVersionRef = useRef(0);
+  const pathsDirtyRef = useRef(false);
   const selectedIdRef = useRef<string | null>(null);
+  const activeRelPathRef = useRef<string | null>(null);
   const panelKindRef = useRef<PanelMode["kind"]>("empty");
   panelKindRef.current = panelMode.kind;
   selectedIdRef.current = panelMode.kind === "detail" ? panelMode.skillId : null;
+  activeRelPathRef.current = activeRelPath;
 
   const loadSkillFile = useCallback(
     async (skillId: string, relPath: string | null) => {
@@ -133,6 +166,7 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
       try {
         const res = await onReadContent(skillId, relPath);
         if (readSeqRef.current !== seq) return;
+        editorVersionRef.current += 1;
         setLoadedFile(res);
         setEditorDraft(res.content);
       } catch (err) {
@@ -152,20 +186,24 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
   const fetchOverview = useCallback(
     async (opts?: { selectId?: string; keepMode?: boolean }) => {
       const seq = ++loadSeqRef.current;
+      const originSelectionSeq = selectionSeqRef.current;
       setLoading(true);
       setLoadError(null);
       try {
         const data = await onGetOverview();
         if (loadSeqRef.current !== seq) return;
         setOverview(data);
-        const marisaPaths = data.extraPaths
-          .filter((p) => p.source === "marisa")
-          .map((p) => p.path);
-        setPathsDraft(marisaPaths);
+        if (shouldSyncSkillsPathsDraft(panelKindRef.current, pathsDirtyRef.current)) {
+          const marisaPaths = data.extraPaths
+            .filter((p) => p.source === "marisa")
+            .map((p) => p.path);
+          setPathsDraft(marisaPaths);
+        }
 
-        if (opts?.selectId) {
+        if (opts?.selectId && selectionSeqRef.current === originSelectionSeq) {
           const target = data.skills.find((s) => s.id === opts.selectId);
           if (target) {
+            selectionSeqRef.current += 1;
             setPanelMode({ kind: "detail", skillId: target.id });
             setActiveRelPath(null);
             setConfirmDeleteId(null);
@@ -184,11 +222,14 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
         }
         if (data.skills.length > 0) {
           const first = data.skills[0];
+          selectionSeqRef.current += 1;
           setPanelMode({ kind: "detail", skillId: first.id });
           setActiveRelPath(null);
           setConfirmDeleteId(null);
           void loadSkillFile(first.id, null);
         } else {
+          selectionSeqRef.current += 1;
+          readSeqRef.current += 1;
           setPanelMode({ kind: "empty" });
           setLoadedFile(null);
           setEditorDraft("");
@@ -228,6 +269,7 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
     editorDraft !== loadedFile.content;
 
   const selectSkill = (skill: ManagedSkillItem) => {
+    selectionSeqRef.current += 1;
     setPanelMode({ kind: "detail", skillId: skill.id });
     setActiveRelPath(null);
     setConfirmDeleteId(null);
@@ -236,6 +278,8 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
   };
 
   const openNewSkill = () => {
+    selectionSeqRef.current += 1;
+    readSeqRef.current += 1;
     setPanelMode({ kind: "new" });
     setNewName("");
     setNewDescription("");
@@ -246,6 +290,10 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
   };
 
   const openPathsView = () => {
+    selectionSeqRef.current += 1;
+    readSeqRef.current += 1;
+    pathsDirtyRef.current = false;
+    pathsVersionRef.current += 1;
     const marisaPaths = (overview?.extraPaths ?? [])
       .filter((p) => p.source === "marisa")
       .map((p) => p.path);
@@ -285,6 +333,7 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
       setCreateError("请输入描述");
       return;
     }
+    const originSelectionSeq = selectionSeqRef.current;
     setCreating(true);
     setCreateError(null);
     try {
@@ -294,9 +343,15 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
         body: newBody,
         disableModelInvocation: newDisableModel,
       });
-      await fetchOverview({ selectId: created.id });
+      if (selectionSeqRef.current === originSelectionSeq) {
+        await fetchOverview({ selectId: created.id });
+      } else {
+        await fetchOverview({ keepMode: true });
+      }
     } catch (err) {
-      setCreateError(errorMessage(err));
+      if (selectionSeqRef.current === originSelectionSeq) {
+        setCreateError(errorMessage(err));
+      }
     } finally {
       setCreating(false);
     }
@@ -307,17 +362,18 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
     if (!selectedSkill || !loadedFile?.editable || activeRelPath !== null || savingEdit) {
       return;
     }
+    const originSkillId = selectedSkill.id;
+    const originSelectionSeq = selectionSeqRef.current;
+    const originEditorVersion = editorVersionRef.current;
+    const submittedContent = editorDraft;
     setSavingEdit(true);
     setFileError(null);
     setSavedNotice(false);
     try {
       const updated = await onUpdateSkill({
-        id: selectedSkill.id,
-        content: editorDraft,
+        id: originSkillId,
+        content: submittedContent,
       });
-      setLoadedFile((prev) =>
-        prev ? { ...prev, content: editorDraft } : prev
-      );
       setOverview((prev) =>
         prev
           ? {
@@ -328,10 +384,33 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
             }
           : prev
       );
-      setSavedNotice(true);
-      await fetchOverview({ selectId: updated.id });
+      const completion = reconcileSkillSaveCompletion({
+        originSkillId,
+        originSelectionSeq,
+        currentSelectionSeq: selectionSeqRef.current,
+        currentSkillId: selectedIdRef.current,
+        currentRelPath: activeRelPathRef.current,
+        originEditorVersion,
+        currentEditorVersion: editorVersionRef.current,
+      });
+      if (completion.applyLoadedContent) {
+        setLoadedFile((prev) =>
+          prev && prev.id === originSkillId
+            ? { ...prev, content: submittedContent }
+            : prev
+        );
+        if (completion.showSavedNotice) {
+          setSavedNotice(true);
+        }
+      }
+      await fetchOverview({ keepMode: true });
     } catch (err) {
-      setFileError(errorMessage(err));
+      if (
+        selectionSeqRef.current === originSelectionSeq &&
+        selectedIdRef.current === originSkillId
+      ) {
+        setFileError(errorMessage(err));
+      }
     } finally {
       setSavingEdit(false);
     }
@@ -339,17 +418,19 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
 
   const handleDelete = async (skill: ManagedSkillItem) => {
     if (busyId === skill.id) return;
-    setBusyId(skill.id);
+    const deletingId = skill.id;
+    setBusyId(deletingId);
     setFileError(null);
     try {
-      await onDeleteSkill(skill.id);
-      setConfirmDeleteId(null);
-      selectedIdRef.current = null;
-      await fetchOverview();
+      await onDeleteSkill(deletingId);
+      setConfirmDeleteId((curr) => (curr === deletingId ? null : curr));
+      await fetchOverview({ keepMode: true });
     } catch (err) {
-      setFileError(errorMessage(err));
+      if (selectedIdRef.current === deletingId) {
+        setFileError(errorMessage(err));
+      }
     } finally {
-      setBusyId(null);
+      setBusyId((curr) => (curr === deletingId ? null : curr));
     }
   };
 
@@ -367,6 +448,8 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
       setNewPathInput("");
       return;
     }
+    pathsDirtyRef.current = true;
+    pathsVersionRef.current += 1;
     setPathsDraft((prev) => [...prev, trimmed]);
     setNewPathInput("");
     setPathsSavedNotice(false);
@@ -381,21 +464,27 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
       pending && !pathsDraft.includes(pending)
         ? [...pathsDraft, pending]
         : pathsDraft;
+    const originPathsVersion = pathsVersionRef.current;
     setSavingPaths(true);
     setPathsError(null);
     setPathsSavedNotice(false);
     try {
       const next = await onSaveExtraPaths({ extraPaths: nextPaths });
       setOverview(next);
-      setPathsDraft(
-        next.extraPaths
-          .filter((p) => p.source === "marisa")
-          .map((p) => p.path)
-      );
-      setNewPathInput("");
-      setPathsSavedNotice(true);
+      if (pathsVersionRef.current === originPathsVersion) {
+        pathsDirtyRef.current = false;
+        setPathsDraft(
+          next.extraPaths
+            .filter((p) => p.source === "marisa")
+            .map((p) => p.path)
+        );
+        setNewPathInput("");
+        setPathsSavedNotice(true);
+      }
     } catch (err) {
-      setPathsError(errorMessage(err));
+      if (pathsVersionRef.current === originPathsVersion) {
+        setPathsError(errorMessage(err));
+      }
     } finally {
       setSavingPaths(false);
     }
@@ -723,6 +812,8 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
                     aria-label="目录路径"
                     value={newPathInput}
                     onChange={(e) => {
+                      pathsDirtyRef.current = true;
+                      pathsVersionRef.current += 1;
                       setNewPathInput(e.target.value);
                       setPathsSavedNotice(false);
                     }}
@@ -782,6 +873,8 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
                             type="button"
                             aria-label={`移除 ${pathItem}`}
                             onClick={() => {
+                              pathsDirtyRef.current = true;
+                              pathsVersionRef.current += 1;
                               setPathsDraft((prev) =>
                                 prev.filter((item) => item !== pathItem)
                               );
@@ -1000,6 +1093,7 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
                     value={editorDraft}
                     readOnly={!loadedFile?.editable || activeRelPath !== null}
                     onChange={(e) => {
+                      editorVersionRef.current += 1;
                       setEditorDraft(e.target.value);
                       setSavedNotice(false);
                     }}
@@ -1031,7 +1125,10 @@ export const SkillsPanel: React.FC<SkillsPanelProps> = ({
                       type="button"
                       disabled={!hasUnsavedEdit || savingEdit}
                       onClick={() => {
-                        if (loadedFile) setEditorDraft(loadedFile.content);
+                        if (loadedFile) {
+                          editorVersionRef.current += 1;
+                          setEditorDraft(loadedFile.content);
+                        }
                         setFileError(null);
                       }}
                       className="orca-btn-ghost h-8 px-3 text-[12px]"

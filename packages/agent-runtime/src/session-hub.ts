@@ -1,13 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { existsSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { realpathSync, statSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { stat } from "node:fs/promises";
 import {
   createAgentSession, createBashToolDefinition, createEditToolDefinition, createFindToolDefinition,
   createGrepToolDefinition, createLsToolDefinition, createReadToolDefinition, createWriteToolDefinition,
-  DefaultResourceLoader, defineTool, getAgentDir, loadSkills, ModelRuntime,
+  DefaultResourceLoader, defineTool, getAgentDir, ModelRuntime, type Skill,
   SessionManager, SettingsManager, type AgentSession, type AgentSessionEvent, type FileEntry, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 // Pi 1.8 does not re-export the resolver that its SDK uses for new sessions.
@@ -107,7 +106,7 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, serverBash: true, sideChat: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, serverBash: true, sideChat: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar" }),
       "runtime.testMcpServer": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "MCP connection tests require a local sidecar");
         const test = testMcpConnection(p, this.agentDir, () => this.runtime(), this.mcpShutdown.signal);
@@ -346,54 +345,42 @@ export class SessionHub {
       const workspaceSkills = new Map<string, WorkspaceSkillRef>();
       const mcp = !remote && !readOnly;
       const skillsConfig = !remote ? params.skillsConfig : undefined;
-      const extraPaths = skillsConfig?.extraPaths.filter(path => existsSync(path)) ?? [];
-      const canonical = (path: string) => {
-        try { return realpathSync(path); } catch { return resolve(path); }
-      };
-      const disabled = new Set(skillsConfig?.disabledPaths.map(canonical));
       const loader = new DefaultResourceLoader({
         cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
-        additionalSkillPaths: extraPaths,
+        additionalSkillPaths: [],
         skillsOverride: ({ skills, diagnostics }) => {
           workspaceSkills.clear();
-          const fromWorkspace = (path: string) => !!workspaceHandle && (remote
-            || workspaceSkillRoots.some(dir => isLexicallyWithin(dir, path))
-            || isLexicallyWithin(cwd, path) || isLexicallyWithin(workspaceHandle.realCwd, path));
-          const candidates = skills.filter(skill => !(workspaceHandle && skill.sourceInfo?.scope === "project")
-            && !fromWorkspace(skill.filePath) && !disabled.has(canonical(skill.filePath)));
-          // Pi de-duplicates before skillsOverride. Restore candidates hidden behind a
-          // disabled winner, then apply the user-source precedence for duplicate names.
-          if (skillsConfig) {
-            for (const { collision } of diagnostics) {
-              const path = collision?.loserPath;
-              if (collision?.resourceType !== "skill" || !path || fromWorkspace(path) || disabled.has(canonical(path))) continue;
-              candidates.push(...loadSkills({ cwd, agentDir: this.agentDir, includeDefaults: false, skillPaths: [path] }).skills);
+          const merged = new Map<string, Skill>();
+          if (workspaceHandle) {
+            for (const { skill, ref } of discoverWorkspaceSkills(workspaceHandle)) {
+              if (merged.has(skill.name)) continue;
+              merged.set(skill.name, skill);
+              workspaceSkills.set(skill.name, ref);
             }
-            const priority = [join(homedir(), ".marisa/skills"), join(this.agentDir, "skills"),
-              join(homedir(), ".agents/skills"), join(homedir(), ".claude/skills")];
-            const rank = (path: string) => {
-              const index = priority.findIndex(dir => isLexicallyWithin(dir, path));
-              return index < 0 ? priority.length : index;
-            };
-            candidates.sort((a, b) => rank(a.filePath) - rank(b.filePath));
           }
-          const seenNames = new Set<string>();
-          const merged = candidates.filter(skill => {
-            if (seenNames.has(skill.name)) return false;
-            seenNames.add(skill.name);
-            return true;
-          });
-          if (!workspaceHandle) return { skills: merged, diagnostics };
-          for (const discovered of discoverWorkspaceSkills(workspaceHandle)) {
-            if (seenNames.has(discovered.skill.name)) continue;
-            seenNames.add(discovered.skill.name);
-            workspaceSkills.set(discovered.ref.name, discovered.ref);
-            merged.push(discovered.skill);
+          if (skillsConfig) {
+            for (const entry of skillsConfig.skills) {
+              if (merged.has(entry.name) || !isAbsolute(entry.filePath) || !isAbsolute(entry.baseDir)) continue;
+              try {
+                const baseDir = realpathSync(entry.baseDir);
+                const filePath = realpathSync(entry.filePath);
+                if (!isLexicallyWithin(baseDir, filePath) || !statSync(filePath).isFile()) continue;
+                merged.set(entry.name, { ...entry, filePath, baseDir,
+                  sourceInfo: { path: filePath, source: "local", scope: "user", origin: "top-level", baseDir } });
+              } catch { /* Removed or inaccessible since the settings snapshot. */ }
+            }
+          } else {
+            for (const skill of skills) {
+              if (merged.has(skill.name) || workspaceHandle && (remote || skill.sourceInfo?.scope === "project"
+                || workspaceSkillRoots.some(dir => isLexicallyWithin(dir, skill.filePath))
+                || isLexicallyWithin(cwd, skill.filePath) || isLexicallyWithin(workspaceHandle.realCwd, skill.filePath))) continue;
+              merged.set(skill.name, skill);
+            }
           }
-          return { skills: merged, diagnostics };
+          return { skills: [...merged.values()], diagnostics };
         },
-        noExtensions: true, noThemes: true, noSkills: remote, noPromptTemplates: remote,
-        extensionFactories: [...(mcp ? mcpExtensions(this.agentDir, params.mcpConfig?.configPath) : []), extension => {
+        noExtensions: true, noThemes: true, noSkills: remote || !!skillsConfig, noPromptTemplates: remote,
+        extensionFactories: [...(mcp ? mcpExtensions(this.agentDir, this.mcpShutdown.signal, params.mcpConfig?.configPath) : []), extension => {
           const todos = todoTool(initialTodos, details => {
             extension.appendEntry("rpiv-todo-state", details);
             flush();
@@ -656,8 +643,9 @@ export class SessionHub {
   async shutdown() {
     this.stopped = true;
     this.mcpShutdown.abort();
-    await Promise.allSettled([this.codexLogin.shutdown(), ...this.mcpTests]);
-    await Promise.allSettled([...this.sessions.keys(), ...this.opening.keys()].map(id => this.close(id)));
+    await Promise.allSettled([this.codexLogin.shutdown(), ...this.mcpTests,
+      ...[...this.sessions.keys(), ...this.opening.keys()].map(id => this.close(id)),
+    ]);
     await (await this.localModels)?.settleCredentialWrites();
   }
 }

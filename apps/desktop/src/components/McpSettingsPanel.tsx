@@ -34,9 +34,13 @@ import {
   createEmptyMcpServerDraft,
   filterMcpServers,
   formatMcpEndpoint,
+  hasInheritedHeadersAcrossOrigin,
   mcpExposureLabel,
   mcpServerToDraft,
   nextDraftRowId,
+  reconcileMcpDeleteCompletion,
+  reconcileMcpJsonApplyCompletion,
+  reconcileMcpSaveCompletion,
   type McpServerDraft,
 } from "../lib/skillsAndMcp";
 
@@ -50,6 +54,21 @@ export interface McpSettingsPanelProps {
   ) => Promise<McpSettingsOverview>;
   onImportJson: (input: ImportMcpJsonInput) => Promise<McpSettingsOverview>;
   onTestServer: (input: TestMcpServerInput) => Promise<McpConnectionTestResult>;
+  initialState?: {
+    overview?: McpSettingsOverview | null;
+    loading?: boolean;
+    panelMode?:
+      | { kind: "empty" }
+      | { kind: "new" }
+      | { kind: "edit"; serverName: string }
+      | { kind: "json" };
+    draft?: McpServerDraft;
+    jsonMode?: "replace" | "merge";
+    jsonText?: string;
+    jsonBaseRevision?: string | null;
+    jsonDirty?: boolean;
+    testResults?: Record<string, McpConnectionTestResult>;
+  };
 }
 
 type PanelMode =
@@ -73,15 +92,22 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   onSetServerEnabled,
   onImportJson,
   onTestServer,
+  initialState,
 }) => {
-  const [overview, setOverview] = useState<McpSettingsOverview | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [overview, setOverview] = useState<McpSettingsOverview | null>(
+    () => initialState?.overview ?? null
+  );
+  const [loading, setLoading] = useState(
+    () => initialState?.loading ?? initialState?.overview === undefined
+  );
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [query, setQuery] = useState("");
-  const [panelMode, setPanelMode] = useState<PanelMode>({ kind: "empty" });
-  const [draft, setDraft] = useState<McpServerDraft>(() =>
-    createEmptyMcpServerDraft()
+  const [panelMode, setPanelMode] = useState<PanelMode>(
+    () => initialState?.panelMode ?? { kind: "empty" }
+  );
+  const [draft, setDraft] = useState<McpServerDraft>(
+    () => initialState?.draft ?? createEmptyMcpServerDraft()
   );
 
   const [saving, setSaving] = useState(false);
@@ -97,16 +123,27 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   const [testingName, setTestingName] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<
     Record<string, McpConnectionTestResult>
-  >({});
+  >(() => initialState?.testResults ?? {});
 
   // JSON editor/import state
-  const [jsonMode, setJsonMode] = useState<"replace" | "merge">("replace");
-  const [jsonText, setJsonText] = useState("");
+  const [jsonMode, setJsonMode] = useState<"replace" | "merge">(
+    () => initialState?.jsonMode ?? "replace"
+  );
+  const [jsonText, setJsonText] = useState(() => initialState?.jsonText ?? "");
+  const [jsonBaseRevision, setJsonBaseRevision] = useState<string | null>(
+    () => initialState?.jsonBaseRevision ?? initialState?.overview?.revision ?? null
+  );
+  const [jsonDirty, setJsonDirty] = useState(
+    () => initialState?.jsonDirty ?? false
+  );
   const [importingJson, setImportingJson] = useState(false);
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [jsonSavedNotice, setJsonSavedNotice] = useState(false);
 
   const loadSeqRef = useRef(0);
+  const selectionSeqRef = useRef(0);
+  const draftVersionRef = useRef(0);
+  const jsonVersionRef = useRef(0);
   const formDirtyRef = useRef(false);
   const jsonDirtyRef = useRef(false);
   const jsonModeRef = useRef<"replace" | "merge">(jsonMode);
@@ -117,6 +154,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   const updateDraft = useCallback(
     (updater: (prev: McpServerDraft) => McpServerDraft) => {
       formDirtyRef.current = true;
+      draftVersionRef.current += 1;
       setDraft(updater);
     },
     []
@@ -125,6 +163,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   const fetchOverview = useCallback(
     async (opts?: { selectName?: string; keepMode?: boolean }) => {
       const seq = ++loadSeqRef.current;
+      const originSelectionSeq = selectionSeqRef.current;
       setLoading(true);
       setLoadError(null);
       try {
@@ -132,9 +171,11 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
         if (loadSeqRef.current !== seq) return;
         setOverview(data);
 
-        if (opts?.selectName) {
+        if (opts?.selectName && selectionSeqRef.current === originSelectionSeq) {
           const found = data.servers.find((s) => s.name === opts.selectName);
           if (found) {
+            selectionSeqRef.current += 1;
+            draftVersionRef.current += 1;
             formDirtyRef.current = false;
             setPanelMode({ kind: "edit", serverName: found.name });
             setDraft(mcpServerToDraft(found));
@@ -150,7 +191,9 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
             jsonModeRef.current === "replace" &&
             !jsonDirtyRef.current
           ) {
+            jsonVersionRef.current += 1;
             setJsonText(data.rawJson);
+            setJsonBaseRevision(data.revision);
           }
           return;
         }
@@ -159,12 +202,15 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
           const existing = data.servers.find((s) => s.name === curr.serverName);
           if (existing) {
             if (!formDirtyRef.current) {
+              draftVersionRef.current += 1;
               setDraft(mcpServerToDraft(existing));
             }
             return;
           }
         }
 
+        selectionSeqRef.current += 1;
+        draftVersionRef.current += 1;
         formDirtyRef.current = false;
         if (data.servers.length > 0) {
           setPanelMode({ kind: "edit", serverName: data.servers[0].name });
@@ -199,6 +245,8 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     panelMode.kind === "edit" ? panelMode.serverName : null;
 
   const startEdit = (server: McpServerEntryConfig) => {
+    selectionSeqRef.current += 1;
+    draftVersionRef.current += 1;
     formDirtyRef.current = false;
     setPanelMode({ kind: "edit", serverName: server.name });
     setDraft(mcpServerToDraft(server));
@@ -209,6 +257,8 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   };
 
   const startNew = () => {
+    selectionSeqRef.current += 1;
+    draftVersionRef.current += 1;
     formDirtyRef.current = false;
     setPanelMode({ kind: "new" });
     setDraft(createEmptyMcpServerDraft());
@@ -219,13 +269,28 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   };
 
   const openJsonView = () => {
+    selectionSeqRef.current += 1;
+    jsonVersionRef.current += 1;
     jsonDirtyRef.current = false;
+    setJsonDirty(false);
     setPanelMode({ kind: "json" });
     setJsonMode("replace");
     setJsonText(overview?.rawJson ?? '{\n  "mcpServers": {}\n}\n');
+    setJsonBaseRevision(overview?.revision ?? null);
     setJsonError(null);
     setJsonSavedNotice(false);
     setConfirmDeleteName(null);
+  };
+
+  const reloadLatestJson = () => {
+    if (!overview) return;
+    jsonVersionRef.current += 1;
+    jsonDirtyRef.current = false;
+    setJsonDirty(false);
+    setJsonText(overview.rawJson);
+    setJsonBaseRevision(overview.revision);
+    setJsonError(null);
+    setJsonSavedNotice(false);
   };
 
   const toggleRevealSecret = (id: string) => {
@@ -248,18 +313,14 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
       setFormError(error ?? "配置无效");
       return;
     }
+    const originSelectionSeq = selectionSeqRef.current;
+    const originDraftVersion = draftVersionRef.current;
     setSaving(true);
     setFormError(null);
     setSavedNotice(false);
     try {
       const next = await onSaveServer(input);
       setOverview(next);
-      const saved = next.servers.find((s) => s.name === input.name);
-      if (saved) {
-        formDirtyRef.current = false;
-        setPanelMode({ kind: "edit", serverName: saved.name });
-        setDraft(mcpServerToDraft(saved));
-      }
       if (input.originalName && input.originalName !== input.name) {
         setTestResults((prev) => {
           const copy = { ...prev };
@@ -267,9 +328,37 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
           return copy;
         });
       }
-      setSavedNotice(true);
+      const action = reconcileMcpSaveCompletion({
+        originSelectionSeq,
+        currentSelectionSeq: selectionSeqRef.current,
+        originDraftVersion,
+        currentDraftVersion: draftVersionRef.current,
+      });
+      if (action !== "ignore") {
+        const saved = next.servers.find((s) => s.name === input.name);
+        if (saved) {
+          setPanelMode({ kind: "edit", serverName: saved.name });
+          if (action === "replace_draft") {
+            formDirtyRef.current = false;
+            draftVersionRef.current += 1;
+            setDraft(mcpServerToDraft(saved));
+            setSavedNotice(true);
+          } else {
+            setDraft((prev) => ({
+              ...prev,
+              originalName: saved.name,
+              originalUrl: saved.transport === "http" ? saved.url ?? null : null,
+              originalHeaders:
+                saved.transport === "http" ? { ...(saved.headers ?? {}) } : {},
+              allowCrossOriginHeaders: false,
+            }));
+          }
+        }
+      }
     } catch (err) {
-      setFormError(errorMessage(err));
+      if (selectionSeqRef.current === originSelectionSeq) {
+        setFormError(errorMessage(err));
+      }
     } finally {
       setSaving(false);
     }
@@ -285,7 +374,8 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
         enabled: !server.enabled,
       });
       setOverview(next);
-      if (editingServerName === server.name) {
+      const curr = panelModeRef.current;
+      if (curr.kind === "edit" && curr.serverName === server.name) {
         const updated = next.servers.find((s) => s.name === server.name);
         if (updated) {
           setDraft((prev) => ({ ...prev, enabled: updated.enabled }));
@@ -294,7 +384,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     } catch (err) {
       setLoadError(errorMessage(err));
     } finally {
-      setBusyName(null);
+      setBusyName((curr) => (curr === server.name ? null : curr));
     }
   };
 
@@ -305,13 +395,18 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     try {
       const next = await onDeleteServer(name);
       setOverview(next);
-      setConfirmDeleteName(null);
+      setConfirmDeleteName((curr) => (curr === name ? null : curr));
       setTestResults((prev) => {
         const copy = { ...prev };
         delete copy[name];
         return copy;
       });
-      if (editingServerName === name) {
+      if (
+        reconcileMcpDeleteCompletion({
+          deletingName: name,
+          currentPanelMode: panelModeRef.current,
+        })
+      ) {
         if (next.servers.length > 0) {
           startEdit(next.servers[0]);
         } else {
@@ -319,9 +414,12 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
         }
       }
     } catch (err) {
-      setFormError(errorMessage(err));
+      const curr = panelModeRef.current;
+      if (curr.kind === "edit" && curr.serverName === name) {
+        setFormError(errorMessage(err));
+      }
     } finally {
-      setBusyName(null);
+      setBusyName((curr) => (curr === name ? null : curr));
     }
   };
 
@@ -367,24 +465,48 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   const handleApplyJson = async (e: React.FormEvent) => {
     e.preventDefault();
     if (importingJson) return;
+    const originSelectionSeq = selectionSeqRef.current;
+    const originJsonVersion = jsonVersionRef.current;
+    const originMode = jsonMode;
+    const submittedExpectedRevision =
+      originMode === "replace" ? jsonBaseRevision : undefined;
     setImportingJson(true);
     setJsonError(null);
     setJsonSavedNotice(false);
     try {
       const next = await onImportJson({
         json: jsonText,
-        mode: jsonMode,
+        mode: originMode,
+        ...(submittedExpectedRevision
+          ? { expectedRevision: submittedExpectedRevision }
+          : {}),
       });
       setOverview(next);
-      if (jsonMode === "replace") {
-        setJsonText(next.rawJson);
-      } else {
-        setJsonText("");
+      if (
+        reconcileMcpJsonApplyCompletion({
+          originSelectionSeq,
+          currentSelectionSeq: selectionSeqRef.current,
+          originJsonVersion,
+          currentJsonVersion: jsonVersionRef.current,
+        })
+      ) {
+        if (originMode === "replace") {
+          jsonVersionRef.current += 1;
+          setJsonText(next.rawJson);
+          setJsonBaseRevision(next.revision);
+        } else {
+          jsonVersionRef.current += 1;
+          setJsonText("");
+          setJsonBaseRevision(next.revision);
+        }
+        jsonDirtyRef.current = false;
+        setJsonDirty(false);
+        setJsonSavedNotice(true);
       }
-      jsonDirtyRef.current = false;
-      setJsonSavedNotice(true);
     } catch (err) {
-      setJsonError(errorMessage(err));
+      if (selectionSeqRef.current === originSelectionSeq) {
+        setJsonError(errorMessage(err));
+      }
     } finally {
       setImportingJson(false);
     }
@@ -393,12 +515,22 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   const handleFormatJson = () => {
     try {
       const parsed = JSON.parse(jsonText);
+      jsonVersionRef.current += 1;
       setJsonText(JSON.stringify(parsed, null, 2) + "\n");
       setJsonError(null);
     } catch (err) {
       setJsonError(errorMessage(err));
     }
   };
+
+  const hasCrossOriginHeaders = hasInheritedHeadersAcrossOrigin(draft);
+  const hasExternalJsonConflict =
+    panelMode.kind === "json" &&
+    jsonMode === "replace" &&
+    jsonDirty &&
+    overview !== null &&
+    jsonBaseRevision !== null &&
+    overview.revision !== jsonBaseRevision;
 
   const activeTestKey =
     panelMode.kind === "edit"
@@ -687,7 +819,9 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                         key={mode}
                         type="button"
                         onClick={() => {
+                          jsonVersionRef.current += 1;
                           jsonDirtyRef.current = false;
+                          setJsonDirty(false);
                           setJsonMode(mode);
                           setJsonError(null);
                           setJsonSavedNotice(false);
@@ -696,6 +830,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                               ? overview?.rawJson ?? '{\n  "mcpServers": {}\n}\n'
                               : ""
                           );
+                          setJsonBaseRevision(overview?.revision ?? null);
                         }}
                         className={`rounded-[6px] px-2.5 py-1 text-[11.5px] font-medium transition ${
                           jsonMode === mode
@@ -718,11 +853,28 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
               </div>
 
               <div className="flex min-h-0 flex-1 flex-col p-4">
+                {hasExternalJsonConflict && (
+                  <div className="mb-3 flex items-center justify-between gap-2 rounded-[8px] border border-[var(--warning)]/30 bg-[var(--warning-bg)] px-3 py-2 text-[12px] text-[var(--warning-text)]">
+                    <span className="flex items-center gap-1.5 font-medium">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      配置已更新
+                    </span>
+                    <button
+                      type="button"
+                      onClick={reloadLatestJson}
+                      className="orca-btn-ghost h-7 px-2.5 text-[11.5px]"
+                    >
+                      重新加载
+                    </button>
+                  </div>
+                )}
                 <textarea
                   aria-label="MCP JSON"
                   value={jsonText}
                   onChange={(e) => {
+                    jsonVersionRef.current += 1;
                     jsonDirtyRef.current = true;
+                    setJsonDirty(true);
                     setJsonText(e.target.value);
                     setJsonError(null);
                     setJsonSavedNotice(false);
@@ -759,7 +911,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={importingJson || !jsonText.trim()}
+                  disabled={importingJson || !jsonText.trim() || hasExternalJsonConflict}
                   className="orca-btn-primary h-8 px-4 text-[12.5px]"
                 >
                   {importingJson ? "应用中…" : "应用"}
@@ -962,6 +1114,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                           type="number"
                           min={1}
                           max={3600}
+                          step="any"
                           value={draft.timeout}
                           onChange={(e) => {
                             updateDraft((prev) => ({
@@ -1222,7 +1375,12 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                         type="url"
                         value={draft.url}
                         onChange={(e) => {
-                          updateDraft((prev) => ({ ...prev, url: e.target.value }));
+                          const nextUrl = e.target.value;
+                          updateDraft((prev) => ({
+                            ...prev,
+                            url: nextUrl,
+                            allowCrossOriginHeaders: false,
+                          }));
                           setSavedNotice(false);
                           setFormError(null);
                         }}
@@ -1232,6 +1390,59 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                         className={field + " font-mono-code"}
                       />
                     </label>
+
+                    {hasCrossOriginHeaders && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--warning)]/30 bg-[var(--warning-bg)] px-3 py-2 text-[12px] text-[var(--warning-text)]">
+                        <span className="flex items-center gap-1.5 font-medium">
+                          <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                          地址源已变更
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--fg)]">
+                            <input
+                              type="checkbox"
+                              checked={draft.allowCrossOriginHeaders}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                updateDraft((prev) => ({
+                                  ...prev,
+                                  allowCrossOriginHeaders: checked,
+                                }));
+                                setFormError(null);
+                              }}
+                              className="h-3.5 w-3.5 accent-[var(--accent)]"
+                            />
+                            沿用原请求头
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              updateDraft((prev) => {
+                                const origEntries = Object.entries(
+                                  prev.originalHeaders
+                                );
+                                return {
+                                  ...prev,
+                                  allowCrossOriginHeaders: false,
+                                  headers: prev.headers.filter((row) => {
+                                    const key = row.key.trim().toLowerCase();
+                                    return !origEntries.some(
+                                      ([origKey, origVal]) =>
+                                        origKey.trim().toLowerCase() === key &&
+                                        origVal === row.value
+                                    );
+                                  }),
+                                };
+                              });
+                              setFormError(null);
+                            }}
+                            className="orca-btn-ghost h-7 px-2.5 text-[11.5px]"
+                          >
+                            清除原请求头
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     <div className="space-y-2">
                       <div className="flex items-center justify-between gap-2">

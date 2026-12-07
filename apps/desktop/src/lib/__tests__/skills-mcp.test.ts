@@ -1,18 +1,52 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { AppSettings, ManagedSkillItem, McpServerEntryConfig } from "@marisa/shared";
+import type {
+  AppSettings,
+  ManagedSkillItem,
+  McpConnectionTestResult,
+  McpServerEntryConfig,
+  McpSettingsOverview,
+  SkillsOverview,
+} from "@marisa/shared";
+import { McpSettingsPanel } from "../../components/McpSettingsPanel";
 import { SettingsView } from "../../components/SettingsView";
+import { SkillsPanel } from "../../components/SkillsPanel";
 import {
   buildSaveMcpServerInput,
   createEmptyMcpServerDraft,
   filterMcpServers,
   filterSkills,
   formatMcpEndpoint,
+  hasInheritedHeadersAcrossOrigin,
   keyValueRowsToRecord,
   mcpServerToDraft,
+  reconcileMcpDeleteCompletion,
+  reconcileMcpJsonApplyCompletion,
+  reconcileMcpSaveCompletion,
+  reconcileSkillSaveCompletion,
+  shouldSyncSkillsPathsDraft,
   validateSkillName,
 } from "../skillsAndMcp";
+import { invokeCmd } from "../tauri";
+
+function stripHtmlText(html: string): string {
+  return html
+    .replace(/<textarea\b[^>]*>[\s\S]*?<\/textarea>/g, " ")
+    .replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/g, " ")
+    .replace(/<[^>]+>/g, "\n")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">");
+}
+
+function assertNoExplanatoryCopy(html: string) {
+  const visible = stripHtmlText(html);
+  // Rule 4: no parenthetical explanations or long helper guidance sentences
+  expect(visible).not.toMatch(/[（(][^）)\n]{4,}[）)]/);
+  expect(visible).not.toMatch(/可用于|提示：|说明：|请在下方|支持以下|注意：/);
+}
 
 describe("skillsAndMcp helpers", () => {
   it("validates skill names against Agent Skills slug rules", () => {
@@ -93,14 +127,16 @@ describe("skillsAndMcp helpers", () => {
     ).toBeTruthy();
   });
 
-  it("validates stdio and http MCP server drafts and detects namespace collisions", () => {
+  it("validates stdio and http MCP server drafts, fractional timeouts, empty args, and cross-origin headers", () => {
     const stdioDraft = {
       ...createEmptyMcpServerDraft(),
       name: "fs-tools",
+      timeout: "1.5",
       command: "npx",
       args: [
         { id: "a1", value: "-y" },
-        { id: "a2", value: "@modelcontextprotocol/server-filesystem" },
+        { id: "a2", value: "" },
+        { id: "a3", value: "@modelcontextprotocol/server-filesystem" },
       ],
       env: [{ id: "e1", key: "NODE_ENV", value: "production" }],
     };
@@ -111,42 +147,64 @@ describe("skillsAndMcp helpers", () => {
       name: "fs-tools",
       transport: "stdio",
       command: "npx",
-      args: ["-y", "@modelcontextprotocol/server-filesystem"],
+      args: ["-y", "", "@modelcontextprotocol/server-filesystem"],
       env: { NODE_ENV: "production" },
       exposure: "direct",
-      timeout: 60,
+      timeout: 1.5,
     });
+
+    // Reject out-of-range timeouts
+    expect(
+      buildSaveMcpServerInput({ ...stdioDraft, timeout: "0.5" }, []).input
+    ).toBeNull();
+    expect(
+      buildSaveMcpServerInput({ ...stdioDraft, timeout: "3601" }, []).input
+    ).toBeNull();
 
     // Namespace collision (- vs _)
     const collision = buildSaveMcpServerInput(stdioDraft, ["fs_tools"]);
     expect(collision.input).toBeNull();
     expect(collision.error).toContain("fs_tools");
 
-    // HTTP validation
-    const httpDraft = {
-      ...createEmptyMcpServerDraft(),
-      name: "docs",
-      transport: "http" as const,
-      url: "https://mcp.example.com/mcp",
-      exposure: "deferred" as const,
-      headers: [{ id: "h1", key: "Authorization", value: "Bearer ${DOCS_TOKEN}" }],
-    };
-    const okHttp = buildSaveMcpServerInput(httpDraft, []);
-    expect(okHttp.error).toBeNull();
-    expect(okHttp.input).toMatchObject({
+    // Cross-origin inherited header protection
+    const savedHttp: McpServerEntryConfig = {
       name: "docs",
       transport: "http",
-      url: "https://mcp.example.com/mcp",
+      enabled: true,
       exposure: "deferred",
-      headers: { Authorization: "Bearer ${DOCS_TOKEN}" },
-    });
+      url: "https://old.example.com/mcp",
+      headers: { Authorization: "Bearer secret-token" },
+    };
+    const editedOrigin = {
+      ...mcpServerToDraft(savedHttp),
+      url: "https://new.example.com/mcp",
+    };
+    expect(hasInheritedHeadersAcrossOrigin(editedOrigin)).toBe(true);
+    expect(buildSaveMcpServerInput(editedOrigin, ["docs"]).input).toBeNull();
 
-    const badHttp = buildSaveMcpServerInput(
-      { ...httpDraft, url: "ftp://example.com" },
-      []
+    // Explicit confirmation allows cross-origin forwarding
+    const confirmedOrigin = buildSaveMcpServerInput(
+      { ...editedOrigin, allowCrossOriginHeaders: true },
+      ["docs"]
     );
-    expect(badHttp.input).toBeNull();
-    expect(badHttp.error).toBeTruthy();
+    expect(confirmedOrigin.error).toBeNull();
+    expect(confirmedOrigin.input?.allowCrossOriginHeaders).toBe(true);
+
+    // Same origin path edit does not block
+    const sameOriginEdit = {
+      ...mcpServerToDraft(savedHttp),
+      url: "https://old.example.com:443/v2/mcp",
+    };
+    expect(hasInheritedHeadersAcrossOrigin(sameOriginEdit)).toBe(false);
+    expect(buildSaveMcpServerInput(sameOriginEdit, ["docs"]).error).toBeNull();
+
+    // Replacing header value on new origin does not block
+    const reenteredHeader = {
+      ...editedOrigin,
+      headers: [{ id: "h1", key: "Authorization", value: "Bearer new-token" }],
+    };
+    expect(hasInheritedHeadersAcrossOrigin(reenteredHeader)).toBe(false);
+    expect(buildSaveMcpServerInput(reenteredHeader, ["docs"]).error).toBeNull();
   });
 
   it("round-trips McpServerEntryConfig through draft and formats endpoints", () => {
@@ -166,6 +224,7 @@ describe("skillsAndMcp helpers", () => {
 
     const draft = mcpServerToDraft(server);
     expect(draft.originalName).toBe("github");
+    expect(draft.originalUrl).toBe("https://api.githubcopilot.com/mcp/");
     expect(draft.hasOAuth).toBe(true);
     expect(draft.toolExposureCount).toBe(2);
     expect(formatMcpEndpoint(server)).toBe("https://api.githubcopilot.com/mcp/");
@@ -173,7 +232,406 @@ describe("skillsAndMcp helpers", () => {
     expect(filterMcpServers([server], "nonexistent")).toHaveLength(0);
   });
 
-  it("renders Skills and MCP tabs in SettingsView without explanatory copy", () => {
+  it("guards in-flight save, delete, and JSON apply responses against stale overwrites", async () => {
+    // Background overview sync must not overwrite open or dirty custom paths draft
+    expect(shouldSyncSkillsPathsDraft("paths", false)).toBe(false);
+    expect(shouldSyncSkillsPathsDraft("detail", true)).toBe(false);
+    expect(shouldSyncSkillsPathsDraft("detail", false)).toBe(true);
+
+    // Delayed skill save: user keeps typing before save resolves -> keep newer draft, no false saved notice
+    let resolveSave!: () => void;
+    const pendingSave = new Promise<void>((r) => {
+      resolveSave = r;
+    });
+    const originEditorVersion = 3;
+    let currentEditorVersion = 3;
+    const saveTask = pendingSave.then(() =>
+      reconcileSkillSaveCompletion({
+        originSkillId: "skill-a",
+        originSelectionSeq: 1,
+        currentSelectionSeq: 1,
+        currentSkillId: "skill-a",
+        currentRelPath: null,
+        originEditorVersion,
+        currentEditorVersion,
+      })
+    );
+    currentEditorVersion = 4; // User typed while save was in flight
+    resolveSave();
+    expect(await saveTask).toEqual({
+      applyLoadedContent: true,
+      showSavedNotice: false,
+    });
+
+    // Delayed skill save after switching to another skill -> ignore completely
+    expect(
+      reconcileSkillSaveCompletion({
+        originSkillId: "skill-a",
+        originSelectionSeq: 1,
+        currentSelectionSeq: 2,
+        currentSkillId: "skill-b",
+        currentRelPath: null,
+        originEditorVersion: 3,
+        currentEditorVersion: 3,
+      })
+    ).toEqual({ applyLoadedContent: false, showSavedNotice: false });
+
+    // Delayed MCP save after user switched away -> ignore
+    expect(
+      reconcileMcpSaveCompletion({
+        originSelectionSeq: 5,
+        currentSelectionSeq: 6,
+        originDraftVersion: 10,
+        currentDraftVersion: 10,
+      })
+    ).toBe("ignore");
+
+    // Delayed MCP save while user typed more on same form -> update origin metadata only
+    expect(
+      reconcileMcpSaveCompletion({
+        originSelectionSeq: 5,
+        currentSelectionSeq: 5,
+        originDraftVersion: 10,
+        currentDraftVersion: 12,
+      })
+    ).toBe("update_origin_only");
+
+    // Delayed MCP delete after user navigated to another server -> keep current selection
+    expect(
+      reconcileMcpDeleteCompletion({
+        deletingName: "alpha",
+        currentPanelMode: { kind: "edit", serverName: "beta" },
+      })
+    ).toBe(false);
+    expect(
+      reconcileMcpDeleteCompletion({
+        deletingName: "alpha",
+        currentPanelMode: { kind: "edit", serverName: "alpha" },
+      })
+    ).toBe(true);
+
+    // Delayed JSON apply while user continued editing -> do not wipe editor
+    expect(
+      reconcileMcpJsonApplyCompletion({
+        originSelectionSeq: 2,
+        currentSelectionSeq: 2,
+        originJsonVersion: 7,
+        currentJsonVersion: 8,
+      })
+    ).toBe(false);
+  });
+
+  it("enforces production-parity validation in browser-preview mocks", async () => {
+    const skillsOverview = await invokeCmd("get_skills_overview", {});
+    const commitSkill = skillsOverview.skills.find((s) => s.name === "commit")!;
+    expect(commitSkill.supportingFiles).toContain("checklist.md");
+
+    const checklist = await invokeCmd("read_skill_content", {
+      id: commitSkill.id,
+      relativePath: "checklist.md",
+    });
+    expect(checklist.content).toContain("# Checklist");
+    expect(checklist.editable).toBe(false);
+
+    await expect(
+      invokeCmd("read_skill_content", { id: commitSkill.id, relativePath: ".env" })
+    ).rejects.toThrow();
+    await expect(
+      invokeCmd("read_skill_content", { id: commitSkill.id, relativePath: "missing.md" })
+    ).rejects.toThrow();
+
+    const mcpBefore = await invokeCmd("get_mcp_settings", {});
+    expect(mcpBefore.revision).toBeTruthy();
+
+    // Reject legacy SSE
+    await expect(
+      invokeCmd("import_mcp_json", {
+        input: {
+          mode: "merge",
+          json: JSON.stringify({
+            mcpServers: { old: { type: "sse", url: "https://example.com/sse" } },
+          }),
+        },
+      })
+    ).rejects.toThrow(/SSE/);
+
+    // Reject contradictory stdio + url
+    await expect(
+      invokeCmd("import_mcp_json", {
+        input: {
+          mode: "merge",
+          json: JSON.stringify({
+            mcpServers: {
+              mixed: { type: "stdio", command: "npx", url: "https://example.com/mcp" },
+            },
+          }),
+        },
+      })
+    ).rejects.toThrow();
+
+    // Reject stale expectedRevision on replace
+    await expect(
+      invokeCmd("import_mcp_json", {
+        input: {
+          mode: "replace",
+          expectedRevision: "stale-revision",
+          json: JSON.stringify({ mcpServers: {} }),
+        },
+      })
+    ).rejects.toThrow();
+
+    // Test connection reports failed and needs_auth states accurately
+    const failedTest = await invokeCmd("test_mcp_server", {
+      input: {
+        name: "bad-cli",
+        server: {
+          name: "bad-cli",
+          transport: "stdio",
+          enabled: true,
+          exposure: "direct",
+          command: "missing-binary",
+        },
+      },
+    });
+    expect(failedTest.status).toBe("failed");
+
+    const authTest = await invokeCmd("test_mcp_server", {
+      input: {
+        name: "oauth-api",
+        server: {
+          name: "oauth-api",
+          transport: "http",
+          enabled: true,
+          exposure: "deferred",
+          url: "https://oauth.example.com/mcp",
+        },
+      },
+    });
+    expect(authTest.status).toBe("needs_auth");
+  });
+
+  it("renders loaded SkillsPanel and McpSettingsPanel screens cleanly without explanatory copy", () => {
+    const sampleSkill: ManagedSkillItem = {
+      id: "/Users/me/.marisa/skills/review/SKILL.md",
+      name: "review",
+      description: "Review pull requests",
+      source: "marisa",
+      filePath: "/Users/me/.marisa/skills/review/SKILL.md",
+      baseDir: "/Users/me/.marisa/skills/review",
+      enabled: true,
+      disableModelInvocation: false,
+      editable: true,
+      deletable: true,
+      supportingFiles: ["checklist.md"],
+      shadowedBy: "/Users/me/.pi/agent/skills/review/SKILL.md",
+    };
+
+    const skillsOverview: SkillsOverview = {
+      marisaSkillsDir: "/Users/me/.marisa/skills",
+      piSkillsDir: "/Users/me/.pi/agent/skills",
+      skills: [sampleSkill],
+      extraPaths: [
+        {
+          path: "~/extra-skills",
+          resolvedPath: "/Users/me/extra-skills",
+          exists: true,
+          source: "marisa",
+        },
+        {
+          path: "~/pi-extra",
+          resolvedPath: "/Users/me/pi-extra",
+          exists: false,
+          source: "pi_settings",
+        },
+      ],
+      diagnostics: [
+        {
+          filePath: "/Users/me/.marisa/skills/broken/SKILL.md",
+          source: "marisa",
+          message: "缺少 description",
+        },
+      ],
+    };
+
+    const skillsCallbacks = {
+      revision: 0,
+      onGetOverview: async () => skillsOverview,
+      onReadContent: async () => ({
+        id: sampleSkill.id,
+        filePath: sampleSkill.filePath,
+        content: "---\nname: review\ndescription: Review\n---\n\nBody",
+        editable: true,
+      }),
+      onCreateSkill: async () => sampleSkill,
+      onUpdateSkill: async () => sampleSkill,
+      onDeleteSkill: async () => true,
+      onSetSkillEnabled: async () => skillsOverview,
+      onSaveExtraPaths: async () => skillsOverview,
+    };
+
+    const skillsDetailHtml = renderToStaticMarkup(
+      React.createElement(SkillsPanel, {
+        ...skillsCallbacks,
+        initialState: {
+          overview: skillsOverview,
+          loading: false,
+          panelMode: { kind: "detail", skillId: sampleSkill.id },
+          loadedFile: {
+            id: sampleSkill.id,
+            filePath: sampleSkill.filePath,
+            content: "---\nname: review\ndescription: Review\n---\n\nBody",
+            editable: true,
+          },
+        },
+      })
+    );
+    expect(skillsDetailHtml).toContain("checklist.md");
+    expect(skillsDetailHtml).toContain("异常文件 · 1");
+    assertNoExplanatoryCopy(skillsDetailHtml);
+
+    const skillsNewHtml = renderToStaticMarkup(
+      React.createElement(SkillsPanel, {
+        ...skillsCallbacks,
+        initialState: {
+          overview: skillsOverview,
+          loading: false,
+          panelMode: { kind: "new" },
+        },
+      })
+    );
+    expect(skillsNewHtml).toContain("新建 Skill");
+    assertNoExplanatoryCopy(skillsNewHtml);
+
+    const skillsPathsHtml = renderToStaticMarkup(
+      React.createElement(SkillsPanel, {
+        ...skillsCallbacks,
+        initialState: {
+          overview: skillsOverview,
+          loading: false,
+          panelMode: { kind: "paths" },
+          pathsDraft: ["~/extra-skills"],
+        },
+      })
+    );
+    expect(skillsPathsHtml).toContain("~/extra-skills");
+    expect(skillsPathsHtml).toContain("Pi 配置路径");
+    assertNoExplanatoryCopy(skillsPathsHtml);
+
+    const skillsEmptyHtml = renderToStaticMarkup(
+      React.createElement(SkillsPanel, {
+        ...skillsCallbacks,
+        initialState: {
+          overview: { ...skillsOverview, skills: [], diagnostics: [] },
+          loading: false,
+          panelMode: { kind: "empty" },
+        },
+      })
+    );
+    expect(skillsEmptyHtml).toContain("暂无 Skills");
+    assertNoExplanatoryCopy(skillsEmptyHtml);
+
+    const stdioServer: McpServerEntryConfig = {
+      name: "fs",
+      transport: "stdio",
+      enabled: true,
+      exposure: "direct",
+      command: "npx",
+      args: ["-y", "server"],
+      env: { API_KEY: "secret" },
+    };
+    const httpServer: McpServerEntryConfig = {
+      name: "docs",
+      transport: "http",
+      enabled: true,
+      exposure: "deferred",
+      url: "https://old.example.com/mcp",
+      headers: { Authorization: "Bearer token" },
+      hasOAuth: true,
+    };
+    const mcpOverview: McpSettingsOverview = {
+      configPath: "/Users/me/.pi/agent/mcp.json",
+      exists: true,
+      revision: "rev-2",
+      servers: [stdioServer, httpServer],
+      errors: [],
+      rawJson: '{\n  "mcpServers": {}\n}\n',
+    };
+    const connectedResult: McpConnectionTestResult = {
+      name: "fs",
+      status: "connected",
+      tools: [
+        {
+          name: "read_file",
+          description: "Read file",
+          readOnlyHint: true,
+        },
+      ],
+      hasResources: true,
+      durationMs: 25,
+    };
+    const mcpCallbacks = {
+      revision: 0,
+      onGetSettings: async () => mcpOverview,
+      onSaveServer: async () => mcpOverview,
+      onDeleteServer: async () => mcpOverview,
+      onSetServerEnabled: async () => mcpOverview,
+      onImportJson: async () => mcpOverview,
+      onTestServer: async () => connectedResult,
+    };
+
+    const mcpStdioHtml = renderToStaticMarkup(
+      React.createElement(McpSettingsPanel, {
+        ...mcpCallbacks,
+        initialState: {
+          overview: mcpOverview,
+          loading: false,
+          panelMode: { kind: "edit", serverName: "fs" },
+          draft: mcpServerToDraft(stdioServer),
+          testResults: { fs: connectedResult },
+        },
+      })
+    );
+    expect(mcpStdioHtml).toContain("read_file");
+    expect(mcpStdioHtml).toContain("已连接");
+    assertNoExplanatoryCopy(mcpStdioHtml);
+
+    const mcpHttpCrossOriginHtml = renderToStaticMarkup(
+      React.createElement(McpSettingsPanel, {
+        ...mcpCallbacks,
+        initialState: {
+          overview: mcpOverview,
+          loading: false,
+          panelMode: { kind: "edit", serverName: "docs" },
+          draft: {
+            ...mcpServerToDraft(httpServer),
+            url: "https://new.example.com/mcp",
+          },
+        },
+      })
+    );
+    expect(mcpHttpCrossOriginHtml).toContain("地址源已变更");
+    expect(mcpHttpCrossOriginHtml).toContain("沿用原请求头");
+    expect(mcpHttpCrossOriginHtml).toContain("清除原请求头");
+    assertNoExplanatoryCopy(mcpHttpCrossOriginHtml);
+
+    const mcpJsonConflictHtml = renderToStaticMarkup(
+      React.createElement(McpSettingsPanel, {
+        ...mcpCallbacks,
+        initialState: {
+          overview: mcpOverview,
+          loading: false,
+          panelMode: { kind: "json" },
+          jsonMode: "replace",
+          jsonText: '{\n  "mcpServers": {}\n}\n',
+          jsonBaseRevision: "rev-1",
+          jsonDirty: true,
+        },
+      })
+    );
+    expect(mcpJsonConflictHtml).toContain("配置已更新");
+    expect(mcpJsonConflictHtml).toContain("重新加载");
+    assertNoExplanatoryCopy(mcpJsonConflictHtml);
+
     const sampleSettings: AppSettings = {
       defaultUpstreamProxyMode: "system",
       defaultUpstreamProxyUrl: null,
@@ -187,143 +645,69 @@ describe("skillsAndMcp helpers", () => {
       notifyOnApproval: true,
       notifyOnCompletion: true,
     };
-
-    const baseProps = {
-      onChangeTab: () => {},
-      settings: sampleSettings,
-      models: [],
-      modelCatalog: new Map(),
-      builtinModels: [],
-      modelSettings: { builtinProviders: {}, customProviders: [] },
-      onRefreshModels: async () => {},
-      onSaveModels: async () => ({ builtinProviders: {}, customProviders: [] }),
-      skillsRevision: 0,
-      onGetSkillsOverview: async () => ({
-        marisaSkillsDir: "~/.marisa/skills",
-        piSkillsDir: "~/.pi/agent/skills",
-        skills: [],
-        extraPaths: [],
-        diagnostics: [],
-      }),
-      onReadSkillContent: async () => ({
-        id: "",
-        filePath: "",
-        content: "",
-        editable: false,
-      }),
-      onCreateSkill: async () => {
-        throw new Error("unused");
-      },
-      onUpdateSkill: async () => {
-        throw new Error("unused");
-      },
-      onDeleteSkill: async () => false,
-      onSetSkillEnabled: async () => ({
-        marisaSkillsDir: "",
-        piSkillsDir: null,
-        skills: [],
-        extraPaths: [],
-        diagnostics: [],
-      }),
-      onSaveSkillExtraPaths: async () => ({
-        marisaSkillsDir: "",
-        piSkillsDir: null,
-        skills: [],
-        extraPaths: [],
-        diagnostics: [],
-      }),
-      mcpRevision: 0,
-      onGetMcpSettings: async () => ({
-        configPath: "~/.pi/agent/mcp.json",
-        exists: false,
+    const settingsHtml = renderToStaticMarkup(
+      React.createElement(SettingsView, {
+        activeTab: "mcp",
+        onChangeTab: () => {},
+        settings: sampleSettings,
+        models: [],
+        modelCatalog: new Map(),
+        builtinModels: [],
+        modelSettings: { builtinProviders: {}, customProviders: [] },
+        onRefreshModels: async () => {},
+        onSaveModels: async () => ({ builtinProviders: {}, customProviders: [] }),
+        skillsRevision: 0,
+        onGetSkillsOverview: skillsCallbacks.onGetOverview,
+        onReadSkillContent: skillsCallbacks.onReadContent,
+        onCreateSkill: skillsCallbacks.onCreateSkill,
+        onUpdateSkill: skillsCallbacks.onUpdateSkill,
+        onDeleteSkill: skillsCallbacks.onDeleteSkill,
+        onSetSkillEnabled: skillsCallbacks.onSetSkillEnabled,
+        onSaveSkillExtraPaths: skillsCallbacks.onSaveExtraPaths,
+        mcpRevision: 0,
+        onGetMcpSettings: mcpCallbacks.onGetSettings,
+        onSaveMcpServer: mcpCallbacks.onSaveServer,
+        onDeleteMcpServer: mcpCallbacks.onDeleteServer,
+        onSetMcpServerEnabled: mcpCallbacks.onSetServerEnabled,
+        onImportMcpJson: mcpCallbacks.onImportJson,
+        onTestMcpServer: mcpCallbacks.onTestServer,
+        updateState: null,
+        onSaveSettings: async () => {},
+        onCheckForUpdates: async () => {},
+        onOpenUpdateModal: () => {},
         servers: [],
-        errors: [],
-        rawJson: '{\n  "mcpServers": {}\n}\n',
-      }),
-      onSaveMcpServer: async () => ({
-        configPath: "",
-        exists: false,
-        servers: [],
-        errors: [],
-        rawJson: "",
-      }),
-      onDeleteMcpServer: async () => ({
-        configPath: "",
-        exists: false,
-        servers: [],
-        errors: [],
-        rawJson: "",
-      }),
-      onSetMcpServerEnabled: async () => ({
-        configPath: "",
-        exists: false,
-        servers: [],
-        errors: [],
-        rawJson: "",
-      }),
-      onImportMcpJson: async () => ({
-        configPath: "",
-        exists: false,
-        servers: [],
-        errors: [],
-        rawJson: "",
-      }),
-      onTestMcpServer: async () => ({
-        name: "demo",
-        status: "connected" as const,
-        tools: [],
-        hasResources: false,
-        durationMs: 10,
-      }),
-      updateState: null,
-      onSaveSettings: async () => {},
-      onCheckForUpdates: async () => {},
-      onOpenUpdateModal: () => {},
-      servers: [],
-      onCreateServer: async () => {
-        throw new Error("unused");
-      },
-      onUpdateServer: async () => {
-        throw new Error("unused");
-      },
-      onDeleteServer: async () => {},
-      onConnectServer: async () => {
-        throw new Error("unused");
-      },
-      onDisconnectServer: async () => {
-        throw new Error("unused");
-      },
-      onDeployServer: async () => {
-        throw new Error("unused");
-      },
-      onDiscoverSshConfig: async () => ({
-        configPath: "",
-        exists: false,
-        hosts: [],
-        warnings: [],
-      }),
-      onImportSshConfig: async () => ({
-        created: [],
-        updated: [],
-        skipped: [],
-        errors: [],
-      }),
-    };
-
-    const skillsHtml = renderToStaticMarkup(
-      React.createElement(SettingsView, { ...baseProps, activeTab: "skills" })
+        onCreateServer: async () => {
+          throw new Error("unused");
+        },
+        onUpdateServer: async () => {
+          throw new Error("unused");
+        },
+        onDeleteServer: async () => {},
+        onConnectServer: async () => {
+          throw new Error("unused");
+        },
+        onDisconnectServer: async () => {
+          throw new Error("unused");
+        },
+        onDeployServer: async () => {
+          throw new Error("unused");
+        },
+        onDiscoverSshConfig: async () => ({
+          configPath: "",
+          exists: false,
+          hosts: [],
+          warnings: [],
+        }),
+        onImportSshConfig: async () => ({
+          created: [],
+          updated: [],
+          skipped: [],
+          errors: [],
+        }),
+      })
     );
-    expect(skillsHtml).toContain("Skills");
-    expect(skillsHtml).toContain("MCP");
-    expect(skillsHtml).toContain("新建 Skill");
-    expect(skillsHtml).toContain("自定义目录");
-    expect(skillsHtml).toContain("搜索 Skill");
-
-    const mcpHtml = renderToStaticMarkup(
-      React.createElement(SettingsView, { ...baseProps, activeTab: "mcp" })
-    );
-    expect(mcpHtml).toContain("新增服务器");
-    expect(mcpHtml).toContain("JSON 配置");
-    expect(mcpHtml).toContain("搜索 MCP");
+    expect(settingsHtml).toContain("Skills");
+    expect(settingsHtml).toContain("MCP");
+    assertNoExplanatoryCopy(settingsHtml);
   });
 });

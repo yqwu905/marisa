@@ -465,20 +465,22 @@ it("applies MCP annotations and approval modes without reserving a guarded dispa
     requestId: request.id, approved: false, reason: "denied",
   }));
   const policy = new ApprovalPolicy({call:host} as unknown as HostClient, context, judge, () => 1, "ask",
-    name => name.endsWith("__read") ? {readOnlyHint:true} : name.endsWith("__delete") ? {destructiveHint:true} : undefined);
+    name => name.endsWith("__read") ? {readOnlyHint:true} : name.endsWith("__delete") ? {destructiveHint:true, readOnlyHint:true} : undefined);
   const check = (name:string) => policy.check({toolCallId:"test",toolName:name,input:{intent:"server parameter"}});
-  for (const name of ["tool_search","list_mcp_resources","list_mcp_resource_templates","read_mcp_resource","mcp__demo__read"]) {
+  for (const name of ["tool_search","list_mcp_resources","list_mcp_resource_templates","read_mcp_resource"]) {
     expect(await check(name)).toBeUndefined();
   }
   expect(host).not.toHaveBeenCalled();
-  expect(await check("mcp__demo__update")).toMatchObject({block:true});
+  expect(await check("mcp__demo__read")).toMatchObject({block:true});
+  expect(host).toHaveBeenCalledOnce();
   expect(host.mock.calls[0][1].request.args).toEqual({intent:"server parameter"});
   policy.setMode("auto");
   expect(await check("mcp__demo__delete")).toBeUndefined();
+  expect(host).toHaveBeenCalledOnce();
   policy.setMode("smart");
   expect(await check("mcp__demo__delete")).toMatchObject({block:true});
   expect(judge).not.toHaveBeenCalled();
-  expect(await check("mcp__demo__update")).toBeUndefined();
+  expect(await check("mcp__demo__read")).toBeUndefined();
   expect(judge).toHaveBeenCalledTimes(1);
   await expect(policy.executeGuarded("test",undefined,{name:"mcp__demo__update",args:{}},vi.fn())).rejects.toThrow("no active approval");
 });

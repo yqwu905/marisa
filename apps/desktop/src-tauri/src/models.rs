@@ -1653,11 +1653,14 @@ pub struct McpSettingsOverview {
     pub servers: Vec<McpServerEntryConfig>,
     pub errors: Vec<String>,
     pub raw_json: String,
+    pub revision: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveMcpServerInput {
+    #[serde(default)]
+    pub allow_cross_origin_headers: bool,
     pub original_name: Option<String>,
     pub name: String,
     pub transport: McpTransportType,
@@ -1687,6 +1690,8 @@ pub struct SetMcpServerEnabledInput {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportMcpJsonInput {
+    #[serde(default)]
+    pub expected_revision: Option<String>,
     pub json: String,
     pub mode: McpImportMode,
 }
@@ -1728,9 +1733,18 @@ pub struct TestMcpServerInput {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SessionSkillEntry {
+    pub name: String,
+    pub description: String,
+    pub file_path: String,
+    pub base_dir: String,
+    pub disable_model_invocation: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionSkillsConfig {
-    pub extra_paths: Vec<String>,
-    pub disabled_paths: Vec<String>,
+    pub skills: Vec<SessionSkillEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

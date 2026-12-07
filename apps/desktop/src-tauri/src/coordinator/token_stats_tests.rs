@@ -47,7 +47,9 @@ fn session(
     core.bindings.lock().insert(
         id(&s).into(),
         Binding {
-            extensions_gen: 1,
+            owner: Weak::new(),
+            runtime_skills_gen: Some(1),
+            runtime_mcp_gen: Some(1),
             history_digest: HistoryDigest::new(""),
             retiring: false,
             retire_error: false,

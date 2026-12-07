@@ -926,6 +926,52 @@ it("exits and removes its remote directory when the stdout reader disconnects", 
   }
 }, 10000);
 
+it("forwards a large inline image through the LLM gateway intact", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-large-request-"));
+  // The mock gateway checks transport integrity without decoding image pixels.
+  const imageData = Buffer.alloc(1152 * 1024, 123).toString("base64");
+  let receivedBody: string | undefined;
+  const gateway = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    receivedBody = Buffer.concat(chunks).toString("utf8");
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(anthropicStream());
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const rt = start("remote-agent", home);
+  try {
+    const p = openParams();
+    p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (gateway.address() as AddressInfo).port,
+      llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+    const timestamp = new Date().toISOString();
+    p.initialJsonlLines = [
+      JSON.stringify({ type: "session", version: 3, id: "s", cwd: home, timestamp }),
+      JSON.stringify({ type: "message", id: "image", parentId: null, timestamp, message: {
+        role: "user", timestamp: Date.now(), content: [{ type: "image", mimeType: "image/jpeg", data: imageData }],
+      } }),
+    ];
+    await rt.call("session.open", p);
+    await rt.call("session.prompt", { sessionId: "s", text: "Describe the image." });
+    await vi.waitFor(() => expect(receivedBody).toBeDefined(), { timeout: 4000 });
+    const request = JSON.parse(receivedBody!);
+    const image = request.messages.flatMap((message: { content: { type: string }[] }) => message.content)
+      .find((block: { type: string }) => block.type === "image");
+    expect(image?.source?.data?.length).toBe(imageData.length);
+    expect(image.source.data === imageData).toBe(true);
+    await rt.settled;
+    await rt.end();
+  } finally {
+    if (rt.child.exitCode === null) rt.child.kill("SIGKILL");
+    await rt.exited;
+    gateway.closeAllConnections();
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 10000);
+
 it.each([false, true])("aborts an unfinished gateway response (headers sent: %s)", async headersSent => {
   const home = await mkdtemp(join(tmpdir(), "marisa-stream-"));
   let received = false, disconnected = false;

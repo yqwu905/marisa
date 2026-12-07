@@ -113,6 +113,13 @@ export function gatewayFetch(provider: string, config: Pick<RemoteProxyConfig, "
     headers.set("X-Marisa-Gateway-Token", token);
     headers.set("accept-encoding", "identity");
     bypassLoopbackInBun();
+    // Bun 1.3 can truncate large chunked ClientRequest uploads.
+    const body = request.body && process.versions.bun ? Buffer.from(await request.arrayBuffer()) : undefined;
+    if (body) {
+      request.signal.throwIfAborted();
+      headers.delete("transfer-encoding");
+      headers.set("content-length", String(body.byteLength));
+    }
     return new Promise<Response>((resolve, reject) => {
       let response: IncomingMessage | undefined;
       const send = base.protocol === "http:" ? httpRequest : httpsRequest;
@@ -152,7 +159,8 @@ export function gatewayFetch(provider: string, config: Pick<RemoteProxyConfig, "
       // while still waiting for headers. Keep cancellation until the response ends.
       function cleanup() { request.signal.removeEventListener("abort", abort); }
       outgoing.on("error", error => { cleanup(); reject(error); });
-      if (request.body) void pipeline(Readable.fromWeb(request.body), outgoing).catch(reject);
+      if (body) outgoing.end(body);
+      else if (request.body) void pipeline(Readable.fromWeb(request.body), outgoing).catch(reject);
       else outgoing.end();
     });
   };

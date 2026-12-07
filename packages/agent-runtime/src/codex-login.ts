@@ -4,6 +4,19 @@ import { RpcError } from "./rpc-transport.js";
 
 const cancelled = { status: "cancelled" } as const;
 
+function loginFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : "";
+  if (message === "OpenAI Codex token exchange network error") return "无法连接 OpenAI，请检查网络后重试";
+  if (message.startsWith("OpenAI Codex token exchange failed")) {
+    if (message.endsWith(": unsupported_country_region_territory")) return "OpenAI 不支持当前网络所在地区";
+    if (/\(401\)|: (token_expired|invalid_grant)$/.test(message)) return "ChatGPT 授权码失效，请重新登录";
+    const status = message.match(/\((\d{3})\)/)?.[1];
+    if (status) return `ChatGPT 令牌交换失败（HTTP ${status}）`;
+  }
+  if (message === "State mismatch") return "回调地址与本次登录不匹配";
+  return "ChatGPT 授权失败，请重试";
+}
+
 interface Login {
   id: string;
   controller: AbortController;
@@ -97,10 +110,10 @@ export class CodexLogin {
         },
       }, { agentName: "Marisa" });
       login.state = { status: "complete" };
-    } catch {
+    } catch (error) {
       login.state = controller.signal.aborted ? cancelled : {
         status: "failed",
-        message: timeout.aborted ? "登录超时" : "ChatGPT 授权失败，请重试",
+        message: timeout.aborted ? "登录超时" : loginFailure(error),
       };
     }
   }

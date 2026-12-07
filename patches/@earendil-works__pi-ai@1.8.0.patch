@@ -1,0 +1,186 @@
+diff --git a/dist/api/openai-codex-responses.js b/dist/api/openai-codex-responses.js
+index 0f4e1a03accdd250f79d1221e54e90b4dd18e995..2e2d7c030f60dbaefe634fd89c418cc37992397d 100644
+--- a/dist/api/openai-codex-responses.js
++++ b/dist/api/openai-codex-responses.js
+@@ -1270,7 +1270,8 @@ function extractAccountId(token) {
+         const parts = token.split(".");
+         if (parts.length !== 3)
+             throw new Error("Invalid token");
+-        const payload = JSON.parse(atob(parts[1]));
++        const bytes = Uint8Array.from(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")), char => char.charCodeAt(0));
++        const payload = JSON.parse(new TextDecoder().decode(bytes));
+         const accountId = payload?.[JWT_CLAIM_PATH]?.chatgpt_account_id;
+         if (!accountId)
+             throw new Error("No account ID in token");
+diff --git a/dist/auth/oauth/callback-server.d.ts b/dist/auth/oauth/callback-server.d.ts
+index b11f5f6d2e5452ed1782be3742fd27c3c2a5a4a1..307877e1702eed6b1309190d86465b81f0ee02df 100644
+--- a/dist/auth/oauth/callback-server.d.ts
++++ b/dist/auth/oauth/callback-server.d.ts
+@@ -10,6 +10,8 @@ export interface OAuthCallbackServerOptions<T> {
+     providerName: string;
+     /** Address to listen on. */
+     host: string;
++    /** Also accept callbacks on the other loopback address when available. */
++    alternateLoopbackHost?: "127.0.0.1" | "::1";
+     /** Port to listen on; `0` picks a free port. */
+     port: number;
+     path: string;
+diff --git a/dist/auth/oauth/callback-server.js b/dist/auth/oauth/callback-server.js
+index a7bdace0d2c4adda0c9889ee308792c9ba676e5c..c7118e31d15ca73d60ed101c54b1e3eb80c5d318 100644
+--- a/dist/auth/oauth/callback-server.js
++++ b/dist/auth/oauth/callback-server.js
+@@ -38,7 +38,7 @@ export async function startOAuthCallbackServer(options) {
+         else
+             resolveWait(result.value);
+     };
+-    const server = createServer((request, response) => {
++    const handleRequest = (request, response) => {
+         void (async () => {
+             const url = new URL(request.url ?? "/", "http://localhost");
+             if (request.method !== "GET" || url.pathname !== options.path) {
+@@ -77,21 +77,31 @@ export async function startOAuthCallbackServer(options) {
+                 finish({ error: failure });
+             }
+         })();
+-    });
+-    await new Promise((resolve, reject) => {
+-        server.once("error", reject);
+-        server.listen(options.port, options.host, () => {
+-            server.off("error", reject);
+-            resolve();
++    };
++    function listen(host, port) {
++        const server = createServer(handleRequest);
++        return new Promise((resolve, reject) => {
++            server.once("error", reject);
++            server.listen(port, host, () => {
++                server.off("error", reject);
++                server.on("error", (error) => finish({ error }));
++                resolve(server);
++            });
+         });
+-    });
++    }
++    const server = await listen(options.host, options.port);
+     const address = server.address();
+     if (!address || typeof address === "string") {
+         server.close();
+         throw new Error("OAuth callback server did not bind to TCP");
+     }
+-    server.on("error", (error) => finish({ error }));
+     signal?.addEventListener("abort", onAbort, { once: true });
++    if (signal?.aborted)
++        onAbort();
++    // Both listeners share the same state and claim so only one can redeem the code.
++    const alternate = options.alternateLoopbackHost
++        ? await listen(options.alternateLoopbackHost, address.port).catch(() => undefined)
++        : undefined;
+     if (options.timeoutMs !== undefined) {
+         timer = setTimeout(() => finish({ error: new Error(`${providerName} sign-in timed out`) }), options.timeoutMs);
+     }
+@@ -105,12 +115,14 @@ export async function startOAuthCallbackServer(options) {
+         },
+         close: () => {
+             finish({ error: new Error("OAuth callback server closed") });
+-            server.close();
+             // close() only stops accepting new connections. A browser may keep a connection open that has not
+             // sent a request (a preconnect or a spare keep-alive socket), and Node does not count it as idle.
+             // It stays attached to this server, so the callback of a later login on the same port can arrive
+             // here and fail with "State mismatch.". The callback page has been sent by now, so drop them all.
+-            server.closeAllConnections();
++            for (const listener of alternate ? [server, alternate] : [server]) {
++                listener.close();
++                listener.closeAllConnections();
++            }
+         },
+     };
+ }
+diff --git a/dist/auth/oauth/openai-codex.js b/dist/auth/oauth/openai-codex.js
+index b543b9381352951833aeeaa1fc27ebdddda570bf..fe7266e4389aa73a51b4631f76fb570d841e94c1 100644
+--- a/dist/auth/oauth/openai-codex.js
++++ b/dist/auth/oauth/openai-codex.js
+@@ -71,7 +71,8 @@ function decodeJwt(token) {
+         if (parts.length !== 3)
+             return null;
+         const payload = parts[1] ?? "";
+-        const decoded = atob(payload);
++        const bytes = Uint8Array.from(atob(payload.replace(/-/g, "+").replace(/_/g, "/")), char => char.charCodeAt(0));
++        const decoded = new TextDecoder().decode(bytes);
+         return JSON.parse(decoded);
+     }
+     catch {
+@@ -91,13 +92,20 @@ async function fetchWithLoginCancellation(input, init) {
+ }
+ async function readTokenResponse(response, operation) {
+     if (!response.ok) {
++        if (operation === "exchange") {
++            const body = await response.json().catch(() => undefined);
++            const code = body?.error?.code;
++            const detail = code === "unsupported_country_region_territory" || code === "token_expired" || code === "invalid_grant"
++                ? ": " + code : "";
++            throw new Error(`OpenAI Codex token exchange failed (${response.status})${detail}`);
++        }
+         const text = await response.text().catch(() => "");
+         throw new Error(`OpenAI Codex token ${operation} failed (${response.status}): ${text || response.statusText}`);
+     }
+-    const rawJson = await response.json();
++    const rawJson = await response.json().catch(() => undefined);
+     const json = rawJson;
+     if (!json?.access_token || !json.refresh_token || typeof json.expires_in !== "number") {
+-        throw new Error(`OpenAI Codex token ${operation} response missing fields: ${JSON.stringify(json)}`);
++        throw new Error(`OpenAI Codex token ${operation} response missing fields`);
+     }
+     return {
+         access: json.access_token,
+@@ -117,6 +125,10 @@ async function exchangeAuthorizationCode(code, verifier, redirectUri, signal) {
+             redirect_uri: redirectUri,
+         }),
+         signal,
++    }).catch(error => {
++        if (signal?.aborted)
++            throw error;
++        throw new Error("OpenAI Codex token exchange network error", { cause: error });
+     });
+     return readTokenResponse(response, "exchange");
+ }
+@@ -274,14 +286,16 @@ async function loginOpenAICodexDeviceCode(interaction) {
+ }
+ async function loginOpenAICodex(interaction, options) {
+     const { verifier, state, url } = await createAuthorizationFlow(options?.agentName);
++    const host = getCallbackHost();
+     // Port 1455 is shared with the Codex CLI; when it is taken, fall back to the pasted redirect URL.
+     const callback = await startOAuthCallbackServer({
+         providerName: "OpenAI",
+-        host: getCallbackHost(),
++        host,
++        alternateLoopbackHost: host === "127.0.0.1" ? "::1" : undefined,
+         port: 1455,
+         path: "/auth/callback",
+         state,
+-        complete: async (code) => code,
++        complete: code => exchangeAuthorizationCodeForCredentials(code, verifier, REDIRECT_URI, interaction.signal),
+         signal: interaction.signal,
+     }).catch(() => undefined);
+     interaction.notify({
+@@ -294,16 +308,11 @@ async function loginOpenAICodex(interaction, options) {
+             message: "Complete login in your browser, or paste the authorization code / redirect URL here:",
+             placeholder: REDIRECT_URI,
+         });
+-        let code;
+-        if (result.type === "callback") {
+-            code = result.value;
+-        }
+-        else {
+-            const parsed = parseAuthorizationInput(result.input);
+-            if (parsed.state && parsed.state !== state)
+-                throw new Error("State mismatch");
+-            code = parsed.code;
+-        }
++        if (result.type === "callback")
++            return result.value;
++        const { code, state: inputState } = parseAuthorizationInput(result.input);
++        if (inputState && inputState !== state)
++            throw new Error("State mismatch");
+         if (!code)
+             throw new Error("Missing authorization code");
+         return await exchangeAuthorizationCodeForCredentials(code, verifier, REDIRECT_URI, interaction.signal);

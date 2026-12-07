@@ -111,6 +111,103 @@ it("starts and cancels ChatGPT OAuth in the local sidecar", async () => {
   }
 });
 
+it.each(["IPv6 callback", "rejected callback", "manual fallback"] as const)(
+  "finishes ChatGPT OAuth through the %s",
+  async scenario => {
+    const home = await mkdtemp(join(tmpdir(), "marisa-login-callback-"));
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const transport = new RpcTransport(input, output);
+    const host = new RpcTransport(output, input);
+    const hub = new SessionHub("local-sidecar", transport, home);
+    const id = crypto.randomUUID();
+    const browserFetch = globalThis.fetch;
+    const occupied = createServer();
+    const oauth = (action: "start" | "status") =>
+      host.request<RuntimeRpcMethods["runtime.codexLogin"]["result"]>("runtime.codexLogin", { action, id });
+    const payload = Buffer.from(JSON.stringify({
+      name: "用户🧪",
+      "https://api.openai.com/auth": { chatgpt_account_id: "fixture" },
+    })).toString("base64url");
+    const access = `e30.${payload}.fixture`;
+    const refused = scenario === "rejected callback";
+    const manual = scenario === "manual fallback";
+    let completeExchange!: (response: Response) => void;
+    const tokenExchange = new Promise<Response>(resolve => { completeExchange = resolve; });
+    const fetch = vi.fn((..._args: Parameters<typeof globalThis.fetch>) => tokenExchange);
+    vi.stubEnv("PI_OFFLINE", "1");
+    vi.stubEnv("PI_OAUTH_CALLBACK_HOST", undefined);
+    vi.stubGlobal("fetch", fetch);
+    try {
+      if (manual) {
+        occupied.listen(1455, "127.0.0.1");
+        await once(occupied, "listening");
+      }
+      expect(payload).toMatch(/[-_]/);
+      await oauth("start");
+      const url = await vi.waitFor(async () => {
+        const result = await oauth("status");
+        if (result.status !== "pending" || !result.url || !result.acceptsCode) {
+          throw new Error("Waiting for ChatGPT authorization URL");
+        }
+        return new URL(result.url);
+      });
+      const callback = new URL(url.searchParams.get("redirect_uri")!);
+      callback.searchParams.set("code", "fixture-code");
+      callback.searchParams.set("state", url.searchParams.get("state")!);
+      let response: Promise<Response> | undefined;
+      if (manual) {
+        await host.request("runtime.codexLogin", { action: "submit", id, input: callback.href });
+      } else {
+        callback.hostname = scenario === "IPv6 callback" ? "[::1]" : "127.0.0.1";
+        const wrongState = new URL(callback);
+        wrongState.searchParams.set("state", "wrong");
+        const invalid = await browserFetch(wrongState);
+        expect(invalid.status).toBe(400);
+        await invalid.text();
+        expect(fetch).not.toHaveBeenCalled();
+        response = browserFetch(callback, { signal: AbortSignal.timeout(3000) });
+        void response.catch(() => undefined);
+      }
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+      expect(await oauth("status")).toMatchObject({ status: "pending" });
+      expect(fetch).toHaveBeenCalledWith("https://auth.openai.com/oauth/token", expect.objectContaining({
+        body: expect.any(URLSearchParams),
+      }));
+      const body = fetch.mock.calls[0]?.[1]?.body as URLSearchParams;
+      expect(body.get("redirect_uri")).toBe("http://localhost:1455/auth/callback");
+      expect(body.get("code")).toBe("fixture-code");
+      completeExchange(refused
+        ? Response.json({ error: { code: "token_expired", message: "private token service detail" } }, { status: 401 })
+        : Response.json({ access_token: access, refresh_token: "fixture-refresh", expires_in: 3600 }));
+      if (response) {
+        const page = await response;
+        expect(page.status).toBe(refused ? 502 : 200);
+        const html = await page.text();
+        expect(html.includes("Signed in to OpenAI")).toBe(!refused);
+        expect(html).not.toContain("private token service detail");
+      }
+      await vi.waitFor(async () => expect(await oauth("status")).toEqual(refused
+        ? { status: "failed", message: "ChatGPT 授权码失效，请重新登录" }
+        : { status: "complete" }));
+      const { models } = await host.request<RuntimeRpcMethods["runtime.listModels"]["result"]>("runtime.listModels", {});
+      expect(models.some(model => model.provider === "openai-codex" && model.hasAuth)).toBe(!refused);
+      const stored = JSON.parse(await readFile(join(home, "auth.json"), "utf8"))["openai-codex"];
+      if (refused) expect(stored).toBeUndefined();
+      else expect(stored).toMatchObject({ access, accountId: "fixture", refresh: "fixture-refresh" });
+    } finally {
+      completeExchange(new Response(null, { status: 500 }));
+      if (occupied.listening) await new Promise<void>(resolve => occupied.close(() => resolve()));
+      await hub.shutdown();
+      host.close();
+      transport.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);
+
 const model = "claude-haiku-4-5";
 type ToolUse = { name: string; input: Record<string, unknown> };
 const edit: ToolUse = { name: "edit", input: { path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] } };

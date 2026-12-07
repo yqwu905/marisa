@@ -552,7 +552,7 @@ export function useMarisaStore(): MarisaStore {
       const seq = ++projectRefreshSeqRef.current;
       const batchSeq = sharedBatchSeq ?? ++sessionFetchBatchSeqRef.current;
       const fetchStartLiveSeq = liveTurnSeqCounterRef.current;
-      const sessionEpoch = sessionSnapshotEpochRef.current.begin(projectId, true);
+      const sessionEpoch = sessionSnapshotEpochRef.current.begin(projectId, false);
       const folderEpoch = folderSnapshotEpochRef.current.begin(projectId, true);
       const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
       let releaseDeferred = false;
@@ -567,16 +567,15 @@ export function useMarisaStore(): MarisaStore {
             resolvedSeq: ++sessionFetchSeqRef.current,
           })),
         ]);
-      if (
-        activeProjectRef.current !== projectId ||
-        seq !== projectRefreshSeqRef.current
-      ) {
+      if (activeProjectRef.current !== projectId) {
         return;
       }
+      const isLatestProjectRefresh = seq === projectRefreshSeqRef.current;
 
       const errors: string[] = [];
       const flds = fldsRes.status === "fulfilled" ? fldsRes.value : [];
       const applyFoldersSnapshot =
+        isLatestProjectRefresh &&
         fldsRes.status === "fulfilled" &&
         folderSnapshotEpochRef.current.isCurrent(projectId, folderEpoch);
       const reconciledFolders = applyFoldersSnapshot
@@ -605,7 +604,7 @@ export function useMarisaStore(): MarisaStore {
             [projectId]: reconcileFolderSnapshot(statusTrackerRef.current, flds),
           };
         });
-      } else if (fldsRes.status === "rejected") {
+      } else if (isLatestProjectRefresh && fldsRes.status === "rejected") {
         errors.push(
           fldsRes.reason instanceof Error
             ? fldsRes.reason.message
@@ -613,22 +612,24 @@ export function useMarisaStore(): MarisaStore {
         );
       }
 
-      if (tksRes.status === "fulfilled") {
-        setTasks(tksRes.value);
-      } else {
-        errors.push(
-          tksRes.reason instanceof Error ? tksRes.reason.message : String(tksRes.reason)
-        );
-      }
+      if (isLatestProjectRefresh) {
+        if (tksRes.status === "fulfilled") {
+          setTasks(tksRes.value);
+        } else {
+          errors.push(
+            tksRes.reason instanceof Error ? tksRes.reason.message : String(tksRes.reason)
+          );
+        }
 
-      if (memsRes.status === "fulfilled") {
-        setMemoryFiles(memsRes.value);
-      } else {
-        errors.push(
-          memsRes.reason instanceof Error
-            ? memsRes.reason.message
-            : String(memsRes.reason)
-        );
+        if (memsRes.status === "fulfilled") {
+          setMemoryFiles(memsRes.value);
+        } else {
+          errors.push(
+            memsRes.reason instanceof Error
+              ? memsRes.reason.message
+              : String(memsRes.reason)
+          );
+        }
       }
 
       const sessPayload = sessRes.status === "fulfilled" ? sessRes.value : null;
@@ -688,7 +689,7 @@ export function useMarisaStore(): MarisaStore {
             ),
           };
         });
-      } else if (sessRes.status === "rejected") {
+      } else if (isLatestProjectRefresh && sessRes.status === "rejected") {
         errors.push(
           sessRes.reason instanceof Error
             ? sessRes.reason.message
@@ -696,14 +697,16 @@ export function useMarisaStore(): MarisaStore {
         );
       }
 
-      setLoadedProjectId(projectId);
-      if (errors.length > 0) {
-        const msg = errors.join("；");
-        setProjectDataError(msg);
-        setError(msg);
-      } else {
-        setProjectDataError(null);
-        setError(null);
+      if (isLatestProjectRefresh) {
+        setLoadedProjectId(projectId);
+        if (errors.length > 0) {
+          const msg = errors.join("；");
+          setProjectDataError(msg);
+          setError(msg);
+        } else {
+          setProjectDataError(null);
+          setError(null);
+        }
       }
 
       // Reconstruct subagent index from persisted child sessions (supports arbitrary nesting depth)

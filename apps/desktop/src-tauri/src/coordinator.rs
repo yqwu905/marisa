@@ -32,7 +32,7 @@ use futures_util::FutureExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -128,6 +128,8 @@ struct Binding {
     closing: bool,
     notification_turn: Option<NotificationTurn>,
     deferred_abort_notification: Option<DeferredAbortNotification>,
+    last_side_context: Option<String>,
+    pending_side_contexts: VecDeque<String>,
 }
 #[derive(Default)]
 struct LiveMessages {
@@ -2169,16 +2171,20 @@ impl Core {
                 });
             }
         }
-        if read_only {
+        let initial_side_context = if read_only {
             // Older agents accept the folder/project scope but expose native write tools.
             let capabilities = node.peer.request("runtime.ping", json!({})).await?;
             ensure!(
                 capabilities["sideChat"] == true,
                 "Update marisa-agent to use read-only Side Chats"
             );
+            let ctx = self.parent_transcript(&s)?;
             params["readOnly"] = json!(true);
-            params["mainSessionContext"] = json!(self.parent_transcript(&s)?);
-        }
+            params["mainSessionContext"] = json!(&ctx);
+            Some(ctx)
+        } else {
+            None
+        };
         ensure!(!stop.is_cancelled(), "Delegation aborted");
         self.bindings.lock().insert(
             id.into(),
@@ -2203,6 +2209,8 @@ impl Core {
                 closing: false,
                 notification_turn: None,
                 deferred_abort_notification: None,
+                last_side_context: initial_side_context,
+                pending_side_contexts: VecDeque::new(),
             },
         );
         let (smart_model, model_gen) = self.approval_model_snapshot();
@@ -2476,11 +2484,31 @@ impl Core {
         if let Some(v) = behavior {
             p["streamingBehavior"] = json!(v)
         }
+        let mut prev_side_context: Option<Option<String>> = None;
+        let mut queued_side_context = false;
         if let Some(context) = main_context {
-            p["mainSessionContext"] = json!(context);
+            p["mainSessionContext"] = json!(&context);
+            if let Some(binding) = self.bindings.lock().get_mut(id) {
+                if already_running {
+                    binding.pending_side_contexts.push_back(context);
+                    queued_side_context = true;
+                } else {
+                    binding.pending_side_contexts.clear();
+                    prev_side_context = Some(binding.last_side_context.replace(context));
+                }
+            }
         }
         let r = n.peer.request("session.prompt", p).await;
         let accepted = r.as_ref().is_ok_and(|r| r["accepted"] == true);
+        if !accepted {
+            if let Some(binding) = self.bindings.lock().get_mut(id) {
+                if queued_side_context {
+                    binding.pending_side_contexts.pop_back();
+                } else if let Some(prev) = prev_side_context {
+                    binding.last_side_context = prev;
+                }
+            }
+        }
         if accepted {
             self.confirm_model(id, &n, model_gen);
         }
@@ -3750,6 +3778,24 @@ impl Core {
                 b.live_messages
                     .record_persisted_entries(&entries.assistant_ids);
             }
+            let side_context =
+                if s["sessionKind"] == "side_chat" && !entries.assistant_ids.is_empty() {
+                    self.bindings
+                        .lock()
+                        .get(id)
+                        .and_then(|b| b.last_side_context.clone())
+                } else {
+                    None
+                };
+            if let Some(ctx) = side_context {
+                for entry_id in &entries.assistant_ids {
+                    if let Err(error) = self.db.record_side_chat_reply_context(id, entry_id, &ctx) {
+                        log::warn!(
+                            "Could not record Side Chat reply context for {id}/{entry_id}: {error:#}"
+                        );
+                    }
+                }
+            }
             let result = serde::Deserialize::deserialize(&p)
                 .map_err(anyhow::Error::from)
                 .and_then(|metadata| {
@@ -3810,6 +3856,17 @@ impl Core {
             self.usage_index_result(id, &s, result);
         }
         if let Some(binding) = self.bindings.lock().get_mut(id) {
+            if matches!(
+                event.payload,
+                SessionEventPayload::MessageStart {
+                    role: SessionEventPayloadRole::User,
+                    ..
+                }
+            ) {
+                if let Some(next_ctx) = binding.pending_side_contexts.pop_front() {
+                    binding.last_side_context = Some(next_ctx);
+                }
+            }
             binding.live_messages.observe(&mut event.payload);
         }
         let payload = serde_json::to_value(&event.payload)?;

@@ -446,6 +446,88 @@ async fn history_messages_preserve_assistant_stop_reason() -> Result<()> {
 }
 
 #[tokio::test]
+async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Result<()> {
+    let (_dir, core, parent) = setup()?;
+    let parent_id = field(&parent, "id")?;
+    let side = core.db.session(
+        &json!({"projectId":parent["projectId"],"scope":"project","sessionKind":"side_chat"}),
+        Some(parent_id),
+    )?;
+    let side_id = field(&side, "id")?;
+
+    // Main session turn 1 before Side Chat reply 1.
+    append(
+        &core,
+        parent_id,
+        &[
+            json!({"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-07T01:00:00Z","message":{"role":"user","content":"MAIN-TURN-1"}}),
+        ],
+    )?;
+    let snap1 = core.parent_transcript(&side)?;
+    core.db
+        .record_side_chat_reply_context(side_id, "r1", &snap1)?;
+    append(
+        &core,
+        side_id,
+        &[
+            json!({"type":"session","version":3,"id":side_id}),
+            json!({"type":"message","id":"r1","parentId":null,"timestamp":"2026-12-07T01:01:00Z","message":{"role":"assistant","content":"side-1"}}),
+        ],
+    )?;
+
+    // Main session turn 2 arrives AFTER Side Chat reply 1.
+    append(
+        &core,
+        parent_id,
+        &[
+            json!({"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-07T02:00:00Z","message":{"role":"user","content":"MAIN-TURN-2-FUTURE"}}),
+        ],
+    )?;
+    let snap2 = core.parent_transcript(&side)?;
+    core.db
+        .record_side_chat_reply_context(side_id, "r2", &snap2)?;
+    append(
+        &core,
+        side_id,
+        &[
+            json!({"type":"message","id":"r2","parentId":"r1","timestamp":"2026-12-07T02:01:00Z","message":{"role":"assistant","content":"side-2"}}),
+        ],
+    )?;
+
+    // Fork at reply 1 must include MAIN-TURN-1 and exclude MAIN-TURN-2-FUTURE.
+    let fork1 = core.fork_session(&input(side_id, "r1")).await?;
+    let fork1_text = core.history.lines(&fork1.id)?.join("\n");
+    assert!(fork1_text.contains("MAIN-TURN-1"));
+    assert!(!fork1_text.contains("MAIN-TURN-2-FUTURE"));
+
+    // Fork at reply 2 includes both turns.
+    let fork2 = core.fork_session(&input(side_id, "r2")).await?;
+    let fork2_text = core.history.lines(&fork2.id)?.join("\n");
+    assert!(fork2_text.contains("MAIN-TURN-1"));
+    assert!(fork2_text.contains("MAIN-TURN-2-FUTURE"));
+
+    // Legacy fallback (no recorded DB snapshot) uses the target reply's timestamp cutoff.
+    let legacy_side = core.db.session(
+        &json!({"projectId":parent["projectId"],"scope":"project","sessionKind":"side_chat"}),
+        Some(parent_id),
+    )?;
+    let legacy_id = field(&legacy_side, "id")?;
+    append(
+        &core,
+        legacy_id,
+        &[
+            json!({"type":"session","version":3,"id":legacy_id}),
+            json!({"type":"message","id":"legacy-r1","parentId":null,"timestamp":"2026-12-07T01:30:00Z","message":{"role":"assistant","content":"legacy-reply"}}),
+        ],
+    )?;
+    let legacy_fork = core.fork_session(&input(legacy_id, "legacy-r1")).await?;
+    let legacy_text = core.history.lines(&legacy_fork.id)?.join("\n");
+    assert!(legacy_text.contains("MAIN-TURN-1"));
+    assert!(!legacy_text.contains("MAIN-TURN-2-FUTURE"));
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires built Marisa Pi runtime or a development Node installation"]
 async fn real_pi_opens_forked_jsonl() -> Result<()> {
     let (_dir, core, source) = setup()?;

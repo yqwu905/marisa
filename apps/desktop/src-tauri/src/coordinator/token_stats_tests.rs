@@ -67,6 +67,8 @@ fn session(
             closing: false,
             notification_turn: None,
             deferred_abort_notification: None,
+            last_side_context: None,
+            pending_side_contexts: VecDeque::new(),
         },
     );
     Ok(s)

@@ -7,6 +7,12 @@ export interface ForkFallbackHint {
   toolCallIds?: string[];
   /** 0-based occurrence index of matching `(content, toolCallIds)` among assistant messages. */
   sameContentOccurrence?: number;
+  /**
+   * Whether the local UI message list is known to contain the complete history from Turn 1.
+   * When `false` (e.g. initial history load was interrupted by a live stream event), ordinal
+   * and content-occurrence matching are disabled so earlier identical replies are never chosen.
+   */
+  historyComplete?: boolean;
 }
 
 export interface AssistantMessageActionState {
@@ -97,6 +103,7 @@ export function resolveAssistantMessageActions(
 
     // Look ahead until the next confirmed user message (turn boundary).
     let hasLaterAssistantInTurn = false;
+    let hasLaterAssistantOrErrorInTurn = false;
     let hasLaterConfirmedUser = false;
     for (let j = i + 1; j < messages.length; j += 1) {
       const next = messages[j];
@@ -109,12 +116,20 @@ export function resolveAssistantMessageActions(
       }
       if (next.role === "assistant" && isCompletedAssistantCandidate(next)) {
         hasLaterAssistantInTurn = true;
+        hasLaterAssistantOrErrorInTurn = true;
         break;
+      }
+      if (next.role === "assistant" || next.role === "system") {
+        hasLaterAssistantOrErrorInTurn = true;
       }
     }
 
     // Intermediate assistant step within a multi-step tool loop: wait for the turn's final output.
     if (hasLaterAssistantInTurn) continue;
+
+    // A tool-calling assistant step followed by a failed/aborted assistant reply or error in the
+    // same turn is an intermediate step (even on older runtimes omitting `stopReason`).
+    if (hasLaterAssistantOrErrorInTurn && Boolean(msg.toolCalls?.length)) continue;
 
     // Latest turn is still in progress.
     if (!hasLaterConfirmedUser && isRunning) continue;
@@ -193,6 +208,12 @@ export function resolvePersistedForkTarget(
     if (toolMatches.length === 1 && isAvailable(toolMatches[0])) {
       return entryIdOf(toolMatches[0]);
     }
+  }
+
+  // If the UI only holds a partial live suffix (initial history load was interrupted),
+  // local ordinal / content occurrence indices are not global and must not match earlier turns.
+  if (fallback.historyComplete === false) {
+    return null;
   }
 
   const byOrdinal = persistedAssistants[fallback.assistantOrdinal];

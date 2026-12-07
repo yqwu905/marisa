@@ -261,6 +261,32 @@ impl SessionStore {
     pub fn messages(&self, id: &str) -> Result<Vec<ChatMessageView>> {
         parse(&self.lines(id)?)
     }
+
+    pub fn entry_timestamp(&self, id: &str, message_id: &str) -> Result<Option<String>> {
+        for (idx, line) in self.lines(id)?.iter().enumerate() {
+            let Ok(e) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if e["type"] != "message" {
+                continue;
+            }
+            let matches = e["id"].as_str().map_or_else(
+                || format!("line-{idx}") == message_id,
+                |entry_id| entry_id == message_id,
+            );
+            if matches {
+                return Ok(e["timestamp"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        chrono::DateTime::from_timestamp_millis(e["message"]["timestamp"].as_i64()?)
+                            .map(|t| t.to_rfc3339())
+                    }));
+            }
+        }
+        Ok(None)
+    }
 }
 // Pi stores branches interleaved on disk. Only ancestors of the selected leaf
 // belong in its context, including changes to the model, todos and compactions.

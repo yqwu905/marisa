@@ -139,6 +139,10 @@ impl Db {
  CREATE TABLE IF NOT EXISTS session_forks(
  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
  source_session_id TEXT NOT NULL, source_message_id TEXT NOT NULL, inherited_lines INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
+ session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ entry_id TEXT NOT NULL, main_context TEXT NOT NULL,
+ PRIMARY KEY(session_id, entry_id));
  CREATE TABLE IF NOT EXISTS blockers(task TEXT REFERENCES tasks(id) ON DELETE CASCADE, blocker TEXT REFERENCES tasks(id) ON DELETE CASCADE,PRIMARY KEY(task,blocker));
  CREATE TABLE IF NOT EXISTS task_folders(task TEXT REFERENCES tasks(id) ON DELETE CASCADE,folder TEXT REFERENCES folders(id) ON DELETE CASCADE,PRIMARY KEY(task,folder));
  CREATE TABLE IF NOT EXISTS task_sessions(task TEXT REFERENCES tasks(id) ON DELETE CASCADE,session TEXT REFERENCES sessions(id) ON DELETE CASCADE,PRIMARY KEY(task,session));
@@ -1029,6 +1033,35 @@ impl Db {
             )
             .optional()?
             .unwrap_or(0))
+    }
+
+    pub fn record_side_chat_reply_context(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        main_context: &str,
+    ) -> Result<()> {
+        self.0.lock().execute(
+            "INSERT OR IGNORE INTO side_chat_reply_contexts(session_id,entry_id,main_context) VALUES(?1,?2,?3)",
+            params![session_id, entry_id, main_context],
+        )?;
+        Ok(())
+    }
+
+    pub fn side_chat_reply_context(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+    ) -> Result<Option<String>> {
+        self.0
+            .lock()
+            .query_row(
+                "SELECT main_context FROM side_chat_reply_contexts WHERE session_id=?1 AND entry_id=?2",
+                params![session_id, entry_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn public_servers(&self, project: &str) -> Result<Vec<Value>> {

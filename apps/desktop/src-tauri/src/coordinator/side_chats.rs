@@ -76,10 +76,28 @@ impl Core {
     }
 
     pub(super) fn parent_transcript(&self, session: &Value) -> Result<String> {
+        self.parent_transcript_until(session, None)
+    }
+
+    pub(super) fn parent_transcript_until(
+        &self,
+        session: &Value,
+        cutoff_rfc3339: Option<&str>,
+    ) -> Result<String> {
+        let cutoff = cutoff_rfc3339
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc));
         let messages = self.history.messages(field(session, "parentSessionId")?)?;
         let mut remaining = 28_000;
         let mut blocks = Vec::new();
         for msg in messages.into_iter().rev() {
+            if let Some(limit) = cutoff {
+                if let Ok(msg_dt) = chrono::DateTime::parse_from_rfc3339(&msg.timestamp) {
+                    if msg_dt.with_timezone(&chrono::Utc) > limit {
+                        continue;
+                    }
+                }
+            }
             let role = match msg.role {
                 ChatMessageViewRole::User => "User",
                 ChatMessageViewRole::Assistant => "Assistant",

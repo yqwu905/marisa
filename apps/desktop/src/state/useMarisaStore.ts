@@ -400,7 +400,8 @@ export function useMarisaStore(): MarisaStore {
     streamingMessageIdBySession
   );
   streamingMessageIdBySessionRef.current = streamingMessageIdBySession;
-  const activeTurnLastAssistantIdRef = useRef<Record<string, string>>({});
+  const activeTurnAssistantIdsRef = useRef<Record<string, string[]>>({});
+  const historyLoadedBySessionRef = useRef<Set<string>>(new Set());
   const [recappingTitleBySession, setRecappingTitleBySession] = useState<
     Record<string, boolean>
   >({});
@@ -1128,8 +1129,9 @@ export function useMarisaStore(): MarisaStore {
         ...messagesBySessionRef.current,
         [sessionId]: normalized,
       };
+      historyLoadedBySessionRef.current.add(sessionId);
       setMessagesBySession((prev) => ({ ...prev, [sessionId]: normalized }));
-      delete activeTurnLastAssistantIdRef.current[sessionId];
+      delete activeTurnAssistantIdsRef.current[sessionId];
       if (sessionId in streamingMessageIdBySessionRef.current) {
         const nextMap = { ...streamingMessageIdBySessionRef.current };
         delete nextMap[sessionId];
@@ -1169,7 +1171,8 @@ export function useMarisaStore(): MarisaStore {
       sessionStatsLoadedRef.current.delete(sid);
       sessionStatsAttemptedRef.current.delete(sid);
       delete speedTrackersRef.current[sid];
-      delete activeTurnLastAssistantIdRef.current[sid];
+      delete activeTurnAssistantIdsRef.current[sid];
+      historyLoadedBySessionRef.current.delete(sid);
     }
     setSessionStatsBySession((prev) => {
       let changed = false;
@@ -1563,7 +1566,7 @@ export function useMarisaStore(): MarisaStore {
           });
           if (payload.status === "running") {
             if (!streamingMessageIdBySessionRef.current[sessionId]) {
-              delete activeTurnLastAssistantIdRef.current[sessionId];
+              delete activeTurnAssistantIdsRef.current[sessionId];
             }
           }
           if (
@@ -1572,12 +1575,16 @@ export function useMarisaStore(): MarisaStore {
             payload.status === "error" ||
             payload.status === "closed"
           ) {
-            const lastTurnAssistantId =
-              streamingMessageIdBySessionRef.current[sessionId] ??
-              activeTurnLastAssistantIdRef.current[sessionId];
-            delete activeTurnLastAssistantIdRef.current[sessionId];
+            const turnAssistantIds = new Set<string>(
+              activeTurnAssistantIdsRef.current[sessionId] ?? []
+            );
+            const activeStreamId = streamingMessageIdBySessionRef.current[sessionId];
+            if (activeStreamId) {
+              turnAssistantIds.add(activeStreamId);
+            }
+            delete activeTurnAssistantIdsRef.current[sessionId];
             if (
-              lastTurnAssistantId &&
+              turnAssistantIds.size > 0 &&
               (payload.outcome === "aborted" || payload.outcome === "failed")
             ) {
               const fallbackStopReason =
@@ -1585,11 +1592,13 @@ export function useMarisaStore(): MarisaStore {
               setMessagesBySession((prev) => {
                 const list = prev[sessionId];
                 if (!list) return prev;
-                const idx = list.findIndex((m) => m.id === lastTurnAssistantId);
-                if (idx < 0 || list[idx].stopReason) return prev;
-                const next = [...list];
-                next[idx] = { ...next[idx], stopReason: fallbackStopReason };
-                return { ...prev, [sessionId]: next };
+                let changed = false;
+                const next = list.map((m) => {
+                  if (!turnAssistantIds.has(m.id) || m.stopReason) return m;
+                  changed = true;
+                  return { ...m, stopReason: fallbackStopReason };
+                });
+                return changed ? { ...prev, [sessionId]: next } : prev;
               });
             }
             setStreamingMessageId(sessionId, null);
@@ -1599,7 +1608,7 @@ export function useMarisaStore(): MarisaStore {
         }
         case "message_start": {
           if (payload.role === "user") {
-            delete activeTurnLastAssistantIdRef.current[sessionId];
+            delete activeTurnAssistantIdsRef.current[sessionId];
             const currentTodos = todosBySessionRef.current[sessionId];
             if (currentTodos && currentTodos.tasks.length > 0) {
               const completedIds = currentTodos.tasks
@@ -1614,7 +1623,13 @@ export function useMarisaStore(): MarisaStore {
             }
           }
           if (payload.role === "assistant") {
-            activeTurnLastAssistantIdRef.current[sessionId] = payload.messageId;
+            const prevIds = activeTurnAssistantIdsRef.current[sessionId] ?? [];
+            if (!prevIds.includes(payload.messageId)) {
+              activeTurnAssistantIdsRef.current[sessionId] = [
+                ...prevIds,
+                payload.messageId,
+              ];
+            }
             setStreamingMessageId(sessionId, payload.messageId);
             speedTrackersRef.current[sessionId] = {
               messageId: payload.messageId,
@@ -1656,7 +1671,13 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "text_delta": {
-          activeTurnLastAssistantIdRef.current[sessionId] = payload.messageId;
+          const prevIds = activeTurnAssistantIdsRef.current[sessionId] ?? [];
+          if (!prevIds.includes(payload.messageId)) {
+            activeTurnAssistantIdsRef.current[sessionId] = [
+              ...prevIds,
+              payload.messageId,
+            ];
+          }
           setStreamingMessageId(sessionId, payload.messageId);
           recordEstimatedDelta(sessionId, payload.messageId, payload.delta);
           setMessagesBySession((prev) => {
@@ -1683,7 +1704,13 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "thinking_delta": {
-          activeTurnLastAssistantIdRef.current[sessionId] = payload.messageId;
+          const prevIds = activeTurnAssistantIdsRef.current[sessionId] ?? [];
+          if (!prevIds.includes(payload.messageId)) {
+            activeTurnAssistantIdsRef.current[sessionId] = [
+              ...prevIds,
+              payload.messageId,
+            ];
+          }
           setStreamingMessageId(sessionId, payload.messageId);
           recordEstimatedDelta(sessionId, payload.messageId, payload.delta);
           setMessagesBySession((prev) => {
@@ -2472,6 +2499,7 @@ export function useMarisaStore(): MarisaStore {
           if (disposed) return;
           setSkillsRevision((r) => r + 1);
           setMcpRevision((r) => r + 1);
+          historyLoadedBySessionRef.current.clear();
           void refreshAll().then(() => {
             const activeSid = activeSessionRef.current;
             if (
@@ -3104,6 +3132,7 @@ export function useMarisaStore(): MarisaStore {
             [rec.projectId]: existing.some((s) => s.id === rec.id) ? existing : [rec, ...existing],
           };
         });
+        historyLoadedBySessionRef.current.add(rec.id);
         setMessagesBySession((prev) => ({ ...prev, [rec.id]: [] }));
         if (activeProjectRef.current === rec.projectId) {
           sessionsRef.current = sessionsRef.current.some((s) => s.id === rec.id)
@@ -3153,7 +3182,14 @@ export function useMarisaStore(): MarisaStore {
             }
             const recovered = resolvePersistedForkTarget(
               persisted,
-              request.fallback,
+              request.fallback
+                ? {
+                    ...request.fallback,
+                    historyComplete: historyLoadedBySessionRef.current.has(
+                      request.sourceSessionId
+                    ),
+                  }
+                : null,
               claimedEntryIds
             );
             if (!recovered || claimedEntryIds.has(recovered)) {
@@ -3300,6 +3336,7 @@ export function useMarisaStore(): MarisaStore {
               : [rec, ...existing],
           };
         });
+        historyLoadedBySessionRef.current.add(rec.id);
         setMessagesBySession((prev) => ({ ...prev, [rec.id]: [] }));
         if (activeProjectRef.current === rec.projectId) {
           sessionsRef.current = sessionsRef.current.some((s) => s.id === rec.id)

@@ -659,7 +659,15 @@ export const App: React.FC = () => {
 
   const uiNavKey = `${activeTabId}|${
     rightPanelState.open ? rightPanelState.panel : "closed"
-  }|${activeSideChatId ?? ""}|${selectedSubagentRun?.run.subSession.id ?? ""}`;
+  }|${
+    rightPanelState.open && rightPanelState.panel === "sidechat"
+      ? activeSideChatId ?? ""
+      : ""
+  }|${
+    rightPanelState.open && rightPanelState.panel === "subagent"
+      ? selectedSubagentId ?? ""
+      : ""
+  }`;
   const prevUiNavKeyRef = useRef(uiNavKey);
   if (prevUiNavKeyRef.current !== uiNavKey) {
     prevUiNavKeyRef.current = uiNavKey;

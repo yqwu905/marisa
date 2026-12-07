@@ -51,18 +51,24 @@ export const MessageActionBar: React.FC<MessageActionBarProps> = ({
   const handleCopy = useCallback(() => {
     if (!canCopy) return;
     const seq = ++copyRequestSeqRef.current;
-    void copyToClipboard(copyText).then((ok) => {
-      if (!mountedRef.current || copyRequestSeqRef.current !== seq || !ok) return;
-      setCopied(true);
-      if (typeof window !== "undefined") {
+    void copyToClipboard(copyText)
+      .catch(() => false)
+      .then((ok) => {
+        if (!mountedRef.current || copyRequestSeqRef.current !== seq) return;
         clearCopiedTimer();
-        timerRef.current = window.setTimeout(() => {
-          timerRef.current = null;
-          if (!mountedRef.current || copyRequestSeqRef.current !== seq) return;
+        if (!ok) {
           setCopied(false);
-        }, 1500);
-      }
-    });
+          return;
+        }
+        setCopied(true);
+        if (typeof window !== "undefined") {
+          timerRef.current = window.setTimeout(() => {
+            timerRef.current = null;
+            if (!mountedRef.current || copyRequestSeqRef.current !== seq) return;
+            setCopied(false);
+          }, 1500);
+        }
+      });
   }, [canCopy, copyText, clearCopiedTimer]);
 
   const showFork = Boolean(canFork && onFork);

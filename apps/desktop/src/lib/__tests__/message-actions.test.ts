@@ -304,6 +304,29 @@ describe("resolveAssistantMessageActions", () => {
       resolveAssistantMessageActions(toolUseThenFailed, { isRunning: false }).size
     ).toBe(0);
 
+    const legacyToolThenFailed: ChatMessageView[] = [
+      makeMessage("u-1", "user", "读取文件"),
+      makeMessage("a-tool-legacy", "assistant", "我先读取一下", {
+        toolCalls: [
+          {
+            toolCallId: "tc-legacy",
+            toolName: "read",
+            args: { path: "README.md" },
+            status: "done",
+            output: "ok",
+          },
+        ],
+      }),
+      makeMessage("a-failed-legacy", "assistant", "", {
+        stopReason: "error",
+        usage: makeZeroUsage(),
+      }),
+      makeMessage("err-legacy", "system", "错误：请求失败"),
+    ];
+    expect(
+      resolveAssistantMessageActions(legacyToolThenFailed, { isRunning: false }).size
+    ).toBe(0);
+
     const emptyFailedWithZeroUsage: ChatMessageView[] = [
       makeMessage("u-1", "user", "测试"),
       makeMessage("a-empty", "assistant", "", {
@@ -455,6 +478,27 @@ describe("resolvePersistedForkTarget & bindMessageEntryId", () => {
         sameContentOccurrence: turn2Action.sameContentOccurrence,
       })
     ).toBeNull();
+    // Partial live tail (initial history load interrupted): never match Turn 1 by ordinal or content!
+    expect(
+      resolvePersistedForkTarget(repeatedPersistedOnlyTurn1, {
+        uiMessageId: "live-2-only",
+        assistantOrdinal: 0,
+        content: "好的",
+        sameContentOccurrence: 0,
+        historyComplete: false,
+      })
+    ).toBeNull();
+    // Unique toolCallIds still safely resolve even on a partial live tail.
+    expect(
+      resolvePersistedForkTarget(persisted, {
+        uiMessageId: "live-partial-tool",
+        assistantOrdinal: 0,
+        content: "",
+        toolCallIds: ["tc-uniq-1"],
+        historyComplete: false,
+      })
+    ).toBe("entry-1");
+
     // Once Turn 2 is persisted, it resolves cleanly to entry-ok-2.
     const repeatedPersistedBoth: ChatMessageView[] = [
       ...repeatedPersistedOnlyTurn1,

@@ -18,7 +18,18 @@ impl Core {
         let cwd = folder.as_ref().map(|f| f.path.as_str()).unwrap_or(&root);
         let id = db::id();
         let inherited_context = if source["sessionKind"] == "side_chat" {
-            let transcript = self.parent_transcript(&source)?;
+            let transcript = match self
+                .db
+                .side_chat_reply_context(&input.source_session_id, message_id)?
+            {
+                Some(recorded) => recorded,
+                None => {
+                    let cutoff = self
+                        .history
+                        .entry_timestamp(&input.source_session_id, message_id)?;
+                    self.parent_transcript_until(&source, cutoff.as_deref())?
+                }
+            };
             (!transcript.trim().is_empty()).then_some(transcript)
         } else {
             None

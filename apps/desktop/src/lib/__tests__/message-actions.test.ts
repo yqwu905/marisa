@@ -11,6 +11,7 @@ import {
   evaluateHistoryLoadGuard,
   resolveAssistantMessageActions,
   resolvePersistedForkTarget,
+  selectStaleTurnSessionsAfterResync,
 } from "../messageActions";
 import { ChatPane } from "../../components/ChatPane";
 import { SideChatPanel } from "../../components/SideChatPanel";
@@ -640,6 +641,26 @@ describe("resolvePersistedForkTarget & bindMessageEntryId", () => {
         hasLocalMessages: true,
       })
     ).toEqual({ skipLoad: false, markHistoryComplete: true });
+  });
+
+  it("reconciles stale pre-reconnect streaming state for idle sessions while preserving post-reconnect live events", () => {
+    const activeOnServer = new Set(["still-running"]);
+    const stale = selectStaleTurnSessionsAfterResync({
+      candidateSessionIds: [
+        "finished-offline",
+        "finished-offline",
+        "post-reconnect-event",
+        "still-running",
+      ],
+      resyncSeq: 10,
+      touchSeqBySession: {
+        "finished-offline": 8,
+        "post-reconnect-event": 11,
+        "still-running": 9,
+      },
+      isSessionActive: (sid) => activeOnServer.has(sid),
+    });
+    expect(stale).toEqual(["finished-offline"]);
   });
 });
 

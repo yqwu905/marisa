@@ -64,6 +64,37 @@ export function evaluateHistoryLoadGuard(state: HistoryLoadGuardState): {
   };
 }
 
+export interface ResyncTurnReconcileInput {
+  candidateSessionIds: Iterable<string>;
+  resyncSeq: number;
+  touchSeqBySession: Readonly<Record<string, number>>;
+  isSessionActive: (sessionId: string) => boolean;
+}
+
+/**
+ * After a WebSocket resync refreshes session statuses, select sessions whose local in-flight turn
+ * state predates the reconnect (`touchSeq <= resyncSeq`) and whose server status is no longer
+ * active. Sessions touched by post-reconnect stream events or still active on the server are kept.
+ */
+export function selectStaleTurnSessionsAfterResync(
+  input: ResyncTurnReconcileInput
+): string[] {
+  const stale: string[] = [];
+  const seen = new Set<string>();
+  for (const sid of input.candidateSessionIds) {
+    if (!sid || seen.has(sid)) continue;
+    seen.add(sid);
+    if ((input.touchSeqBySession[sid] ?? 0) > input.resyncSeq) {
+      continue;
+    }
+    if (input.isSessionActive(sid)) {
+      continue;
+    }
+    stale.push(sid);
+  }
+  return stale;
+}
+
 export function isOptimisticUserMessage(msg: ChatMessageView): boolean {
   return msg.role === "user" && msg.id.startsWith("optimistic-user-");
 }

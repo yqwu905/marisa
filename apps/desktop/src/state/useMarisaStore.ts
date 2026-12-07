@@ -76,6 +76,7 @@ import {
   evaluateHistoryLoadGuard,
   isOptimisticUserMessage,
   resolvePersistedForkTarget,
+  selectStaleTurnSessionsAfterResync,
   type ForkFallbackHint,
 } from "../lib/messageActions";
 import {
@@ -407,6 +408,8 @@ export function useMarisaStore(): MarisaStore {
   const liveSessionStatusRef = useRef<
     Record<string, AgentSessionRecord["status"]>
   >({});
+  const liveTurnSeqCounterRef = useRef(0);
+  const liveTurnTouchSeqRef = useRef<Record<string, number>>({});
   const [recappingTitleBySession, setRecappingTitleBySession] = useState<
     Record<string, boolean>
   >({});
@@ -812,6 +815,24 @@ export function useMarisaStore(): MarisaStore {
               ),
           ])
         );
+        const nextSessionsRef: Record<string, AgentSessionRecord[]> = {};
+        for (const e of entries) {
+          if (statusTrackerRef.current.deletedSeqByProject.has(e.projectId)) {
+            continue;
+          }
+          if (applySessionsByProject.get(e.projectId)) {
+            nextSessionsRef[e.projectId] = reconcileSessionSnapshot(
+              statusTrackerRef.current,
+              sessionsByProjectRef.current[e.projectId] ?? [],
+              e.sessions!,
+              e.projectId,
+              statusSnap.startSeq
+            );
+          } else if (sessionsByProjectRef.current[e.projectId] !== undefined) {
+            nextSessionsRef[e.projectId] = sessionsByProjectRef.current[e.projectId];
+          }
+        }
+        sessionsByProjectRef.current = nextSessionsRef;
         setSessionsByProject((prev) => {
           const next: Record<string, AgentSessionRecord[]> = {};
           for (const e of entries) {
@@ -1118,42 +1139,43 @@ export function useMarisaStore(): MarisaStore {
     void refreshProjectData(activeProjectId);
   }, [activeProjectId, refreshProjectData]);
 
-  const getHistoryLoadGuard = useCallback((sessionId: string) => {
+  const isSessionCurrentlyActive = useCallback((sessionId: string): boolean => {
     const liveStatus = liveSessionStatusRef.current[sessionId];
-    let isSessionActive = false;
     if (liveStatus !== undefined) {
-      isSessionActive = isSessionActiveStatus(liveStatus);
-    } else {
-      const fromActive = sessionsRef.current.find((s) => s.id === sessionId);
-      if (fromActive) {
-        isSessionActive = isSessionActiveStatus(fromActive.status);
-      } else {
-        outer: for (const list of Object.values(sessionsByProjectRef.current)) {
-          const found = list.find((s) => s.id === sessionId);
-          if (found) {
-            isSessionActive = isSessionActiveStatus(found.status);
-            break outer;
-          }
-        }
-        if (!isSessionActive) {
-          outerSub: for (const list of Object.values(subagentsByParentRef.current)) {
-            const found = list.find((x) => x.subSession.id === sessionId);
-            if (found) {
-              isSessionActive = isSessionActiveStatus(found.subSession.status);
-              break outerSub;
-            }
-          }
-        }
+      return isSessionActiveStatus(liveStatus);
+    }
+    const fromActive = sessionsRef.current.find((s) => s.id === sessionId);
+    if (fromActive) {
+      return isSessionActiveStatus(fromActive.status);
+    }
+    for (const list of Object.values(sessionsByProjectRef.current)) {
+      const found = list.find((s) => s.id === sessionId);
+      if (found) {
+        return isSessionActiveStatus(found.status);
       }
     }
-    return evaluateHistoryLoadGuard({
-      hasStreamingMessage: Boolean(streamingMessageIdBySessionRef.current[sessionId]),
-      hasActiveTurnAssistants:
-        (activeTurnAssistantIdsRef.current[sessionId]?.length ?? 0) > 0,
-      isSessionActive,
-      hasLocalMessages: messagesBySessionRef.current[sessionId] !== undefined,
-    });
+    for (const list of Object.values(subagentsByParentRef.current)) {
+      const found = list.find((x) => x.subSession.id === sessionId);
+      if (found) {
+        return isSessionActiveStatus(found.subSession.status);
+      }
+    }
+    return false;
   }, []);
+
+  const getHistoryLoadGuard = useCallback(
+    (sessionId: string) =>
+      evaluateHistoryLoadGuard({
+        hasStreamingMessage: Boolean(
+          streamingMessageIdBySessionRef.current[sessionId]
+        ),
+        hasActiveTurnAssistants:
+          (activeTurnAssistantIdsRef.current[sessionId]?.length ?? 0) > 0,
+        isSessionActive: isSessionCurrentlyActive(sessionId),
+        hasLocalMessages: messagesBySessionRef.current[sessionId] !== undefined,
+      }),
+    [isSessionCurrentlyActive]
+  );
 
   const loadSessionMessages = useCallback(async (sessionId: string) => {
     if (getHistoryLoadGuard(sessionId).skipLoad) {
@@ -1222,6 +1244,7 @@ export function useMarisaStore(): MarisaStore {
       delete activeTurnAssistantIdsRef.current[sid];
       historyLoadedBySessionRef.current.delete(sid);
       delete liveSessionStatusRef.current[sid];
+      delete liveTurnTouchSeqRef.current[sid];
     }
     setSessionStatsBySession((prev) => {
       let changed = false;
@@ -1517,6 +1540,7 @@ export function useMarisaStore(): MarisaStore {
       }
       if (payload.kind !== "title_updated") {
         streamEpochGuardRef.current.invalidate(sessionId);
+        liveTurnTouchSeqRef.current[sessionId] = ++liveTurnSeqCounterRef.current;
       }
 
       switch (payload.kind) {
@@ -2576,18 +2600,99 @@ export function useMarisaStore(): MarisaStore {
     const unsubResync = isWebHostRuntime()
       ? subscribeWebResync(() => {
           if (disposed) return;
+          const resyncSeq = liveTurnSeqCounterRef.current;
           setSkillsRevision((r) => r + 1);
           setMcpRevision((r) => r + 1);
           historyLoadedBySessionRef.current.clear();
           liveSessionStatusRef.current = {};
           void refreshAll().then(() => {
+            if (disposed) return;
+            const candidateSessionIds = new Set<string>([
+              ...Object.keys(streamingMessageIdBySessionRef.current),
+              ...Object.keys(activeTurnAssistantIdsRef.current),
+              ...Object.keys(speedTrackersRef.current),
+            ]);
+            const staleTurnIds = selectStaleTurnSessionsAfterResync({
+              candidateSessionIds,
+              resyncSeq,
+              touchSeqBySession: liveTurnTouchSeqRef.current,
+              isSessionActive: isSessionCurrentlyActive,
+            });
+            if (staleTurnIds.length > 0) {
+              const staleSet = new Set(staleTurnIds);
+              for (const sid of staleTurnIds) {
+                delete activeTurnAssistantIdsRef.current[sid];
+                delete speedTrackersRef.current[sid];
+              }
+              const nextStreaming = {
+                ...streamingMessageIdBySessionRef.current,
+              };
+              let streamingChanged = false;
+              for (const sid of staleTurnIds) {
+                if (sid in nextStreaming) {
+                  delete nextStreaming[sid];
+                  streamingChanged = true;
+                }
+              }
+              if (streamingChanged) {
+                streamingMessageIdBySessionRef.current = nextStreaming;
+                setStreamingMessageIdBySession((prev) => {
+                  let changed = false;
+                  const next = { ...prev };
+                  for (const sid of staleSet) {
+                    if (sid in next) {
+                      delete next[sid];
+                      changed = true;
+                    }
+                  }
+                  return changed ? next : prev;
+                });
+              }
+              setLiveSpeedBySession((prev) => {
+                let changed = false;
+                const next = { ...prev };
+                for (const sid of staleSet) {
+                  if (sid in next) {
+                    delete next[sid];
+                    changed = true;
+                  }
+                }
+                return changed ? next : prev;
+              });
+            }
+            const knownSessionIds = new Set<string>();
+            for (const s of sessionsRef.current) {
+              knownSessionIds.add(s.id);
+            }
+            for (const list of Object.values(sessionsByProjectRef.current)) {
+              for (const s of list) {
+                knownSessionIds.add(s.id);
+              }
+            }
+            const reloadIds = new Set<string>();
             const activeSid = activeSessionRef.current;
-            if (
-              !disposed &&
-              activeSid &&
-              sessionsRef.current.some((s) => s.id === activeSid)
-            ) {
-              void loadSessionMessages(activeSid);
+            if (activeSid && sessionsRef.current.some((s) => s.id === activeSid)) {
+              reloadIds.add(activeSid);
+              for (const s of sessionsRef.current) {
+                if (
+                  s.parentSessionId === activeSid &&
+                  isSideChatSession(s) &&
+                  messagesBySessionRef.current[s.id] !== undefined
+                ) {
+                  reloadIds.add(s.id);
+                }
+              }
+            }
+            for (const sid of staleTurnIds) {
+              if (
+                knownSessionIds.has(sid) &&
+                messagesBySessionRef.current[sid] !== undefined
+              ) {
+                reloadIds.add(sid);
+              }
+            }
+            for (const sid of reloadIds) {
+              void loadSessionMessages(sid).catch(() => {});
             }
           });
         })
@@ -2601,6 +2706,7 @@ export function useMarisaStore(): MarisaStore {
     };
   }, [
     fetchProjectSessions,
+    isSessionCurrentlyActive,
     loadSessionMessages,
     refreshAll,
     refreshAllProjectsTree,

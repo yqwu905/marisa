@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { offerContextMenu } from "../lib/contextMenu";
 import type { SidebarSide } from "../lib/sidebarLayout";
 
 const KEYBOARD_STEP = 16;
@@ -143,6 +144,11 @@ export const SidebarResizeHandle: React.FC<SidebarResizeHandleProps> = ({
       data-dragging={dragging ? "true" : undefined}
       onPointerDown={handlePointerDown}
       onDoubleClick={() => onReset(side)}
+      onContextMenu={(event) => offerContextMenu(event, [
+        { label: "加宽", disabled: width >= maxWidth, run: () => onStep(side, KEYBOARD_STEP) },
+        { label: "缩窄", disabled: width <= minWidth, run: () => onStep(side, -KEYBOARD_STEP) },
+        { label: "恢复默认宽度", run: () => onReset(side) },
+      ])}
       onKeyDown={handleKeyDown}
       className="group relative z-20 w-0 shrink-0 select-none outline-none"
     >

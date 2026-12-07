@@ -84,6 +84,7 @@ import {
   resolveActiveUserTurnId,
   type UserTurnPosition,
 } from "../lib/chatTurnNavigator";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 interface ChatPaneProps {
   session: AgentSessionRecord | null;
@@ -699,6 +700,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     }
   };
 
+  const startHeaderRename = () => {
+    if (!onRenameSession) return;
+    headerRenameCancelledRef.current = false;
+    setHeaderTitleDraft(session.title);
+    setEditingHeaderTitle(true);
+  };
+
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg)]">
       {/* Slim Contextual Meta Header */}
@@ -746,12 +754,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             ) : (
               <div className="group flex min-w-0 items-center gap-1">
                 <span
-                  onDoubleClick={() => {
-                    if (!onRenameSession) return;
-                    headerRenameCancelledRef.current = false;
-                    setHeaderTitleDraft(session.title);
-                    setEditingHeaderTitle(true);
-                  }}
+                  onDoubleClick={startHeaderRename}
+                  onContextMenu={(event) => offerContextMenu(event, [
+                    ...(onRenameSession ? [{ label: "重命名会话", run: startHeaderRename }] : []),
+                    copyMenuItem("复制会话标题", session.title),
+                  ])}
                   title={session.title}
                   className="truncate text-[13.5px] font-semibold text-[var(--fg)]"
                 >
@@ -762,11 +769,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 ) : onRenameSession ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      headerRenameCancelledRef.current = false;
-                      setHeaderTitleDraft(session.title);
-                      setEditingHeaderTitle(true);
-                    }}
+                    onClick={startHeaderRename}
                     title="重命名"
                     aria-label="重命名会话"
                     className="orca-icon-btn h-5 w-5 opacity-0 transition group-hover:opacity-100"
@@ -957,7 +960,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   key={msg.id}
                   className="min-w-0 rounded-[9px] border border-[var(--danger)]/30 bg-[var(--danger-bg)] px-3.5 py-2.5 text-[13px] text-[var(--danger)]"
                 >
-                  <LightweightMarkdown content={msg.content} />
+                  <LightweightMarkdown content={msg.content} copyLabel="复制消息" />
                 </div>
               );
             }
@@ -1080,7 +1083,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   </div>
                 )}
 
-                {msg.content && <LightweightMarkdown content={msg.content} />}
+                {msg.content && <LightweightMarkdown content={msg.content} copyLabel="复制消息" />}
 
                 {msg.usage && (
                   <div className="font-mono-code flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-[var(--fg-3)]">

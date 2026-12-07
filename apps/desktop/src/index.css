@@ -862,3 +862,48 @@ html.is-resizing-col * {
   user-select: none !important;
   -webkit-user-select: none !important;
 }
+
+.control-context-menu {
+  position: fixed;
+  z-index: 1100;
+  min-width: min(148px, calc(100vw - 12px));
+  max-width: min(310px, calc(100vw - 12px));
+  max-height: calc(100vh - 12px);
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--popover);
+  box-shadow: var(--shadow-popover);
+  outline: none;
+  user-select: none;
+}
+
+.control-context-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  color: var(--fg-2);
+  text-align: left;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.control-context-item:not(:disabled):is(:hover, [data-active]) {
+  background: var(--surface-hover);
+  color: var(--fg);
+}
+
+.control-context-item[data-danger]:not(:disabled) {
+  color: var(--danger);
+}
+
+.control-context-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}

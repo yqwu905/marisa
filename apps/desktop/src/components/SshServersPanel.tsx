@@ -34,6 +34,7 @@ import type {
   SshServerInput,
 } from "@marisa/shared";
 import { ApprovalModePicker } from "./OptionPicker";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 export interface SshServersPanelProps {
   servers: SshServer[];
@@ -593,6 +594,20 @@ export const SshServersPanel: React.FC<SshServersPanelProps> = ({
                 <div
                   key={srv.id}
                   onClick={() => startEdit(srv)}
+                  tabIndex={0}
+                  onContextMenu={(event) => offerContextMenu(event, [
+                    { label: "编辑服务器", run: () => startEdit(srv) },
+                    {
+                      label: isConnected ? "断开连接" : "连接",
+                      disabled: isBusy,
+                      run: () => void runAction(srv.id, () =>
+                        isConnected ? onDisconnect(srv.id) : onConnect(srv.id)
+                      ),
+                    },
+                    { label: "部署", disabled: isBusy, run: () => void runAction(srv.id, () => onDeploy(srv.id, true)) },
+                    copyMenuItem("复制服务器地址", `${srv.username}@${srv.host}:${srv.port}`),
+                    { label: "删除服务器", disabled: isBusy, danger: true, run: () => void handleDelete(srv.id) },
+                  ])}
                   className={`cursor-pointer rounded-[10px] border p-3 transition ${
                     editingServerId === srv.id
                       ? "border-[var(--border-strong)] bg-[var(--surface-2)] shadow-[var(--shadow-card)]"
@@ -788,6 +803,7 @@ export const SshServersPanel: React.FC<SshServersPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => setImportResult(null)}
+                        aria-label="关闭导入结果"
                         className="orca-icon-btn h-6 w-6"
                       >
                         <X className="h-3.5 w-3.5" />
@@ -891,6 +907,10 @@ export const SshServersPanel: React.FC<SshServersPanelProps> = ({
                           <div
                             key={c.alias}
                             onClick={() => toggleAlias(c.alias)}
+                            onContextMenu={(event) => offerContextMenu(event, [
+                              { label: checked ? "取消选择" : "选择主机", disabled: isSnapshotStale, run: () => toggleAlias(c.alias) },
+                              copyMenuItem("复制主机别名", c.alias),
+                            ])}
                             className={`rounded-[9px] border p-3 transition ${
                               isSnapshotStale ? "cursor-not-allowed" : "cursor-pointer"
                             } ${

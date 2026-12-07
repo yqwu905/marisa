@@ -359,6 +359,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
           <button
             type="button"
             onClick={onClose}
+            aria-label="关闭项目设置"
             className="orca-icon-btn h-7 w-7"
           >
             <X className="h-4 w-4" />
@@ -497,6 +498,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                                 <button
                                   type="button"
                                   onClick={cancelEditFolder}
+                                  aria-label="取消编辑目录"
                                   className="orca-icon-btn h-6 w-6"
                                 >
                                   <X className="h-3.5 w-3.5" />
@@ -616,6 +618,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                                 <button
                                   type="button"
                                   onClick={cancelEditFolder}
+                                  aria-label="取消编辑目录"
                                   disabled={savingFolderEdit}
                                   className="orca-btn-ghost h-7.5 px-3 text-[12px]"
                                 >

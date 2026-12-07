@@ -118,6 +118,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           <button
             type="button"
             onClick={onClose}
+            aria-label="关闭软件更新"
             className="orca-icon-btn h-7 w-7"
           >
             <X className="h-4 w-4" />
@@ -307,6 +308,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <button
                   type="button"
                   onClick={onClose}
+                  aria-label="关闭软件更新"
                   className="orca-btn-ghost h-8 px-3"
                 >
                   关闭

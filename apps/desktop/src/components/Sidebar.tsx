@@ -35,6 +35,7 @@ import type {
   UpdateState,
 } from "@marisa/shared";
 import { isStandardSession } from "../lib/rightPanel";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 import { SIDEBAR_WIDTH_BOUNDS } from "../lib/sidebarLayout";
 
@@ -238,6 +239,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return (
       <div
         key={s.id}
+        tabIndex={editing ? undefined : 0}
+        onContextMenu={(event) => {
+          if (editing) return;
+          offerContextMenu(event, [
+            { label: "打开会话", run: () => onSelectSession(projectId, s.id) },
+            { label: "重命名会话", run: () => startRename(s) },
+            copyMenuItem("复制会话标题", s.title),
+            { label: "删除会话", danger: true, run: () => onDeleteSession(s.id) },
+          ]);
+        }}
         onClick={() => {
           if (!editing) onSelectSession(projectId, s.id);
         }}
@@ -344,6 +355,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 onDeleteSession(s.id);
               }}
               title="删除会话"
+              aria-label="删除会话"
               className="hidden rounded p-0.5 text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--danger)] group-hover:inline-flex"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -371,6 +383,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return (
       <div
         key={folder.id}
+        tabIndex={0}
+        onContextMenu={(event) => offerContextMenu(event, [
+          { label: "浏览文件", run: () => onOpenFilePreview(folder) },
+          { label: "打开终端", run: () => onOpenTerminal(folder) },
+          { label: "新建会话", run: () => onCreateFolderSession(projectId, folder) },
+          copyMenuItem("复制目录路径", folder.path),
+        ])}
         className={`rounded-[10px] border px-2 py-1.5 transition ${
           hasActiveSession
             ? "border-[var(--border-strong)] bg-[var(--sidebar-card)] shadow-[var(--shadow-card)]"
@@ -482,6 +501,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               type="button"
               onClick={() => onSelectProject(project.id)}
+              onContextMenu={(event) => offerContextMenu(event, [
+                { label: "打开项目", run: () => onSelectProject(project.id) },
+                { label: "编辑项目", run: () => onOpenEditProject(project.id) },
+                { label: "新建协调会话", run: () => onCreateProjectSession(project.id) },
+                copyMenuItem("复制项目名称", project.name),
+              ])}
               className={`flex min-w-0 items-center gap-1.5 text-left text-[12.5px] font-semibold transition ${
                 isSelectedProject
                   ? "text-[var(--fg)]"

@@ -42,6 +42,7 @@ import {
 } from "../lib/composer";
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
 import { UserMessageContent } from "./UserMessageContent";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 export { sideChatDraftKey };
 
@@ -297,6 +298,12 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
               <div
                 key={sc.id}
                 onClick={() => onSelectSideChat(sc.id)}
+                tabIndex={0}
+                onContextMenu={(event) => offerContextMenu(event, [
+                  { label: "打开侧聊", run: () => onSelectSideChat(sc.id) },
+                  copyMenuItem("复制会话标题", sc.title),
+                  { label: "删除侧聊", danger: true, run: () => void onDeleteSideChat(sc.id).catch(() => {}) },
+                ])}
                 className={`group inline-flex h-6 max-w-[148px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border px-2 text-[11px] transition ${
                   active
                     ? "border-[var(--border-strong)] bg-[var(--surface-2)] font-medium text-[var(--fg)]"
@@ -352,6 +359,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                   >
                     <LightweightMarkdown
                       content={msg.content}
+                      copyLabel="复制消息"
                       className="text-[12px]"
                     />
                   </div>
@@ -451,6 +459,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                   {msg.content && (
                     <LightweightMarkdown
                       content={msg.content}
+                      copyLabel="复制消息"
                       className="text-[12.5px]"
                     />
                   )}

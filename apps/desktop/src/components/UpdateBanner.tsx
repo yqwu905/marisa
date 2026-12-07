@@ -203,6 +203,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
           <button
             type="button"
             onClick={() => onDismiss(release.tagName)}
+            aria-label="关闭更新提示"
             className="orca-icon-btn h-7 w-7"
           >
             <X className="h-3.5 w-3.5" />

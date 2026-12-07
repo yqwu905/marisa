@@ -4,6 +4,7 @@ import {
   getTurnRailRowHeightClass,
   type UserTurnNavItem,
 } from "../lib/chatTurnNavigator";
+import { offerContextMenu } from "../lib/contextMenu";
 
 export interface ChatTurnNavigatorProps {
   sessionId: string;
@@ -253,6 +254,9 @@ export const ChatTurnNavigator: React.FC<ChatTurnNavigatorProps> = ({
                           setHoveredId(turn.messageId);
                         }}
                         onClick={() => onJumpToTurn(turn.messageId)}
+                        onContextMenu={(event) => offerContextMenu(event, [
+                          { label: "跳转到消息", run: () => onJumpToTurn(turn.messageId) },
+                        ], navRef.current ?? event.currentTarget)}
                         className={`flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12px] outline-none transition ${
                           isActive
                             ? "bg-[var(--surface-2)] font-medium text-[var(--fg)]"
@@ -312,6 +316,9 @@ export const ChatTurnNavigator: React.FC<ChatTurnNavigatorProps> = ({
                   setHoveredId(turn.messageId);
                 }}
                 onKeyDown={(event) => handleBarKeyDown(event, turn.index)}
+                onContextMenu={(event) => offerContextMenu(event, [
+                  { label: "跳转到消息", run: () => onJumpToTurn(turn.messageId) },
+                ])}
                 onClick={() => onJumpToTurn(turn.messageId)}
                 className={`flex w-7 shrink-0 cursor-pointer items-center justify-end pr-0.5 outline-none focus-visible:[&>span]:ring-2 focus-visible:[&>span]:ring-[var(--fg-3)] focus-visible:[&>span]:ring-offset-2 focus-visible:[&>span]:ring-offset-[var(--bg)] ${rowHeightClass}`}
               >

@@ -17,6 +17,7 @@ import type {
 import { folderCacheKey } from "../lib/rightPanel";
 import { invokeCmd } from "../lib/tauri";
 import { UnifiedDiffBlock } from "./UnifiedDiffBlock";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 export function gitStatusBadge(status: GitFileStatus): {
   code: string;
@@ -307,6 +308,14 @@ export const GitDiffPanel: React.FC<GitDiffPanelProps> = ({
               <div key={entry.path} className="bg-[var(--bg)]">
                 <div
                   onClick={() => toggleFile(entry)}
+                  tabIndex={0}
+                  onContextMenu={(event) => offerContextMenu(event, [
+                    { label: isOpen ? "折叠差异" : "展开差异", run: () => toggleFile(entry) },
+                    ...(entry.status !== "deleted" ? [{
+                      label: "查看文件", run: () => onPopoutFile(folder, entry.path),
+                    }] : []),
+                    copyMenuItem("复制相对路径", entry.path),
+                  ])}
                   className="group flex cursor-pointer items-center justify-between gap-1.5 px-2.5 py-1.5 transition hover:bg-[var(--surface-hover)]"
                 >
                   <div className="flex min-w-0 items-center gap-1.5">

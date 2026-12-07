@@ -2,6 +2,7 @@ import React, { Suspense, useMemo } from "react";
 import { Loader2, Plus, X } from "lucide-react";
 import type { ProjectFolder } from "@marisa/shared";
 import type { TerminalInstance } from "../lib/rightPanel";
+import { offerContextMenu } from "../lib/contextMenu";
 
 const LazyTerminalTab = React.lazy(() => import("./TerminalTab"));
 
@@ -47,6 +48,12 @@ export const TerminalDockPanel: React.FC<TerminalDockPanelProps> = ({
             <div
               key={term.id}
               onClick={() => onSelectTerminal(term.id)}
+              tabIndex={0}
+              onContextMenu={(event) => offerContextMenu(event, [
+                { label: "切换到终端", run: () => onSelectTerminal(term.id) },
+                { label: "新建终端", run: () => onCreateTerminal(term.folder) },
+                { label: "关闭终端", run: () => onCloseTerminal(term.id) },
+              ])}
               className={`font-mono-code inline-flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-[5px] border px-2 text-[11px] transition ${
                 active
                   ? "border-[var(--border-strong)] bg-[var(--surface-2)] font-medium text-[var(--fg)]"

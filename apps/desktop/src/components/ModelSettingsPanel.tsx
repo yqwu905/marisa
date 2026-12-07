@@ -23,6 +23,7 @@ import { randomId } from "../lib/browserCompat";
 import { OptionPicker } from "./OptionPicker";
 import { ProviderIcon } from "./ProviderIcon";
 import { CodexSignIn, SubscriptionTerminal } from "./SubscriptionSignIn";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 const field = "orca-input h-8 w-full min-w-0 px-2.5 text-[12.5px]";
 const selectField = "orca-input h-8 w-full min-w-0 pl-2.5 pr-7 text-[12.5px]";
@@ -331,6 +332,11 @@ function ProviderRow({
           type="button"
           aria-expanded={open}
           onClick={onExpand}
+          onContextMenu={(event) => offerContextMenu(event, [
+            { label: open ? "折叠供应商" : "展开供应商", run: onExpand },
+            { label: enabled ? "停用供应商" : "启用供应商", run: () => onToggle(!enabled) },
+            copyMenuItem("复制供应商名称", name),
+          ])}
           className="flex min-w-0 flex-1 items-center gap-2.5 p-3 text-left transition hover:bg-[var(--surface-hover)]"
         >
           <ChevronRight

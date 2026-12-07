@@ -622,6 +622,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           <div className="relative min-w-0 flex-1">
                             <input
                               type={showWebHostPassword ? "text" : "password"}
+                              data-context-private
                               aria-label="访问密码"
                               autoComplete="new-password"
                               value={webHostForm.passwordInput}

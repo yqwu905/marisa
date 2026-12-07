@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { FilePlus2, Save, Trash2 } from "lucide-react";
 import type { MemoryFileEntry } from "@marisa/shared";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 interface MemoryPanelProps {
   projectId: string;
@@ -161,7 +162,17 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
                     : "border-[var(--border)] bg-[var(--surface)] text-[var(--fg-3)] hover:text-[var(--fg)]"
                 }`}
               >
-                <button type="button" onClick={() => setSelectedPath(f.path)}>
+                <button
+                  type="button"
+                  onClick={() => setSelectedPath(f.path)}
+                  onContextMenu={(event) => offerContextMenu(event, [
+                    { label: "打开记忆文件", run: () => setSelectedPath(f.path) },
+                    copyMenuItem("复制相对路径", f.path),
+                    ...(f.path !== "MEMORY.md" ? [{
+                      label: "删除记忆文件", danger: true, run: () => void onDeleteFile(projectId, f.path),
+                    }] : []),
+                  ])}
+                >
                   {f.path}
                 </button>
                 {f.path !== "MEMORY.md" && (

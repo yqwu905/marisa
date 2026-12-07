@@ -9,6 +9,7 @@ import { folderCacheKey } from "../lib/rightPanel";
 import { invokeCmd } from "../lib/tauri";
 import { gitStatusBadge } from "./GitDiffPanel";
 import { UnifiedDiffBlock } from "./UnifiedDiffBlock";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 interface GitDiffTabProps {
   folder: ProjectFolder;
@@ -251,6 +252,13 @@ const GitDiffTab: React.FC<GitDiffTabProps> = ({
                   <button
                     key={entry.path}
                     type="button"
+                    onContextMenu={(event) => offerContextMenu(event, [
+                      { label: "查看差异", run: () => setSelectedState({ folderKey, path: entry.path }) },
+                      ...(onOpenFile && entry.status !== "deleted" ? [{
+                        label: "查看文件", run: () => onOpenFile(folder, entry.path),
+                      }] : []),
+                      copyMenuItem("复制相对路径", entry.path),
+                    ])}
                     onClick={() =>
                       setSelectedState({ folderKey, path: entry.path })
                     }

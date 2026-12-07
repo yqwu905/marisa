@@ -31,6 +31,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(notifications::PendingNotificationClick::default())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
                 notifications::clear_attention(window);

@@ -84,6 +84,7 @@ import {
 import { useSidebarWidths } from "./lib/sidebarLayout";
 import { collectDescendantSubagents } from "./lib/subagents";
 import { readStoredThemeMode, useResolvedTheme } from "./lib/theme";
+import { copyMenuItem, offerContextMenu } from "./lib/contextMenu";
 
 const LazyFileViewerTab = React.lazy(() => import("./components/FileViewerTab"));
 const LazyGitDiffTab = React.lazy(() => import("./components/GitDiffTab"));
@@ -1319,6 +1320,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={store.clearError}
+                aria-label="关闭错误提示"
                 className="rounded p-1 hover:bg-black/10"
               >
                 <X className="h-4 w-4" />
@@ -1353,6 +1355,10 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setActiveTabId("chat")}
+                onContextMenu={(event) => offerContextMenu(event, [
+                  { label: "打开主界面", run: () => setActiveTabId("chat") },
+                  ...(activeSession ? [copyMenuItem("复制会话标题", activeSession.title)] : []),
+                ])}
                 className={`relative inline-flex max-w-[200px] items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
                   showChat
                     ? "bg-[var(--bg)] font-medium text-[var(--fg)]"
@@ -1381,6 +1387,11 @@ export const App: React.FC = () => {
               {settingsTabOpen && (
                 <div
                   onClick={() => setActiveTabId("settings")}
+                  tabIndex={0}
+                  onContextMenu={(event) => offerContextMenu(event, [
+                    { label: "打开设置", run: () => setActiveTabId("settings") },
+                    { label: "关闭标签页", run: closeSettingsTab },
+                  ])}
                   className={`inline-flex cursor-pointer items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
                     showSettings
                       ? "bg-[var(--bg)] font-medium text-[var(--fg)]"
@@ -1395,6 +1406,7 @@ export const App: React.FC = () => {
                       e.stopPropagation();
                       closeSettingsTab();
                     }}
+                    aria-label="关闭设置标签页"
                     className="rounded p-0.5 text-[var(--fg-4)] hover:bg-[var(--surface-2)] hover:text-[var(--fg)]"
                   >
                     <X className="h-3 w-3" />
@@ -1405,6 +1417,11 @@ export const App: React.FC = () => {
               {tokenStatsTabOpen && (
                 <div
                   onClick={() => setActiveTabId("token-stats")}
+                  tabIndex={0}
+                  onContextMenu={(event) => offerContextMenu(event, [
+                    { label: "打开 Token 统计", run: () => setActiveTabId("token-stats") },
+                    { label: "关闭标签页", run: closeTokenStatsTab },
+                  ])}
                   className={`inline-flex cursor-pointer items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
                     showTokenStats
                       ? "bg-[var(--bg)] font-medium text-[var(--fg)]"
@@ -1419,6 +1436,7 @@ export const App: React.FC = () => {
                       e.stopPropagation();
                       closeTokenStatsTab();
                     }}
+                    aria-label="关闭 Token 统计标签页"
                     className="rounded p-0.5 text-[var(--fg-4)] hover:bg-[var(--surface-2)] hover:text-[var(--fg)]"
                   >
                     <X className="h-3 w-3" />
@@ -1436,6 +1454,12 @@ export const App: React.FC = () => {
                   <div
                     key={tab.id}
                     onClick={() => setActiveTabId(tab.id)}
+                    tabIndex={0}
+                    onContextMenu={(event) => offerContextMenu(event, [
+                      { label: "切换到标签页", run: () => setActiveTabId(tab.id) },
+                      { label: "关闭标签页", run: () => closePopoutTab(tab.id) },
+                      ...(tab.kind === "file" ? [copyMenuItem("复制相对路径", tab.path)] : []),
+                    ])}
                     title={
                       tab.kind === "file"
                         ? `${tab.folder.alias}/${tab.path}`
@@ -1461,6 +1485,7 @@ export const App: React.FC = () => {
                         e.stopPropagation();
                         closePopoutTab(tab.id);
                       }}
+                      aria-label="关闭标签页"
                       className="rounded p-0.5 text-[var(--fg-4)] hover:bg-[var(--surface-2)] hover:text-[var(--fg)]"
                     >
                       <X className="h-3 w-3" />

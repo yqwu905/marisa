@@ -10,6 +10,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import type { SshDirectoryCandidate, SshPathCompletionResult } from "@marisa/shared";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 interface SshPathAutocompleteInputProps {
   serverId: string;
@@ -468,9 +469,15 @@ export const SshPathAutocompleteInput: React.FC<SshPathAutocompleteInputProps> =
                 return (
                   <div
                     key={entry.path}
+                    data-context-keep-focus
                     onMouseEnter={() => setActiveIndex(idx)}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => selectCandidate(entry, false)}
+                    onContextMenu={(event) => offerContextMenu(event, [
+                      { label: "选择目录", run: () => selectCandidate(entry, false) },
+                      { label: "浏览子目录", run: () => selectCandidate(entry, true) },
+                      copyMenuItem("复制目录路径", entry.path),
+                    ])}
                     className={`flex cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-[12.5px] transition ${
                       isActive
                         ? "bg-[var(--surface-2)] text-[var(--fg)]"
@@ -498,6 +505,7 @@ export const SshPathAutocompleteInput: React.FC<SshPathAutocompleteInputProps> =
                       </span>
                       <button
                         type="button"
+                        aria-label="浏览子目录"
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={(e) => {
                           e.stopPropagation();

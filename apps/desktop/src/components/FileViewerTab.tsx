@@ -3,6 +3,7 @@ import { Check, Copy, Loader2, RefreshCw } from "lucide-react";
 import type { FileContentPreview, ProjectFolder } from "@marisa/shared";
 import { invokeCmd } from "../lib/tauri";
 import { copyText } from "../lib/browserCompat";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 interface FileViewerTabProps {
   folder: ProjectFolder;
@@ -66,7 +67,11 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({ folder, path }) => {
           <span className="font-mono-code shrink-0 rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--fg-2)]">
             {folder.alias}
           </span>
-          <span className="font-mono-code truncate text-[var(--fg)]" title={path}>
+          <span
+            className="font-mono-code truncate text-[var(--fg)]"
+            title={path}
+            onContextMenu={(event) => offerContextMenu(event, [copyMenuItem("复制相对路径", path)])}
+          >
             {path}
           </span>
           {preview && (
@@ -95,6 +100,7 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({ folder, path }) => {
             <button
               type="button"
               onClick={() => void handleCopy()}
+              aria-label="复制文件内容"
               className="orca-btn-ghost h-6.5 shrink-0 px-2 text-[11.5px]"
             >
               {copied ? (
@@ -121,7 +127,13 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({ folder, path }) => {
           二进制文件
         </div>
       ) : preview ? (
-        <div className="font-mono-code min-h-0 flex-1 overflow-auto py-3 text-[12.5px] leading-[1.65] text-[var(--fg)]">
+        <div
+          className="font-mono-code min-h-0 flex-1 overflow-auto py-3 text-[12.5px] leading-[1.65] text-[var(--fg)]"
+          onContextMenu={(event) => offerContextMenu(event, [
+            { label: "复制文件内容", run: () => void handleCopy() },
+            copyMenuItem("复制相对路径", path),
+          ])}
+        >
           {lines.map((line, idx) => (
             <div key={idx} className="flex pr-4 hover:bg-[var(--surface-hover)]">
               <span className="w-12 shrink-0 pr-4 text-right text-[11.5px] text-[var(--fg-4)] select-none">

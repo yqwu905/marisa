@@ -14,6 +14,7 @@ import {
   parseUserMessageDecorations,
   promptReferenceKey,
 } from "../lib/composer";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 interface UserMessageContentProps {
   content: string;
@@ -50,12 +51,18 @@ export const UserMessageContent: React.FC<UserMessageContentProps> = ({
   const chipTextClass = compact ? "text-[10.5px]" : "text-[11px]";
 
   return (
-    <div className="flex min-w-0 flex-col gap-1.5">
+    <div
+      className="flex min-w-0 flex-col gap-1.5"
+      onContextMenu={(event) => offerContextMenu(event, [copyMenuItem("复制消息", parsed.body || content)])}
+    >
       {hasDecorations && (
         <div className="flex flex-wrap items-center gap-1">
           {parsed.skill && (
             <span
               title={parsed.skill.location || `/${parsed.skill.name}`}
+              onContextMenu={(event) => offerContextMenu(event, [
+                copyMenuItem("复制技能名称", `/${parsed.skill?.name}`),
+              ])}
               className={`font-mono-code inline-flex max-w-full items-center gap-1 rounded-[5px] border border-[var(--violet)]/25 bg-[var(--violet-bg)] px-1.5 py-0.5 font-medium text-[var(--violet)] ${chipTextClass}`}
             >
               <Sparkles className="h-3 w-3 shrink-0" />
@@ -66,6 +73,9 @@ export const UserMessageContent: React.FC<UserMessageContentProps> = ({
             <span
               key={promptReferenceKey(ref)}
               title={formatReferenceTitle(ref)}
+              onContextMenu={(event) => offerContextMenu(event, [
+                copyMenuItem("复制引用", formatReferenceTitle(ref)),
+              ])}
               className={`inline-flex max-w-[240px] items-center gap-1 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 py-0.5 text-[var(--fg-2)] ${chipTextClass}`}
             >
               <ReferenceKindIcon kind={ref.kind} className="h-3 w-3 shrink-0" />
@@ -84,7 +94,7 @@ export const UserMessageContent: React.FC<UserMessageContentProps> = ({
       )}
 
       {parsed.body.trim().length > 0 && (
-        <LightweightMarkdown content={parsed.body} className={className} />
+        <LightweightMarkdown content={parsed.body} className={className} copyLabel="复制消息" />
       )}
     </div>
   );

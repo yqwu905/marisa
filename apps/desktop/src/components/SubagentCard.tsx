@@ -59,6 +59,7 @@ export const SubagentToolCallPill: React.FC<SubagentToolCallPillProps> = ({
     <div className="overflow-hidden rounded-[9px] border border-[var(--border-card)] bg-[var(--surface)]">
       <div
         role="button"
+        aria-expanded={expanded}
         tabIndex={0}
         onClick={() => setExpanded((v) => !v)}
         onKeyDown={(e) => {
@@ -88,6 +89,7 @@ export const SubagentToolCallPill: React.FC<SubagentToolCallPillProps> = ({
                   e.stopPropagation();
                   if (fullSubId) onSelectSubagent?.(fullSubId);
                 }}
+                aria-label="查看子 Agent"
                 className="font-mono-code shrink-0 rounded-[4px] px-1 py-0.5 text-[11px] text-[var(--info)] transition hover:bg-[var(--info-bg)]"
               >
                 #{subId}

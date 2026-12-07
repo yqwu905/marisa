@@ -6,6 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 import { TAURI_EVENTS, type ProjectFolder, type SubscriptionCli } from "@marisa/shared";
 import { invokeCmd, isWebHostRuntime, listenEvent } from "../lib/tauri";
 import { subscribeWebTerminalError } from "../lib/webClient";
+import { canReadClipboard, copyMenuItem, offerContextMenu, readClipboardText, type ContextMenuItem } from "../lib/contextMenu";
 
 type TerminalTabProps =
   | { folder: ProjectFolder; subscription?: never; compact?: boolean; visible?: boolean }
@@ -38,6 +39,7 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fitRef = useRef<(() => void) | null>(null);
+  const terminalMenuRef = useRef<(() => ContextMenuItem[]) | null>(null);
   const [statusText, setStatusText] = useState("连接中…");
   const [statusError, setStatusError] = useState(false);
   const [terminalClosed, setTerminalClosed] = useState(false);
@@ -70,6 +72,27 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(el);
+    terminalMenuRef.current = () => {
+      const selection = term.getSelection();
+      return [
+        { ...copyMenuItem("复制", selection), disabled: !selection },
+        {
+          label: "粘贴",
+          disabled: !terminalId || closed || !canReadClipboard(),
+          run: () => {
+            term.focus();
+            void readClipboardText().then((text) => {
+              if (text && !disposed && !closed && el.contains(document.activeElement)) {
+                term.paste(text);
+              }
+            });
+          },
+        },
+        { label: "全选", run: () => term.selectAll() },
+        { label: "滚动到底部", run: () => term.scrollToBottom() },
+        ...(closed ? [{ label: "重连", run: () => setReconnectNonce((n) => n + 1) }] : []),
+      ];
+    };
     if (el.clientWidth > 0 && el.clientHeight > 0) {
       fitAddon.fit();
     }
@@ -221,6 +244,7 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
     return () => {
       disposed = true;
       fitRef.current = null;
+      terminalMenuRef.current = null;
       themeObserver.disconnect();
       resizeObserver.disconnect();
       dataDisposable.dispose();
@@ -276,7 +300,11 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
           )}
         </div>
       )}
-      <div ref={containerRef} className="min-h-0 flex-1 p-1.5" />
+      <div
+        ref={containerRef}
+        onContextMenu={(event) => offerContextMenu(event, terminalMenuRef.current?.() ?? [])}
+        className="min-h-0 flex-1 p-1.5"
+      />
     </div>
   );
 };

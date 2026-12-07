@@ -28,6 +28,7 @@ import {
   type FlattenedSubagentRun,
 } from "../lib/subagents";
 import { formatTokenCount, formatTokenExact } from "../lib/tokenFormat";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 export interface SubagentStatusIconProps {
   status: AgentSessionRecord["status"];
@@ -180,6 +181,10 @@ export const SubagentFloatingWindow: React.FC<SubagentFloatingWindowProps> = ({
                   key={subSession.id}
                   type="button"
                   onClick={() => onSelectSubagent(subSession.id)}
+                  onContextMenu={(event) => offerContextMenu(event, [
+                    { label: "查看子 Agent", run: () => onSelectSubagent(subSession.id) },
+                    copyMenuItem("复制子 Agent 名称", name),
+                  ])}
                   aria-pressed={isSelected}
                   style={
                     indentPx > 0

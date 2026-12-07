@@ -16,6 +16,7 @@ import type { FileContentPreview, FileEntry, ProjectFolder } from "@marisa/share
 import { folderCacheKey } from "../lib/rightPanel";
 import { invokeCmd } from "../lib/tauri";
 import { copyText } from "../lib/browserCompat";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 interface FileTreePanelProps {
   folder: ProjectFolder | null;
@@ -241,6 +242,10 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
             <span
               className="font-mono-code truncate font-medium text-[var(--fg)]"
               title={selectedFilePath}
+              onContextMenu={(event) => offerContextMenu(event, [
+                { label: "在标签页打开", run: () => onPopoutFile(folder, selectedFilePath) },
+                copyMenuItem("复制相对路径", selectedFilePath),
+              ])}
             >
               {fileName}
             </span>
@@ -301,7 +306,13 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
             二进制文件
           </div>
         ) : preview ? (
-          <div className="font-mono-code min-h-0 flex-1 overflow-auto py-2 text-[11.5px] leading-[1.6] text-[var(--fg)]">
+          <div
+            className="font-mono-code min-h-0 flex-1 overflow-auto py-2 text-[11.5px] leading-[1.6] text-[var(--fg)]"
+            onContextMenu={(event) => offerContextMenu(event, [
+              { label: "复制文件内容", run: () => void handleCopy() },
+              copyMenuItem("复制相对路径", selectedFilePath),
+            ])}
+          >
             {previewLines.map((line, idx) => (
               <div key={idx} className="flex pr-3 hover:bg-[var(--surface-hover)]">
                 <span className="w-9 shrink-0 pr-2.5 text-right text-[10.5px] text-[var(--fg-4)] select-none">
@@ -347,6 +358,10 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
             <button
               type="button"
               onClick={() => toggleDir(entry.path)}
+              onContextMenu={(event) => offerContextMenu(event, [
+                { label: isExpanded ? "折叠目录" : "展开目录", run: () => toggleDir(entry.path) },
+                copyMenuItem("复制相对路径", entry.path),
+              ])}
               style={{ paddingLeft: `${indent}px` }}
               className="font-mono-code flex w-full items-center gap-1.5 rounded-[6px] py-1 pr-2 text-left text-[12px] text-[var(--fg-2)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]"
             >
@@ -374,6 +389,11 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
           key={entry.path}
           type="button"
           onClick={() => void openFile(entry.path)}
+          onContextMenu={(event) => offerContextMenu(event, [
+            { label: "预览文件", run: () => void openFile(entry.path) },
+            { label: "在标签页打开", run: () => onPopoutFile(folder, entry.path) },
+            copyMenuItem("复制相对路径", entry.path),
+          ])}
           style={{ paddingLeft: `${indent + 16}px` }}
           className="font-mono-code flex w-full items-center gap-1.5 rounded-[6px] py-1 pr-2 text-left text-[12px] text-[var(--fg-2)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]"
         >

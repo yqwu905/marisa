@@ -37,6 +37,7 @@ import {
   type OptimisticStatusMap,
   type Point2D,
 } from "../lib/taskBoardDrag";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 interface TaskBoardPanelProps {
   variant?: "drawer" | "kanban";
@@ -646,6 +647,26 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
     [onSelectTask]
   );
 
+  const deleteTask = (taskId: string) => {
+    void onDeleteTask(taskId);
+    if (focusedTaskId === taskId) onSelectTask(null);
+  };
+
+  const openTaskContextMenu = (event: React.MouseEvent<HTMLElement>, task: ProjectTask) => {
+    offerContextMenu(event, [
+      { label: "查看任务", run: () => onSelectTask(task.id) },
+      { label: "发起会话", run: () => onLaunchTaskSession(task, null) },
+      ...Object.entries(STATUS_META).flatMap(([status, meta]) =>
+        status === task.status ? [] : [{
+          label: `移至${meta.label}`,
+          run: () => commitTaskStatus(task.id, status as TaskStatus),
+        }]
+      ),
+      copyMenuItem("复制任务编号", task.key),
+      { label: "删除任务", danger: true, run: () => deleteTask(task.id) },
+    ]);
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!creatingState || !newTitle.trim()) return;
@@ -914,10 +935,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => {
-              void onDeleteTask(task.id);
-              onSelectTask(null);
-            }}
+            onClick={() => deleteTask(task.id)}
             className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-[11.5px] font-medium text-[var(--danger)] transition hover:bg-[var(--danger-bg)]"
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -1106,6 +1124,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
               type="button"
               disabled={!noteInput.trim()}
               onClick={() => void handleAddNote()}
+              aria-label="添加备注"
               className="orca-btn-primary h-8 w-8 p-0"
             >
               <Send className="h-3.5 w-3.5" />
@@ -1227,6 +1246,8 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
                         <div
                           key={task.id}
                           data-task-card-id={task.id}
+                          tabIndex={0}
+                          onContextMenu={(event) => openTaskContextMenu(event, task)}
                           data-dragging={isDraggingThis ? "true" : "false"}
                           onDragStart={(e) => e.preventDefault()}
                           onPointerDown={(e) => handleCardPointerDown(e, task)}
@@ -1454,6 +1475,8 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
                           <div
                             key={task.id}
                             data-task-card-id={task.id}
+                            tabIndex={0}
+                            onContextMenu={(event) => openTaskContextMenu(event, task)}
                             data-dragging={isDraggingThis ? "true" : "false"}
                             onDragStart={(e) => e.preventDefault()}
                             onPointerDown={(e) => handleCardPointerDown(e, task)}

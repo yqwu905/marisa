@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import type { ChatToolCallView, SessionTodoState, TodoItem } from "@marisa/shared";
 import { ToolCallIntent } from "./ToolCallIntent";
+import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 export const COMPACT_ROW_BUDGET = 8;
 
@@ -137,6 +138,7 @@ export const TodoDock: React.FC<TodoDockProps> = ({
       {/* Header */}
       <div
         role="button"
+        aria-expanded={!collapsed}
         tabIndex={0}
         onClick={() => setCollapsed((v) => !v)}
         onKeyDown={(e) => {
@@ -215,6 +217,13 @@ export const TodoDock: React.FC<TodoDockProps> = ({
             return (
               <div
                 key={task.id}
+                onContextMenu={(event) => offerContextMenu(event, [
+                  ...(hasDetails ? [{
+                    label: expanded ? "折叠详情" : "展开详情",
+                    run: () => setExpandedTaskId(expanded ? null : task.id),
+                  }] : []),
+                  copyMenuItem("复制待办事项", task.subject),
+                ])}
                 onClick={() => {
                   if (hasDetails) {
                     setExpandedTaskId((curr) => (curr === task.id ? null : task.id));

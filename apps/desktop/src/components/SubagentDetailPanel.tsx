@@ -477,6 +477,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
                   >
                     <LightweightMarkdown
                       content={msg.content}
+                      copyLabel="复制消息"
                       className="text-[12px]"
                     />
                   </div>
@@ -608,6 +609,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
                   {msg.content && (
                     <LightweightMarkdown
                       content={msg.content}
+                      copyLabel="复制消息"
                       className="text-[12.5px]"
                     />
                   )}

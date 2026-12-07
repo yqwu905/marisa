@@ -103,6 +103,7 @@ export const WebLoginCard: React.FC<{
             <div className="relative">
               <input
                 type={showPassword ? "text" : "password"}
+                data-context-private
                 value={password}
                 onChange={(e) => {
                   setPassword(e.target.value);

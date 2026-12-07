@@ -23,6 +23,7 @@ import {
   sanitizeImageSrc,
   sanitizeLinkHref,
 } from "./markdownPipeline";
+import { copyMenuItem, offerContextMenu } from "./contextMenu";
 
 type RemarkPlugins = React.ComponentProps<typeof ReactMarkdown>["remarkPlugins"];
 type RehypePlugins = React.ComponentProps<typeof ReactMarkdown>["rehypePlugins"];
@@ -127,7 +128,10 @@ const MarkdownCodeBlock: React.FC<React.ComponentPropsWithoutRef<"pre">> = ({
   }, [rawCode]);
 
   return (
-    <div className="marisa-md-codeblock">
+    <div
+      className="marisa-md-codeblock"
+      onContextMenu={(event) => offerContextMenu(event, [{ label: "复制代码", run: handleCopy }])}
+    >
       <div className="marisa-md-codeblock-header">
         <span className="font-mono-code marisa-md-codeblock-lang">
           {lang ?? ""}
@@ -291,10 +295,11 @@ const MARKDOWN_COMPONENTS: Components = {
 export interface MarkdownRendererProps {
   content: string;
   className?: string;
+  copyLabel?: string;
 }
 
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
-  ({ content, className = "" }) => {
+  ({ content, className = "", copyLabel = "复制 Markdown" }) => {
     const rawId = useId();
     const footnoteScope = useMemo(
       () => `md-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`,
@@ -310,7 +315,10 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
     );
 
     return (
-      <div className={`marisa-markdown ${className}`.trim()}>
+      <div
+        className={`marisa-markdown ${className}`.trim()}
+        onContextMenu={(event) => offerContextMenu(event, [copyMenuItem(copyLabel, content)])}
+      >
         <ReactMarkdown
           remarkPlugins={REMARK_PLUGINS}
           rehypePlugins={rehypePlugins}

@@ -11,6 +11,7 @@ import {
   evaluateHistoryLoadGuard,
   resolveAssistantMessageActions,
   resolvePersistedForkTarget,
+  resolveWinningProjectSessionSnapshots,
   selectStaleTurnSessionsAfterResync,
 } from "../messageActions";
 import { ChatPane } from "../../components/ChatPane";
@@ -665,6 +666,55 @@ describe("resolvePersistedForkTarget & bindMessageEntryId", () => {
       isConfirmedInactive: (sid) => confirmedInactive.has(sid),
     });
     expect(stale).toEqual(["finished-offline", "usage-only-speed"]);
+
+    // Per-project snapshot selection picks strictly the single highest fetchedSeq per project:
+    // 1. Even if project-2 delayed the tree batch, project-1's newer active-project read (seq 2, idle)
+    //    beats project-1's older tree read (seq 1, running).
+    // 2. A deleted session present only in the losing snapshot (seq 1, running) is dropped completely
+    //    instead of surviving in confirmedStatuses.
+    const resolved = resolveWinningProjectSessionSnapshots({
+      activeProjectId: "proj-1",
+      activeProjectSnapshot: {
+        fetchedSeq: 2,
+        sessions: [{ id: "s1", status: "idle" }],
+      },
+      treeSnapshotsByProject: {
+        "proj-1": {
+          fetchedSeq: 1,
+          sessions: [
+            { id: "s1", status: "running" },
+            { id: "s-deleted", status: "running" },
+          ],
+        },
+        "proj-2": {
+          fetchedSeq: 3,
+          sessions: [{ id: "s2", status: "idle" }],
+        },
+      },
+    });
+    expect(resolved.activeProjectWonByTree).toBe(false);
+    expect(resolved.confirmedStatuses.get("s1")).toBe("idle");
+    expect(resolved.confirmedStatuses.has("s-deleted")).toBe(false);
+    expect(resolved.confirmedStatuses.get("s2")).toBe("idle");
+    expect(resolved.confirmedProjectIds.has("proj-1")).toBe(true);
+    expect(resolved.confirmedProjectIds.has("proj-2")).toBe(true);
+
+    // Conversely, if the tree read for proj-1 resolved later (seq 4) or active-project failed, tree wins.
+    const resolvedTreeWins = resolveWinningProjectSessionSnapshots({
+      activeProjectId: "proj-1",
+      activeProjectSnapshot: {
+        fetchedSeq: 2,
+        sessions: [{ id: "s1", status: "running" }],
+      },
+      treeSnapshotsByProject: {
+        "proj-1": {
+          fetchedSeq: 4,
+          sessions: [{ id: "s1", status: "idle" }],
+        },
+      },
+    });
+    expect(resolvedTreeWins.activeProjectWonByTree).toBe(true);
+    expect(resolvedTreeWins.confirmedStatuses.get("s1")).toBe("idle");
   });
 });
 

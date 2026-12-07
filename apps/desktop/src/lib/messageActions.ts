@@ -100,6 +100,84 @@ export function selectStaleTurnSessionsAfterResync(
   return stale;
 }
 
+/**
+ * Given per-project `list_sessions` snapshots from the active-project refresh and the
+ * all-projects tree refresh, pick strictly one winning snapshot per project (the one with the
+ * highest individual `fetchedSeq`) so an older snapshot can neither overwrite a fresher status
+ * nor keep a deleted session alive from the losing snapshot.
+ */
+export function resolveWinningProjectSessionSnapshots<
+  T extends { id: string; status: string }
+>(params: {
+  activeProjectId: string;
+  activeProjectSnapshot: { sessions: readonly T[]; fetchedSeq: number } | null;
+  treeSnapshotsByProject: Readonly<
+    Record<string, { sessions: readonly T[]; fetchedSeq: number }>
+  >;
+}): {
+  winningByProject: Map<string, readonly T[]>;
+  confirmedStatuses: Map<string, T["status"]>;
+  confirmedProjectIds: Set<string>;
+  activeProjectWinner: readonly T[] | null;
+  activeProjectWonByTree: boolean;
+} {
+  const winningByProject = new Map<string, readonly T[]>();
+  let activeProjectWinner: readonly T[] | null = null;
+  let activeProjectWonByTree = false;
+
+  const projectIds = new Set<string>(Object.keys(params.treeSnapshotsByProject));
+  if (params.activeProjectSnapshot) {
+    projectIds.add(params.activeProjectId);
+  }
+
+  for (const pid of projectIds) {
+    const treeSnap = params.treeSnapshotsByProject[pid] ?? null;
+    if (pid !== params.activeProjectId) {
+      if (treeSnap) {
+        winningByProject.set(pid, treeSnap.sessions);
+      }
+      continue;
+    }
+    const projSnap = params.activeProjectSnapshot;
+    if (projSnap && treeSnap) {
+      if (treeSnap.fetchedSeq > projSnap.fetchedSeq) {
+        winningByProject.set(pid, treeSnap.sessions);
+        activeProjectWinner = treeSnap.sessions;
+        activeProjectWonByTree = true;
+      } else {
+        winningByProject.set(pid, projSnap.sessions);
+        activeProjectWinner = projSnap.sessions;
+        activeProjectWonByTree = false;
+      }
+    } else if (projSnap) {
+      winningByProject.set(pid, projSnap.sessions);
+      activeProjectWinner = projSnap.sessions;
+      activeProjectWonByTree = false;
+    } else if (treeSnap) {
+      winningByProject.set(pid, treeSnap.sessions);
+      activeProjectWinner = treeSnap.sessions;
+      activeProjectWonByTree = true;
+    }
+  }
+
+  const confirmedStatuses = new Map<string, T["status"]>();
+  const confirmedProjectIds = new Set<string>();
+  for (const [pid, sessions] of winningByProject.entries()) {
+    confirmedProjectIds.add(pid);
+    for (const s of sessions) {
+      confirmedStatuses.set(s.id, s.status);
+    }
+  }
+
+  return {
+    winningByProject,
+    confirmedStatuses,
+    confirmedProjectIds,
+    activeProjectWinner,
+    activeProjectWonByTree,
+  };
+}
+
 export function isOptimisticUserMessage(msg: ChatMessageView): boolean {
   return msg.role === "user" && msg.id.startsWith("optimistic-user-");
 }

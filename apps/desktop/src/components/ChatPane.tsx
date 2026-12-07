@@ -77,6 +77,13 @@ import {
 } from "../lib/composer";
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
 import { UserMessageContent } from "./UserMessageContent";
+import { ChatTurnNavigator } from "./ChatTurnNavigator";
+import {
+  computeTurnScrollTop,
+  extractUserTurnNavItems,
+  resolveActiveUserTurnId,
+  type UserTurnPosition,
+} from "../lib/chatTurnNavigator";
 
 interface ChatPaneProps {
   session: AgentSessionRecord | null;
@@ -210,12 +217,244 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const headerRenameCancelledRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<ComposerInputHandle | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  const messagesContentRef = useRef<HTMLDivElement | null>(null);
+  const userMessageRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const [activeUserTurnId, setActiveUserTurnId] = useState<string | null>(null);
+  const [highlightedUserMessageId, setHighlightedUserMessageId] = useState<
+    string | null
+  >(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const scrollPinRef = useRef<{
+    targetId: string;
+    expectedTop: number;
+    lockUntil: number;
+  } | null>(null);
+
+  const userTurns = React.useMemo(
+    () => extractUserTurnNavItems(messages),
+    [messages]
+  );
+  const userTurnsRef = useRef(userTurns);
+  userTurnsRef.current = userTurns;
+
+  const resolvedActiveUserTurnId = React.useMemo(() => {
+    if (userTurns.length === 0) return null;
+    if (
+      activeUserTurnId &&
+      userTurns.some((turn) => turn.messageId === activeUserTurnId)
+    ) {
+      return activeUserTurnId;
+    }
+    return userTurns[userTurns.length - 1]!.messageId;
+  }, [activeUserTurnId, userTurns]);
+
+  const syncActiveUserTurn = React.useCallback(() => {
+    const turns = userTurnsRef.current;
+    if (turns.length === 0) {
+      setActiveUserTurnId((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const container = messagesScrollRef.current;
+    if (!container) {
+      const fallbackId = turns[turns.length - 1]!.messageId;
+      setActiveUserTurnId((prev) => (prev === fallbackId ? prev : fallbackId));
+      return;
+    }
+
+    const pin = scrollPinRef.current;
+    if (pin) {
+      const stillExists = turns.some((turn) => turn.messageId === pin.targetId);
+      if (!stillExists) {
+        scrollPinRef.current = null;
+      } else {
+        const now =
+          typeof performance !== "undefined" ? performance.now() : Date.now();
+        if (
+          now < pin.lockUntil ||
+          Math.abs(container.scrollTop - pin.expectedTop) <= 12
+        ) {
+          setActiveUserTurnId((prev) =>
+            prev === pin.targetId ? prev : pin.targetId
+          );
+          return;
+        }
+        scrollPinRef.current = null;
+      }
+    }
+
+    const containerRect = container.getBoundingClientRect();
+    const positions: UserTurnPosition[] = [];
+    for (const turn of turns) {
+      const el = userMessageRefs.current.get(turn.messageId);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      positions.push({
+        messageId: turn.messageId,
+        top: rect.top - containerRect.top + container.scrollTop,
+      });
+    }
+    const nextId = resolveActiveUserTurnId(positions, {
+      scrollTop: container.scrollTop,
+      clientHeight: container.clientHeight,
+      scrollHeight: container.scrollHeight,
+    });
+    if (nextId) {
+      setActiveUserTurnId((prev) => (prev === nextId ? prev : nextId));
+    }
+  }, []);
+
+  const handleJumpToUserTurn = React.useCallback((messageId: string) => {
+    const container = messagesScrollRef.current;
+    const target = userMessageRefs.current.get(messageId);
+    if (!container || !target) return;
+
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const targetTop = targetRect.top - containerRect.top + container.scrollTop;
+    const nextScrollTop = computeTurnScrollTop(targetTop, {
+      scrollTop: container.scrollTop,
+      clientHeight: container.clientHeight,
+      scrollHeight: container.scrollHeight,
+    });
+
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const now =
+      typeof performance !== "undefined" ? performance.now() : Date.now();
+    const lockDurationMs = prefersReducedMotion
+      ? 0
+      : Math.min(
+          1200,
+          Math.max(500, Math.abs(nextScrollTop - container.scrollTop) * 0.45)
+        );
+    scrollPinRef.current = {
+      targetId: messageId,
+      expectedTop: nextScrollTop,
+      lockUntil: now + lockDurationMs,
+    };
+    setActiveUserTurnId(messageId);
+
+    if (typeof container.scrollTo === "function") {
+      container.scrollTo({
+        top: nextScrollTop,
+        behavior: prefersReducedMotion ? "auto" : "smooth",
+      });
+    } else {
+      target.scrollIntoView({
+        behavior: prefersReducedMotion ? "auto" : "smooth",
+        block: "start",
+      });
+    }
+
+    setHighlightedUserMessageId(messageId);
+    if (typeof window !== "undefined") {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      highlightTimerRef.current = window.setTimeout(() => {
+        highlightTimerRef.current = null;
+        setHighlightedUserMessageId((curr) =>
+          curr === messageId ? null : curr
+        );
+      }, 1200);
+    }
+  }, []);
 
   useEffect(() => {
     setStatsExpanded(false);
     setEditingHeaderTitle(false);
     setHeaderTitleDraft("");
+    scrollPinRef.current = null;
+    setActiveUserTurnId(null);
+    setHighlightedUserMessageId(null);
+    if (highlightTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
   }, [session?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const container = messagesScrollRef.current;
+    if (!container) return;
+
+    let rafId: number | null = null;
+    const scheduleSync = () => {
+      if (typeof window === "undefined") return;
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        syncActiveUserTurn();
+      });
+    };
+
+    const clearPin = () => {
+      scrollPinRef.current = null;
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "ArrowUp" ||
+        event.key === "ArrowDown" ||
+        event.key === "PageUp" ||
+        event.key === "PageDown" ||
+        event.key === "Home" ||
+        event.key === "End" ||
+        event.key === " "
+      ) {
+        scrollPinRef.current = null;
+      }
+    };
+
+    container.addEventListener("scroll", scheduleSync, { passive: true });
+    container.addEventListener("wheel", clearPin, { passive: true });
+    container.addEventListener("touchstart", clearPin, { passive: true });
+    container.addEventListener("pointerdown", clearPin, { passive: true });
+    container.addEventListener("keydown", handleKeyDown);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(scheduleSync);
+      observer.observe(container);
+      if (messagesContentRef.current) {
+        observer.observe(messagesContentRef.current);
+      }
+    }
+
+    scheduleSync();
+
+    return () => {
+      if (rafId !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(rafId);
+      }
+      container.removeEventListener("scroll", scheduleSync);
+      container.removeEventListener("wheel", clearPin);
+      container.removeEventListener("touchstart", clearPin);
+      container.removeEventListener("pointerdown", clearPin);
+      container.removeEventListener("keydown", handleKeyDown);
+      observer?.disconnect();
+    };
+  }, [session?.id, syncActiveUserTurn]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const rafId = window.requestAnimationFrame(() => {
+      syncActiveUserTurn();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [userTurns, syncActiveUserTurn]);
 
   useEffect(() => {
     if (!editingHeaderTitle) return;
@@ -262,6 +501,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   );
 
   useEffect(() => {
+    scrollPinRef.current = null;
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [
     messages.length,
@@ -666,19 +906,45 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         )}
       </div>
 
-      {/* Messages Stream + Top-Right Floating Subagents */}
+      {/* Messages Stream + Right User Turn Rail + Top-Right Floating Subagents */}
       <div className="relative min-h-0 flex-1">
-        <div className="h-full overflow-y-auto px-5 py-5">
-          <div className="mx-auto flex w-full max-w-[780px] flex-col gap-4">
+        <div
+          ref={messagesScrollRef}
+          className={`h-full overflow-y-auto py-5 ${
+            userTurns.length > 0 ? "pl-5 pr-10 sm:px-10" : "px-5"
+          }`}
+        >
+          <div
+            ref={messagesContentRef}
+            className="mx-auto flex w-full max-w-[780px] flex-col gap-4"
+          >
           {messages.map((msg) => {
             const isUser = msg.role === "user";
             const isSystem = msg.role === "system";
             const showThinking = Boolean(openThinkingIds[msg.id]);
 
             if (isUser) {
+              const isHighlighted = highlightedUserMessageId === msg.id;
               return (
-                <div key={msg.id} className="flex justify-end">
-                  <div className="min-w-0 max-w-[82%] rounded-[13px] border border-[var(--border-card)] bg-[var(--user-bubble)] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-[var(--fg)]">
+                <div
+                  key={msg.id}
+                  ref={(node) => {
+                    if (node) {
+                      userMessageRefs.current.set(msg.id, node);
+                    } else {
+                      userMessageRefs.current.delete(msg.id);
+                    }
+                  }}
+                  data-user-turn-id={msg.id}
+                  className="flex scroll-mt-5 justify-end"
+                >
+                  <div
+                    className={`min-w-0 max-w-[82%] rounded-[13px] border bg-[var(--user-bubble)] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-[var(--fg)] transition-[border-color,box-shadow] duration-300 ${
+                      isHighlighted
+                        ? "border-[var(--fg-3)] shadow-[0_0_0_2px_var(--border-strong)]"
+                        : "border-[var(--border-card)]"
+                    }`}
+                  >
                     <UserMessageContent content={msg.content} />
                   </div>
                 </div>
@@ -880,6 +1146,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           <div ref={bottomRef} />
           </div>
         </div>
+
+        <ChatTurnNavigator
+          sessionId={session.id}
+          turns={userTurns}
+          activeTurnId={resolvedActiveUserTurnId}
+          onJumpToTurn={handleJumpToUserTurn}
+        />
 
         <SubagentFloatingWindow
           sessionId={session.id}

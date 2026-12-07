@@ -9,6 +9,7 @@ import type {
 import {
   bindMessageEntryId,
   evaluateHistoryLoadGuard,
+  isNewerProjectSessionSnapshot,
   resolveAssistantMessageActions,
   resolvePersistedForkTarget,
   selectStaleTurnSessionsAfterResync,
@@ -665,6 +666,34 @@ describe("resolvePersistedForkTarget & bindMessageEntryId", () => {
       isConfirmedInactive: (sid) => confirmedInactive.has(sid),
     });
     expect(stale).toEqual(["finished-offline", "usage-only-speed"]);
+
+    // Lexicographic (batchSeq, resolvedSeq) snapshot ordering:
+    // - Same refreshAll batch: higher individual resolvedSeq wins (delayed tree loser is rejected).
+    expect(
+      isNewerProjectSessionSnapshot(
+        { batchSeq: 10, resolvedSeq: 1 },
+        { batchSeq: 10, resolvedSeq: 2 }
+      )
+    ).toBe(false);
+    expect(
+      isNewerProjectSessionSnapshot(
+        { batchSeq: 10, resolvedSeq: 2 },
+        { batchSeq: 10, resolvedSeq: 1 }
+      )
+    ).toBe(true);
+    // - Newer batch (e.g. sessions event) always beats older batch even if older resolved later.
+    expect(
+      isNewerProjectSessionSnapshot(
+        { batchSeq: 10, resolvedSeq: 99 },
+        { batchSeq: 11, resolvedSeq: 1 }
+      )
+    ).toBe(false);
+    expect(
+      isNewerProjectSessionSnapshot(
+        { batchSeq: 11, resolvedSeq: 1 },
+        { batchSeq: 10, resolvedSeq: 99 }
+      )
+    ).toBe(true);
   });
 });
 

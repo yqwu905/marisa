@@ -100,6 +100,24 @@ export function selectStaleTurnSessionsAfterResync(
   return stale;
 }
 
+/**
+ * Total lexicographic ordering for per-project `list_sessions` snapshots:
+ * - A snapshot from a newer refresh batch (`batchSeq > latest.batchSeq`) always wins, even if an
+ *   older batch's slow RPC resolves later.
+ * - Within the same refresh batch (e.g. parallel active-project and all-projects fetches in
+ *   `refreshAll`), the individual `list_sessions` RPC that resolved later (`resolvedSeq`) wins.
+ */
+export function isNewerProjectSessionSnapshot(
+  candidate: { batchSeq: number; resolvedSeq: number },
+  latest?: { batchSeq: number; resolvedSeq: number } | null
+): boolean {
+  if (!latest) return true;
+  if (candidate.batchSeq !== latest.batchSeq) {
+    return candidate.batchSeq > latest.batchSeq;
+  }
+  return candidate.resolvedSeq >= latest.resolvedSeq;
+}
+
 export function isOptimisticUserMessage(msg: ChatMessageView): boolean {
   return msg.role === "user" && msg.id.startsWith("optimistic-user-");
 }

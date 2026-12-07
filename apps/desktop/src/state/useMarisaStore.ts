@@ -74,6 +74,7 @@ import { estimateTokensFromText } from "../lib/tokenFormat";
 import {
   bindMessageEntryId,
   evaluateHistoryLoadGuard,
+  isNewerProjectSessionSnapshot,
   isOptimisticUserMessage,
   resolvePersistedForkTarget,
   selectStaleTurnSessionsAfterResync,
@@ -414,25 +415,24 @@ export function useMarisaStore(): MarisaStore {
   >({});
   const liveTurnSeqCounterRef = useRef(0);
   const liveTurnTouchSeqRef = useRef<Record<string, number>>({});
+  const sessionFetchBatchSeqRef = useRef(0);
   const sessionFetchSeqRef = useRef(0);
   const latestConfirmedSessionsByProjectRef = useRef<
-    Record<string, { sessions: AgentSessionRecord[]; fetchedSeq: number }>
+    Record<
+      string,
+      {
+        sessions: AgentSessionRecord[];
+        batchSeq: number;
+        resolvedSeq: number;
+      }
+    >
   >({});
-  const pendingResyncRef = useRef<{
-    resyncSeq: number;
-    startFetchSeq: number;
-    prevProjectBySession: Map<string, string>;
-    confirmedProjects: Set<string>;
-    confirmedSessionIdsByProject: Map<string, Set<string>>;
-    reloadedSessions: Set<string>;
-    expectedProjects: Set<string> | null;
-    confirmedDeletedAll: boolean;
-  } | null>(null);
+  const sessionProjectByIdRef = useRef<Record<string, string>>({});
   const onProjectSessionsAppliedRef = useRef<
     | ((
         projectId: string,
         reconciled: AgentSessionRecord[],
-        fetchedSeq: number
+        fetchStartLiveSeq: number
       ) => void)
     | null
   >(null);
@@ -544,26 +544,29 @@ export function useMarisaStore(): MarisaStore {
     }
   }, []);
 
-  const refreshProjectData = useCallback(async (projectId: string) => {
-    if (activeProjectRef.current !== projectId) {
-      return;
-    }
-    const seq = ++projectRefreshSeqRef.current;
-    const sessionEpoch = sessionSnapshotEpochRef.current.begin(projectId, true);
-    const folderEpoch = folderSnapshotEpochRef.current.begin(projectId, true);
-    const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
-    let releaseDeferred = false;
-    setProjectDataError(null);
-    try {
-      const [fldsRes, tksRes, memsRes, sessRes] = await Promise.allSettled([
-        invokeCmd("list_folders", { projectId }),
-        invokeCmd("list_tasks", { projectId }),
-        invokeCmd("list_memory_files", { projectId }),
-        invokeCmd("list_sessions", { projectId }).then((sessions) => ({
-          sessions,
-          fetchedSeq: ++sessionFetchSeqRef.current,
-        })),
-      ]);
+  const refreshProjectData = useCallback(
+    async (projectId: string, sharedBatchSeq?: number) => {
+      if (activeProjectRef.current !== projectId) {
+        return;
+      }
+      const seq = ++projectRefreshSeqRef.current;
+      const batchSeq = sharedBatchSeq ?? ++sessionFetchBatchSeqRef.current;
+      const fetchStartLiveSeq = liveTurnSeqCounterRef.current;
+      const sessionEpoch = sessionSnapshotEpochRef.current.begin(projectId, true);
+      const folderEpoch = folderSnapshotEpochRef.current.begin(projectId, true);
+      const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
+      let releaseDeferred = false;
+      setProjectDataError(null);
+      try {
+        const [fldsRes, tksRes, memsRes, sessRes] = await Promise.allSettled([
+          invokeCmd("list_folders", { projectId }),
+          invokeCmd("list_tasks", { projectId }),
+          invokeCmd("list_memory_files", { projectId }),
+          invokeCmd("list_sessions", { projectId }).then((sessions) => ({
+            sessions,
+            resolvedSeq: ++sessionFetchSeqRef.current,
+          })),
+        ]);
       if (
         activeProjectRef.current !== projectId ||
         seq !== projectRefreshSeqRef.current
@@ -632,8 +635,10 @@ export function useMarisaStore(): MarisaStore {
       const sess = sessPayload?.sessions ?? [];
       const sessIsLatest =
         sessPayload !== null &&
-        sessPayload.fetchedSeq >=
-          (latestConfirmedSessionsByProjectRef.current[projectId]?.fetchedSeq ?? 0);
+        isNewerProjectSessionSnapshot(
+          { batchSeq, resolvedSeq: sessPayload.resolvedSeq },
+          latestConfirmedSessionsByProjectRef.current[projectId]
+        );
       const sessionSnapshot =
         sessPayload !== null && sessIsLatest
           ? applyProjectSessionsSnapshot({
@@ -652,7 +657,8 @@ export function useMarisaStore(): MarisaStore {
         const reconciledSessions = sessionSnapshot.sessions;
         latestConfirmedSessionsByProjectRef.current[projectId] = {
           sessions: reconciledSessions,
-          fetchedSeq: sessPayload.fetchedSeq,
+          batchSeq,
+          resolvedSeq: sessPayload.resolvedSeq,
         };
         sessionsRef.current = reconciledSessions;
         sessionsByProjectRef.current = {
@@ -755,7 +761,7 @@ export function useMarisaStore(): MarisaStore {
         onProjectSessionsAppliedRef.current?.(
           projectId,
           sessionSnapshot.sessions,
-          sessPayload.fetchedSeq
+          fetchStartLiveSeq
         );
       }
     } finally {
@@ -768,8 +774,10 @@ export function useMarisaStore(): MarisaStore {
   }, [scheduleCommitBoundRelease]);
 
   const refreshAllProjectsTree = useCallback(
-    async (projs: Project[]) => {
+    async (projs: Project[], sharedBatchSeq?: number) => {
       const treeSeq = ++projectTreeRefreshSeqRef.current;
+      const batchSeq = sharedBatchSeq ?? ++sessionFetchBatchSeqRef.current;
+      const fetchStartLiveSeq = liveTurnSeqCounterRef.current;
       if (projs.length === 0) {
         foldersByProjectRef.current = {};
         sessionsByProjectRef.current = {};
@@ -794,7 +802,7 @@ export function useMarisaStore(): MarisaStore {
               invokeCmd("list_sessions", { projectId: p.id }).then(
                 (sessions) => ({
                   sessions,
-                  fetchedSeq: ++sessionFetchSeqRef.current,
+                  resolvedSeq: ++sessionFetchSeqRef.current,
                 })
               ),
             ]);
@@ -860,9 +868,10 @@ export function useMarisaStore(): MarisaStore {
           entries.map((e) => [
             e.projectId,
             e.sessions !== null &&
-              e.sessions.fetchedSeq >=
-                (latestConfirmedSessionsByProjectRef.current[e.projectId]
-                  ?.fetchedSeq ?? 0) &&
+              isNewerProjectSessionSnapshot(
+                { batchSeq, resolvedSeq: e.sessions.resolvedSeq },
+                latestConfirmedSessionsByProjectRef.current[e.projectId]
+              ) &&
               sessionSnapshotEpochRef.current.isCurrent(
                 e.projectId,
                 epochs.get(e.projectId)!
@@ -873,7 +882,6 @@ export function useMarisaStore(): MarisaStore {
         const appliedProjects: Array<{
           projectId: string;
           reconciled: AgentSessionRecord[];
-          fetchedSeq: number;
         }> = [];
         let updatedActiveSessions: {
           projectId: string;
@@ -899,13 +907,13 @@ export function useMarisaStore(): MarisaStore {
             );
             latestConfirmedSessionsByProjectRef.current[e.projectId] = {
               sessions: reconciled,
-              fetchedSeq: e.sessions.fetchedSeq,
+              batchSeq,
+              resolvedSeq: e.sessions.resolvedSeq,
             };
             nextSessionsRef[e.projectId] = reconciled;
             appliedProjects.push({
               projectId: e.projectId,
               reconciled,
-              fetchedSeq: e.sessions.fetchedSeq,
             });
             if (activeProjectRef.current === e.projectId) {
               updatedActiveSessions = {
@@ -993,7 +1001,7 @@ export function useMarisaStore(): MarisaStore {
           onProjectSessionsAppliedRef.current?.(
             item.projectId,
             item.reconciled,
-            item.fetchedSeq
+            fetchStartLiveSeq
           );
         }
       } finally {
@@ -1026,16 +1034,19 @@ export function useMarisaStore(): MarisaStore {
 
   const fetchProjectSessions = useCallback(
     async (projectId: string): Promise<AgentSessionRecord[]> => {
-      const sessionEpoch = sessionSnapshotEpochRef.current.begin(projectId, true);
+      const batchSeq = ++sessionFetchBatchSeqRef.current;
+      const fetchStartLiveSeq = liveTurnSeqCounterRef.current;
+      const sessionEpoch = sessionSnapshotEpochRef.current.begin(projectId, false);
       const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
       let releaseDeferred = false;
       try {
         const sess = await invokeCmd("list_sessions", { projectId });
-        const fetchedSeq = ++sessionFetchSeqRef.current;
+        const resolvedSeq = ++sessionFetchSeqRef.current;
         if (
-          fetchedSeq <
-          (latestConfirmedSessionsByProjectRef.current[projectId]?.fetchedSeq ??
-            0)
+          !isNewerProjectSessionSnapshot(
+            { batchSeq, resolvedSeq },
+            latestConfirmedSessionsByProjectRef.current[projectId]
+          )
         ) {
           return sessionsByProjectRef.current[projectId] ?? [];
         }
@@ -1060,7 +1071,8 @@ export function useMarisaStore(): MarisaStore {
         const reconciled = snapshot.sessions;
         latestConfirmedSessionsByProjectRef.current[projectId] = {
           sessions: reconciled,
-          fetchedSeq,
+          batchSeq,
+          resolvedSeq,
         };
         sessionsByProjectRef.current = {
           ...sessionsByProjectRef.current,
@@ -1127,7 +1139,11 @@ export function useMarisaStore(): MarisaStore {
         scheduleCommitBoundRelease(() => {
           endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
         });
-        onProjectSessionsAppliedRef.current?.(projectId, reconciled, fetchedSeq);
+        onProjectSessionsAppliedRef.current?.(
+          projectId,
+          reconciled,
+          fetchStartLiveSeq
+        );
         return reconciled;
       } finally {
         sessionSnapshotEpochRef.current.end(projectId);
@@ -1221,9 +1237,10 @@ export function useMarisaStore(): MarisaStore {
       activeProjectRef.current = nextProjId;
       setActiveProjectId(nextProjId);
       if (nextProjId) {
+        const batchSeq = ++sessionFetchBatchSeqRef.current;
         await Promise.all([
-          refreshProjectData(nextProjId),
-          refreshAllProjectsTree(liveProjects),
+          refreshProjectData(nextProjId, batchSeq),
+          refreshAllProjectsTree(liveProjects, batchSeq),
         ]);
         if (refreshSeq !== refreshAllSeqRef.current) {
           return failedResult;
@@ -1451,71 +1468,76 @@ export function useMarisaStore(): MarisaStore {
     }
   }, []);
 
-  const finalizePendingResyncIfComplete = useCallback(
-    (pending: NonNullable<typeof pendingResyncRef.current>) => {
-      if (pendingResyncRef.current !== pending) return;
-      if (!pending.confirmedDeletedAll) {
-        if (!pending.expectedProjects) return;
-        for (const pid of pending.expectedProjects) {
-          if (!pending.confirmedProjects.has(pid)) return;
-        }
-      }
-      const allConfirmedSessionIds = new Set<string>();
-      for (const ids of pending.confirmedSessionIdsByProject.values()) {
-        for (const sid of ids) {
-          allConfirmedSessionIds.add(sid);
-        }
-      }
-      // Every expected project is confirmed (or server confirmed 0 projects): sweep any remaining
-      // pre-reconnect turn/status entries for sessions absent from all confirmed projects.
+  const findProjectIdForSession = useCallback((sid: string): string | null => {
+    const cached = sessionProjectByIdRef.current[sid];
+    if (cached) return cached;
+    const fromActive = sessionsRef.current.find((s) => s.id === sid);
+    if (fromActive?.projectId) return fromActive.projectId;
+    for (const [pid, list] of Object.entries(sessionsByProjectRef.current)) {
+      const found = list.find((s) => s.id === sid);
+      if (found) return found.projectId || pid;
+    }
+    for (const list of Object.values(subagentsByParentRef.current)) {
+      const found = list.find((x) => x.subSession.id === sid);
+      if (found?.subSession.projectId) return found.subSession.projectId;
+    }
+    return null;
+  }, []);
+
+  const sweepDeletedProjectsTurnState = useCallback(
+    (survivingProjectIds: readonly string[], cutoffLiveSeq: number) => {
+      const surviving = new Set(survivingProjectIds);
+      const isInDeletedProject = (sid: string): boolean => {
+        if (surviving.size === 0) return true;
+        const pid = findProjectIdForSession(sid);
+        return Boolean(pid && !surviving.has(pid));
+      };
       for (const sid of Object.keys(liveSessionStatusRef.current)) {
-        if ((liveTurnTouchSeqRef.current[sid] ?? 0) > pending.resyncSeq) continue;
-        if (pending.confirmedDeletedAll || !allConfirmedSessionIds.has(sid)) {
+        if ((liveTurnTouchSeqRef.current[sid] ?? 0) > cutoffLiveSeq) continue;
+        if (isInDeletedProject(sid)) {
           delete liveSessionStatusRef.current[sid];
         }
       }
-      const remainingCandidates = new Set<string>([
+      const candidates = new Set<string>([
         ...Object.keys(streamingMessageIdBySessionRef.current),
         ...Object.keys(activeTurnAssistantIdsRef.current),
         ...Object.keys(speedTrackersRef.current),
         ...Object.keys(liveSpeedBySessionRef.current),
       ]);
-      const orphanStaleIds = selectStaleTurnSessionsAfterResync({
-        candidateSessionIds: remainingCandidates,
-        resyncSeq: pending.resyncSeq,
+      const staleIds = selectStaleTurnSessionsAfterResync({
+        candidateSessionIds: candidates,
+        resyncSeq: cutoffLiveSeq,
         touchSeqBySession: liveTurnTouchSeqRef.current,
-        isConfirmedInactive: (sid) =>
-          pending.confirmedDeletedAll || !allConfirmedSessionIds.has(sid),
+        isConfirmedInactive: isInDeletedProject,
       });
-      clearStaleTurnStateForSessions(orphanStaleIds);
-      pendingResyncRef.current = null;
+      clearStaleTurnStateForSessions(staleIds);
+      for (const sid of staleIds) {
+        delete sessionProjectByIdRef.current[sid];
+      }
     },
-    [clearStaleTurnStateForSessions]
+    [clearStaleTurnStateForSessions, findProjectIdForSession]
   );
 
-  const reconcilePendingResyncForProject = useCallback(
+  const reconcileAppliedProjectSessions = useCallback(
     (
       projectId: string,
       reconciled: AgentSessionRecord[],
-      fetchedSeq: number
+      fetchStartLiveSeq: number
     ) => {
-      const pending = pendingResyncRef.current;
-      if (!pending || fetchedSeq <= pending.startFetchSeq) return;
       const freshStatuses = new Map<string, AgentSessionRecord["status"]>();
-      const projectSessionIds = new Set<string>();
       for (const s of reconciled) {
         freshStatuses.set(s.id, s.status);
-        projectSessionIds.add(s.id);
+        sessionProjectByIdRef.current[s.id] = s.projectId || projectId;
       }
-      pending.confirmedSessionIdsByProject.set(projectId, projectSessionIds);
-      pending.confirmedProjects.add(projectId);
 
-      // Clear pre-reconnect live status overrides for sessions belonging to this confirmed project.
+      // Clear live status overrides predating this list_sessions fetch for sessions in this project.
       for (const sid of Object.keys(liveSessionStatusRef.current)) {
-        if ((liveTurnTouchSeqRef.current[sid] ?? 0) > pending.resyncSeq) continue;
+        if ((liveTurnTouchSeqRef.current[sid] ?? 0) > fetchStartLiveSeq) {
+          continue;
+        }
         if (
           freshStatuses.has(sid) ||
-          pending.prevProjectBySession.get(sid) === projectId
+          findProjectIdForSession(sid) === projectId
         ) {
           delete liveSessionStatusRef.current[sid];
         }
@@ -1529,27 +1551,35 @@ export function useMarisaStore(): MarisaStore {
       ]);
       const staleTurnIds = selectStaleTurnSessionsAfterResync({
         candidateSessionIds,
-        resyncSeq: pending.resyncSeq,
+        resyncSeq: fetchStartLiveSeq,
         touchSeqBySession: liveTurnTouchSeqRef.current,
         isConfirmedInactive: (sid) => {
           const freshStatus = freshStatuses.get(sid);
           if (freshStatus !== undefined) {
             return !isSessionActiveStatus(freshStatus);
           }
-          return pending.prevProjectBySession.get(sid) === projectId;
+          return findProjectIdForSession(sid) === projectId;
         },
       });
       clearStaleTurnStateForSessions(staleTurnIds);
+      for (const sid of staleTurnIds) {
+        if (!freshStatuses.has(sid)) {
+          delete sessionProjectByIdRef.current[sid];
+        }
+      }
 
       const reloadIds = new Set<string>();
       const activeSid = activeSessionRef.current;
       if (activeSid && freshStatuses.has(activeSid)) {
-        reloadIds.add(activeSid);
+        if (!historyLoadedBySessionRef.current.has(activeSid)) {
+          reloadIds.add(activeSid);
+        }
         for (const s of reconciled) {
           if (
             s.parentSessionId === activeSid &&
             isSideChatSession(s) &&
-            messagesBySessionRef.current[s.id] !== undefined
+            messagesBySessionRef.current[s.id] !== undefined &&
+            !historyLoadedBySessionRef.current.has(s.id)
           ) {
             reloadIds.add(s.id);
           }
@@ -1558,28 +1588,18 @@ export function useMarisaStore(): MarisaStore {
       for (const sid of staleTurnIds) {
         if (
           freshStatuses.has(sid) &&
-          messagesBySessionRef.current[sid] !== undefined
+          (sid === activeSid || messagesBySessionRef.current[sid] !== undefined)
         ) {
           reloadIds.add(sid);
         }
       }
       for (const sid of reloadIds) {
-        if (pending.reloadedSessions.has(sid)) continue;
-        if (!getHistoryLoadGuard(sid).skipLoad) {
-          pending.reloadedSessions.add(sid);
-          void loadSessionMessages(sid).catch(() => {});
-        }
+        void loadSessionMessages(sid).catch(() => {});
       }
-      finalizePendingResyncIfComplete(pending);
     },
-    [
-      clearStaleTurnStateForSessions,
-      finalizePendingResyncIfComplete,
-      getHistoryLoadGuard,
-      loadSessionMessages,
-    ]
+    [clearStaleTurnStateForSessions, findProjectIdForSession, loadSessionMessages]
   );
-  onProjectSessionsAppliedRef.current = reconcilePendingResyncForProject;
+  onProjectSessionsAppliedRef.current = reconcileAppliedProjectSessions;
 
   const loadSessionTodos = useCallback(async (sessionId: string) => {
     const guard = todoEpochGuardRef.current;
@@ -1608,6 +1628,7 @@ export function useMarisaStore(): MarisaStore {
       historyLoadedBySessionRef.current.delete(sid);
       delete liveSessionStatusRef.current[sid];
       delete liveTurnTouchSeqRef.current[sid];
+      delete sessionProjectByIdRef.current[sid];
     }
     setSessionStatsBySession((prev) => {
       let changed = false;
@@ -2797,9 +2818,10 @@ export function useMarisaStore(): MarisaStore {
             setActiveProjectId(nextActive);
           }
           if (nextActive) {
+            const batchSeq = ++sessionFetchBatchSeqRef.current;
             await Promise.all([
-              refreshProjectData(nextActive),
-              refreshAllProjectsTree(liveProjects),
+              refreshProjectData(nextActive, batchSeq),
+              refreshAllProjectsTree(liveProjects, batchSeq),
             ]);
           } else {
             projectRefreshSeqRef.current += 1;
@@ -2986,46 +3008,42 @@ export function useMarisaStore(): MarisaStore {
       ? subscribeWebResync(() => {
           if (disposed) return;
           const resyncSeq = liveTurnSeqCounterRef.current;
-          const prevProjectBySession = new Map<string, string>();
           const knownProjectIds = new Set<string>();
           if (activeProjectRef.current) {
             knownProjectIds.add(activeProjectRef.current);
           }
           for (const s of sessionsRef.current) {
-            prevProjectBySession.set(s.id, s.projectId);
-            if (s.projectId) knownProjectIds.add(s.projectId);
+            if (s.projectId) {
+              sessionProjectByIdRef.current[s.id] = s.projectId;
+              knownProjectIds.add(s.projectId);
+            }
           }
           for (const [pid, list] of Object.entries(sessionsByProjectRef.current)) {
             knownProjectIds.add(pid);
             for (const s of list) {
-              prevProjectBySession.set(s.id, s.projectId || pid);
+              sessionProjectByIdRef.current[s.id] = s.projectId || pid;
+            }
+          }
+          for (const list of Object.values(subagentsByParentRef.current)) {
+            for (const item of list) {
+              if (item.subSession.projectId) {
+                sessionProjectByIdRef.current[item.subSession.id] =
+                  item.subSession.projectId;
+                knownProjectIds.add(item.subSession.projectId);
+              }
             }
           }
           // Invalidate pre-reconnect in-flight list_sessions requests so none can apply post-resync.
           sessionSnapshotEpochRef.current.invalidateMany(knownProjectIds);
-          const pending = {
-            resyncSeq,
-            startFetchSeq: sessionFetchSeqRef.current,
-            prevProjectBySession,
-            confirmedProjects: new Set<string>(),
-            confirmedSessionIdsByProject: new Map<string, Set<string>>(),
-            reloadedSessions: new Set<string>(),
-            expectedProjects: null as Set<string> | null,
-            confirmedDeletedAll: false,
-          };
-          pendingResyncRef.current = pending;
           setSkillsRevision((r) => r + 1);
           setMcpRevision((r) => r + 1);
           historyLoadedBySessionRef.current.clear();
           void refreshAllInternal().then((resyncResult) => {
-            if (disposed || pendingResyncRef.current !== pending) return;
-            if (!resyncResult.ok) {
-              pendingResyncRef.current = null;
-              return;
-            }
-            pending.expectedProjects = new Set(resyncResult.projectIds);
-            pending.confirmedDeletedAll = resyncResult.confirmedDeletedAll;
-            finalizePendingResyncIfComplete(pending);
+            if (disposed || !resyncResult.ok) return;
+            sweepDeletedProjectsTurnState(
+              resyncResult.confirmedDeletedAll ? [] : resyncResult.projectIds,
+              resyncSeq
+            );
           });
         })
       : () => {};
@@ -3033,16 +3051,15 @@ export function useMarisaStore(): MarisaStore {
     return () => {
       disposed = true;
       queueStateSyncRef.current = null;
-      pendingResyncRef.current = null;
       if (timer !== null) clearTimeout(timer);
       unsubResync();
     };
   }, [
     fetchProjectSessions,
-    finalizePendingResyncIfComplete,
     refreshAllInternal,
     refreshAllProjectsTree,
     refreshProjectData,
+    sweepDeletedProjectsTurnState,
   ]);
 
   // Mutation wrappers

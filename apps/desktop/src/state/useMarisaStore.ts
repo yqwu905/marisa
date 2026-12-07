@@ -35,6 +35,7 @@ import {
   type ProjectTask,
   type PromptReference,
   type PromptSkillInvocation,
+  type SessionContextUsage,
   type SessionKind,
   type SessionStreamEvent,
   type SessionTodoState,
@@ -70,6 +71,7 @@ import { buildModelOptions, EMPTY_MODEL_SETTINGS, type ModelOption } from "../li
 import { deriveSideChatTitle, isSideChatSession } from "../lib/rightPanel";
 import { stripMessageDecorationsForTitle } from "../lib/composer";
 import { createSerializedSettingsUpdater } from "../lib/settingsDraft";
+import { pickNewerContextUsage } from "../lib/contextStatus";
 import { estimateTokensFromText } from "../lib/tokenFormat";
 import {
   bindMessageEntryId,
@@ -200,6 +202,7 @@ export interface MarisaStore {
   todosBySession: Record<string, SessionTodoState>;
   todoCompletedHiddenBySession: Record<string, number[]>;
   sessionStatsBySession: Record<string, SessionTokenStats>;
+  contextUsageBySession: Record<string, SessionContextUsage>;
   sessionStatsStateBySession: Record<string, SessionStatsLoadState>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
   streamingMessageIdBySession: Record<string, string>;
@@ -391,6 +394,9 @@ export function useMarisaStore(): MarisaStore {
   const [sessionStatsBySession, setSessionStatsBySession] = useState<
     Record<string, SessionTokenStats>
   >({});
+  const [contextUsageBySession, setContextUsageBySession] = useState<
+    Record<string, SessionContextUsage>
+  >({});
   const [sessionStatsStateBySession, setSessionStatsStateBySession] = useState<
     Record<string, SessionStatsLoadState>
   >({});
@@ -500,6 +506,7 @@ export function useMarisaStore(): MarisaStore {
   const statusTrackerRef = useRef(createSessionStatusTracker());
   const commitBoundReleasesRef = useRef(createCommitBoundReleaseQueue());
   const speedTrackersRef = useRef<Record<string, StreamSpeedTracker>>({});
+  const contextEventSeqRef = useRef<Record<string, number>>({});
   const sessionStatsLoadedRef = useRef<Set<string>>(new Set());
   const sessionStatsAttemptedRef = useRef<Set<string>>(new Set());
 
@@ -1632,8 +1639,20 @@ export function useMarisaStore(): MarisaStore {
       delete liveSessionStatusRef.current[sid];
       delete liveTurnTouchSeqRef.current[sid];
       delete sessionProjectByIdRef.current[sid];
+      delete contextEventSeqRef.current[sid];
     }
     setSessionStatsBySession((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const sid of removed) {
+        if (sid in next) {
+          delete next[sid];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setContextUsageBySession((prev) => {
       let changed = false;
       const next = { ...prev };
       for (const sid of removed) {
@@ -1784,6 +1803,7 @@ export function useMarisaStore(): MarisaStore {
   const loadSessionTokenStats = useCallback(async (sessionId: string) => {
     const guard = statsEpochGuardRef.current;
     const seq = guard.begin(sessionId, true);
+    const beforeContextSeq = contextEventSeqRef.current[sessionId] ?? 0;
     setSessionStatsStateBySession((prev) => ({
       ...prev,
       [sessionId]: { loading: true, error: null },
@@ -1794,7 +1814,27 @@ export function useMarisaStore(): MarisaStore {
         return null;
       }
       sessionStatsLoadedRef.current.add(sessionId);
-      setSessionStatsBySession((prev) => ({ ...prev, [sessionId]: stats }));
+      const streamArrivedDuringFetch =
+        (contextEventSeqRef.current[sessionId] ?? 0) !== beforeContextSeq;
+      const incomingContext =
+        streamArrivedDuringFetch && stats.contextUsage?.revision == null
+          ? null
+          : stats.contextUsage;
+      setSessionStatsBySession((prev) => {
+        const existingContext = prev[sessionId]?.contextUsage ?? null;
+        const mergedContext = pickNewerContextUsage(existingContext, incomingContext);
+        return {
+          ...prev,
+          [sessionId]: { ...stats, contextUsage: mergedContext },
+        };
+      });
+      if (incomingContext) {
+        setContextUsageBySession((prev) => {
+          const chosen = pickNewerContextUsage(prev[sessionId], incomingContext);
+          if (!chosen || chosen === prev[sessionId]) return prev;
+          return { ...prev, [sessionId]: chosen };
+        });
+      }
       setSessionStatsStateBySession((prev) => ({
         ...prev,
         [sessionId]: { loading: false, error: null },
@@ -1941,12 +1981,38 @@ export function useMarisaStore(): MarisaStore {
       if (isSessionDeleted(statusTracker, sessionId)) {
         return;
       }
-      if (payload.kind !== "title_updated") {
+      if (payload.kind !== "title_updated" && payload.kind !== "context_updated") {
         streamEpochGuardRef.current.invalidate(sessionId);
         liveTurnTouchSeqRef.current[sessionId] = ++liveTurnSeqCounterRef.current;
       }
 
       switch (payload.kind) {
+        case "context_updated": {
+          contextEventSeqRef.current[sessionId] =
+            (contextEventSeqRef.current[sessionId] ?? 0) + 1;
+          setContextUsageBySession((prev) => {
+            const chosen = pickNewerContextUsage(
+              prev[sessionId],
+              payload.contextUsage
+            );
+            if (!chosen || chosen === prev[sessionId]) return prev;
+            return { ...prev, [sessionId]: chosen };
+          });
+          setSessionStatsBySession((prev) => {
+            const existing = prev[sessionId];
+            if (!existing) return prev;
+            const chosen = pickNewerContextUsage(
+              existing.contextUsage,
+              payload.contextUsage
+            );
+            if (chosen === existing.contextUsage) return prev;
+            return {
+              ...prev,
+              [sessionId]: { ...existing, contextUsage: chosen },
+            };
+          });
+          break;
+        }
         case "title_updated": {
           recordSessionTitleEvent(statusTracker, sessionId);
           const patchTitle = (s: AgentSessionRecord): AgentSessionRecord =>
@@ -4356,9 +4422,12 @@ export function useMarisaStore(): MarisaStore {
             applyConfig,
             insertIfMissing: false,
           });
+          if (applyConfig && patch.model !== undefined) {
+            void loadSessionTokenStats(sessionId);
+          }
         })
       ),
-    [fetchProjectSessions, syncSessionProjection, wrapErr]
+    [fetchProjectSessions, loadSessionTokenStats, syncSessionProjection, wrapErr]
   );
 
   const respondQuestion = useCallback(
@@ -4498,6 +4567,7 @@ export function useMarisaStore(): MarisaStore {
     todosBySession,
     todoCompletedHiddenBySession,
     sessionStatsBySession,
+    contextUsageBySession,
     sessionStatsStateBySession,
     liveSpeedBySession,
     streamingMessageIdBySession,

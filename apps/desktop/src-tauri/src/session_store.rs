@@ -1,7 +1,7 @@
 use crate::{
     credentials::{component, private_dir},
     models::*,
-    token_usage::UsageEntry,
+    token_usage::{ToolDurationEntry, UsageEntry},
 };
 use anyhow::{ensure, Context, Result};
 use parking_lot::Mutex;
@@ -12,14 +12,32 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Write},
     path::{Path, PathBuf},
 };
-pub struct AppendedEntries {
+mod context_estimate;
+pub(crate) use context_estimate::{matches_model, unsigned_assistant_reply_model};
+
+#[derive(Default)]
+pub struct HistoryEntries {
     pub usage: Vec<UsageEntry>,
+    pub tools: Vec<ToolDurationEntry>,
     pub assistant_ids: HashSet<String>,
+}
+impl HistoryEntries {
+    fn collect(&mut self, entry: &Value, idx: usize) {
+        if entry["type"] == "message" && entry["message"]["role"] == "assistant" {
+            if let Some(id) = entry["id"].as_str() {
+                self.assistant_ids.insert(id.to_owned());
+            }
+        }
+        self.usage.extend(UsageEntry::parse(entry, idx));
+        self.tools.extend(ToolDurationEntry::parse(entry, idx));
+    }
 }
 
 pub struct SessionStore {
     dir: PathBuf,
-    gate: Mutex<()>,
+    // Cache physical line counts by file length. Multiple app instances can append to
+    // the same history, so validate the byte length before reusing a count.
+    line_counts: Mutex<HashMap<PathBuf, (u64, usize)>>,
 }
 impl SessionStore {
     pub fn new(root: &Path) -> Result<Self> {
@@ -27,54 +45,44 @@ impl SessionStore {
         private_dir(&dir)?;
         Ok(Self {
             dir,
-            gate: Mutex::new(()),
+            line_counts: Mutex::new(HashMap::new()),
         })
     }
     fn path(&self, id: &str) -> Result<PathBuf> {
         Ok(self.dir.join(format!("{}.jsonl", component(id)?)))
     }
-    pub fn append(&self, id: &str, lines: &[String]) -> Result<AppendedEntries> {
+    pub fn append(&self, id: &str, lines: &[String]) -> Result<HistoryEntries> {
         let path = self.path(id)?;
-        let mut entries = AppendedEntries {
-            usage: Vec::new(),
-            assistant_ids: HashSet::new(),
-        };
+        let mut entries = HistoryEntries::default();
         for (idx, line) in lines.iter().enumerate() {
             let value: Value = serde_json::from_str(line)?;
             ensure!(
                 !line.contains(['\r', '\n']) && value.is_object(),
                 "invalid JSONL entry"
             );
-            if value["type"] == "message" && value["message"]["role"] == "assistant" {
-                if let Some(id) = value["id"].as_str() {
-                    entries.assistant_ids.insert(id.to_owned());
-                }
-            }
-            entries.usage.extend(UsageEntry::parse(&value, idx));
+            entries.collect(&value, idx);
         }
         if lines.is_empty() {
             return Ok(entries);
         }
-        let _g = self.gate.lock();
+        let mut counts = self.line_counts.lock();
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
         let len = file.metadata()?.len();
-        if len > 0 && entries.usage.iter().any(|entry| entry.id.is_none()) {
-            // Line numbers only link the stats index to history views.
-            // A write-only history can still accept the chat append.
-            match fs::File::open(&path).and_then(|f| {
-                BufReader::new(f)
-                    .split(b'\n')
-                    .try_fold(0usize, |n, line| line.map(|_| n + 1))
-            }) {
-                Ok(previous) => {
-                    for entry in &mut entries.usage {
-                        entry.line_index += previous;
-                    }
+        let previous = cached_count(&mut counts, &path, len);
+        match previous.as_ref() {
+            Ok(n) => {
+                for entry in &mut entries.tools {
+                    entry.line_index += n;
                 }
-                Err(e) => {
-                    log::warn!("Could not locate idless token usage in {id}: {e}");
-                    entries.usage.retain(|entry| entry.id.is_some());
+                for entry in &mut entries.usage {
+                    entry.line_index += n;
                 }
+            }
+            Err(error) => {
+                // Preserve the chat append even for write-only histories.
+                log::warn!("Could not locate anonymous entries in {id}: {error}");
+                entries.usage.retain(|e| e.id.is_some());
+                entries.tools.retain(|e| e.digest.is_none());
             }
         }
         let mut data = lines.join("\n");
@@ -86,26 +94,74 @@ impl SessionStore {
             file.set_len(len)?;
             return Err(e.into());
         }
-        Ok(entries)
-    }
-    pub fn usage_entries(&self, id: &str) -> Result<Vec<UsageEntry>> {
-        let _g = self.gate.lock();
-        let file = match fs::File::open(self.path(id)?) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut entries = Vec::new();
-        for (idx, line) in BufReader::new(file).split(b'\n').enumerate() {
-            match serde_json::from_slice(&line?) {
-                Ok(value) => entries.extend(UsageEntry::parse(&value, idx)),
-                Err(e) => log::warn!("Invalid history entry for {id} at line {}: {e}", idx + 1),
-            }
+        if let Ok(n) = previous {
+            counts.insert(path, (len + data.len() as u64, n + lines.len()));
         }
         Ok(entries)
     }
+    pub fn usage_entries(&self, id: &str) -> Result<HistoryEntries> {
+        let mut entries = HistoryEntries::default();
+        self.visit_entries(id, |idx, value| entries.collect(&value, idx))?;
+        Ok(entries)
+    }
+
+    fn visit_entries(&self, id: &str, mut visit: impl FnMut(usize, Value)) -> Result<()> {
+        let _guard = self.line_counts.lock();
+        let file = match fs::File::open(self.path(id)?) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for (idx, line) in BufReader::new(file).split(b'\n').enumerate() {
+            match serde_json::from_slice(&line?) {
+                Ok(value) => visit(idx, value),
+                Err(e) => log::warn!("Invalid history entry for {id} at line {}: {e}", idx + 1),
+            }
+        }
+        Ok(())
+    }
+    pub fn line_count(&self, id: &str) -> Result<usize> {
+        let mut counts = self.line_counts.lock();
+        let path = self.path(id)?;
+        match fs::metadata(&path) {
+            Ok(metadata) => Ok(cached_count(&mut counts, &path, metadata.len())?),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn estimate_context_usage(
+        &self,
+        id: &str,
+        expected_model: Option<&str>,
+        snapshot: Option<(&SessionContextUsage, Option<usize>)>,
+    ) -> Result<Option<SessionContextUsage>> {
+        self.estimate_context_usage_up_to(id, None, expected_model, snapshot)
+    }
+
+    pub fn estimate_context_usage_up_to(
+        &self,
+        id: &str,
+        max_lines: Option<usize>,
+        expected_model: Option<&str>,
+        snapshot: Option<(&SessionContextUsage, Option<usize>)>,
+    ) -> Result<Option<SessionContextUsage>> {
+        let mut entries = Vec::new();
+        self.visit_entries(id, |line, entry| {
+            if max_lines.is_none_or(|limit| line < limit)
+                && entry.is_object()
+                && entry["type"] != "session"
+            {
+                entries.push((line, entry));
+            }
+        })?;
+        Ok(context_estimate::from_entries(
+            &entries,
+            expected_model,
+            snapshot,
+        ))
+    }
     pub fn contents(&self, id: &str) -> Result<String> {
-        let _g = self.gate.lock();
+        let _g = self.line_counts.lock();
         match fs::read_to_string(self.path(id)?) {
             Ok(s) => Ok(s),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
@@ -207,8 +263,9 @@ impl SessionStore {
     }
 
     pub fn write_lines(&self, id: &str, lines: &[String]) -> Result<()> {
-        let _gate = self.gate.lock();
+        let mut counts = self.line_counts.lock();
         let path = self.path(id)?;
+        counts.remove(&path);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -228,8 +285,10 @@ impl SessionStore {
     }
 
     pub fn remove(&self, id: &str) -> Result<()> {
-        let _g = self.gate.lock();
-        if let Err(e) = fs::remove_file(self.path(id)?) {
+        let mut counts = self.line_counts.lock();
+        let path = self.path(id)?;
+        counts.remove(&path);
+        if let Err(e) = fs::remove_file(path) {
             if e.kind() != ErrorKind::NotFound {
                 return Err(e.into());
             }
@@ -430,6 +489,25 @@ fn fork_path(entries: &[Value], target: usize, version: u64) -> Result<Vec<usize
     anyhow::bail!("Cannot fork before all tool results have been recorded on the selected branch")
 }
 
+fn cached_count(
+    counts: &mut HashMap<PathBuf, (u64, usize)>,
+    path: &Path,
+    len: u64,
+) -> std::io::Result<usize> {
+    if len == 0 {
+        return Ok(0);
+    }
+    if let Some((_, n)) = counts.get(path).filter(|(bytes, _)| *bytes == len) {
+        return Ok(*n);
+    }
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let mut count = 0;
+    while reader.skip_until(b'\n')? != 0 {
+        count += 1;
+    }
+    counts.insert(path.to_owned(), (len, count));
+    Ok(count)
+}
 fn content(v: &Value, kind: &str) -> String {
     if let Some(s) = v.as_str() {
         return if kind == "text" {

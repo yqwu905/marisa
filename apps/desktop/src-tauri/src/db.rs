@@ -312,6 +312,9 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
             .collect()
     }
     pub fn delete(&self, t: Table, id: &str) -> Result<bool> {
+        if matches!(t, Sessions | Folders | Projects) {
+            return Ok(self.delete_cascade(t, id, &ExpectedRole::default())?.0);
+        }
         Ok(self
             .0
             .lock()
@@ -414,7 +417,9 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         id: &str,
         title: Option<String>,
         turn: &TurnLock,
-    ) -> Result<Value> {
+        current_lines: Option<usize>,
+        conversation_tokens: Option<i64>,
+    ) -> Result<(Value, Option<SessionContextUsage>)> {
         ensure!(
             turn.session_id() == id,
             "Turn lock belongs to another session"
@@ -440,8 +445,104 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
             }
         }
         let saved = save_checked::<AgentSessionRecord>(&tx, Sessions, chat)?;
+        struct StoredSnapshot {
+            context_window: Option<i64>,
+            conversation_tokens: Option<i64>,
+            model: Option<String>,
+            line_count: usize,
+        }
+        let existing = tx
+            .query_row(
+                "SELECT context_window, conversation_tokens, model, jsonl_line_count
+                 FROM session_context_snapshots WHERE session_id = ?1",
+                [id],
+                |r| {
+                    Ok(StoredSnapshot {
+                        context_window: r.get(0)?,
+                        conversation_tokens: r.get(1)?,
+                        model: r.get(2)?,
+                        line_count: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        let invalidated = if let Some(stored) = existing {
+            let lines = current_lines.map_or(stored.line_count, |n| stored.line_count.max(n));
+            let conv = conversation_tokens.or(stored.conversation_tokens);
+            let updated_at = now();
+            let revision: i64 = tx.query_row(
+                "UPDATE session_context_snapshots
+                 SET used_tokens = ?2,
+                     system_prompt_tokens = NULL,
+                     tool_definitions_tokens = NULL,
+                     conversation_tokens = ?3,
+                     is_estimated = 1,
+                     input_signature = NULL,
+                     updated_at = ?4,
+                     jsonl_line_count = ?5,
+                     revision = revision + 1,
+                     live_revision = revision + 1
+                 WHERE session_id = ?1
+                 RETURNING revision",
+                params![id, conv, conv, updated_at, lines],
+                |r| r.get(0),
+            )?;
+            Some(SessionContextUsage {
+                revision: Some(revision),
+                fallback_seq: None,
+                input_signature: None,
+                used_tokens: conv,
+                context_window: stored.context_window,
+                system_prompt_tokens: None,
+                tool_definitions_tokens: None,
+                conversation_tokens: conv,
+                model: stored.model,
+                is_estimated: true,
+                updated_at: Some(updated_at),
+            })
+        } else if let Some(lines) = current_lines.filter(|&n| n > 0) {
+            let project = Self::read(&tx, Projects, field(&saved, "projectId")?)?;
+            let model = saved["model"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| project["defaultModel"].as_str().filter(|s| !s.is_empty()))
+                .map(str::to_owned);
+            let updated_at = now();
+            let revision: i64 = tx.query_row(
+                "INSERT INTO session_context_snapshots
+                     (session_id, used_tokens, context_window, system_prompt_tokens,
+                      tool_definitions_tokens, conversation_tokens, model, is_estimated,
+                      updated_at, jsonl_line_count, revision, live_revision, input_signature)
+                     VALUES (?1, ?2, NULL, NULL, NULL, ?3, ?4, 1, ?5, ?6, 1, 1, NULL)
+                     RETURNING revision",
+                params![
+                    id,
+                    conversation_tokens,
+                    conversation_tokens,
+                    model,
+                    updated_at,
+                    lines
+                ],
+                |r| r.get(0),
+            )?;
+            Some(SessionContextUsage {
+                revision: Some(revision),
+                fallback_seq: None,
+                input_signature: None,
+                used_tokens: conversation_tokens,
+                context_window: None,
+                system_prompt_tokens: None,
+                tool_definitions_tokens: None,
+                conversation_tokens,
+                model,
+                is_estimated: true,
+                updated_at: Some(updated_at),
+            })
+        } else {
+            None
+        };
         tx.commit()?;
-        Ok(saved)
+        Ok((saved, invalidated))
     }
     pub fn restore_session_config(
         &self,
@@ -718,7 +819,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         Self::approval_mode(&self.0.lock(), host, requested)
     }
     // The chain starts with the session itself and ends with its root.
-    fn lineage_in(c: &Connection, id: &str) -> Result<Vec<String>> {
+    pub(crate) fn lineage_in(c: &Connection, id: &str) -> Result<Vec<String>> {
         let mut next = Some(id.to_owned());
         let mut chain = Vec::new();
         while let Some(id) = next {
@@ -760,6 +861,13 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         let mut connection = self.0.lock();
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ids = Self::cascade_sessions_in(&tx, table, id, expected)?;
+        // Existing databases may predate the foreign key on tool_execution_durations.
+        for session in &ids {
+            tx.execute(
+                "DELETE FROM tool_execution_durations WHERE session_id=?1",
+                [session],
+            )?;
+        }
         let deleted = tx.execute(&format!("DELETE FROM {} WHERE id=?1", table.name()), [id])? != 0;
         tx.commit()?;
         Ok((deleted, ids))

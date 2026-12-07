@@ -25,6 +25,7 @@ import type {
   ProjectTask,
   PromptReference,
   PromptSkillInvocation,
+  SessionContextUsage,
   SessionTodoState,
   SessionTokenStats,
   SkillCatalogItem,
@@ -36,6 +37,7 @@ import type {
   ForkSessionRequest,
   LiveStreamingSpeed,
 } from "../state/useMarisaStore";
+import type { ModelOption } from "../lib/modelOptions";
 import {
   isSubagentActiveStatus,
   resolveSubagentName,
@@ -72,6 +74,7 @@ import {
   type ComposerDraft,
 } from "../lib/composer";
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
+import { ComposerContextStatus } from "./ComposerContextStatus";
 import { UserMessageContent } from "./UserMessageContent";
 import { MessageActionBar } from "./MessageActionBar";
 import {
@@ -89,8 +92,11 @@ export interface SubagentDetailPanelProps {
   messagesBySession: Record<string, ChatMessageView[]>;
   todosBySession: Record<string, SessionTodoState>;
   sessionStatsBySession: Record<string, SessionTokenStats>;
+  contextUsageBySession?: Record<string, SessionContextUsage>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
   streamingMessageIdBySession?: Record<string, string>;
+  modelCatalog?: ReadonlyMap<string, ModelOption>;
+  projectModel?: string | null;
   pendingQuestions: AskUserQuestionRequest[];
   pendingApprovals: ApprovalRequest[];
   folderMap: ReadonlyMap<string, ProjectFolder>;
@@ -143,8 +149,11 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   messagesBySession,
   todosBySession,
   sessionStatsBySession,
+  contextUsageBySession = {},
   liveSpeedBySession,
   streamingMessageIdBySession,
+  modelCatalog,
+  projectModel = null,
   pendingQuestions,
   pendingApprovals,
   folderMap,
@@ -183,7 +192,12 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   const messages = messagesBySession[subId] ?? [];
   const todoState = todosBySession[subId];
   const sessionStats = sessionStatsBySession[subId] ?? null;
+  const liveContextUsage = contextUsageBySession[subId] ?? null;
   const liveSpeed = liveSpeedBySession[subId] ?? null;
+  const effectiveModelId = subSession.model ?? projectModel ?? null;
+  const effectiveModelOption = effectiveModelId
+    ? modelCatalog?.get(effectiveModelId) ?? null
+    : null;
 
   const status = subSession.status;
   const isActive = isSubagentActiveStatus(status);
@@ -922,6 +936,20 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
             </div>
 
             <div className="ml-auto flex items-center gap-1.5">
+              <ComposerContextStatus
+                sessionId={subId}
+                sessionStats={sessionStats}
+                liveContextUsage={liveContextUsage}
+                liveSpeed={liveSpeed}
+                effectiveModelOption={effectiveModelOption}
+                modelCatalog={modelCatalog}
+                onOpen={() => {
+                  if (!sessionStats) {
+                    void onLoadTokenStats(subId).catch(() => {});
+                  }
+                }}
+                compact
+              />
               {isActive ? (
                 <>
                   <button

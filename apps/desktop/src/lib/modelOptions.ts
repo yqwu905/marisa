@@ -86,6 +86,7 @@ export function buildModelOptions(builtins: ModelCatalogItem[], settings: ModelS
         id: model.id,
         name: model.name || model.id,
         hasAuth: true,
+        contextWindow: model.contextWindow > 0 ? model.contextWindow : null,
         custom: model,
       };
       catalog.set(option.fullId, option);

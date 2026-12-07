@@ -542,6 +542,20 @@ export interface TokenStatsTimeBucket extends TokenUsageCounts {
   avgOutputTokensPerSec: number | null;
 }
 
+export interface SessionContextUsage {
+  revision?: number | null;
+  fallbackSeq?: number | null;
+  inputSignature?: string | null;
+  usedTokens: number | null;
+  contextWindow: number | null;
+  systemPromptTokens: number | null;
+  toolDefinitionsTokens: number | null;
+  conversationTokens: number | null;
+  model: string | null;
+  isEstimated: boolean;
+  updatedAt: string | null;
+}
+
 export interface SessionTokenStats {
   sessionId: string;
   direct: TokenUsageCounts;
@@ -555,6 +569,9 @@ export interface SessionTokenStats {
   peakOutputTokensPerSec: number | null;
   avgTtftMs: number | null;
   totalDurationMs: number;
+  modelDurationMs: number;
+  toolDurationMs: number;
+  contextUsage: SessionContextUsage | null;
   byModel: TokenStatsBreakdownItem[];
   lastUpdatedAt: string | null;
 }
@@ -624,6 +641,7 @@ export interface ChatMessageView {
 export type TurnOutcome = "completed" | "failed" | "aborted";
 
 export type SessionEventPayload =
+  | { kind: "context_updated"; contextUsage: SessionContextUsage; contextSeq?: number }
   | {
       kind: "status_changed";
       status: SessionStatus;
@@ -670,6 +688,7 @@ export type SessionEventPayload =
   | { kind: "tool_update"; toolCallId: string; outputDelta: string }
   | {
       kind: "tool_end";
+      durationMs?: number | null;
       toolCallId: string;
       toolName: string;
       output: string;
@@ -753,6 +772,7 @@ export type CodexLoginStatus =
 export type SubscriptionCli = "claude" | "gemini";
 
 export interface ModelCatalogItem {
+  contextWindow?: number | null;
   provider: string;
   id: string;
   fullId: string;

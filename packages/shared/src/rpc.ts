@@ -1,7 +1,7 @@
 import type {
   AgentSessionRecord,
   AskUserQuestionRequest, AskUserQuestionResponse, SessionTodoState, SessionStatus, SubagentSummaryRecord,
-  SessionContextResult, SessionScope, SessionSummaryRecord,
+  SessionContextResult, SessionContextUsage, SessionScope, SessionSummaryRecord,
   ApprovalDecision,
   ApprovalMode,
   ApprovalRequest,
@@ -118,7 +118,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -150,6 +150,7 @@ export interface RuntimeRpcMethods {
   "session.open": {
     params: {
       readOnly?: boolean;
+      emitContextUpdates?: boolean;
       mainSessionContext?: string | null;
       effectiveModel?: string | null;
       effectiveThinkingLevel?: string | null;
@@ -201,7 +202,7 @@ export interface RuntimeRpcMethods {
       approvalMode?: ApprovalMode;
       smartApprovalModel?: string | null;
     };
-    result: { ok: boolean };
+    result: { ok: boolean; contextUsage?: SessionContextUsage; contextSeq?: number };
   };
   "session.close": {
     params: { sessionId: string };

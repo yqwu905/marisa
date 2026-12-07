@@ -43,10 +43,13 @@ impl std::fmt::Display for RpcUnsentError {
 
 impl std::error::Error for RpcUnsentError {}
 
+type PendingReply = oneshot::Sender<Result<(Value, u64)>>;
+
 struct Inner {
     send: mpsc::Sender<Vec<u8>>,
-    pending: Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>,
+    pending: Mutex<HashMap<String, PendingReply>>,
     seq: AtomicU64,
+    frame_seq: AtomicU64,
     request_timeout: Duration,
     cancel: CancellationToken,
 }
@@ -82,6 +85,7 @@ impl Peer {
             send: tx,
             pending: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
+            frame_seq: AtomicU64::new(0),
             request_timeout,
             cancel: cancel.clone(),
         }));
@@ -110,6 +114,7 @@ impl Peer {
                     break;
                 }
                 let Some(inner) = weak.upgrade() else { break };
+                let frame_seq = inner.frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 if let Some(method) = v.get("method") {
                     let Some(m) = method.as_str() else { break };
                     if v.get("result").is_some() || v.get("error").is_some() {
@@ -143,7 +148,7 @@ impl Peer {
                     let reply = inner.pending.lock().remove(id);
                     if let Some(tx) = reply {
                         let r = match (v.get("result"), v.get("error")) {
-                            (Some(result), None) => Ok(result.clone()),
+                            (Some(result), None) => Ok((result.clone(), frame_seq)),
                             (None, Some(e)) if e["code"].is_i64() && e["message"].is_string() => {
                                 Err(RpcResponseError(e["message"].as_str().unwrap().into()).into())
                             }
@@ -180,7 +185,13 @@ impl Peer {
     pub fn close(&self) {
         self.0.cancel.cancel()
     }
+    pub fn current_frame_seq(&self) -> u64 {
+        self.0.frame_seq.load(Ordering::Acquire)
+    }
     pub async fn request(&self, m: &str, p: Value) -> Result<Value> {
+        self.request_with_seq(m, p).await.map(|(v, _)| v)
+    }
+    pub async fn request_with_seq(&self, m: &str, p: Value) -> Result<(Value, u64)> {
         let deadline = Instant::now() + self.0.request_timeout;
         if !self.alive() {
             return Err(RpcUnsentError("runtime disconnected".into()).into());
@@ -264,6 +275,7 @@ mod tests {
             send,
             pending: Mutex::default(),
             seq: AtomicU64::new(1),
+            frame_seq: AtomicU64::new(0),
             request_timeout: Duration::from_millis(20),
             cancel: CancellationToken::new(),
         }));

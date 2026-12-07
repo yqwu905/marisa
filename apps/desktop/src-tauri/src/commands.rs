@@ -366,7 +366,7 @@ pub async fn get_session_messages(c: App<'_>, session_id: String) -> Reply<Vec<C
 }
 #[tauri::command]
 pub async fn get_session_token_stats(c: App<'_>, session_id: String) -> Reply<SessionTokenStats> {
-    Ok(c.db.session_token_stats(&session_id)?)
+    Ok(c.session_token_stats(&session_id)?)
 }
 #[tauri::command]
 pub async fn get_global_token_stats(

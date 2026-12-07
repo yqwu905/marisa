@@ -698,6 +698,25 @@ pub struct TokenStatsTimeBucket {
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SessionContextUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_seq: Option<i64>,
+    #[serde(default, skip_serializing)]
+    pub input_signature: Option<String>,
+    pub used_tokens: Option<i64>,
+    pub context_window: Option<i64>,
+    pub system_prompt_tokens: Option<i64>,
+    pub tool_definitions_tokens: Option<i64>,
+    pub conversation_tokens: Option<i64>,
+    pub model: Option<String>,
+    pub is_estimated: bool,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionTokenStats {
     pub session_id: String,
     pub direct: TokenUsageCounts,
@@ -711,6 +730,12 @@ pub struct SessionTokenStats {
     pub peak_output_tokens_per_sec: Option<f64>,
     pub avg_ttft_ms: Option<f64>,
     pub total_duration_ms: i64,
+    #[serde(default)]
+    pub model_duration_ms: i64,
+    #[serde(default)]
+    pub tool_duration_ms: i64,
+    #[serde(default)]
+    pub context_usage: Option<SessionContextUsage>,
     pub by_model: Vec<TokenStatsBreakdownItem>,
     pub last_updated_at: Option<String>,
 }
@@ -850,6 +875,13 @@ pub enum TurnOutcome {
 #[serde(rename_all = "camelCase")]
 #[serde(tag = "kind", rename_all_fields = "camelCase")]
 pub enum SessionEventPayload {
+    #[serde(rename = "context_updated")]
+    ContextUpdated {
+        #[serde(rename = "contextUsage")]
+        context_usage: SessionContextUsage,
+        #[serde(rename = "contextSeq", default, skip_serializing)]
+        context_seq: Option<u64>,
+    },
     #[serde(rename = "status_changed")]
     StatusChanged {
         status: SessionStatus,
@@ -912,6 +944,8 @@ pub enum SessionEventPayload {
     },
     #[serde(rename = "tool_end")]
     ToolEnd {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<i64>,
         tool_call_id: String,
         tool_name: String,
         output: String,
@@ -1036,6 +1070,8 @@ pub struct TerminalOutputEvent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCatalogItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
     pub provider: String,
     pub id: String,
     pub full_id: String,

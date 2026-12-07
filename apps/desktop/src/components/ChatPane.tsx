@@ -32,6 +32,7 @@ import type {
   ProjectTask,
   PromptReference,
   PromptSkillInvocation,
+  SessionContextUsage,
   SessionTodoState,
   SessionTokenStats,
   SkillCatalogItem,
@@ -79,6 +80,7 @@ import {
   type TrackedPromptReference,
 } from "../lib/composer";
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
+import { ComposerContextStatus } from "./ComposerContextStatus";
 import { UserMessageContent } from "./UserMessageContent";
 import { ChatTurnNavigator } from "./ChatTurnNavigator";
 import { MessageActionBar } from "./MessageActionBar";
@@ -103,6 +105,7 @@ interface ChatPaneProps {
   todosBySession: Record<string, SessionTodoState>;
   todoCompletedHiddenBySession: Record<string, number[]>;
   sessionStats: SessionTokenStats | null;
+  contextUsage?: SessionContextUsage | null;
   sessionStatsBySession: Record<string, SessionTokenStats>;
   sessionStatsLoading: boolean;
   sessionStatsError: string | null;
@@ -179,6 +182,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   todosBySession,
   todoCompletedHiddenBySession,
   sessionStats,
+  contextUsage = null,
   sessionStatsBySession,
   sessionStatsLoading,
   sessionStatsError,
@@ -629,7 +633,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
   const currentModel = session.model ? modelCatalog.get(session.model) : undefined;
   const inheritedModel = projectModel ? modelCatalog.get(projectModel) : undefined;
-  const customModel = (currentModel ?? (!session.model ? inheritedModel : undefined))?.custom;
+  const effectiveModelOption = currentModel ?? (!session.model ? inheritedModel : undefined);
+  const customModel = effectiveModelOption?.custom;
   const levels = customModel?.thinkingLevels ?? THINKING_LEVELS;
   const defaultThinking = customModel?.defaultThinkingLevel ?? "medium";
   const currentThinking = session.thinkingLevel ?? defaultThinking;
@@ -1376,6 +1381,21 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 className="h-7 shrink-0"
                 onChange={(thinkingLevel) => {
                   void onUpdateConfig(session.id, { thinkingLevel }).catch(() => {});
+                }}
+              />
+
+              {/* Context Status */}
+              <ComposerContextStatus
+                sessionId={session.id}
+                sessionStats={sessionStats}
+                liveContextUsage={contextUsage}
+                liveSpeed={liveSpeed}
+                effectiveModelOption={effectiveModelOption}
+                modelCatalog={modelCatalog}
+                onOpen={() => {
+                  if (!sessionStats && !sessionStatsLoading) {
+                    onRetrySessionStats(session.id);
+                  }
                 }}
               />
 

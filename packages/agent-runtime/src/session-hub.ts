@@ -4,7 +4,7 @@ import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, toNamespacedPath } from "node:path";
 import { stat } from "node:fs/promises";
 import {
-  createAgentSession, createBashToolDefinition, createEditToolDefinition, createFindToolDefinition,
+  calculateContextTokens, createAgentSession, createBashToolDefinition, createEditToolDefinition, createFindToolDefinition,
   createGrepToolDefinition, createLsToolDefinition, createReadToolDefinition, createWriteToolDefinition,
   DefaultResourceLoader, defineTool, getAgentDir, ModelRuntime, type Skill,
   SessionManager, SettingsManager, type AgentSession, type AgentSessionEvent, type FileEntry, type ToolDefinition,
@@ -12,11 +12,12 @@ import {
 // Pi 1.8 does not re-export the resolver that its SDK uses for new sessions.
 import { findInitialModel } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/model-resolver.js";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { MessageTokenUsage, RuntimeRpcMethods, SessionEventPayload, SessionSkillEntry } from "@marisa/shared";
+import type { MessageTokenUsage, RuntimeRpcMethods, SessionContextUsage, SessionEventPayload, SessionSkillEntry } from "@marisa/shared";
 import { ApprovalPolicy, guardedTools, modelClassifier } from "./approval.js";
 import { HostClient } from "./host-client.js";
 import { isExtensionTool, mcpExtensions, mcpToolPatterns, testMcpConnection } from "./mcp.js";
 import { CodexLogin } from "./codex-login.js";
+import { contextInputs, measureContextUsage, modelContextWindow, modelId, recordContextInputs } from "./context-usage.js";
 import { orientation } from "./prompt.js";
 import {
   bashProxyHook, CUSTOM_PROVIDER_PREFIX, customThinkingLevel, installLocalModelGateway,
@@ -96,6 +97,8 @@ interface Live {
   beginPrompt(): (error?: string) => void;
   reportPromptError(message: string): void;
   flush(): void;
+  nextContext(): { contextUsage: SessionContextUsage; contextSeq: number } | undefined;
+  emitContext(): void;
   emit(payload: SessionEventPayload): void;
 }
 
@@ -123,7 +126,7 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, serverBash: true, sideChat: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, serverBash: true, sideChat: true, contextUsage: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar" }),
       "runtime.testMcpServer": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "MCP connection tests require a local sidecar");
         const test = testMcpConnection(p, this.agentDir, () => this.runtime(), this.mcpShutdown.signal);
@@ -196,8 +199,8 @@ export class SessionHub {
 
   private async models() {
     const runtime = await this.runtime();
-    return runtime.getModels().filter(model => !model.provider.startsWith(CUSTOM_PROVIDER_PREFIX)).map(({ provider, id, name }) => ({
-      provider, id, name, fullId: provider + "/" + id, hasAuth: runtime.hasConfiguredAuth(provider),
+    return runtime.getModels().filter(model => !model.provider.startsWith(CUSTOM_PROVIDER_PREFIX)).map(({ provider, id, name, contextWindow }) => ({
+      provider, id, name, contextWindow: modelContextWindow(contextWindow), fullId: provider + "/" + id, hasAuth: runtime.hasConfiguredAuth(provider),
     }));
   }
 
@@ -255,12 +258,17 @@ export class SessionHub {
         !isDeepStrictEqual(p.proxyConfig ?? null, live.params.proxyConfig ?? null)) {
       throw new RpcError(-32602, "Session binding changed. Close the session before reopening it.");
     }
-    if (p.effectiveModel !== undefined || p.effectiveThinkingLevel !== undefined) {
-      await this.withSession(id, bound => this.applyTurnSettings(bound, p));
+    if (p.effectiveModel !== undefined || p.effectiveThinkingLevel !== undefined || p.mainSessionContext !== undefined || p.emitContextUpdates !== undefined) {
+      await this.withSession(id, async bound => {
+        if (p.emitContextUpdates !== undefined) bound.params.emitContextUpdates = p.emitContextUpdates;
+        if (p.effectiveModel !== undefined || p.effectiveThinkingLevel !== undefined) await this.applyTurnSettings(bound, p);
+        if (p.mainSessionContext !== undefined) bound.params.mainSessionContext = p.mainSessionContext;
+        bound.flush();
+        bound.emitContext();
+      });
     }
-    if (p.mainSessionContext !== undefined) live.params.mainSessionContext = p.mainSessionContext;
     const { pi } = live;
-    return { sessionId: id, model: pi.model ? pi.model.provider + "/" + pi.model.id : null };
+    return { sessionId: id, model: modelId(pi.model?.provider, pi.model?.id) };
   }
 
   private async createForOpen(p: Open, entries: FileEntry[]) {
@@ -306,14 +314,16 @@ export class SessionHub {
       const pendingMessageIds = new WeakMap<object, string>();
       const pendingTimings = new WeakMap<object, { messageId: string; usage: MessageTokenUsage }>();
       const pendingSideContexts = new WeakMap<object, string>();
+      const pendingContextInputs = new WeakMap<object, string>();
       let cursor = manager.getEntryCount();
       let needsHeader = entries.length === 0;
       const flush = () => {
         if (!needsHeader && manager.getEntryCount() === cursor) return;
-        const added = manager.getEntries().slice(cursor);
+        let added = manager.getEntries().slice(cursor);
         const entryTimings = [];
         const entryMessageIds = [];
         const entrySideContexts = [];
+        let appendedInputs = false;
         for (const entry of added) {
           if (entry.type !== "message" || entry.message.role !== "assistant" || !entry.id) continue;
           assistantEntryIds.set(entry.message, entry.id);
@@ -334,7 +344,14 @@ export class SessionHub {
           } else if (readOnly && lastProjectedSideContext !== undefined) {
             entrySideContexts.push({ entryId: entry.id, mainContext: lastProjectedSideContext });
           }
+          const signature = pendingContextInputs.get(entry.message);
+          if (signature !== undefined) {
+            recordContextInputs(manager, entry.id, signature);
+            pendingContextInputs.delete(entry.message);
+            appendedInputs = true;
+          }
         }
+        if (appendedInputs) added = manager.getEntries().slice(cursor);
         const lines = (needsHeader ? [manager.getHeader(), ...added] : added).map(e => JSON.stringify(e));
         this.host.emit("event.jsonlAppend", {
           sessionId: session.id, lines, batchId: randomUUID(), entryTimings, entryMessageIds,
@@ -377,6 +394,7 @@ export class SessionHub {
       if (!readOnly) tools.push(questions.tool(this.host, {
         sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
       }, currentTurn));
+      let effectivePromptBase: string | undefined;
       const sideSystemPrompt = (base: string) => {
         const mainCtx = params.mainSessionContext || inheritedMainContext;
         return mainCtx
@@ -448,6 +466,7 @@ export class SessionHub {
           });
           extension.on("before_agent_start", e => {
             const base = orientation(session, context, readOnly) + "\n\n" + e.systemPrompt;
+            effectivePromptBase = base;
             if (!readOnly) return { systemPrompt: sideSystemPrompt(base) };
             sidePromptBase = base;
             lastProjectedSideContext = params.mainSessionContext ?? "";
@@ -469,19 +488,26 @@ export class SessionHub {
       if (session.sessionKind === "standard") {
         pi.setActiveToolsByName([...names, ...(mcp ? ["tool_search", ...pi.getActiveToolNames().filter(isExtensionTool)] : [])]);
       }
-      if (readOnly) {
-        // Pi runs before_agent_start once per run. A queued steer or follow-up
-        // can share that run, so append the latest snapshot to the projected
-        // system prompt for each model request, after Pi's own projection.
-        const projectContext = pi.agent.transformContext;
-        pi.agent.transformContext = async (messages, signal) => {
-          const projected = projectContext ? await projectContext(messages, signal) : messages;
-          const head = projected[0];
-          if (head?.role !== "system" || sidePromptBase === undefined) return projected;
-          lastProjectedSideContext = params.mainSessionContext ?? "";
-          return [{ ...head, content: sideSystemPrompt(sidePromptBase) }, ...projected.slice(1)];
-        };
-      }
+      const agentSession = pi;
+      const responseInputs = new WeakMap<object, string>();
+      let requestSignature: string | undefined;
+      const currentPrompt = () => {
+        const base = effectivePromptBase ?? orientation(session, context, readOnly) + "\n\n" + agentSession.systemPrompt;
+        return sideSystemPrompt(base);
+      };
+      // Pi runs before_agent_start once per run. A queued steer or follow-up
+      // can share that run, so append the latest snapshot to the projected
+      // system prompt for each model request, after Pi's own projection.
+      const projectContext = pi.agent.transformContext;
+      pi.agent.transformContext = async (messages, signal) => {
+        const projected = projectContext ? await projectContext(messages, signal) : messages;
+        const prompt = currentPrompt();
+        requestSignature = contextInputs(agentSession, prompt).signature;
+        const head = projected[0];
+        if (!readOnly || head?.role !== "system" || sidePromptBase === undefined) return projected;
+        lastProjectedSideContext = params.mainSessionContext ?? "";
+        return [{ ...head, content: sideSystemPrompt(sidePromptBase) }, ...projected.slice(1)];
+      };
       const active = new Set(pi.getActiveToolNames());
       if (names.some(name => !active.has(name)) || [...active].some(name => !names.includes(name) && !(mcp && isExtensionTool(name)))) throw new Error("Pi tool registration mismatch");
       const translate = eventTranslator(emit, message => assistantEntryIds.get(message),
@@ -515,7 +541,24 @@ export class SessionHub {
         promptFinished = finish;
         return finish;
       };
-      const live = { pi, params, approval, questions, flush, emit, beginPrompt, reportPromptError, acceptingQueue: false, activeTurn: () => turnId, workspaceHandle, workspaceSkills, userSkills };
+      let contextSeq = 0;
+      let previousContext: Omit<ReturnType<typeof measureContextUsage>, "updatedAt"> | undefined;
+      const nextContext = () => {
+        if (params.emitContextUpdates !== true) {
+          previousContext = undefined;
+          return undefined;
+        }
+        const contextUsage = measureContextUsage(agentSession, currentPrompt(), responseInputs);
+        const { updatedAt, ...values } = contextUsage;
+        if (isDeepStrictEqual(values, previousContext)) return undefined;
+        previousContext = values;
+        return { contextUsage, contextSeq: ++contextSeq };
+      };
+      const emitContext = () => {
+        const next = nextContext();
+        if (next) emit({ kind: "context_updated", ...next });
+      };
+      const live = { pi, params, approval, questions, flush, emit, nextContext, emitContext, beginPrompt, reportPromptError, acceptingQueue: false, activeTurn: () => turnId, workspaceHandle, workspaceSkills, userSkills };
       pi.subscribe(event => {
         // Pi drains its queues before agent_end and may run post-turn handlers
         // before isIdle changes. Input arriving in that interval needs a resume.
@@ -536,10 +579,32 @@ export class SessionHub {
           if (promptFinished) pendingSettlement = event;
           else if (turnId !== undefined) settle(event);
         } else translate(event);
+        if (event.type === "message_end") {
+          const message = event.message;
+          const requestSig = message.role === "assistant" ? requestSignature : undefined;
+          if (message.role === "assistant") requestSignature = undefined;
+          const usage = message.role === "assistant" && message.usage ? calculateContextTokens(message.usage) : 0;
+          const signature = message.role === "assistant" && requestSig !== undefined &&
+            message.stopReason !== "error" && message.stopReason !== "aborted" &&
+            Number.isFinite(usage) && usage > 0
+            ? requestSig
+            : undefined;
+          if (signature !== undefined) {
+            responseInputs.set(message, signature);
+            pendingContextInputs.set(message, signature);
+          }
+          // Pi persists this message synchronously after notifying subscribers.
+          queueMicrotask(() => {
+            if (this.closing.has(session.id)) return;
+            flush();
+            emitContext();
+          });
+        } else if (event.type === "compaction_end" || event.type === "turn_end") emitContext();
       });
       if (!this.closing.has(session.id)) {
         flush();
         emit({ kind: "status_changed", status: "idle" });
+        emitContext();
         if (initialTodos.tasks.length) emit({ kind: "todo_updated", ...initialTodos });
       }
       return live;
@@ -603,11 +668,15 @@ export class SessionHub {
     if (p.streamingBehavior && live.params.session.scope === "subagent") {
       return this.queue(live, p.text, p.streamingBehavior);
     }
-    if ((live.pi.isIdle || p.streamingBehavior) &&
-        (p.effectiveModel !== undefined || p.effectiveThinkingLevel !== undefined || p.customModelGateway !== undefined)) {
-      await this.applyTurnSettings(live, p);
+    const updateSettings = (live.pi.isIdle || p.streamingBehavior) &&
+      (p.effectiveModel !== undefined || p.effectiveThinkingLevel !== undefined || p.customModelGateway !== undefined);
+    if (updateSettings) await this.applyTurnSettings(live, p);
+    const contextChanged = p.mainSessionContext !== undefined && p.mainSessionContext !== live.params.mainSessionContext;
+    if (contextChanged) live.params.mainSessionContext = p.mainSessionContext;
+    if (updateSettings || contextChanged) {
+      live.flush();
+      live.emitContext();
     }
-    if (p.mainSessionContext !== undefined) live.params.mainSessionContext = p.mainSessionContext;
     const promptText = expandSkillPrompt(p.text, live.workspaceHandle, live.workspaceSkills, live.userSkills);
     return new Promise<{ accepted: boolean }>((resolve, reject) => {
       let accepted = false;
@@ -651,13 +720,16 @@ export class SessionHub {
       }
     }
     flush();
+    const next = p.model !== undefined || p.thinkingLevel !== undefined
+      ? live.nextContext()
+      : undefined;
     this.updateApprovalModel(live, p.smartApprovalModel);
     // An explicit RPC rejection must leave the previous approval policy in force.
     if (p.approvalMode) {
       params.session.approvalMode = p.approvalMode;
       approval.setMode(p.approvalMode);
     }
-    return { ok: true };
+    return next ? { ok: true, ...next } : { ok: true };
   }
 
   private async dispose(id: string, pi: AgentSession, workspaceHandle?: WorkspaceSkillHandle) {

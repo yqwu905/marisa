@@ -1578,6 +1578,11 @@ export const App: React.FC = () => {
                   todosBySession={store.todosBySession}
                   todoCompletedHiddenBySession={store.todoCompletedHiddenBySession}
                   sessionStats={activeSessionStats}
+                  contextUsage={
+                    activeSession
+                      ? store.contextUsageBySession[activeSession.id] ?? null
+                      : null
+                  }
                   sessionStatsBySession={store.sessionStatsBySession}
                   sessionStatsLoading={
                     activeSession
@@ -1882,6 +1887,7 @@ export const App: React.FC = () => {
               selectedSubagentRun={selectedSubagentRun}
               todosBySession={store.todosBySession}
               sessionStatsBySession={store.sessionStatsBySession}
+              contextUsageBySession={store.contextUsageBySession}
               pendingQuestions={store.pendingQuestions}
               pendingApprovals={store.pendingApprovals}
               folderMap={activeFolderMap}

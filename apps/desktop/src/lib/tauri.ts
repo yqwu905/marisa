@@ -504,6 +504,7 @@ const mockState: {
       fullId: "anthropic/claude-sonnet-4-5",
       name: "Claude Sonnet 4.5",
       hasAuth: true,
+      contextWindow: 200_000,
     },
     {
       provider: "openai",
@@ -511,6 +512,7 @@ const mockState: {
       fullId: "openai/gpt-5",
       name: "GPT-5",
       hasAuth: true,
+      contextWindow: 400_000,
     },
   ],
   updateState: {
@@ -2941,6 +2943,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const total = emptyCounts();
       let speedOutput = 0;
       let speedDurMs = 0;
+      let modelDurationMs = 0;
       let peakSpeed: number | null = null;
       let lastSpeed: number | null = null;
       let lastSpeedTs = -1;
@@ -2948,10 +2951,18 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       let ttftCount = 0;
       let lastUpdatedAt: string | null = null;
       let lastUpdatedMs = -1;
+      let latestDirectEvent: MockTokenUsageEvent | null = null;
 
       for (const e of directEvents) {
         addCounts(direct, e);
         addCounts(total, e);
+        const rawDur = e.durationMs ?? e.generationDurationMs;
+        if (rawDur != null && rawDur > 0) {
+          modelDurationMs += rawDur;
+        }
+        if (!latestDirectEvent || e.createdAtMs >= latestDirectEvent.createdAtMs) {
+          latestDirectEvent = e;
+        }
         const dur = effectiveDurationMs(e.generationDurationMs, e.durationMs);
         if (e.outputTokens > 0 && dur != null) {
           speedOutput += e.outputTokens;
@@ -3035,6 +3046,12 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         }))
         .sort((x, y) => y.totalTokens - x.totalTokens);
 
+      const mockModelInfo = latestDirectEvent
+        ? mockState.models.find((m) => m.fullId === latestDirectEvent.model)
+        : null;
+      const mockUsedTokens = latestDirectEvent
+        ? latestDirectEvent.totalTokens
+        : null;
       const stats: SessionTokenStats = {
         sessionId,
         direct,
@@ -3051,6 +3068,21 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         peakOutputTokensPerSec: peakSpeed,
         avgTtftMs: ttftCount > 0 ? Math.round(ttftSum / ttftCount) : null,
         totalDurationMs: speedDurMs,
+        modelDurationMs,
+        toolDurationMs: 0,
+        contextUsage:
+          mockUsedTokens != null
+            ? {
+                usedTokens: mockUsedTokens,
+                contextWindow: mockModelInfo?.contextWindow ?? null,
+                systemPromptTokens: 2400,
+                toolDefinitionsTokens: 8600,
+                conversationTokens: Math.max(0, mockUsedTokens - 11000),
+                model: latestDirectEvent?.model ?? null,
+                isEstimated: false,
+                updatedAt: lastUpdatedAt,
+              }
+            : null,
         byModel,
         lastUpdatedAt,
       };

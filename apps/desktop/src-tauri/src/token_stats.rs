@@ -1,5 +1,9 @@
 //! Aggregate immutable usage facts, resolving display names against the current catalog.
-use crate::{db::Db, models::*, token_usage::MAX_SAFE_INT};
+use crate::{
+    db::Db,
+    models::*,
+    token_usage::{ContextSnapshotMeta, MAX_SAFE_INT},
+};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
 use jiff::{
@@ -88,6 +92,7 @@ struct Totals {
     raw_total: i128,
     timed_tokens: i128,
     timed_ms: i128,
+    model_duration_ms: i128,
     ttft_sum: i128,
     ttft_count: i64,
     peak: Option<f64>,
@@ -101,6 +106,9 @@ impl Totals {
         self.counts.add(&e.counts);
         if !e.assistant {
             return;
+        }
+        if let Some(ms) = e.duration.or(e.generation).filter(|v| *v > 0) {
+            self.model_duration_ms += i128::from(ms);
         }
         self.responses = (self.responses + 1).min(MAX_SAFE_INT);
         if let Some(t) = e.ttft {
@@ -308,7 +316,17 @@ fn bucket(
 }
 
 impl Db {
+    #[cfg(test)]
     pub fn session_token_stats(&self, id: &str) -> Result<SessionTokenStats> {
+        Ok(self.session_token_stats_with_snapshot_meta(id)?.0)
+    }
+
+    pub fn session_token_stats_with_snapshot_meta(
+        &self,
+        id: &str,
+    ) -> Result<(SessionTokenStats, Option<ContextSnapshotMeta>)> {
+        let snapshot = self.get_context_snapshot_with_meta(id)?;
+        let snapshot_meta = snapshot.as_ref().map(|(_, meta)| *meta);
         let c = self.0.lock();
         ensure!(
             c.query_row(
@@ -336,24 +354,37 @@ impl Db {
         }
         let mut total = direct.counts.clone();
         total.add(&children.counts);
-        Ok(SessionTokenStats {
-            session_id: id.into(),
-            direct_response_count: direct.responses,
-            subagent_response_count: children.responses,
-            total_response_count: (direct.responses + children.responses).min(MAX_SAFE_INT),
-            avg_output_tokens_per_sec: direct.avg_speed(),
-            avg_ttft_ms: direct.avg_ttft(),
-            last_output_tokens_per_sec: direct.last,
-            peak_output_tokens_per_sec: direct.peak,
-            total_duration_ms: direct.timed_ms.min(i128::from(MAX_SAFE_INT)) as i64,
-            by_model: breakdown(models, direct.raw_total + children.raw_total),
-            last_updated_at: last_updated
-                .and_then(DateTime::<Utc>::from_timestamp_millis)
-                .map(|t| t.to_rfc3339_opts(SecondsFormat::Millis, true)),
-            total,
-            direct: direct.counts,
-            subagents: children.counts,
-        })
+        // TOTAL uses a float accumulator and cannot overflow SQLite's signed SUM.
+        // Integers below the display cap are exactly representable.
+        let tool_ms: f64 = c.query_row(
+            "SELECT TOTAL(duration_ms) FROM tool_execution_durations WHERE session_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        Ok((
+            SessionTokenStats {
+                model_duration_ms: direct.model_duration_ms.min(i128::from(MAX_SAFE_INT)) as i64,
+                tool_duration_ms: (tool_ms as i64).clamp(0, MAX_SAFE_INT),
+                context_usage: snapshot.map(|(context, _)| context),
+                session_id: id.into(),
+                direct_response_count: direct.responses,
+                subagent_response_count: children.responses,
+                total_response_count: (direct.responses + children.responses).min(MAX_SAFE_INT),
+                avg_output_tokens_per_sec: direct.avg_speed(),
+                avg_ttft_ms: direct.avg_ttft(),
+                last_output_tokens_per_sec: direct.last,
+                peak_output_tokens_per_sec: direct.peak,
+                total_duration_ms: direct.timed_ms.min(i128::from(MAX_SAFE_INT)) as i64,
+                by_model: breakdown(models, direct.raw_total + children.raw_total),
+                last_updated_at: last_updated
+                    .and_then(DateTime::<Utc>::from_timestamp_millis)
+                    .map(|t| t.to_rfc3339_opts(SecondsFormat::Millis, true)),
+                total,
+                direct: direct.counts,
+                subagents: children.counts,
+            },
+            snapshot_meta,
+        ))
     }
 
     pub fn global_token_stats(

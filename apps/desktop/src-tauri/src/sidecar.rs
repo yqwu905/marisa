@@ -17,12 +17,18 @@ impl Drop for CloseOnDrop {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SidecarCapabilities {
+    pub session_title: bool,
+    pub context_usage: bool,
+}
+
 pub async fn spawn(
     root: &Path,
     resources: &Path,
     handler: Handler,
     on_started: impl FnMut(watch::Receiver<bool>),
-) -> Result<(Peer, watch::Receiver<bool>, bool)> {
+) -> Result<(Peer, watch::Receiver<bool>, SidecarCapabilities)> {
     spawn_candidates(
         root,
         resources,
@@ -39,7 +45,7 @@ async fn spawn_candidates(
     override_bin: Option<PathBuf>,
     handler: Handler,
     mut on_started: impl FnMut(watch::Receiver<bool>),
-) -> Result<(Peer, watch::Receiver<bool>, bool)> {
+) -> Result<(Peer, watch::Receiver<bool>, SidecarCapabilities)> {
     if let Some(bin) = override_bin {
         return start(Command::new(&bin), handler, &mut on_started)
             .await
@@ -100,7 +106,7 @@ async fn start(
     mut cmd: Command,
     handler: Handler,
     on_started: &mut impl FnMut(watch::Receiver<bool>),
-) -> Result<(Peer, watch::Receiver<bool>, bool)> {
+) -> Result<(Peer, watch::Receiver<bool>, SidecarCapabilities)> {
     #[cfg(windows)]
     {
         // The sidecar uses stdio pipes for RPC and needs no Windows console.
@@ -160,8 +166,11 @@ async fn start(
                 && r["skillsConfig"] == true
                 && r["serverBash"] == true
             {
-                let supports_session_title = r["sessionTitle"] == true;
-                return Ok((guard.0.take().unwrap(), exited, supports_session_title));
+                let capabilities = SidecarCapabilities {
+                    session_title: r["sessionTitle"] == true,
+                    context_usage: r["contextUsage"] == true,
+                };
+                return Ok((guard.0.take().unwrap(), exited, capabilities));
             }
             "Update the local marisa-agent binary to a version with agentTools, turnIds, approvalRecheck, codexLogin, serverBash, mcp and skillsConfig support and reconnect"
         }

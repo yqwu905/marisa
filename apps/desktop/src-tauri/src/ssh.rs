@@ -592,6 +592,7 @@ pub struct Remote {
     pub pty_tasks: TaskTracker,
     pub proxy: Option<RemoteProxyConfig>,
     pub custom_models: bool,
+    pub context_usage: bool,
     pub version: String,
     pub os: String,
     pub arch: String,
@@ -925,6 +926,7 @@ impl Remote {
                             pty_tasks: Default::default(),
                             proxy,
                             custom_models: ping["customModels"] == true,
+                            context_usage: ping["contextUsage"] == true,
                             version: ping["version"].as_str().unwrap().to_owned(),
                             os,
                             arch,
@@ -987,8 +989,8 @@ impl Remote {
         &self,
         handler: Handler,
         stop: &CancellationToken,
-    ) -> Result<(Peer, SetupChannel)> {
-        let (peer, channel, _) =
+    ) -> Result<(Peer, SetupChannel, bool)> {
+        let (peer, channel, ping) =
             start_agent(&self.client, handler, stop)
                 .await
                 .inspect_err(|error| {
@@ -997,7 +999,7 @@ impl Remote {
                         self.peer.close();
                     }
                 })?;
-        Ok((peer, channel))
+        Ok((peer, channel, ping["contextUsage"] == true))
     }
 
     pub async fn channel(&self) -> Result<Channel<client::Msg>> {

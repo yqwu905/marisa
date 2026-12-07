@@ -174,6 +174,21 @@ impl ModelSettings {
         Ok(public_settings(&self.load()?))
     }
 
+    pub fn context_window(&self, model: &str) -> Result<Option<i64>> {
+        let Some((provider, id)) = model.split_once('/') else {
+            return Ok(None);
+        };
+        if !provider.starts_with(CUSTOM_PREFIX) {
+            return Ok(None);
+        }
+        Ok(self
+            .providers()?
+            .into_iter()
+            .find(|p| p.id == provider)
+            .and_then(|p| p.models.into_iter().find(|m| m.id == id))
+            .map(|m| i64::from(m.context_window)))
+    }
+
     pub fn providers(&self) -> Result<Vec<CustomProvider>> {
         let _lock = self.lock(false)?;
         Ok(self

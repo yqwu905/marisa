@@ -18,6 +18,8 @@ import type {
   ProjectTask,
   PromptReference,
   PromptSkillInvocation,
+  SessionContextUsage,
+  SessionTokenStats,
   SkillCatalogItem,
   SshServer,
   WorkspacePathSearchKind,
@@ -44,6 +46,7 @@ import {
   type ComposerDraft,
 } from "../lib/composer";
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
+import { ComposerContextStatus } from "./ComposerContextStatus";
 import { UserMessageContent } from "./UserMessageContent";
 import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 import { MessageActionBar } from "./MessageActionBar";
@@ -69,6 +72,8 @@ interface SideChatPanelProps {
   onTransferDraft: (fromKey: string, toKey: string) => void;
   onRestoreDraft: (key: string, failedDraft: ComposerDraft) => void;
   messagesBySession: Record<string, ChatMessageView[]>;
+  sessionStatsBySession?: Record<string, SessionTokenStats>;
+  contextUsageBySession?: Record<string, SessionContextUsage>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
   streamingMessageIdBySession?: Record<string, string>;
   models: ModelOption[];
@@ -104,6 +109,7 @@ interface SideChatPanelProps {
   onDeleteSideChat: (sessionId: string) => Promise<void>;
   onLoadSessionMessages: (sessionId: string) => Promise<void>;
   onForkSession?: (request: ForkSessionRequest) => Promise<unknown>;
+  onLoadSessionTokenStats?: (sessionId: string) => Promise<SessionTokenStats | null>;
 }
 
 export const SideChatPanel: React.FC<SideChatPanelProps> = ({
@@ -119,6 +125,8 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   onTransferDraft,
   onRestoreDraft,
   messagesBySession,
+  sessionStatsBySession = {},
+  contextUsageBySession = {},
   liveSpeedBySession,
   streamingMessageIdBySession,
   models,
@@ -134,6 +142,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   onDeleteSideChat,
   onLoadSessionMessages,
   onForkSession,
+  onLoadSessionTokenStats,
 }) => {
   const [sendingKeys, setSendingKeys] = useState<Set<string>>(() => new Set());
   const [forkingMessageId, setForkingMessageId] = useState<string | null>(null);
@@ -145,6 +154,9 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   );
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<ComposerInputHandle | null>(null);
+  const inFlightStatsRef = useRef<Set<string>>(new Set());
+  const sessionStatsBySessionRef = useRef(sessionStatsBySession);
+  sessionStatsBySessionRef.current = sessionStatsBySession;
 
   const activeSideChat =
     (activeSideChatId
@@ -244,10 +256,31 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
     }
   };
 
+  const ensureSideChatStats = (sessionId: string) => {
+    if (
+      !onLoadSessionTokenStats ||
+      sessionStatsBySessionRef.current[sessionId] !== undefined ||
+      inFlightStatsRef.current.has(sessionId)
+    ) {
+      return;
+    }
+    inFlightStatsRef.current.add(sessionId);
+    void Promise.resolve(onLoadSessionTokenStats(sessionId))
+      .catch(() => null)
+      .finally(() => {
+        inFlightStatsRef.current.delete(sessionId);
+      });
+  };
+
   useEffect(() => {
     if (!activeSideChat) return;
     void onLoadSessionMessages(activeSideChat.id).catch(() => {});
   }, [activeSideChat?.id, onLoadSessionMessages]);
+
+  useEffect(() => {
+    if (!activeSideChat) return;
+    ensureSideChatStats(activeSideChat.id);
+  }, [activeSideChat?.id, onLoadSessionTokenStats]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -644,6 +677,18 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
             </div>
 
             <div className="flex shrink-0 items-center gap-1">
+              {activeSideChat && (
+                <ComposerContextStatus
+                  sessionId={activeSideChat.id}
+                  sessionStats={sessionStatsBySession[activeSideChat.id] ?? null}
+                  liveContextUsage={contextUsageBySession[activeSideChat.id] ?? null}
+                  liveSpeed={liveSpeed}
+                  effectiveModelOption={effectiveModel}
+                  modelCatalog={modelCatalog}
+                  onOpen={() => ensureSideChatStats(activeSideChat.id)}
+                  compact
+                />
+              )}
               {isRunning && activeSideChat ? (
                 <button
                   type="button"

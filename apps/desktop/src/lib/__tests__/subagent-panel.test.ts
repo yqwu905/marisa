@@ -88,6 +88,9 @@ function makeStats(
     peakOutputTokensPerSec: 42.5,
     avgTtftMs: 500,
     totalDurationMs: 2000,
+    modelDurationMs: 2500,
+    toolDurationMs: 1200,
+    contextUsage: null,
     byModel: [],
     lastUpdatedAt: "2026-12-05T00:00:00Z",
   };

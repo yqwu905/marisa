@@ -70,9 +70,41 @@ impl Core {
             );
         }
         self.release(id);
-        Ok(serde_json::from_value(
-            self.db.promote_side_chat(id, title, &turn)?,
-        )?)
+        let current_lines = self.history.line_count(id).ok();
+        let conversation_tokens = current_lines
+            .filter(|&lines| lines > 0)
+            .and_then(|_| {
+                self.history
+                    .estimate_context_usage(id, None, None)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|u| u.conversation_tokens);
+        let (promoted, invalidated_context) = {
+            let mut floors = self.context_revisions.lock();
+            let (promoted, invalidated_context) =
+                self.db
+                    .promote_side_chat(id, title, &turn, current_lines, conversation_tokens)?;
+            let entry = floors.entry(id.to_owned()).or_default();
+            entry.pending_live = None;
+            entry.clear_legacy_open_state();
+            entry.fallback_seq = 0;
+            if let Some(rev) = invalidated_context.as_ref().and_then(|c| c.revision) {
+                if rev > entry.persisted_rev {
+                    entry.persisted_rev = rev;
+                }
+            }
+            (promoted, invalidated_context)
+        };
+        if let Some(context_usage) = invalidated_context {
+            if let Err(error) = self.stream(
+                &promoted,
+                json!({"kind": "context_updated", "contextUsage": context_usage}),
+            ) {
+                log::warn!("Could not emit promoted context invalidation for {id}: {error:#}");
+            }
+        }
+        Ok(serde_json::from_value(promoted)?)
     }
 
     pub(super) fn parent_transcript(&self, session: &Value) -> Result<String> {

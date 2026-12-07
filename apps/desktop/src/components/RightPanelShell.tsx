@@ -24,6 +24,7 @@ import type {
   ProjectTask,
   PromptReference,
   PromptSkillInvocation,
+  SessionContextUsage,
   SessionTodoState,
   SessionTokenStats,
   SkillCatalogItem,
@@ -161,6 +162,7 @@ interface RightPanelShellProps {
   selectedSubagentRun: FlattenedSubagentRun | null;
   todosBySession: Record<string, SessionTodoState>;
   sessionStatsBySession: Record<string, SessionTokenStats>;
+  contextUsageBySession?: Record<string, SessionContextUsage>;
   pendingQuestions: AskUserQuestionRequest[];
   pendingApprovals: ApprovalRequest[];
   folderMap: ReadonlyMap<string, ProjectFolder>;
@@ -256,6 +258,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
   selectedSubagentRun,
   todosBySession,
   sessionStatsBySession,
+  contextUsageBySession = {},
   pendingQuestions,
   pendingApprovals,
   folderMap,
@@ -573,6 +576,8 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
             onTransferDraft={onTransferSideChatDraft}
             onRestoreDraft={onRestoreSideChatDraft}
             messagesBySession={messagesBySession}
+            sessionStatsBySession={sessionStatsBySession}
+            contextUsageBySession={contextUsageBySession}
             liveSpeedBySession={liveSpeedBySession}
             streamingMessageIdBySession={streamingMessageIdBySession}
             models={models}
@@ -588,6 +593,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
             onDeleteSideChat={onDeleteSideChat}
             onLoadSessionMessages={onLoadSessionMessages}
             onForkSession={onForkSession}
+            onLoadSessionTokenStats={onLoadSessionTokenStats}
           />
         </div>
 
@@ -627,8 +633,11 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
               messagesBySession={messagesBySession}
               todosBySession={todosBySession}
               sessionStatsBySession={sessionStatsBySession}
+              contextUsageBySession={contextUsageBySession}
               liveSpeedBySession={liveSpeedBySession}
               streamingMessageIdBySession={streamingMessageIdBySession}
+              modelCatalog={modelCatalog}
+              projectModel={project?.defaultModel ?? null}
               pendingQuestions={pendingQuestions}
               pendingApprovals={pendingApprovals}
               folderMap={folderMap}

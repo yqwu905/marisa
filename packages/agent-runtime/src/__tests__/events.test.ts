@@ -148,3 +148,12 @@ it("keeps provider-qualified models distinct and caps counts at the JS safe inte
   expect(events).toMatchObject(["openrouter/anthropic/claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"]
     .map(model => ({ usage: { model, inputTokens: Number.MAX_SAFE_INTEGER, totalTokens: Number.MAX_SAFE_INTEGER } })));
 });
+
+it("rounds and caps tool durations, omitting missing or invalid observations", () => {
+  const events: SessionEventPayload[] = [];
+  const send = eventTranslator(e => events.push(e));
+  for (const durationMs of [0, 1.5, Infinity, NaN, -1, undefined, 1e30]) {
+    send({ type: "tool_execution_end", toolName: "read", toolCallId: "t", result: {}, isError: false, durationMs } as AgentSessionEvent);
+  }
+  expect(events.map(e => e.kind === "tool_end" && e.durationMs)).toEqual([0, 2, undefined, undefined, undefined, undefined, Number.MAX_SAFE_INTEGER]);
+});

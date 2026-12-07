@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { AgentSession, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { estimateTextTokens } from "../context-usage.js";
 import { loadGlobalMcpConfig } from "../mcp.js";
 import { SessionHub } from "../session-hub.js";
 import { RpcTransport } from "../rpc-transport.js";
@@ -260,10 +261,10 @@ it("maps live replies to their appended Pi entries with and without provider usa
 const model = "claude-haiku-4-5";
 type ToolUse = { name: string; input: Record<string, unknown> };
 const edit: ToolUse = { name: "edit", input: { path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] } };
-function anthropicStream(tool?: ToolUse | ToolUse[], text = "done") {
+function anthropicStream(tool?: ToolUse | ToolUse[], text = "done", inputTokens = 10) {
   const events: [string, object][] = [
     ["message_start", { message: { id: "msg", type: "message", role: "assistant", model, content: [],
-      stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 0 } } }],
+      stop_reason: null, stop_sequence: null, usage: { input_tokens: inputTokens, output_tokens: 0 } } }],
   ];
   for (const [index, part] of (Array.isArray(tool) ? tool : [tool]).entries()) {
     events.push(
@@ -327,7 +328,7 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
         { id: model, provider: "anthropic", name: model, hasAuth: true, fullId: p.session.model },
       ] };
     const catalog = (await rt.call("runtime.listModels", {})).models;
-    expect(catalog.some(m => m.id === model && !m.hasAuth)).toBe(true);
+    expect(catalog.find(m => m.id === model && !m.hasAuth)?.contextWindow).toBeGreaterThan(0);
     expect(await rt.call("session.open", p)).toEqual({ sessionId: "s", model: p.session.model });
     expect((await rt.call("runtime.listModels", {})).models).toEqual(catalog);
     await expect(rt.call("session.open", { ...p, proxyConfig: { ...p.proxyConfig, llmGatewayToken: "rotated" } })).rejects.toThrow("binding changed");
@@ -538,8 +539,14 @@ it("uses Pi's configured default on open, main model reset, and an inherited Sid
     await writeFile(join(dir, "settings.json"), JSON.stringify({ defaultProvider: configured.provider, defaultModel: configured.id }));
 
     const parent = openParams("project");
+    parent.emitContextUpdates = true;
     expect((await main.call("session.open", parent)).model).toBe(configured.fullId);
-    await main.call("session.updateConfig", { sessionId: parent.session.id, model: first.fullId });
+    const updatesBeforeConfig = main.events.filter(e => e.payload.kind === "context_updated").length;
+    expect(await main.call("session.updateConfig", { sessionId: parent.session.id, model: first.fullId })).toMatchObject({
+      ok: true,
+      contextUsage: { model: first.fullId, contextWindow: first.contextWindow },
+    });
+    expect(main.events.filter(e => e.payload.kind === "context_updated")).toHaveLength(updatesBeforeConfig);
     expect((await main.call("session.open", parent)).model).toBe(first.fullId);
     const chat = openParams("project");
     chat.session.id = chat.rootSessionId = "side";
@@ -1299,7 +1306,7 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     for await (const chunk of req) data += chunk;
     requests.push(JSON.parse(data));
     res.writeHead(200, { "Content-Type": "text/event-stream" });
-    res.end(anthropicStream());
+    res.end(anthropicStream(undefined, "done", 6994));
   });
   gateway.listen(0, "127.0.0.1");
   await once(gateway, "listening");
@@ -1321,22 +1328,56 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     if (!project) p.proxyConfig = { llmGatewayUrl: url,
       llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
     p.mainSessionContext = "parent snapshot one";
-    expect((await rt.call("runtime.ping", {})).sideChat).toBe(true);
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ sideChat: true, contextUsage: true });
+    p.emitContextUpdates = true;
     await expect(rt.call("session.open", p)).rejects.toThrow("read-only");
     p.readOnly = true;
+    await rt.call("session.open", p);
+    const snapshots = () => rt.events.flatMap(e => e.payload.kind === "context_updated" ? [e.payload.contextUsage] : []);
+    const initial = snapshots()[0];
+    expect(initial).toMatchObject({ isEstimated: true, conversationTokens: 0, model: p.session.model });
+    expect(initial.usedTokens).toBe(initial.systemPromptTokens! + initial.toolDefinitionsTokens!);
+    await rt.call("session.open", p);
+    expect(snapshots()).toHaveLength(1);
+    await rt.call("session.open", { ...p, mainSessionContext: p.mainSessionContext + "上下文变更" });
+    expect(snapshots().at(-1)!.systemPromptTokens).toBeGreaterThan(initial.systemPromptTokens!);
+    expect(snapshots().at(-1)!.inputSignature).toBeTruthy();
+    expect(snapshots().at(-1)!.inputSignature).not.toBe(initial.inputSignature);
+    // Same-token-count transcript change must still emit a fresh inputSignature.
+    const sameSizeCount = snapshots().length;
+    await rt.call("session.open", { ...p, mainSessionContext: "parent snapshot two" });
+    expect(snapshots()).toHaveLength(sameSizeCount + 1);
+    expect(snapshots().at(-1)!.inputSignature).not.toBe(initial.inputSignature);
     await rt.call("session.open", p);
     const allowed = [...(project ? [] : ["read", "grep", "find", "ls"]), "server_list", "server_get", "project_get", "folder_list",
       "folder_get", "session_list", "session_read", "task_list", "task_get", "memory_list", "memory_read"].sort();
     for (let turn = 1; turn <= 2; turn++) {
+      const previousCount = snapshots().length;
       await rt.call("session.prompt", { sessionId: "s", text: "question " + turn,
         ...(turn === 2 ? { mainSessionContext: "parent snapshot two" } : {}) });
       await vi.waitFor(() => expect(rt.events.filter(e =>
         e.payload.kind === "status_changed" && e.payload.status === "idle" && e.payload.turnId)).toHaveLength(turn));
       expect(requests[turn - 1].tools.map((t: { name: string }) => t.name).sort()).toEqual(allowed);
+      const latest = snapshots().at(-1)!;
+      expect(latest).toMatchObject({ isEstimated: false, usedTokens: 7000 });
+      const sentPrompt = requests[turn - 1].system.map((block: { text: string }) => block.text).join("\n\n");
+      expect(latest.systemPromptTokens).toBe(estimateTextTokens(sentPrompt));
       const system = JSON.stringify(requests[turn - 1].system);
       expect(system).toContain("read-only /btw");
       expect(system).toContain(turn === 1 ? "parent snapshot one" : "parent snapshot two");
-      if (turn === 2) expect(system).not.toContain("parent snapshot one");
+      if (turn === 1) {
+        await rt.call("session.open", { ...p, mainSessionContext: "父".repeat(4096) });
+        const changed = snapshots().at(-1)!;
+        expect(changed.isEstimated).toBe(true);
+        expect(changed.usedTokens).toBe(changed.systemPromptTokens! + changed.toolDefinitionsTokens! + changed.conversationTokens!);
+      }
+      if (turn === 2) {
+        const onPrompt = snapshots()[previousCount];
+        expect(onPrompt.isEstimated).toBe(true);
+        expect(onPrompt.systemPromptTokens).toBe(latest.systemPromptTokens);
+        expect(onPrompt.usedTokens).toBe(onPrompt.systemPromptTokens! + onPrompt.toolDefinitionsTokens! + onPrompt.conversationTokens!);
+        expect(system).not.toContain("parent snapshot one");
+      }
       expect(rt.lines.join("\n")).not.toContain("parent snapshot");
     }
     const sideContexts = rt.batches.flatMap(batch => batch.entrySideContexts ?? []);
@@ -1344,6 +1385,14 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
       "parent snapshot one",
       "parent snapshot two",
     ]);
+    const next = (await rt.call("runtime.listModels", {})).models.find(m =>
+      m.provider === "anthropic" && m.contextWindow && m.contextWindow !== initial.contextWindow)!;
+    const beforeConfigCount = snapshots().length;
+    const updated = await rt.call("session.updateConfig", { sessionId: "s", model: next.fullId });
+    expect(snapshots()).toHaveLength(beforeConfigCount);
+    const changed = updated.contextUsage!;
+    expect(changed).toMatchObject({ isEstimated: true, model: next.fullId, contextWindow: next.contextWindow });
+    expect(changed.usedTokens).toBe(changed.systemPromptTokens! + changed.toolDefinitionsTokens! + changed.conversationTokens!);
     await rt.call("session.close", { sessionId: "s" });
     await rt.call("session.open", { ...p, readOnly: false, initialJsonlLines: [...rt.lines], mainSessionContext: null,
       session: { ...p.session, sessionKind: "standard", parentSessionId: null } });
@@ -1786,3 +1835,116 @@ it("reaps both an active session server and an initializing connection test duri
     await rm(home, { recursive: true, force: true });
   }
 }, 15000);
+
+it.each([undefined, false])("sends no context events to hosts opening with emitContextUpdates=%s", async flag => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-opt-in-"));
+  const gateway = createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" }).end(anthropicStream());
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const rt = start("remote-agent", home, { PI_OFFLINE: "1" });
+  try {
+    const p = openParams("folder");
+    p.emitContextUpdates = flag;
+    p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (gateway.address() as AddressInfo).port,
+      llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+    const updates = () => rt.events.filter(e => e.payload.kind === "context_updated");
+    await rt.call("session.open", p);
+    expect(await rt.call("session.updateConfig", { sessionId: "s", thinkingLevel: "off" })).toEqual({ ok: true });
+    await rt.call("session.prompt", { sessionId: "s", text: "hello" });
+    await rt.settled;
+    expect(updates()).toHaveLength(0);
+    await rt.call("session.open", { ...p, emitContextUpdates: true });
+    expect(updates()).toHaveLength(1);
+    await rt.call("session.open", { ...p, emitContextUpdates: false });
+    expect(await rt.call("session.updateConfig", { sessionId: "s", model: p.session.model })).toEqual({ ok: true });
+    expect(updates()).toHaveLength(1);
+  } finally {
+    await rt.end();
+    gateway.closeAllConnections();
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("persists request input signatures across standard chat reopens and invalidates changed prompts", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-reopen-sig-"));
+  const gateway = createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" }).end(anthropicStream(undefined, "ok", 12000));
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const proxyConfig = {
+    llmGatewayUrl: "http://127.0.0.1:" + (gateway.address() as AddressInfo).port,
+    llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false,
+  };
+  const first = start("remote-agent", home, { PI_OFFLINE: "1" });
+  let savedLines: string[] = [];
+  let measuredTokens = 0;
+  try {
+    const p = openParams("folder");
+    p.emitContextUpdates = true;
+    p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.proxyConfig = proxyConfig;
+    await first.call("session.open", p);
+    await first.call("session.prompt", { sessionId: "s", text: "hello" });
+    await first.settled;
+    await vi.waitFor(() => {
+      const latest = first.events.findLast(e => e.payload.kind === "context_updated");
+      expect(latest?.payload.kind).toBe("context_updated");
+      if (latest?.payload.kind === "context_updated") {
+        expect(latest.payload.contextUsage.isEstimated).toBe(false);
+        measuredTokens = latest.payload.contextUsage.usedTokens ?? 0;
+      }
+    });
+    expect(measuredTokens).toBeGreaterThanOrEqual(12000);
+    savedLines = [...first.lines];
+  } finally {
+    await first.end();
+  }
+
+  const same = start("remote-agent", home, { PI_OFFLINE: "1" });
+  const changed = start("remote-agent", home, { PI_OFFLINE: "1" });
+  try {
+    const reopenSame = openParams("folder");
+    reopenSame.emitContextUpdates = true;
+    reopenSame.cwd = home;
+    reopenSame.session.model = "anthropic/" + model;
+    reopenSame.proxyConfig = proxyConfig;
+    reopenSame.initialJsonlLines = savedLines;
+    await same.call("session.open", reopenSame);
+    const sameEvent = same.events.findLast(e => e.payload.kind === "context_updated");
+    expect(sameEvent?.payload).toMatchObject({
+      kind: "context_updated",
+      contextUsage: { isEstimated: false, usedTokens: measuredTokens },
+    });
+
+    const reopenChanged = openParams("folder");
+    reopenChanged.emitContextUpdates = true;
+    reopenChanged.cwd = home;
+    reopenChanged.session.model = "anthropic/" + model;
+    reopenChanged.proxyConfig = proxyConfig;
+    reopenChanged.initialJsonlLines = savedLines;
+    reopenChanged.context.memoryIndexContent = "updated memory instructions ".repeat(50);
+    await changed.call("session.open", reopenChanged);
+    const changedEvent = changed.events.findLast(e => e.payload.kind === "context_updated");
+    expect(changedEvent?.payload.kind).toBe("context_updated");
+    if (changedEvent?.payload.kind === "context_updated") {
+      const usage = changedEvent.payload.contextUsage;
+      expect(usage.isEstimated).toBe(true);
+      expect(usage.usedTokens).toBe(
+        (usage.systemPromptTokens ?? 0) + (usage.toolDefinitionsTokens ?? 0) + (usage.conversationTokens ?? 0),
+      );
+      expect(usage.usedTokens).not.toBe(measuredTokens);
+    }
+  } finally {
+    await Promise.all([same.end(), changed.end()]);
+    gateway.closeAllConnections();
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 20000);

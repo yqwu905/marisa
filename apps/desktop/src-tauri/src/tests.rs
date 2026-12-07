@@ -706,6 +706,15 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
                 .to_string()
                 .contains("Custom model reply"));
         }
+        let context = desktop
+            .session_token_stats(&session_id)?
+            .context_usage
+            .unwrap();
+        assert_eq!(context.model.as_deref(), Some(model.as_str()));
+        assert_eq!(context.context_window, Some(32000));
+        assert!(context.system_prompt_tokens.unwrap() > 0);
+        assert!(context.tool_definitions_tokens.unwrap() > 0);
+        assert!(context.conversation_tokens.unwrap() > 0);
 
         if text != "Warmup" {
             continue;

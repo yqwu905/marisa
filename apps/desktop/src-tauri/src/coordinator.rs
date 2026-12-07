@@ -24,7 +24,9 @@ use crate::{
     ssh::{self, Remote, SftpBrowser},
     ssh_config,
     terminal::Terminals,
-    token_usage::{self, PendingTimings, Timing},
+    token_usage::{
+        self, DerivedContextWrite, LegacyOpenWrite, LiveRestoreWrite, PendingTimings, Timing,
+    },
     Events,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -68,6 +70,7 @@ pub struct Node {
     remote_channel: Option<ssh::SetupChannel>,
     read_only: bool,
     supports_session_title: bool,
+    supports_context_usage: bool,
     last_used: Mutex<Instant>,
     exited: Option<watch::Receiver<bool>>,
     generation: String,
@@ -116,6 +119,7 @@ struct Binding {
     retiring: bool,
     retire_error: bool,
     read_only: bool,
+    supports_context_usage: bool,
     generation: String,
     project: String,
     busy: bool,
@@ -125,6 +129,9 @@ struct Binding {
     latest_turn: u64,
     policy_unconfirmed: bool,
     smart_approval_model_gen: u64,
+    live_context_seq: u64,
+    live_context_frame_seq: u64,
+    latest_live_context: Option<LiveContextRecord>,
     closing: bool,
     notification_turn: Option<NotificationTurn>,
     deferred_abort_notification: Option<DeferredAbortNotification>,
@@ -240,6 +247,118 @@ fn persisted_pairs(batch: &Value) -> Vec<(&str, &str)> {
         .collect()
 }
 
+#[derive(Clone, Debug)]
+struct LiveContextRecord {
+    usage: SessionContextUsage,
+    persisted_rev: Option<i64>,
+    covered_lines: Option<usize>,
+}
+#[derive(Clone, Debug)]
+struct PendingLiveContext {
+    usage: SessionContextUsage,
+    covered_lines: Option<usize>,
+    /// Line count observed on the first readable history pass while `covered_lines` was unknown,
+    /// retained across failed reconciliation writes so replies appended after that pass are not
+    /// swallowed by the unknown-cursor boundary on retry.
+    observed_boundary: Option<usize>,
+}
+impl PendingLiveContext {
+    fn record_observed_boundary(&mut self, lines: usize) -> Option<usize> {
+        if self.covered_lines.is_none() {
+            let boundary = self
+                .observed_boundary
+                .map_or(lines, |existing| existing.min(lines));
+            self.observed_boundary = Some(boundary);
+            Some(boundary)
+        } else {
+            self.covered_lines
+        }
+    }
+}
+enum DerivedContextAttempt {
+    Outcome(DerivedContextWrite),
+    LocalChanged,
+    BoundaryChanged,
+}
+#[derive(Clone, Debug, Default)]
+struct LegacyOpenPending {
+    base_live_rev: i64,
+    opened_model: Option<String>,
+    opened_lines: Option<usize>,
+    reconciled_usage: Option<SessionContextUsage>,
+    /// Pre-reply JSONL line count saved when a legacy reply's signature clear hit a SQLite write
+    /// error; ensures deferred recovery still replays the reply even if another desktop already
+    /// advanced SQLite's derived cursor past it under the stale signature.
+    replay_from_lines: Option<usize>,
+}
+struct LegacyReplyBaseline {
+    snapshot: Option<(SessionContextUsage, token_usage::ContextSnapshotMeta)>,
+    configured: Option<String>,
+}
+#[derive(Clone, Debug)]
+struct LegacyReplyClear {
+    reply_model: Option<String>,
+    replay_from_lines: Option<usize>,
+}
+#[derive(Clone, Debug, Default)]
+struct ContextRevisionState {
+    persisted_rev: i64,
+    fallback_seq: i64,
+    legacy_clear_seq: i64,
+    pending_live: Option<PendingLiveContext>,
+    /// Set when a legacy peer opened this session and SQLite reconciliation is still pending
+    /// (failed write or 0-line open with a runtime-selected default model); survives peer
+    /// disconnect until reconciled in SQLite or superseded by a newer live revision.
+    legacy_clear_pending: Option<LegacyOpenPending>,
+    /// Set when a fresh legacy open could not read its SQLite `live_revision` baseline, so it
+    /// refused to authorize an unguarded write; cleared once a subsequent unsigned legacy reply
+    /// reconciles the stale signature (or once any newer live/open state replaces it).
+    legacy_clear_sig_on_reply: bool,
+    /// Model reported by a fresh legacy open whose baseline SQLite read failed.
+    legacy_failed_open_model: Option<String>,
+    /// Deferred unsigned legacy reply recoveries queued when SQLite was also unreadable at append
+    /// time; keyed by reply model so a delayed old-model reply cannot overwrite a valid one.
+    legacy_reply_clears: Vec<LegacyReplyClear>,
+}
+impl ContextRevisionState {
+    fn clear_legacy_open_state(&mut self) {
+        self.legacy_clear_pending = None;
+        self.legacy_clear_sig_on_reply = false;
+        self.legacy_failed_open_model = None;
+        self.legacy_reply_clears.clear();
+    }
+
+    fn version(&self) -> (i64, i64, i64) {
+        (self.persisted_rev, self.fallback_seq, self.legacy_clear_seq)
+    }
+
+    fn legacy_clear_applies(&self, db_live_rev: i64) -> bool {
+        self.legacy_clear_pending
+            .as_ref()
+            .is_some_and(|pending| db_live_rev <= pending.base_live_rev)
+    }
+
+    fn legacy_needs_reconcile(
+        &self,
+        snapshot: &SessionContextUsage,
+        meta: token_usage::ContextSnapshotMeta,
+        configured: Option<&str>,
+    ) -> bool {
+        let Some(pending) = self
+            .legacy_clear_pending
+            .as_ref()
+            .filter(|_| self.legacy_clear_applies(meta.live_revision))
+        else {
+            return false;
+        };
+        snapshot.input_signature.is_some()
+            || (configured.is_none()
+                && pending.opened_model.as_deref().is_some_and(|m| {
+                    !crate::session_store::matches_model(m, snapshot.model.as_deref())
+                        || pending.opened_lines.is_some_and(|n| n > meta.line_count)
+                }))
+    }
+}
 struct DeferredAbortNotification {
     notification: DesktopNotification,
     explicit_outcome: bool,
@@ -327,6 +446,8 @@ pub struct Core {
     pending_timings: Mutex<PendingTimings>,
     auto_naming_sessions: Mutex<HashSet<String>>,
     title_revisions: Mutex<HashMap<String, u64>>,
+    context_revisions: Mutex<HashMap<String, ContextRevisionState>>,
+    context_boundary_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 pub fn defaults() -> AppSettings {
     AppSettings {
@@ -538,6 +659,8 @@ impl Core {
             turns: Default::default(),
             auto_naming_sessions: Default::default(),
             title_revisions: Default::default(),
+            context_revisions: Default::default(),
+            context_boundary_locks: Default::default(),
         }))
     }
     pub fn events(&self) -> Events {
@@ -805,52 +928,76 @@ impl Core {
         }
         let generation = db::id();
         let handler = self.handler(generation.clone(), read_only);
-        let (peer, remote, remote_channel, exited, supports_session_title) = if host == "local" {
-            let (peer, exited, supports_session_title) =
-                sidecar::spawn(&self.root, &self.resources, handler, |started_exit| {
-                    let mut list = self.local_sidecar_exits.lock();
-                    list.retain(|rx| !*rx.borrow());
-                    list.push(started_exit);
-                })
-                .await?;
-            (peer, None, None, Some(exited), supports_session_title)
-        } else if let Some(primary) = primary {
-            let remote = primary.remote.as_ref().context("Missing SSH connection")?;
-            let (peer, channel) = remote.start_side_chat_agent(handler, stop).await?;
-            (peer, Some(remote.clone()), Some(channel), None, false)
-        } else {
-            let s: SshServer = serde_json::from_value(self.db.get(Servers, host)?)?;
-            let secret = self.vault.read(host)?;
-            self.server_state(host, json!({"status":"connecting","lastError":null}))?;
-            let r = Remote::connect(
-                &s,
-                secret,
-                &self.root,
-                &self.resources,
-                handler,
-                force,
-                stop,
-                |_| {
-                    let _ = self.server_state(host, json!({"status":"deploying"}));
-                },
-            )
-            .await;
-            let r = match r {
-                Ok(v) => v,
-                Err(e) => {
-                    let state = if stop.is_cancelled() {
-                        json!({"status":"disconnected"})
-                    } else {
-                        json!({"status":"error","lastError":e.to_string()})
-                    };
-                    self.server_state(host, state)?;
-                    return Err(e);
-                }
+        let (peer, remote, remote_channel, exited, supports_session_title, supports_context_usage) =
+            if host == "local" {
+                let (peer, exited, caps) =
+                    sidecar::spawn(&self.root, &self.resources, handler, |started_exit| {
+                        let mut list = self.local_sidecar_exits.lock();
+                        list.retain(|rx| !*rx.borrow());
+                        list.push(started_exit);
+                    })
+                    .await?;
+                (
+                    peer,
+                    None,
+                    None,
+                    Some(exited),
+                    caps.session_title,
+                    caps.context_usage,
+                )
+            } else if let Some(primary) = primary {
+                let remote = primary.remote.as_ref().context("Missing SSH connection")?;
+                let (peer, channel, supports_context_usage) =
+                    remote.start_side_chat_agent(handler, stop).await?;
+                (
+                    peer,
+                    Some(remote.clone()),
+                    Some(channel),
+                    None,
+                    false,
+                    supports_context_usage,
+                )
+            } else {
+                let s: SshServer = serde_json::from_value(self.db.get(Servers, host)?)?;
+                let secret = self.vault.read(host)?;
+                self.server_state(host, json!({"status":"connecting","lastError":null}))?;
+                let r = Remote::connect(
+                    &s,
+                    secret,
+                    &self.root,
+                    &self.resources,
+                    handler,
+                    force,
+                    stop,
+                    |_| {
+                        let _ = self.server_state(host, json!({"status":"deploying"}));
+                    },
+                )
+                .await;
+                let r = match r {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let state = if stop.is_cancelled() {
+                            json!({"status":"disconnected"})
+                        } else {
+                            json!({"status":"error","lastError":e.to_string()})
+                        };
+                        self.server_state(host, state)?;
+                        return Err(e);
+                    }
+                };
+                self.close_sftp_browser(host).await;
+                self.server_state(host,json!({"status":"connected","os":r.os,"arch":r.arch,"deployedAgentVersion":r.version,"lastError":null}))?;
+                let supports_context_usage = r.context_usage;
+                (
+                    r.peer.clone(),
+                    Some(Arc::new(r)),
+                    None,
+                    None,
+                    false,
+                    supports_context_usage,
+                )
             };
-            self.close_sftp_browser(host).await;
-            self.server_state(host,json!({"status":"connected","os":r.os,"arch":r.arch,"deployedAgentVersion":r.version,"lastError":null}))?;
-            (r.peer.clone(), Some(Arc::new(r)), None, None, false)
-        };
         let n = Arc::new(Node {
             peer,
             remote,
@@ -859,6 +1006,7 @@ impl Core {
             generation,
             read_only,
             supports_session_title,
+            supports_context_usage,
             last_used: Mutex::new(Instant::now()),
             local_model_gateway: OnceCell::new(),
         });
@@ -2096,6 +2244,18 @@ impl Core {
                     )
                     .await?;
                 }
+                if !node.supports_context_usage {
+                    // Reusing an already-open legacy session retries any unreconciled pending
+                    // open (preserving its original model/cursor) or clears any stale signature;
+                    // do not reapply the initial session.open model over post-open model_change.
+                    self.reconcile_legacy_open(id, None, false);
+                } else {
+                    self.context_revisions
+                        .lock()
+                        .entry(id.to_owned())
+                        .or_default()
+                        .clear_legacy_open_state();
+                }
                 return Ok(node);
             }
             if self
@@ -2159,6 +2319,7 @@ impl Core {
             "rootSessionId": self.db.root_session_id(id)?,
             "cwd": folder.as_ref().and_then(|f|f["path"].as_str()),
             "context": {"project":project_record,"servers":self.db.public_servers(project)?,"folders":self.db.list(Folders,Some(project))?,"currentFolder":folder,"linkedTask":task,"memoryIndexContent":self.memory.read(project,"MEMORY.md")?.unwrap_or_default()},
+            "emitContextUpdates": true,
             "initialJsonlLines": contents.split_terminator('\n').collect::<Vec<_>>(),
             "proxyConfig": proxy,
             "customModelGateway": custom_gateway,
@@ -2198,6 +2359,7 @@ impl Core {
                 retiring: false,
                 retire_error: false,
                 read_only,
+                supports_context_usage: node.supports_context_usage,
                 generation: node.generation.clone(),
                 project: project.into(),
                 busy: false,
@@ -2207,6 +2369,9 @@ impl Core {
                 latest_turn: 0,
                 policy_unconfirmed: false,
                 smart_approval_model_gen: 0,
+                live_context_seq: 0,
+                live_context_frame_seq: 0,
+                latest_live_context: None,
                 closing: false,
                 notification_turn: None,
                 deferred_abort_notification: None,
@@ -2220,12 +2385,27 @@ impl Core {
             _ = stop.cancelled() => None,
             result = node.peer.request("session.open", params) => Some(result),
         };
-        if matches!(&result, Some(Ok(v)) if v["sessionId"] == id) {
-            self.confirm_model(id, &node, model_gen);
-            if let Some(b) = self.bindings.lock().get(id) {
-                self.retire_if_idle(id, b);
+        if let Some(Ok(v)) = &result {
+            if v["sessionId"] == id {
+                self.confirm_model(id, &node, model_gen);
+                if !node.supports_context_usage {
+                    let opened_model = v["model"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    self.reconcile_legacy_open(id, opened_model.as_deref(), true);
+                } else {
+                    self.context_revisions
+                        .lock()
+                        .entry(id.to_owned())
+                        .or_default()
+                        .clear_legacy_open_state();
+                }
+                if let Some(b) = self.bindings.lock().get(id) {
+                    self.retire_if_idle(id, b);
+                }
+                return Ok(node);
             }
-            return Ok(node);
         }
         self.release(id);
         // Even a malformed reply cannot establish whether the runtime published the session.
@@ -3030,6 +3210,7 @@ impl Core {
         };
         let previous: ApprovalMode = serde_json::from_value(s["approvalMode"].clone())?;
         let relaxing = node.is_some() && mode.as_ref().is_some_and(|mode| mode < &previous);
+        let mut config_context = None;
         if let Some(n) = &node {
             let prepared = match self.prepare_config_rpc(n, s, p, mode.is_some()).await {
                 // No relaxation has reached the runtime or the database.
@@ -3060,54 +3241,65 @@ impl Core {
                 Ok((rpc, generation)) => self.send_config(n, id, rpc, generation).await,
                 Err(error) => Err(error),
             };
-            if let Err(error) = result {
-                if relaxing {
-                    let unsent = error.is::<RpcUnsentError>();
-                    if unsent || error.is::<RpcResponseError>() {
-                        // Restore only this update's fields, preserving concurrent status changes.
-                        let rollback = {
-                            let _aborting = self.aborting.lock();
-                            let _gate = self.input_gate.lock();
-                            let result = self.db.restore_session_config(id, s, &changes);
-                            if unsent && result.is_ok() {
-                                // The runtime still has its previous policy and confirmation state.
-                                if let Some(b) = self.bindings.lock().get_mut(id) {
-                                    b.policy_unconfirmed = was_unconfirmed;
-                                }
-                            }
-                            result
-                        };
-                        if let Err(rollback_error) = rollback {
-                            let failure = rollback_error
-                                .context(format!("Rolling back unapplied config: {error:#}"));
-                            if let Err(isolation_error) = self.isolate_session(id, n, turn).await {
-                                return Err(failure.context(format!(
-                                    "Session isolation failed: {isolation_error:#}"
-                                )));
-                            }
-                            return Err(failure);
-                        }
-                    } else {
-                        self.isolate_session(id, n, turn).await?;
+            match result {
+                Ok(context_update) => {
+                    if let Some((usage, reply_seq, reply_frame_seq)) = context_update {
+                        config_context =
+                            Some((usage, reply_seq, reply_frame_seq, n.generation.clone()));
                     }
-                } else if mode.as_ref().is_some_and(|m| {
-                    m > &previous || (was_unconfirmed && m == &previous && *m != ApprovalMode::Auto)
-                }) {
-                    self.isolate_session(id, n, turn).await?;
-                    let mut floor = json!({"approvalMode":mode});
-                    if let Some(requested) = changes.get("requestedApprovalMode") {
-                        floor["requestedApprovalMode"] = requested.clone();
-                    }
-                    self.db.update::<AgentSessionRecord>(
-                        Sessions,
-                        id,
-                        floor,
-                        &["approvalMode", "requestedApprovalMode"],
-                    )?;
-                } else if !error.is::<RpcUnsentError>() && !error.is::<RpcResponseError>() {
-                    self.retire_config_binding(id, n, turn, true).await?;
                 }
-                return Err(error);
+                Err(error) => {
+                    if relaxing {
+                        let unsent = error.is::<RpcUnsentError>();
+                        if unsent || error.is::<RpcResponseError>() {
+                            // Restore only this update's fields, preserving concurrent status changes.
+                            let rollback = {
+                                let _aborting = self.aborting.lock();
+                                let _gate = self.input_gate.lock();
+                                let result = self.db.restore_session_config(id, s, &changes);
+                                if unsent && result.is_ok() {
+                                    // The runtime still has its previous policy and confirmation state.
+                                    if let Some(b) = self.bindings.lock().get_mut(id) {
+                                        b.policy_unconfirmed = was_unconfirmed;
+                                    }
+                                }
+                                result
+                            };
+                            if let Err(rollback_error) = rollback {
+                                let failure = rollback_error
+                                    .context(format!("Rolling back unapplied config: {error:#}"));
+                                if let Err(isolation_error) =
+                                    self.isolate_session(id, n, turn).await
+                                {
+                                    return Err(failure.context(format!(
+                                        "Session isolation failed: {isolation_error:#}"
+                                    )));
+                                }
+                                return Err(failure);
+                            }
+                        } else {
+                            self.isolate_session(id, n, turn).await?;
+                        }
+                    } else if mode.as_ref().is_some_and(|m| {
+                        m > &previous
+                            || (was_unconfirmed && m == &previous && *m != ApprovalMode::Auto)
+                    }) {
+                        self.isolate_session(id, n, turn).await?;
+                        let mut floor = json!({"approvalMode":mode});
+                        if let Some(requested) = changes.get("requestedApprovalMode") {
+                            floor["requestedApprovalMode"] = requested.clone();
+                        }
+                        self.db.update::<AgentSessionRecord>(
+                            Sessions,
+                            id,
+                            floor,
+                            &["approvalMode", "requestedApprovalMode"],
+                        )?;
+                    } else if !error.is::<RpcUnsentError>() && !error.is::<RpcResponseError>() {
+                        self.retire_config_binding(id, n, turn, true).await?;
+                    }
+                    return Err(error);
+                }
             }
         }
 
@@ -3122,7 +3314,95 @@ impl Core {
             };
             match result {
                 Ok(updated) => {
-                    return self.finish_config(id, s, updated, mode, node.is_some(), &aborting)
+                    let updated =
+                        self.finish_config(id, s, updated, mode, node.is_some(), &aborting)?;
+                    drop(_gate);
+                    drop(aborting);
+                    if let Some((context_usage, reply_seq, reply_frame_seq, generation)) =
+                        config_context
+                    {
+                        let _events = self.notification_gate.lock();
+                        enum ConfigContextAction {
+                            Skip,
+                            Commit(SessionContextUsage),
+                            RestoreIfDisplaced(LiveContextRecord),
+                        }
+                        let action = {
+                            let mut bindings = self.bindings.lock();
+                            match bindings
+                                .get_mut(id)
+                                .filter(|b| b.generation == generation && !b.retiring)
+                            {
+                                Some(b) => {
+                                    let newer_live = match reply_seq {
+                                        Some(seq) => b.live_context_seq > seq,
+                                        None => b.live_context_frame_seq > reply_frame_seq,
+                                    };
+                                    if !newer_live {
+                                        if let Some(seq) = reply_seq {
+                                            b.live_context_seq = b.live_context_seq.max(seq);
+                                        }
+                                        b.live_context_frame_seq =
+                                            b.live_context_frame_seq.max(reply_frame_seq);
+                                        ConfigContextAction::Commit(context_usage)
+                                    } else if let Some(record) = b
+                                        .latest_live_context
+                                        .clone()
+                                        .filter(|r| r.usage.model == context_usage.model)
+                                    {
+                                        ConfigContextAction::RestoreIfDisplaced(record)
+                                    } else {
+                                        ConfigContextAction::Skip
+                                    }
+                                }
+                                None => ConfigContextAction::Skip,
+                            }
+                        };
+                        match action {
+                            ConfigContextAction::Skip => {}
+                            ConfigContextAction::Commit(mut usage) => {
+                                self.persist_context_snapshot(id, &mut usage);
+                                if let Err(error) = self.stream(
+                                    &updated,
+                                    json!({"kind": "context_updated", "contextUsage": usage}),
+                                ) {
+                                    log::warn!("Could not emit context update for {id}: {error:#}");
+                                }
+                            }
+                            ConfigContextAction::RestoreIfDisplaced(mut record) => {
+                                if let Some((persisted_rev, covered_lines)) = self
+                                    .restore_live_context_snapshot_if_displaced(
+                                        id,
+                                        &mut record.usage,
+                                        record.persisted_rev,
+                                        record.covered_lines,
+                                    )
+                                {
+                                    if let Some(b) = self
+                                        .bindings
+                                        .lock()
+                                        .get_mut(id)
+                                        .filter(|b| b.generation == generation)
+                                    {
+                                        b.latest_live_context = Some(LiveContextRecord {
+                                            usage: record.usage.clone(),
+                                            persisted_rev,
+                                            covered_lines,
+                                        });
+                                    }
+                                    if let Err(error) = self.stream(
+                                        &updated,
+                                        json!({"kind": "context_updated", "contextUsage": record.usage}),
+                                    ) {
+                                        log::warn!(
+                                            "Could not emit context update for {id}: {error:#}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(updated);
                 }
                 Err(error) => error,
             }
@@ -3248,17 +3528,38 @@ impl Core {
         id: &str,
         rpc: Value,
         generation: Option<u64>,
-    ) -> Result<()> {
-        let reply = node.peer.request("session.updateConfig", rpc).await?;
+    ) -> Result<Option<(SessionContextUsage, Option<u64>, u64)>> {
+        let (reply, reply_frame_seq) = node
+            .peer
+            .request_with_seq("session.updateConfig", rpc)
+            .await?;
         match reply["ok"].as_bool() {
             Some(true) => {}
             Some(false) => return Err(RpcResponseError("config rejected".into()).into()),
             None => bail!("invalid session.updateConfig response"),
         }
+        let context_usage = match reply.get("contextUsage") {
+            Some(value) if !value.is_null() => {
+                match serde_json::from_value::<SessionContextUsage>(value.clone()) {
+                    Ok(usage) => Some((
+                        usage,
+                        reply.get("contextSeq").and_then(Value::as_u64),
+                        reply_frame_seq,
+                    )),
+                    Err(error) => {
+                        log::warn!(
+                            "Invalid contextUsage in session.updateConfig reply for {id}: {error:#}"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         if let Some(generation) = generation {
             self.confirm_model(id, node, generation);
         }
-        Ok(())
+        Ok(context_usage)
     }
 
     fn confirm_model(&self, id: &str, node: &Node, generation: u64) {
@@ -3322,7 +3623,10 @@ impl Core {
                         .await;
                 }
                 let (rpc, generation) = self.prepare_config_rpc(&node, &s, json!({}), true).await?;
-                let result = self.send_config(&node, &id, rpc, generation).await;
+                let result = self
+                    .send_config(&node, &id, rpc, generation)
+                    .await
+                    .map(|_| ());
                 if result
                     .as_ref()
                     .is_err_and(|e| !e.is::<RpcUnsentError>() && !e.is::<RpcResponseError>())
@@ -3510,6 +3814,14 @@ impl Core {
             }
         }
         self.cleanup_session_title_state(&deleted_session_ids);
+        {
+            let mut revisions = self.context_revisions.lock();
+            let mut boundary_locks = self.context_boundary_locks.lock();
+            for child in &deleted_session_ids {
+                revisions.remove(child);
+                boundary_locks.remove(child);
+            }
+        }
         drop(gates);
         Ok(DeleteCascadeResult {
             deleted,
@@ -3745,6 +4057,1659 @@ impl Core {
         );
         self.db.get(Sessions, id)
     }
+    pub fn session_token_stats(&self, id: &str) -> Result<SessionTokenStats> {
+        self.session_token_stats_with_all_hooks(id, || {}, || {}, || {}, || {})
+    }
+
+    #[cfg(test)]
+    fn session_token_stats_with_hook(
+        &self,
+        id: &str,
+        before_derived_write: impl FnMut(),
+    ) -> Result<SessionTokenStats> {
+        self.session_token_stats_with_all_hooks(id, || {}, before_derived_write, || {}, || {})
+    }
+
+    #[cfg(test)]
+    fn session_token_stats_with_hooks(
+        &self,
+        id: &str,
+        after_line_count: impl FnMut(),
+        before_derived_write: impl FnMut(),
+    ) -> Result<SessionTokenStats> {
+        self.session_token_stats_with_all_hooks(
+            id,
+            after_line_count,
+            before_derived_write,
+            || {},
+            || {},
+        )
+    }
+
+    fn context_boundary_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        self.context_boundary_locks
+            .lock()
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn read_state_and_line_count(
+        &self,
+        id: &str,
+        after_line_count: &mut impl FnMut(),
+    ) -> (ContextRevisionState, Option<usize>) {
+        let mut state_before = self
+            .context_revisions
+            .lock()
+            .get(id)
+            .cloned()
+            .unwrap_or_default();
+        let needs_boundary = |state: &ContextRevisionState| {
+            state.legacy_clear_sig_on_reply
+                || !state.legacy_reply_clears.is_empty()
+                || state
+                    .pending_live
+                    .as_ref()
+                    .is_some_and(|p| p.covered_lines.is_none() && p.observed_boundary.is_none())
+        };
+        if !needs_boundary(&state_before) {
+            let current_lines = match self.history.line_count(id) {
+                Ok(count) => Some(count),
+                Err(error) => {
+                    log::warn!("Could not read history line count for {id}: {error:#}");
+                    None
+                }
+            };
+            after_line_count();
+            return (state_before, current_lines);
+        }
+        // Serialize history line counting and observed-boundary publication for a pending
+        // unknown-cursor snapshot so no concurrent reader can observe a later line count and
+        // commit past an earlier reader's boundary before it is published.
+        let boundary_lock = self.context_boundary_lock(id);
+        let _boundary_guard = boundary_lock.lock();
+        self.flush_deferred_legacy_replies(id);
+        state_before = self
+            .context_revisions
+            .lock()
+            .get(id)
+            .cloned()
+            .unwrap_or_default();
+        let current_lines = match self.history.line_count(id) {
+            Ok(count) => Some(count),
+            Err(error) => {
+                log::warn!("Could not read history line count for {id}: {error:#}");
+                None
+            }
+        };
+        after_line_count();
+        if let Some(observed_lines) = current_lines {
+            if state_before
+                .pending_live
+                .as_ref()
+                .is_some_and(|pending| pending.covered_lines.is_none())
+            {
+                let mut floors = self.context_revisions.lock();
+                if let Some(entry) = floors.get_mut(id) {
+                    if entry.version() == state_before.version() {
+                        if let Some(pending) = entry.pending_live.as_mut() {
+                            pending.record_observed_boundary(observed_lines);
+                            state_before = entry.clone();
+                        }
+                    }
+                }
+            }
+        }
+        (state_before, current_lines)
+    }
+
+    fn session_token_stats_with_all_hooks(
+        &self,
+        id: &str,
+        mut after_line_count: impl FnMut(),
+        mut before_derived_write: impl FnMut(),
+        mut after_write_rejected: impl FnMut(),
+        mut after_reload: impl FnMut(),
+    ) -> Result<SessionTokenStats> {
+        for attempt in 0..3 {
+            let (state_before, current_lines) =
+                self.read_state_and_line_count(id, &mut after_line_count);
+            if !state_before.legacy_reply_clears.is_empty() && attempt < 2 {
+                continue;
+            }
+            let (mut stats, snapshot_meta) = self.db.session_token_stats_with_snapshot_meta(id)?;
+            let snapshot_lines = if current_lines == Some(0) {
+                None
+            } else {
+                snapshot_meta.map(|meta| meta.line_count)
+            };
+            let db_previous = stats.context_usage.as_ref();
+            let db_previous_rev = db_previous.and_then(|p| p.revision);
+            let db_live_rev = snapshot_meta.map_or(0, |meta| meta.live_revision);
+            let db_superseded_pending = db_live_rev > state_before.persisted_rev;
+            let pending_live = state_before
+                .pending_live
+                .as_ref()
+                .filter(|_| !db_superseded_pending);
+            let expected_local_version = state_before.version();
+            let db_lines_for_pending = snapshot_lines
+                .filter(|_| db_previous_rev.unwrap_or(0) <= state_before.persisted_rev);
+            let legacy_open_pending = state_before
+                .legacy_clear_pending
+                .as_ref()
+                .filter(|_| state_before.legacy_clear_applies(db_live_rev));
+            let legacy_clear_pending = legacy_open_pending.is_some();
+            let (previous, snapshot_cursor, reconcile_floor, has_pending_live) = match pending_live
+            {
+                Some(pending) => (
+                    Some(&pending.usage),
+                    pending.covered_lines.or(pending.observed_boundary),
+                    pending.covered_lines.or(db_lines_for_pending),
+                    true,
+                ),
+                None => (db_previous, snapshot_lines, snapshot_lines, false),
+            };
+            let session = self.db.get(Sessions, id)?;
+            let project = self.db.get(Projects, field(&session, "projectId")?)?;
+            let (configured, _) = self.effective_settings(&session, &project)?;
+            let expected = configured.as_str();
+            let legacy_model = legacy_open_pending
+                .and_then(|p| p.opened_model.as_deref())
+                .filter(|_| expected.is_none());
+            let legacy_model_changed = legacy_model.is_some_and(|m| {
+                previous
+                    .is_some_and(|p| !crate::session_store::matches_model(m, p.model.as_deref()))
+            });
+            let legacy_opened_lines = legacy_open_pending
+                .and_then(|p| p.opened_lines)
+                .filter(|_| legacy_model.is_some());
+            let legacy_cursor_advanced = legacy_model.is_some()
+                && previous.is_some()
+                && legacy_opened_lines
+                    .is_some_and(|opened| snapshot_cursor.is_none_or(|c| opened > c));
+            let legacy_cleared_signature =
+                legacy_clear_pending && previous.is_some_and(|p| p.input_signature.is_some());
+            let legacy_replay_floor = legacy_open_pending
+                .and_then(|p| p.replay_from_lines)
+                .filter(|_| legacy_cleared_signature);
+            let mut history_unreadable = current_lines.is_none();
+            let legacy_prefix_applicable = legacy_opened_lines
+                .is_some_and(|opened| current_lines.is_none_or(|lines| lines >= opened));
+            let legacy_needs_prefix = legacy_prefix_applicable
+                && (legacy_model_changed
+                    || legacy_cursor_advanced
+                    || (previous.is_none() && legacy_opened_lines.is_some_and(|n| n > 0)));
+            let legacy_prefix_usage: Option<SessionContextUsage> = if legacy_needs_prefix {
+                if let Some(mut cached) =
+                    legacy_open_pending.and_then(|p| p.reconciled_usage.clone())
+                {
+                    if let Some(p) = previous {
+                        cached.revision = p.revision;
+                        cached.fallback_seq = p.fallback_seq;
+                    }
+                    Some(cached)
+                } else if let Some(opened) = legacy_opened_lines.filter(|&n| n > 0) {
+                    let seed = previous.map(|p| {
+                        let mut s = p.clone();
+                        if legacy_cleared_signature {
+                            s.input_signature = None;
+                        }
+                        if legacy_model_changed {
+                            s.is_estimated = true;
+                        }
+                        s
+                    });
+                    let prefix_cursor = match (snapshot_cursor, legacy_replay_floor) {
+                        (Some(c), Some(f)) => Some(c.min(f)),
+                        (c, f) => c.or(f),
+                    };
+                    let snapshot_arg = seed.as_ref().and_then(|s| {
+                        prefix_cursor
+                            .is_none_or(|c| c <= opened)
+                            .then_some((s, prefix_cursor))
+                    });
+                    match self.history.estimate_context_usage_up_to(
+                        id,
+                        Some(opened),
+                        legacy_model,
+                        snapshot_arg,
+                    ) {
+                        Ok(Some(mut usage)) => {
+                            usage.input_signature = None;
+                            if let Some(p) = previous {
+                                usage.revision = p.revision;
+                                usage.fallback_seq = p.fallback_seq;
+                            }
+                            Some(usage)
+                        }
+                        Ok(None) => None,
+                        Err(error) => {
+                            log::warn!("Could not estimate legacy-open prefix for {id}: {error:#}");
+                            history_unreadable = true;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let legacy_reconcile = legacy_cleared_signature
+                || legacy_model_changed
+                || legacy_cursor_advanced
+                || legacy_prefix_usage.is_some();
+            let adjusted_previous = if legacy_reconcile && legacy_prefix_usage.is_none() {
+                previous.map(|p| {
+                    let mut adjusted = p.clone();
+                    adjusted.input_signature = None;
+                    if legacy_model_changed || legacy_cursor_advanced {
+                        if let Some(m) = legacy_model.filter(|_| legacy_model_changed) {
+                            adjusted.model = Some(m.to_owned());
+                            adjusted.context_window = None;
+                        }
+                        adjusted.is_estimated = true;
+                        let has_breakdown = adjusted.system_prompt_tokens.is_some()
+                            || adjusted.tool_definitions_tokens.is_some()
+                            || adjusted.conversation_tokens.is_some();
+                        if has_breakdown {
+                            adjusted.used_tokens = Some(
+                                adjusted
+                                    .system_prompt_tokens
+                                    .unwrap_or(0)
+                                    .saturating_add(adjusted.tool_definitions_tokens.unwrap_or(0))
+                                    .saturating_add(adjusted.conversation_tokens.unwrap_or(0))
+                                    .min(token_usage::MAX_SAFE_INT),
+                            );
+                        }
+                    }
+                    adjusted
+                })
+            } else {
+                None
+            };
+            let effective_previous = legacy_prefix_usage
+                .as_ref()
+                .or(adjusted_previous.as_ref())
+                .or(previous);
+            let legacy_seed = (effective_previous.is_none())
+                .then(|| {
+                    legacy_model.map(|m| SessionContextUsage {
+                        model: Some(m.to_owned()),
+                        is_estimated: true,
+                        ..Default::default()
+                    })
+                })
+                .flatten();
+            let estimate_previous = effective_previous.or(legacy_seed.as_ref());
+            let estimate_cursor = if legacy_prefix_usage.is_some() {
+                legacy_opened_lines
+            } else if let Some(replay_floor) = legacy_replay_floor {
+                Some(snapshot_cursor.map_or(replay_floor, |c| c.min(replay_floor)))
+            } else if legacy_model_changed || legacy_cursor_advanced || legacy_seed.is_some() {
+                match (legacy_opened_lines, snapshot_cursor) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                }
+            } else {
+                snapshot_cursor
+            };
+            let effective_reconcile_floor = if legacy_prefix_usage.is_some() {
+                legacy_opened_lines
+            } else if let Some(replay_floor) = legacy_replay_floor {
+                Some(reconcile_floor.map_or(replay_floor, |f| f.min(replay_floor)))
+            } else {
+                reconcile_floor
+            };
+            let model_changed = effective_previous.is_some_and(|p| {
+                expected
+                    .is_some_and(|m| !crate::session_store::matches_model(m, p.model.as_deref()))
+            });
+            let history = match current_lines {
+                Some(lines) if lines > effective_reconcile_floor.unwrap_or(0) => {
+                    match self.history.estimate_context_usage(
+                        id,
+                        expected,
+                        estimate_previous.map(|p| (p, estimate_cursor)),
+                    ) {
+                        Ok(estimated) => estimated,
+                        Err(error) => {
+                            log::warn!(
+                                "Could not estimate context usage from history for {id}: {error:#}"
+                            );
+                            history_unreadable = true;
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let has_history = history.is_some();
+            let mut context = if let Some(history) = history {
+                history
+            } else if let Some(p) = effective_previous {
+                let mut context = p.clone();
+                if model_changed {
+                    context.model = expected.map(str::to_owned);
+                    context.context_window = None;
+                    context.used_tokens = Some(
+                        context
+                            .system_prompt_tokens
+                            .unwrap_or(0)
+                            .saturating_add(context.tool_definitions_tokens.unwrap_or(0))
+                            .saturating_add(context.conversation_tokens.unwrap_or(0))
+                            .min(token_usage::MAX_SAFE_INT),
+                    );
+                    context.is_estimated = true;
+                    context.input_signature = None;
+                }
+                context
+            } else {
+                return Ok(stats);
+            };
+            let mut context_window_unreadable = false;
+            if context.context_window.is_none() {
+                if let Some(model) = context.model.as_deref() {
+                    match self.model_settings.context_window(model) {
+                        Ok(window) => context.context_window = window,
+                        Err(error) => {
+                            log::warn!(
+                                "Could not read custom model context window for {id} ({model}): {error:#}"
+                            );
+                            context_window_unreadable = true;
+                        }
+                    }
+                }
+            }
+            let best_available = |computed: SessionContextUsage| -> SessionContextUsage {
+                match effective_previous {
+                    Some(p) => {
+                        let mut best = p.clone();
+                        if best.context_window.is_none() && best.model == computed.model {
+                            best.context_window = computed.context_window;
+                        }
+                        best
+                    }
+                    None => computed,
+                }
+            };
+            let window_resolved = context.context_window.is_some()
+                && effective_previous.is_some_and(|p| p.context_window != context.context_window);
+            let derived = !history_unreadable
+                && !context_window_unreadable
+                && state_before.legacy_reply_clears.is_empty()
+                && (has_history
+                    || model_changed
+                    || has_pending_live
+                    || window_resolved
+                    || legacy_reconcile);
+            if derived {
+                let current_lines = current_lines.expect("readable history has line count");
+                if context.updated_at.is_none() {
+                    context.updated_at = Some(
+                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    );
+                }
+                before_derived_write();
+                // Reserve a real revision atomically with effective-model validation.
+                let revision = db_previous_rev.unwrap_or(-1);
+                let write_lines =
+                    if (has_pending_live || window_resolved || legacy_reconcile) && !has_history {
+                        if legacy_prefix_usage.is_some() {
+                            effective_reconcile_floor
+                                .unwrap_or(current_lines)
+                                .min(current_lines)
+                        } else if legacy_model_changed || legacy_cursor_advanced {
+                            reconcile_floor.unwrap_or(0).max(current_lines)
+                        } else {
+                            reconcile_floor.unwrap_or(current_lines)
+                        }
+                    } else {
+                        current_lines
+                    };
+                let write_result = {
+                    let mut floors = self.context_revisions.lock();
+                    let entry = floors.entry(id.to_owned()).or_default();
+                    let current_boundary = entry
+                        .pending_live
+                        .as_ref()
+                        .and_then(|pending| pending.covered_lines.or(pending.observed_boundary));
+                    if entry.version() > expected_local_version {
+                        Ok(DerivedContextAttempt::LocalChanged)
+                    } else if has_pending_live && current_boundary != snapshot_cursor {
+                        Ok(DerivedContextAttempt::BoundaryChanged)
+                    } else {
+                        let outcome = self.db.write_derived_context_snapshot(
+                            id,
+                            &context,
+                            write_lines,
+                            Some(revision),
+                            expected,
+                            has_pending_live
+                                || legacy_reconcile
+                                || (legacy_clear_pending && has_history),
+                        );
+                        if let Ok(DerivedContextWrite::Written(rev)) = outcome {
+                            if rev > entry.persisted_rev {
+                                entry.persisted_rev = rev;
+                                entry.fallback_seq = 0;
+                                entry.pending_live = None;
+                            }
+                            if legacy_clear_pending {
+                                entry.legacy_clear_pending = None;
+                            }
+                        }
+                        outcome.map(DerivedContextAttempt::Outcome)
+                    }
+                };
+                match write_result {
+                    Ok(DerivedContextAttempt::Outcome(DerivedContextWrite::Written(rev))) => {
+                        context.revision = Some(rev);
+                        context.fallback_seq = None;
+                        stats.context_usage = Some(context);
+                        return Ok(stats);
+                    }
+                    Ok(
+                        DerivedContextAttempt::BoundaryChanged
+                        | DerivedContextAttempt::Outcome(DerivedContextWrite::ModelChanged),
+                    ) if attempt < 2 => {
+                        continue;
+                    }
+                    Ok(DerivedContextAttempt::Outcome(DerivedContextWrite::RevisionChanged))
+                        if (has_pending_live || legacy_reconcile) && attempt < 2 =>
+                    {
+                        continue;
+                    }
+                    Ok(
+                        DerivedContextAttempt::LocalChanged
+                        | DerivedContextAttempt::Outcome(
+                            DerivedContextWrite::ModelChanged
+                            | DerivedContextWrite::RevisionChanged,
+                        ),
+                    ) => {
+                        after_write_rejected();
+                        let resolved = {
+                            let mut floors = self.context_revisions.lock();
+                            let entry = floors.entry(id.to_owned()).or_default();
+                            let reloaded = match self.db.get_context_snapshot_with_meta(id) {
+                                Ok(snapshot) => snapshot,
+                                Err(error) => {
+                                    log::warn!(
+                                        "Could not reload context snapshot for {id}: {error:#}"
+                                    );
+                                    None
+                                }
+                            };
+                            after_reload();
+                            match reloaded {
+                                Some((snapshot, meta)) => {
+                                    let rev = snapshot.revision.unwrap_or(0);
+                                    if let Some(pending) = entry.pending_live.as_ref() {
+                                        if meta.live_revision > entry.persisted_rev {
+                                            entry.persisted_rev = rev.max(meta.live_revision);
+                                            entry.fallback_seq = 0;
+                                            entry.pending_live = None;
+                                            Ok(snapshot)
+                                        } else {
+                                            Err(pending.usage.clone())
+                                        }
+                                    } else {
+                                        if rev > entry.persisted_rev {
+                                            entry.persisted_rev = rev;
+                                            entry.fallback_seq = 0;
+                                        }
+                                        if entry.legacy_needs_reconcile(&snapshot, meta, expected) {
+                                            Err(snapshot)
+                                        } else {
+                                            if !entry.legacy_clear_applies(meta.live_revision)
+                                                || !entry.legacy_needs_reconcile(
+                                                    &snapshot, meta, expected,
+                                                )
+                                            {
+                                                entry.legacy_clear_pending = None;
+                                            }
+                                            Ok(snapshot)
+                                        }
+                                    }
+                                }
+                                None => Ok(entry
+                                    .pending_live
+                                    .as_ref()
+                                    .map(|pending| pending.usage.clone())
+                                    .unwrap_or_else(|| best_available(context))),
+                            }
+                        };
+                        match resolved {
+                            Err(_) if attempt < 2 => continue,
+                            Err(pending_usage) => {
+                                stats.context_usage = Some(pending_usage);
+                                return Ok(stats);
+                            }
+                            Ok(snapshot) => {
+                                stats.context_usage = Some(snapshot);
+                                return Ok(stats);
+                            }
+                        }
+                    }
+                    Ok(DerivedContextAttempt::BoundaryChanged) => {
+                        stats.context_usage = Some(best_available(context));
+                        return Ok(stats);
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Could not persist reconciled context snapshot for {id}: {error:#}"
+                        );
+                        let fallback = if !has_pending_live
+                            && has_history
+                            && !context.is_estimated
+                            && db_previous_rev.is_some()
+                        {
+                            let mut floors = self.context_revisions.lock();
+                            let entry = floors.entry(id.to_owned()).or_default();
+                            if entry.pending_live.is_none()
+                                && entry.version() == expected_local_version
+                            {
+                                let base_rev =
+                                    db_previous_rev.unwrap_or(0).max(entry.persisted_rev);
+                                if base_rev > entry.persisted_rev {
+                                    entry.persisted_rev = base_rev;
+                                    entry.fallback_seq = 0;
+                                }
+                                entry.fallback_seq = entry.fallback_seq.saturating_add(1);
+                                let mut measured = context;
+                                measured.revision = Some(entry.persisted_rev);
+                                measured.fallback_seq = Some(entry.fallback_seq);
+                                measured
+                            } else if let Some(pending) = entry.pending_live.as_ref() {
+                                pending.usage.clone()
+                            } else {
+                                best_available(context)
+                            }
+                        } else {
+                            best_available(context)
+                        };
+                        stats.context_usage = Some(fallback);
+                        return Ok(stats);
+                    }
+                }
+            } else if context_window_unreadable && has_history {
+                context = best_available(context);
+            }
+            // Revalidate in-memory state before returning from the read-only / skipped-write path:
+            // reload SQLite inside `context_revisions.lock()` whenever `entry.persisted_rev`
+            // advanced or a pending live fallback arrived/updated while this read was in flight,
+            // comparing the current pending update against the reloaded row's `live_revision` so
+            // a derived SQLite revision can never outrank the latest live fallback.
+            let retry_for_pending_live = {
+                let mut floors = self.context_revisions.lock();
+                let entry = floors.entry(id.to_owned()).or_default();
+                if entry.version() == expected_local_version
+                    && entry.legacy_clear_pending.is_some()
+                    && (!entry.legacy_clear_applies(db_live_rev)
+                        || (entry.pending_live.is_none()
+                            && snapshot_meta.zip(db_previous).is_some_and(|(meta, p)| {
+                                !entry.legacy_needs_reconcile(p, meta, expected)
+                            })))
+                {
+                    entry.legacy_clear_pending = None;
+                }
+                let reload_needed = context.revision.unwrap_or(0) < entry.persisted_rev
+                    || (entry.pending_live.is_some()
+                        && (!has_pending_live || entry.version() > expected_local_version))
+                    || (entry.legacy_clear_pending.is_some()
+                        && entry.version() > expected_local_version);
+                if reload_needed {
+                    match self.db.get_context_snapshot_with_meta(id) {
+                        Ok(Some((fresh, meta))) => {
+                            let fresh_rev = fresh.revision.unwrap_or(0);
+                            if let Some(pending) = entry.pending_live.as_ref() {
+                                if meta.live_revision > entry.persisted_rev {
+                                    entry.persisted_rev = fresh_rev.max(meta.live_revision);
+                                    entry.fallback_seq = 0;
+                                    entry.pending_live = None;
+                                    context = fresh;
+                                    false
+                                } else if attempt < 2
+                                    && !history_unreadable
+                                    && !context_window_unreadable
+                                {
+                                    true
+                                } else {
+                                    context = pending.usage.clone();
+                                    false
+                                }
+                            } else {
+                                if fresh_rev > entry.persisted_rev {
+                                    entry.persisted_rev = fresh_rev;
+                                    entry.fallback_seq = 0;
+                                }
+                                if entry.legacy_needs_reconcile(&fresh, meta, expected)
+                                    && attempt < 2
+                                    && !history_unreadable
+                                    && !context_window_unreadable
+                                {
+                                    true
+                                } else {
+                                    if !entry.legacy_clear_applies(meta.live_revision)
+                                        || !entry.legacy_needs_reconcile(&fresh, meta, expected)
+                                    {
+                                        entry.legacy_clear_pending = None;
+                                    }
+                                    context = fresh;
+                                    false
+                                }
+                            }
+                        }
+                        Ok(None) | Err(_) => {
+                            if let Some(pending) = entry.pending_live.as_ref() {
+                                if attempt < 2 && !history_unreadable && !context_window_unreadable
+                                {
+                                    true
+                                } else {
+                                    context = pending.usage.clone();
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(rev) = context.revision {
+                        let live_rev = if has_pending_live { 0 } else { db_live_rev };
+                        if live_rev > entry.persisted_rev {
+                            entry.persisted_rev = rev.max(live_rev);
+                            entry.fallback_seq = 0;
+                            entry.pending_live = None;
+                        } else if entry.pending_live.is_none() && rev > entry.persisted_rev {
+                            entry.persisted_rev = rev;
+                            entry.fallback_seq = 0;
+                        }
+                    }
+                    false
+                }
+            };
+            if retry_for_pending_live {
+                continue;
+            }
+            stats.context_usage = Some(context);
+            return Ok(stats);
+        }
+        unreachable!("session_token_stats loop returns on final attempt")
+    }
+
+    #[cfg(test)]
+    fn note_context_revision(&self, id: &str, revision: i64, live_revision: i64) {
+        let mut floors = self.context_revisions.lock();
+        let entry = floors.entry(id.to_owned()).or_default();
+        if live_revision > entry.persisted_rev {
+            entry.persisted_rev = revision.max(live_revision);
+            entry.fallback_seq = 0;
+            entry.pending_live = None;
+        } else if entry.pending_live.is_none() && revision > entry.persisted_rev {
+            entry.persisted_rev = revision;
+            entry.fallback_seq = 0;
+        }
+    }
+
+    fn reconcile_legacy_open(&self, id: &str, fresh_opened_model: Option<&str>, fresh_open: bool) {
+        self.reconcile_legacy_open_with_hooks(
+            id,
+            fresh_opened_model,
+            fresh_open,
+            || self.db.get_context_snapshot_with_meta(id),
+            || {},
+        );
+    }
+
+    fn reconcile_legacy_open_with_hooks(
+        &self,
+        id: &str,
+        fresh_opened_model: Option<&str>,
+        fresh_open: bool,
+        mut read_snapshot: impl FnMut() -> Result<
+            Option<(SessionContextUsage, token_usage::ContextSnapshotMeta)>,
+        >,
+        mut before_write: impl FnMut(),
+    ) {
+        let boundary_lock = self.context_boundary_lock(id);
+        let _boundary_guard = boundary_lock.lock();
+        let mut fresh_base_live_rev: Option<i64> = None;
+        for attempt in 0..3 {
+            let mut state_before = self
+                .context_revisions
+                .lock()
+                .get(id)
+                .cloned()
+                .unwrap_or_default();
+            let mut db_state = match read_snapshot() {
+                Ok(state) => state,
+                Err(error) => {
+                    log::warn!(
+                        "Could not read context snapshot baseline during legacy open for {id}: {error:#}"
+                    );
+                    if fresh_open && attempt == 0 {
+                        // Unknown baseline cannot authorize a write or an unguarded pending open;
+                        // defer signature/model recovery until this legacy peer actually appends
+                        // an unsigned reply, while preserving any already-authorized replay floor
+                        // or deferred reply recovery.
+                        let mut floors = self.context_revisions.lock();
+                        let entry = floors.entry(id.to_owned()).or_default();
+                        let keep_replay_pending = entry
+                            .legacy_clear_pending
+                            .as_ref()
+                            .is_some_and(|p| p.replay_from_lines.is_some());
+                        let keep_deferred_replies = !entry.legacy_reply_clears.is_empty();
+                        if !keep_replay_pending {
+                            entry.legacy_clear_pending = None;
+                        }
+                        if !keep_deferred_replies {
+                            entry.legacy_failed_open_model = fresh_opened_model.map(str::to_owned);
+                        }
+                        entry.legacy_clear_sig_on_reply = true;
+                        entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                    }
+                    break;
+                }
+            };
+            if !state_before.legacy_reply_clears.is_empty() {
+                if !self.flush_deferred_legacy_replies(id) {
+                    break;
+                }
+                state_before = self
+                    .context_revisions
+                    .lock()
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default();
+                db_state = match read_snapshot() {
+                    Ok(state) => state,
+                    Err(error) => {
+                        log::warn!(
+                            "Could not re-read context snapshot baseline during legacy open for {id}: {error:#}"
+                        );
+                        break;
+                    }
+                };
+            }
+            let db_snapshot = db_state.as_ref().map(|(s, _)| s);
+            let db_meta = db_state.as_ref().map(|(_, m)| *m);
+            let db_live_rev = db_meta.map_or(0, |m| m.live_revision);
+            if fresh_open && attempt == 0 {
+                fresh_base_live_rev = Some(db_live_rev);
+            }
+            if !fresh_open && state_before.legacy_clear_pending.is_none() {
+                // No unreconciled legacy open exists; never clear a newer live snapshot's
+                // signature on cached session reuse, only discard any superseded local fallback.
+                if let Some(rev) = db_snapshot.and_then(|s| s.revision) {
+                    let mut floors = self.context_revisions.lock();
+                    let entry = floors.entry(id.to_owned()).or_default();
+                    if db_live_rev > entry.persisted_rev {
+                        entry.persisted_rev = rev.max(db_live_rev);
+                        entry.fallback_seq = 0;
+                        entry.pending_live = None;
+                        entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                    }
+                }
+                break;
+            }
+            let current_lines = self.history.line_count(id).ok();
+            let db_configured = self.db.get(Sessions, id).ok().and_then(|s| {
+                let project = self.db.get(Projects, field(&s, "projectId").ok()?).ok()?;
+                self.effective_settings(&s, &project)
+                    .ok()
+                    .and_then(|(m, _)| m.as_str().map(str::to_owned))
+            });
+            let db_superseded_pending = db_live_rev > state_before.persisted_rev;
+            let active_pending_live = state_before
+                .pending_live
+                .as_ref()
+                .filter(|_| !db_superseded_pending);
+
+            let saved_pending = state_before
+                .legacy_clear_pending
+                .as_ref()
+                .filter(|_| state_before.legacy_clear_applies(db_live_rev));
+            let pending_open = if fresh_open {
+                None
+            } else {
+                state_before.legacy_clear_pending.as_ref()
+            };
+            let retrying_pending = if fresh_open { None } else { saved_pending };
+            let saved_replay_floor = saved_pending.and_then(|p| p.replay_from_lines);
+            let saved_model = saved_pending.and_then(|p| p.opened_model.as_deref());
+            let target_model: Option<String> = if fresh_open {
+                fresh_opened_model.or(saved_model).map(str::to_owned)
+            } else {
+                retrying_pending.and_then(|p| p.opened_model.clone())
+            };
+            let target_lines: Option<usize> = if fresh_open {
+                if fresh_opened_model.is_none() && saved_model.is_some() {
+                    saved_pending.and_then(|p| p.opened_lines).or(current_lines)
+                } else {
+                    current_lines
+                }
+            } else {
+                retrying_pending.and_then(|p| p.opened_lines)
+            };
+            let max_live_rev: i64 = if fresh_open {
+                fresh_base_live_rev.expect("attempt 0 sets fresh_base_live_rev")
+            } else {
+                pending_open
+                    .expect("cached open without pending open returns above")
+                    .base_live_rev
+            };
+
+            let (base_usage, base_cursor) = match active_pending_live {
+                Some(pending) => (
+                    Some(&pending.usage),
+                    pending.covered_lines.or(pending.observed_boundary),
+                ),
+                None => (db_snapshot, db_meta.map(|m| m.line_count)),
+            };
+
+            let effective_model = target_model.as_deref().filter(|_| db_configured.is_none());
+            let model_needs_change = effective_model.is_some_and(|m| {
+                base_usage
+                    .is_some_and(|p| !crate::session_store::matches_model(m, p.model.as_deref()))
+            });
+            let fresh_matches_saved = match (fresh_opened_model, saved_model) {
+                (None, _) => true,
+                (Some(fresh), Some(saved)) => {
+                    crate::session_store::matches_model(fresh, Some(saved))
+                        || crate::session_store::matches_model(saved, Some(fresh))
+                }
+                (Some(_), None) => !model_needs_change,
+            };
+            let preserve_replay_floor =
+                saved_replay_floor.filter(|_| !fresh_open || fresh_matches_saved);
+            let effective_replay_floor = preserve_replay_floor.or_else(|| {
+                db_snapshot
+                    .is_some_and(|s| s.input_signature.is_some())
+                    .then(|| db_meta.map(|m| m.line_count))
+                    .flatten()
+            });
+            if preserve_replay_floor
+                .is_some_and(|floor| db_meta.is_some_and(|m| m.line_count > floor))
+            {
+                // Another desktop already advanced the derived cursor past the deferred legacy
+                // reply under the stale signature; keep `legacy_clear_pending` intact (even on
+                // a fresh legacy reconnect) so `session_token_stats` replays from
+                // `replay_from_lines` instead of stripping the signature off the stale estimate.
+                break;
+            }
+            let cursor_needs_advance = effective_model.is_some()
+                && target_lines.is_some_and(|n| base_cursor.is_none_or(|c| n > c));
+            let db_needs_pending_commit =
+                effective_model.is_some() && active_pending_live.is_some();
+            let needs_cold_create = effective_model.is_some()
+                && base_usage.is_none()
+                && target_lines.is_some_and(|n| n > 0);
+            let needs_reconciled_write = model_needs_change
+                || cursor_needs_advance
+                || db_needs_pending_commit
+                || needs_cold_create;
+            let reconcile_lines = target_lines.or_else(|| {
+                (!fresh_open)
+                    .then_some(base_cursor)
+                    .flatten()
+                    .filter(|_| model_needs_change)
+            });
+
+            let mut reconciled: Option<(SessionContextUsage, usize)> = None;
+            let mut history_failed =
+                fresh_open && effective_model.is_some() && target_lines.is_none();
+            if needs_reconciled_write {
+                if let Some(lines) = reconcile_lines {
+                    if let Some(cached) = retrying_pending.and_then(|p| p.reconciled_usage.clone())
+                    {
+                        reconciled = Some((cached, lines));
+                    } else {
+                        let seed = base_usage.map(|p| {
+                            let mut s = p.clone();
+                            if preserve_replay_floor.is_some() {
+                                s.input_signature = None;
+                            }
+                            if model_needs_change {
+                                s.is_estimated = true;
+                            }
+                            s
+                        });
+                        let snapshot_arg = seed.as_ref().and_then(|s| {
+                            base_cursor
+                                .is_none_or(|c| c <= lines)
+                                .then_some((s, base_cursor))
+                        });
+                        let est_result = if lines > 0
+                            && (cursor_needs_advance
+                                || model_needs_change
+                                || needs_cold_create
+                                || snapshot_arg.is_none())
+                        {
+                            self.history.estimate_context_usage_up_to(
+                                id,
+                                Some(lines),
+                                effective_model,
+                                snapshot_arg,
+                            )
+                        } else {
+                            Ok(None)
+                        };
+                        match est_result {
+                            Ok(Some(mut usage)) => {
+                                usage.input_signature = None;
+                                reconciled = Some((usage, lines));
+                            }
+                            Ok(None) => {
+                                if let Some(p) = base_usage {
+                                    let mut usage = p.clone();
+                                    usage.input_signature = None;
+                                    if model_needs_change {
+                                        usage.model = effective_model.map(str::to_owned);
+                                        usage.context_window = None;
+                                        usage.is_estimated = true;
+                                        let has_breakdown = usage.system_prompt_tokens.is_some()
+                                            || usage.tool_definitions_tokens.is_some()
+                                            || usage.conversation_tokens.is_some();
+                                        if has_breakdown {
+                                            usage.used_tokens = Some(
+                                                usage
+                                                    .system_prompt_tokens
+                                                    .unwrap_or(0)
+                                                    .saturating_add(
+                                                        usage.tool_definitions_tokens.unwrap_or(0),
+                                                    )
+                                                    .saturating_add(
+                                                        usage.conversation_tokens.unwrap_or(0),
+                                                    )
+                                                    .min(token_usage::MAX_SAFE_INT),
+                                            );
+                                        }
+                                    } else if cursor_needs_advance {
+                                        usage.is_estimated = true;
+                                    }
+                                    reconciled = Some((usage, lines));
+                                }
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    "Could not estimate context usage during legacy open for {id}: {error:#}"
+                                );
+                                history_failed = true;
+                            }
+                        }
+                    }
+                } else {
+                    history_failed = true;
+                }
+            }
+
+            if let Some((usage, _)) = reconciled.as_mut() {
+                if usage.context_window.is_none() {
+                    if let Some(model) = usage.model.as_deref() {
+                        if let Ok(window) = self.model_settings.context_window(model) {
+                            usage.context_window = window;
+                        }
+                    }
+                }
+                if usage.updated_at.is_none() {
+                    usage.updated_at = Some(
+                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    );
+                }
+            }
+
+            let discard_superseded_pending =
+                |entry: &mut ContextRevisionState, rev: i64, live_rev: i64| {
+                    if live_rev > entry.persisted_rev {
+                        entry.persisted_rev = rev.max(live_rev);
+                        entry.fallback_seq = 0;
+                        entry.pending_live = None;
+                    }
+                };
+
+            before_write();
+            let mut floors = self.context_revisions.lock();
+            let entry = floors.entry(id.to_owned()).or_default();
+            if entry.version() != state_before.version() {
+                if attempt < 2 {
+                    drop(floors);
+                    continue;
+                }
+                if fresh_open {
+                    entry.legacy_clear_pending = Some(LegacyOpenPending {
+                        base_live_rev: max_live_rev,
+                        opened_model: target_model,
+                        opened_lines: target_lines,
+                        reconciled_usage: None,
+                        replay_from_lines: effective_replay_floor,
+                    });
+                    entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                }
+                break;
+            }
+
+            let write_pair = reconciled
+                .as_ref()
+                .filter(|_| !history_failed)
+                .map(|(u, lines)| (u, *lines));
+            entry.legacy_clear_sig_on_reply = false;
+            entry.legacy_failed_open_model = None;
+            entry.legacy_reply_clears.clear();
+            match self.db.reconcile_legacy_open_snapshot(
+                id,
+                write_pair,
+                max_live_rev,
+                effective_replay_floor,
+            ) {
+                Ok(LegacyOpenWrite::Committed(rev)) => {
+                    if rev > entry.persisted_rev {
+                        entry.persisted_rev = rev;
+                        entry.fallback_seq = 0;
+                        entry.pending_live = None;
+                    }
+                    entry.legacy_clear_pending = None;
+                    entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                }
+                Ok(LegacyOpenWrite::ClearedSignature {
+                    revision,
+                    previous_live_revision,
+                }) => {
+                    if previous_live_revision > entry.persisted_rev {
+                        entry.persisted_rev = revision.max(previous_live_revision);
+                        entry.fallback_seq = 0;
+                        entry.pending_live = None;
+                    } else if let Some(pending) = entry.pending_live.as_mut() {
+                        pending.usage.input_signature = None;
+                        if revision > entry.persisted_rev {
+                            entry.persisted_rev = revision;
+                            entry.fallback_seq = 1;
+                            pending.usage.revision = Some(revision);
+                            pending.usage.fallback_seq = Some(1);
+                        }
+                    } else if revision > entry.persisted_rev {
+                        entry.persisted_rev = revision;
+                        entry.fallback_seq = 0;
+                    }
+                    if history_failed && effective_model.is_some() {
+                        entry.legacy_clear_pending = Some(LegacyOpenPending {
+                            base_live_rev: revision,
+                            opened_model: target_model,
+                            opened_lines: target_lines,
+                            reconciled_usage: None,
+                            replay_from_lines: preserve_replay_floor,
+                        });
+                    } else {
+                        entry.legacy_clear_pending = None;
+                    }
+                    entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                }
+                Ok(LegacyOpenWrite::Superseded {
+                    revision,
+                    live_revision,
+                }) => {
+                    discard_superseded_pending(entry, revision, live_revision);
+                    entry.legacy_clear_pending = None;
+                    entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                }
+                Ok(LegacyOpenWrite::CursorAdvanced) => {
+                    // Another desktop advanced the derived cursor past `effective_replay_floor`
+                    // under the stale signature before our write transaction began; install or
+                    // preserve `legacy_clear_pending` so `session_token_stats` replays from that
+                    // floor instead of stripping the signature off the stale estimate in place.
+                    if entry.legacy_clear_pending.is_none()
+                        || (fresh_open && preserve_replay_floor.is_none())
+                    {
+                        entry.legacy_clear_pending = Some(LegacyOpenPending {
+                            base_live_rev: max_live_rev,
+                            opened_model: target_model,
+                            opened_lines: target_lines,
+                            reconciled_usage: reconciled.map(|(u, _)| u),
+                            replay_from_lines: effective_replay_floor,
+                        });
+                        entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                    }
+                }
+                Ok(LegacyOpenWrite::NoRow) => {
+                    if let Some(pending) = entry.pending_live.as_mut() {
+                        if pending.usage.input_signature.take().is_some() {
+                            entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                        }
+                    }
+                    if target_model.is_some() {
+                        entry.legacy_clear_pending = Some(LegacyOpenPending {
+                            base_live_rev: max_live_rev,
+                            opened_model: target_model,
+                            opened_lines: target_lines,
+                            reconciled_usage: reconciled.map(|(u, _)| u),
+                            replay_from_lines: preserve_replay_floor,
+                        });
+                        entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                    } else if fresh_open {
+                        entry.legacy_clear_pending = None;
+                    }
+                }
+                Ok(LegacyOpenWrite::Unchanged {
+                    revision,
+                    live_revision,
+                }) => {
+                    if let Some(rev) = revision {
+                        discard_superseded_pending(entry, rev, live_revision);
+                    }
+                    if let Some(pending) = entry.pending_live.as_mut() {
+                        if pending.usage.input_signature.take().is_some() {
+                            entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                        }
+                    }
+                    if history_failed && effective_model.is_some() {
+                        entry.legacy_clear_pending = Some(LegacyOpenPending {
+                            base_live_rev: max_live_rev,
+                            opened_model: target_model,
+                            opened_lines: target_lines,
+                            reconciled_usage: None,
+                            replay_from_lines: preserve_replay_floor,
+                        });
+                        entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                    } else if fresh_open || pending_open.is_some() {
+                        entry.legacy_clear_pending = None;
+                    }
+                }
+                Err(error) => {
+                    if let Some(rev) = db_snapshot.and_then(|s| s.revision) {
+                        discard_superseded_pending(entry, rev, db_live_rev);
+                    }
+                    if let Some(pending) = entry.pending_live.as_mut() {
+                        if db_configured.is_none() {
+                            if let Some((usage, lines)) = reconciled.as_ref() {
+                                entry.fallback_seq = entry.fallback_seq.saturating_add(1);
+                                let mut updated = usage.clone();
+                                updated.revision = Some(entry.persisted_rev);
+                                updated.fallback_seq = Some(entry.fallback_seq);
+                                pending.usage = updated;
+                                pending.covered_lines = Some(*lines);
+                                pending.observed_boundary = None;
+                            } else {
+                                pending.usage.input_signature = None;
+                            }
+                        } else {
+                            pending.usage.input_signature = None;
+                        }
+                    }
+                    entry.legacy_clear_pending = Some(LegacyOpenPending {
+                        base_live_rev: max_live_rev,
+                        opened_model: target_model,
+                        opened_lines: target_lines,
+                        reconciled_usage: reconciled.map(|(u, _)| u),
+                        replay_from_lines: effective_replay_floor,
+                    });
+                    entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                    log::warn!("Could not reconcile legacy context snapshot for {id}: {error:#}");
+                }
+            }
+            break;
+        }
+    }
+
+    fn read_legacy_reply_baseline(&self, id: &str) -> Result<LegacyReplyBaseline> {
+        let snapshot = self.db.get_context_snapshot_with_meta(id)?;
+        let session = self.db.get(Sessions, id)?;
+        let project = self.db.get(Projects, field(&session, "projectId")?)?;
+        let (configured, _) = self.effective_settings(&session, &project)?;
+        Ok(LegacyReplyBaseline {
+            snapshot,
+            configured: configured.as_str().map(str::to_owned),
+        })
+    }
+
+    fn flush_deferred_legacy_replies(&self, id: &str) -> bool {
+        let pending = self
+            .context_revisions
+            .lock()
+            .get(id)
+            .map(|s| s.legacy_reply_clears.clone())
+            .unwrap_or_default();
+        if pending.is_empty() {
+            return true;
+        }
+        for deferred in pending {
+            let readable = self.clear_legacy_signature_on_reply_with_reader(
+                id,
+                deferred.reply_model.as_deref(),
+                deferred.replay_from_lines,
+                true,
+                || self.read_legacy_reply_baseline(id),
+            );
+            if !readable {
+                return false;
+            }
+            let still_pending = self
+                .context_revisions
+                .lock()
+                .get(id)
+                .is_some_and(|s| !s.legacy_reply_clears.is_empty());
+            if !still_pending {
+                break;
+            }
+        }
+        true
+    }
+
+    fn clear_legacy_signature_on_reply(
+        &self,
+        id: &str,
+        reply_model: Option<&str>,
+        pre_append_lines: Option<usize>,
+    ) {
+        self.clear_legacy_signature_on_reply_with_reader(
+            id,
+            reply_model,
+            pre_append_lines,
+            false,
+            || self.read_legacy_reply_baseline(id),
+        );
+    }
+
+    fn clear_legacy_signature_on_reply_with_reader(
+        &self,
+        id: &str,
+        reply_model: Option<&str>,
+        pre_append_lines: Option<usize>,
+        from_deferred: bool,
+        read_baseline: impl FnOnce() -> Result<LegacyReplyBaseline>,
+    ) -> bool {
+        let should_clear = self.context_revisions.lock().get(id).is_some_and(|entry| {
+            entry.legacy_clear_sig_on_reply
+                || (from_deferred && !entry.legacy_reply_clears.is_empty())
+        });
+        if !should_clear {
+            return true;
+        }
+        let db_result = read_baseline();
+        let models_match = |a: Option<&str>, b: Option<&str>| -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => {
+                    crate::session_store::matches_model(a, Some(b))
+                        || crate::session_store::matches_model(b, Some(a))
+                }
+                (None, _) => true,
+                (Some(_), None) => false,
+            }
+        };
+        let mut floors = self.context_revisions.lock();
+        let entry = floors.entry(id.to_owned()).or_default();
+        if !(entry.legacy_clear_sig_on_reply
+            || (from_deferred && !entry.legacy_reply_clears.is_empty()))
+        {
+            return true;
+        }
+        let (db_state, db_configured) = match db_result {
+            Ok(baseline) => (baseline.snapshot, baseline.configured),
+            Err(error) => {
+                let opened_allows = entry
+                    .legacy_failed_open_model
+                    .as_deref()
+                    .is_none_or(|m| models_match(Some(m), reply_model));
+                if opened_allows {
+                    if let Some(pending) = entry.pending_live.as_mut() {
+                        if models_match(pending.usage.model.as_deref(), reply_model)
+                            && pending.usage.input_signature.take().is_some()
+                        {
+                            entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                        }
+                    }
+                }
+                if !from_deferred {
+                    if let Some(existing) = entry
+                        .legacy_reply_clears
+                        .iter_mut()
+                        .find(|r| r.reply_model.as_deref() == reply_model)
+                    {
+                        existing.replay_from_lines =
+                            match (existing.replay_from_lines, pre_append_lines) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (a, b) => a.or(b),
+                            };
+                    } else {
+                        if entry.legacy_reply_clears.len() >= 16 {
+                            if let Some(pos) = entry.legacy_reply_clears.iter().position(|r| {
+                                entry.legacy_failed_open_model.as_deref().is_none_or(|m| {
+                                    !models_match(Some(m), r.reply_model.as_deref())
+                                })
+                            }) {
+                                entry.legacy_reply_clears.remove(pos);
+                            }
+                        }
+                        if entry.legacy_reply_clears.len() < 16 {
+                            entry.legacy_reply_clears.push(LegacyReplyClear {
+                                reply_model: reply_model.map(str::to_owned),
+                                replay_from_lines: pre_append_lines,
+                            });
+                        }
+                    }
+                    entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                }
+                log::warn!(
+                    "Could not read context snapshot during legacy reply recovery for {id}: {error:#}"
+                );
+                return false;
+            }
+        };
+        let opened_model = entry
+            .legacy_failed_open_model
+            .clone()
+            .filter(|_| db_configured.is_none());
+        if let Some(opened_m) = opened_model.as_deref() {
+            if !models_match(Some(opened_m), reply_model) {
+                if from_deferred {
+                    entry
+                        .legacy_reply_clears
+                        .retain(|r| r.reply_model.as_deref() != reply_model);
+                }
+                return true;
+            }
+        }
+        let db_live_rev = db_state.as_ref().map_or(0, |(_, meta)| meta.live_revision);
+        if let Some((snapshot, meta)) = &db_state {
+            if pre_append_lines.is_some_and(|floor| meta.line_count > floor)
+                && meta.live_revision > 0
+                && snapshot.revision == Some(meta.live_revision)
+            {
+                if let Some(rev) = snapshot.revision {
+                    if db_live_rev > entry.persisted_rev {
+                        entry.persisted_rev = rev.max(db_live_rev);
+                        entry.fallback_seq = 0;
+                        entry.pending_live = None;
+                    }
+                }
+                entry.clear_legacy_open_state();
+                entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                return true;
+            }
+            if let Some(rev) = snapshot.revision {
+                if db_live_rev > entry.persisted_rev {
+                    entry.persisted_rev = rev.max(db_live_rev);
+                    entry.fallback_seq = 0;
+                    entry.pending_live = None;
+                }
+            }
+        }
+        let mut cleared_pending_sig = false;
+        if let Some(pending) = entry.pending_live.as_mut() {
+            if models_match(pending.usage.model.as_deref(), reply_model)
+                && pending.usage.input_signature.take().is_some()
+            {
+                cleared_pending_sig = true;
+            }
+        }
+        if cleared_pending_sig {
+            entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+        }
+        if let Some(opened_m) = opened_model {
+            let db_model_matches = db_state
+                .as_ref()
+                .is_some_and(|(s, _)| models_match(s.model.as_deref(), Some(opened_m.as_str())));
+            if !db_model_matches {
+                entry.legacy_clear_pending = Some(LegacyOpenPending {
+                    base_live_rev: db_live_rev,
+                    opened_model: Some(opened_m),
+                    opened_lines: pre_append_lines,
+                    reconciled_usage: None,
+                    replay_from_lines: pre_append_lines,
+                });
+                entry.legacy_clear_sig_on_reply = false;
+                entry.legacy_failed_open_model = None;
+                entry.legacy_reply_clears.clear();
+                entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                return true;
+            }
+        }
+        let Some((snapshot, meta)) = db_state else {
+            entry.legacy_reply_clears.clear();
+            if entry
+                .pending_live
+                .as_ref()
+                .is_none_or(|p| p.usage.input_signature.is_none())
+            {
+                entry.legacy_clear_sig_on_reply = false;
+                entry.legacy_failed_open_model = None;
+            }
+            return true;
+        };
+        if snapshot.input_signature.is_none() {
+            entry.legacy_reply_clears.clear();
+            if entry
+                .pending_live
+                .as_ref()
+                .is_none_or(|p| p.usage.input_signature.is_none())
+            {
+                entry.legacy_clear_sig_on_reply = false;
+                entry.legacy_failed_open_model = None;
+            }
+            return true;
+        }
+        if !models_match(snapshot.model.as_deref(), reply_model) {
+            if from_deferred {
+                entry
+                    .legacy_reply_clears
+                    .retain(|r| r.reply_model.as_deref() != reply_model);
+            }
+            return true;
+        }
+        match self
+            .db
+            .reconcile_legacy_open_snapshot(id, None, meta.live_revision, pre_append_lines)
+        {
+            Ok(LegacyOpenWrite::ClearedSignature {
+                revision,
+                previous_live_revision,
+            }) => {
+                if previous_live_revision > entry.persisted_rev {
+                    entry.persisted_rev = revision.max(previous_live_revision);
+                    entry.fallback_seq = 0;
+                    entry.pending_live = None;
+                } else if let Some(pending) = entry.pending_live.as_mut() {
+                    if revision > entry.persisted_rev {
+                        entry.persisted_rev = revision;
+                        entry.fallback_seq = 1;
+                        pending.usage.revision = Some(revision);
+                        pending.usage.fallback_seq = Some(1);
+                    }
+                } else if revision > entry.persisted_rev {
+                    entry.persisted_rev = revision;
+                    entry.fallback_seq = 0;
+                }
+                entry.legacy_clear_sig_on_reply = false;
+                entry.legacy_failed_open_model = None;
+                entry.legacy_reply_clears.clear();
+                entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+            }
+            Ok(LegacyOpenWrite::Superseded {
+                revision,
+                live_revision,
+            }) => {
+                if live_revision > entry.persisted_rev {
+                    entry.persisted_rev = revision.max(live_revision);
+                    entry.fallback_seq = 0;
+                    entry.pending_live = None;
+                }
+                entry.legacy_clear_sig_on_reply = false;
+                entry.legacy_failed_open_model = None;
+                entry.legacy_reply_clears.clear();
+                entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+            }
+            Ok(LegacyOpenWrite::CursorAdvanced) => {
+                entry.legacy_clear_pending = Some(LegacyOpenPending {
+                    base_live_rev: meta.live_revision,
+                    opened_model: None,
+                    opened_lines: None,
+                    reconciled_usage: None,
+                    replay_from_lines: pre_append_lines,
+                });
+                entry.legacy_clear_sig_on_reply = false;
+                entry.legacy_failed_open_model = None;
+                entry.legacy_reply_clears.clear();
+                entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+            }
+            Ok(LegacyOpenWrite::Unchanged {
+                revision,
+                live_revision,
+            }) => {
+                if let Some(rev) = revision {
+                    if live_revision > entry.persisted_rev {
+                        entry.persisted_rev = rev.max(live_revision);
+                        entry.fallback_seq = 0;
+                        entry.pending_live = None;
+                    }
+                }
+                entry.legacy_clear_sig_on_reply = false;
+                entry.legacy_failed_open_model = None;
+                entry.legacy_reply_clears.clear();
+            }
+            Ok(LegacyOpenWrite::NoRow | LegacyOpenWrite::Committed(_)) => {
+                entry.legacy_clear_sig_on_reply = false;
+                entry.legacy_failed_open_model = None;
+                entry.legacy_reply_clears.clear();
+            }
+            Err(error) => {
+                entry.legacy_clear_pending = Some(LegacyOpenPending {
+                    base_live_rev: meta.live_revision,
+                    opened_model: None,
+                    opened_lines: None,
+                    reconciled_usage: None,
+                    replay_from_lines: pre_append_lines,
+                });
+                entry.legacy_clear_sig_on_reply = false;
+                entry.legacy_failed_open_model = None;
+                entry.legacy_reply_clears.clear();
+                entry.legacy_clear_seq = entry.legacy_clear_seq.saturating_add(1);
+                log::warn!("Could not clear stale signature on legacy reply for {id}: {error:#}");
+            }
+        }
+        true
+    }
+
+    fn persist_context_snapshot(
+        &self,
+        id: &str,
+        context_usage: &mut SessionContextUsage,
+    ) -> (Option<i64>, Option<usize>) {
+        self.persist_context_snapshot_with_hooks(id, context_usage, None, || {}, || {})
+    }
+
+    fn restore_live_context_snapshot_if_displaced(
+        &self,
+        id: &str,
+        context_usage: &mut SessionContextUsage,
+        persisted_rev: Option<i64>,
+        covered_lines: Option<usize>,
+    ) -> Option<(Option<i64>, Option<usize>)> {
+        let mut floors = self.context_revisions.lock();
+        let entry = floors.entry(id.to_owned()).or_default();
+        let write_result = self.db.restore_live_context_snapshot_if_displaced(
+            id,
+            context_usage,
+            covered_lines.unwrap_or(0),
+            persisted_rev,
+            covered_lines,
+        );
+        match write_result {
+            Ok(LiveRestoreWrite::Skipped {
+                revision,
+                live_revision,
+            }) => {
+                if live_revision > entry.persisted_rev {
+                    entry.persisted_rev = revision.max(live_revision);
+                    entry.fallback_seq = 0;
+                    entry.pending_live = None;
+                }
+                None
+            }
+            Ok(LiveRestoreWrite::Written(revision)) => {
+                entry.clear_legacy_open_state();
+                if revision > entry.persisted_rev {
+                    entry.persisted_rev = revision;
+                    entry.fallback_seq = 0;
+                    entry.pending_live = None;
+                }
+                context_usage.revision = Some(revision);
+                context_usage.fallback_seq = None;
+                Some((Some(revision), covered_lines))
+            }
+            Err(error) => {
+                // Never publish a fallback sequence on a failed conditional restore: the live
+                // snapshot was already emitted on arrival, and another desktop may have committed
+                // a newer cursor while holding SQLite's writer lock.
+                log::warn!("Could not restore context snapshot for {id}: {error:#}");
+                None
+            }
+        }
+    }
+
+    fn persist_context_snapshot_with_hooks(
+        &self,
+        id: &str,
+        context_usage: &mut SessionContextUsage,
+        lines_override: Option<usize>,
+        before_alloc: impl FnOnce(),
+        after_write_error: impl FnOnce(),
+    ) -> (Option<i64>, Option<usize>) {
+        let pre_base_rev = if lines_override.is_none() {
+            self.db
+                .get_context_snapshot(id)
+                .ok()
+                .flatten()
+                .and_then(|(snapshot, _)| snapshot.revision)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let lines = match lines_override {
+            Some(count) => Ok(count),
+            None => self.history.line_count(id),
+        };
+        let covered_lines = lines.as_ref().ok().copied();
+        before_alloc();
+        let mut floors = self.context_revisions.lock();
+        let entry = floors.entry(id.to_owned()).or_default();
+        entry.clear_legacy_open_state();
+        let write_result = lines
+            .map_err(|error| (error, pre_base_rev))
+            .and_then(|count| {
+                self.db
+                    .upsert_context_snapshot_with_base(id, context_usage, count)
+            });
+        match write_result {
+            Ok(revision) => {
+                if revision > entry.persisted_rev {
+                    entry.persisted_rev = revision;
+                    entry.fallback_seq = 0;
+                    entry.pending_live = None;
+                }
+                context_usage.revision = Some(revision);
+                context_usage.fallback_seq = None;
+                (Some(revision), covered_lines)
+            }
+            Err((error, base_rev)) => {
+                log::warn!("Could not persist context snapshot for {id}: {error:#}");
+                after_write_error();
+                if base_rev > entry.persisted_rev {
+                    entry.persisted_rev = base_rev;
+                    entry.fallback_seq = 0;
+                }
+                entry.fallback_seq = entry.fallback_seq.saturating_add(1);
+                context_usage.revision = Some(entry.persisted_rev);
+                context_usage.fallback_seq = Some(entry.fallback_seq);
+                entry.pending_live = Some(PendingLiveContext {
+                    usage: context_usage.clone(),
+                    covered_lines,
+                    observed_boundary: None,
+                });
+                (None, covered_lines)
+            }
+        }
+    }
+
     fn usage_index_result(&self, id: &str, session: &Value, result: Result<bool>) {
         if let Err(e) = result.and_then(|changed| {
             if changed {
@@ -3773,7 +5738,28 @@ impl Core {
         }
         if method == "event.jsonlAppend" {
             let lines: Vec<String> = serde_json::from_value(p["lines"].clone())?;
-            let entries = self.history.append(id, &lines)?;
+            let legacy_binding = self
+                .bindings
+                .lock()
+                .get(id)
+                .is_some_and(|b| !b.supports_context_usage);
+            let reply_model = legacy_binding
+                .then(|| crate::session_store::unsigned_assistant_reply_model(&lines))
+                .flatten();
+            let entries = if let Some(reply_model) = reply_model {
+                // Hold the per-session context boundary lock across history append and signature
+                // recovery so failed appends never touch SQLite, while successful appends clear
+                // any stale signature before any stats reader can observe the reply or receive
+                // `marisa://token-usage-updated`.
+                let boundary_lock = self.context_boundary_lock(id);
+                let _boundary_guard = boundary_lock.lock();
+                let pre_append_lines = self.history.line_count(id).ok();
+                let entries = self.history.append(id, &lines)?;
+                self.clear_legacy_signature_on_reply(id, reply_model.as_deref(), pre_append_lines);
+                entries
+            } else {
+                self.history.append(id, &lines)?
+            };
             if let Some(b) = self.bindings.lock().get_mut(id) {
                 b.history_digest.append(&lines);
                 b.live_messages
@@ -3831,10 +5817,10 @@ impl Core {
             }
             let result = serde::Deserialize::deserialize(&p)
                 .map_err(anyhow::Error::from)
-                .and_then(|metadata| {
-                    self.db.insert_usage(
+                .map(|metadata| {
+                    self.db.index_history(
                         &s,
-                        &entries.usage,
+                        &entries,
                         &metadata,
                         &mut self.pending_timings.lock(),
                         chrono::Utc::now(),
@@ -3869,6 +5855,29 @@ impl Core {
         let mut event: SessionStreamEvent = serde_json::from_value(p)?;
         let id = &event.session_id;
         event.root_session_id = self.db.root_session_id(id)?;
+        if let SessionEventPayload::ContextUpdated {
+            context_usage,
+            context_seq,
+        } = &mut event.payload
+        {
+            let frame_seq = self
+                .bound_node(id)
+                .map(|n| n.peer.current_frame_seq())
+                .unwrap_or(0);
+            let (persisted_rev, covered_lines) = self.persist_context_snapshot(id, context_usage);
+            if let Some(b) = self.bindings.lock().get_mut(id) {
+                b.supports_context_usage = true;
+                b.live_context_frame_seq = b.live_context_frame_seq.max(frame_seq);
+                if let Some(seq) = *context_seq {
+                    b.live_context_seq = b.live_context_seq.max(seq);
+                }
+                b.latest_live_context = Some(LiveContextRecord {
+                    usage: context_usage.clone(),
+                    persisted_rev,
+                    covered_lines,
+                });
+            }
+        }
         if let SessionEventPayload::MessageEnd {
             message_id,
             usage: Some(usage),
@@ -4660,6 +6669,7 @@ pub(super) mod tests {
             Arc::new(Node {
                 read_only,
                 supports_session_title: false,
+                supports_context_usage: false,
                 remote_channel: None,
                 last_used: Mutex::new(Instant::now()),
                 exited: None,
@@ -5130,6 +7140,7 @@ pub(super) mod tests {
                     peer,
                     read_only: true,
                     supports_session_title: false,
+                    supports_context_usage: false,
                     remote: None,
                     remote_channel: None,
                     last_used: Mutex::new(Instant::now()),

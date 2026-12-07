@@ -643,24 +643,28 @@ describe("resolvePersistedForkTarget & bindMessageEntryId", () => {
     ).toEqual({ skipLoad: false, markHistoryComplete: true });
   });
 
-  it("reconciles stale pre-reconnect streaming state for idle sessions while preserving post-reconnect live events", () => {
-    const activeOnServer = new Set(["still-running"]);
+  it("reconciles stale pre-reconnect streaming and speed state only for confirmed-inactive sessions while preserving post-reconnect events and unconfirmed sessions", () => {
+    const confirmedInactive = new Set(["finished-offline", "usage-only-speed"]);
     const stale = selectStaleTurnSessionsAfterResync({
       candidateSessionIds: [
         "finished-offline",
         "finished-offline",
+        "usage-only-speed",
         "post-reconnect-event",
         "still-running",
+        "unrefreshed-project-session",
       ],
       resyncSeq: 10,
       touchSeqBySession: {
         "finished-offline": 8,
+        "usage-only-speed": 7,
         "post-reconnect-event": 11,
         "still-running": 9,
+        "unrefreshed-project-session": 6,
       },
-      isSessionActive: (sid) => activeOnServer.has(sid),
+      isConfirmedInactive: (sid) => confirmedInactive.has(sid),
     });
-    expect(stale).toEqual(["finished-offline"]);
+    expect(stale).toEqual(["finished-offline", "usage-only-speed"]);
   });
 });
 

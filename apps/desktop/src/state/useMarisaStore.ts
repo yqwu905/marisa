@@ -396,6 +396,10 @@ export function useMarisaStore(): MarisaStore {
   const [liveSpeedBySession, setLiveSpeedBySession] = useState<
     Record<string, LiveStreamingSpeed>
   >({});
+  const liveSpeedBySessionRef = useRef<Record<string, LiveStreamingSpeed>>(
+    liveSpeedBySession
+  );
+  liveSpeedBySessionRef.current = liveSpeedBySession;
   const [streamingMessageIdBySession, setStreamingMessageIdBySession] = useState<
     Record<string, string>
   >({});
@@ -518,31 +522,32 @@ export function useMarisaStore(): MarisaStore {
     }
   }, []);
 
-  const refreshProjectData = useCallback(async (projectId: string) => {
-    if (activeProjectRef.current !== projectId) {
-      return;
-    }
-    const seq = ++projectRefreshSeqRef.current;
-    const sessionEpoch = sessionSnapshotEpochRef.current.begin(projectId, true);
-    const folderEpoch = folderSnapshotEpochRef.current.begin(projectId, true);
-    const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
-    let releaseDeferred = false;
-    setProjectDataError(null);
-    try {
-      const [fldsRes, tksRes, memsRes, sessRes] = await Promise.allSettled([
-        invokeCmd("list_folders", { projectId }),
-        invokeCmd("list_tasks", { projectId }),
-        invokeCmd("list_memory_files", { projectId }),
-        invokeCmd("list_sessions", { projectId }),
-      ]);
-      if (
-        activeProjectRef.current !== projectId ||
-        seq !== projectRefreshSeqRef.current
-      ) {
-        return;
+  const refreshProjectDataInternal = useCallback(
+    async (projectId: string): Promise<AgentSessionRecord[] | null> => {
+      if (activeProjectRef.current !== projectId) {
+        return null;
       }
+      const seq = ++projectRefreshSeqRef.current;
+      const sessionEpoch = sessionSnapshotEpochRef.current.begin(projectId, true);
+      const folderEpoch = folderSnapshotEpochRef.current.begin(projectId, true);
+      const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
+      let releaseDeferred = false;
+      setProjectDataError(null);
+      try {
+        const [fldsRes, tksRes, memsRes, sessRes] = await Promise.allSettled([
+          invokeCmd("list_folders", { projectId }),
+          invokeCmd("list_tasks", { projectId }),
+          invokeCmd("list_memory_files", { projectId }),
+          invokeCmd("list_sessions", { projectId }),
+        ]);
+        if (
+          activeProjectRef.current !== projectId ||
+          seq !== projectRefreshSeqRef.current
+        ) {
+          return null;
+        }
 
-      const errors: string[] = [];
+        const errors: string[] = [];
       const flds = fldsRes.status === "fulfilled" ? fldsRes.value : [];
       const applyFoldersSnapshot =
         fldsRes.status === "fulfilled" &&
@@ -713,6 +718,7 @@ export function useMarisaStore(): MarisaStore {
       scheduleCommitBoundRelease(() => {
         endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
       });
+      return sessionSnapshot?.applied ? sessionSnapshot.sessions : null;
     } finally {
       sessionSnapshotEpochRef.current.end(projectId);
       folderSnapshotEpochRef.current.end(projectId);
@@ -722,15 +728,24 @@ export function useMarisaStore(): MarisaStore {
     }
   }, [scheduleCommitBoundRelease]);
 
+  const refreshProjectData = useCallback(
+    async (projectId: string) => {
+      await refreshProjectDataInternal(projectId);
+    },
+    [refreshProjectDataInternal]
+  );
+
   const refreshAllProjectsTree = useCallback(
-    async (projs: Project[]) => {
+    async (
+      projs: Project[]
+    ): Promise<{ refreshedByProject: Record<string, AgentSessionRecord[]> }> => {
       const treeSeq = ++projectTreeRefreshSeqRef.current;
       if (projs.length === 0) {
         foldersByProjectRef.current = {};
         sessionsByProjectRef.current = {};
         setFoldersByProject({});
         setSessionsByProject({});
-        return;
+        return { refreshedByProject: {} };
       }
       const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
       const epochs = new Map(
@@ -755,7 +770,7 @@ export function useMarisaStore(): MarisaStore {
           })
         );
         if (treeSeq !== projectTreeRefreshSeqRef.current) {
-          return;
+          return { refreshedByProject: {} };
         }
         const applyFoldersByProject = new Map(
           entries.map((e) => [
@@ -816,18 +831,21 @@ export function useMarisaStore(): MarisaStore {
           ])
         );
         const nextSessionsRef: Record<string, AgentSessionRecord[]> = {};
+        const refreshedByProject: Record<string, AgentSessionRecord[]> = {};
         for (const e of entries) {
           if (statusTrackerRef.current.deletedSeqByProject.has(e.projectId)) {
             continue;
           }
           if (applySessionsByProject.get(e.projectId)) {
-            nextSessionsRef[e.projectId] = reconcileSessionSnapshot(
+            const reconciled = reconcileSessionSnapshot(
               statusTrackerRef.current,
               sessionsByProjectRef.current[e.projectId] ?? [],
               e.sessions!,
               e.projectId,
               statusSnap.startSeq
             );
+            nextSessionsRef[e.projectId] = reconciled;
+            refreshedByProject[e.projectId] = reconciled;
           } else if (sessionsByProjectRef.current[e.projectId] !== undefined) {
             nextSessionsRef[e.projectId] = sessionsByProjectRef.current[e.projectId];
           }
@@ -857,6 +875,7 @@ export function useMarisaStore(): MarisaStore {
         scheduleCommitBoundRelease(() => {
           endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
         });
+        return { refreshedByProject };
       } finally {
         for (const pid of epochs.keys()) {
           sessionSnapshotEpochRef.current.end(pid);
@@ -987,7 +1006,18 @@ export function useMarisaStore(): MarisaStore {
     [scheduleCommitBoundRelease]
   );
 
-  const refreshAll = useCallback(async () => {
+  const refreshAllInternal = useCallback(async (): Promise<{
+    ok: boolean;
+    confirmedStatuses: Map<string, AgentSessionRecord["status"]>;
+    allProjectsConfirmed: boolean;
+    confirmedDeletedAll: boolean;
+  }> => {
+    const failedResult = {
+      ok: false,
+      confirmedStatuses: new Map<string, AgentSessionRecord["status"]>(),
+      allProjectsConfirmed: false,
+      confirmedDeletedAll: false,
+    };
     const refreshSeq = ++refreshAllSeqRef.current;
     const settingsRead = settingsSyncTrackerRef.current.beginRead();
     const statusSnap = beginSessionSnapshot(statusTrackerRef.current);
@@ -1010,7 +1040,7 @@ export function useMarisaStore(): MarisaStore {
           : invokeCmd("get_web_host_status", {}).catch(() => null),
       ]);
       if (refreshSeq !== refreshAllSeqRef.current) {
-        return;
+        return failedResult;
       }
       const liveProjects = reconcileProjectSnapshot(statusTrackerRef.current, projs);
       if (settingsSyncTrackerRef.current.canApplyRead(settingsRead)) {
@@ -1060,10 +1090,68 @@ export function useMarisaStore(): MarisaStore {
       activeProjectRef.current = nextProjId;
       setActiveProjectId(nextProjId);
       if (nextProjId) {
-        await Promise.all([
-          refreshProjectData(nextProjId),
-          refreshAllProjectsTree(liveProjects),
+        let completionSeq = 0;
+        let projOrder = 0;
+        let treeOrder = 0;
+        const [projSessions, treeResult] = await Promise.all([
+          refreshProjectDataInternal(nextProjId).then((res) => {
+            projOrder = ++completionSeq;
+            return res;
+          }),
+          refreshAllProjectsTree(liveProjects).then((res) => {
+            treeOrder = ++completionSeq;
+            return res;
+          }),
         ]);
+        if (refreshSeq !== refreshAllSeqRef.current) {
+          return failedResult;
+        }
+        const treeActiveSessions = treeResult.refreshedByProject[nextProjId];
+        if (
+          treeActiveSessions &&
+          (!projSessions || treeOrder > projOrder) &&
+          activeProjectRef.current === nextProjId
+        ) {
+          sessionsRef.current = treeActiveSessions;
+          setSessions(treeActiveSessions);
+        }
+        const confirmedStatuses = new Map<
+          string,
+          AgentSessionRecord["status"]
+        >();
+        const confirmedProjectIds = new Set<string>(
+          Object.keys(treeResult.refreshedByProject)
+        );
+        const mergeTree = () => {
+          for (const list of Object.values(treeResult.refreshedByProject)) {
+            for (const s of list) {
+              confirmedStatuses.set(s.id, s.status);
+            }
+          }
+        };
+        const mergeProj = () => {
+          if (!projSessions) return;
+          confirmedProjectIds.add(nextProjId);
+          for (const s of projSessions) {
+            confirmedStatuses.set(s.id, s.status);
+          }
+        };
+        if (projOrder > treeOrder) {
+          mergeTree();
+          mergeProj();
+        } else {
+          mergeProj();
+          mergeTree();
+        }
+        const allProjectsConfirmed = liveProjects.every((p) =>
+          confirmedProjectIds.has(p.id)
+        );
+        return {
+          ok: true,
+          confirmedStatuses,
+          allProjectsConfirmed,
+          confirmedDeletedAll: false,
+        };
       } else {
         projectRefreshSeqRef.current += 1;
         projectTreeRefreshSeqRef.current += 1;
@@ -1079,11 +1167,18 @@ export function useMarisaStore(): MarisaStore {
         setSubagentsByParent({});
         activeSessionRef.current = null;
         setActiveSessionId(null);
+        return {
+          ok: true,
+          confirmedStatuses: new Map(),
+          allProjectsConfirmed: true,
+          confirmedDeletedAll: true,
+        };
       }
     } catch (e) {
       if (refreshSeq === refreshAllSeqRef.current) {
         setError(e instanceof Error ? e.message : String(e));
       }
+      return failedResult;
     } finally {
       if (!pendingReleasesDeferred) {
         endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
@@ -1097,9 +1192,13 @@ export function useMarisaStore(): MarisaStore {
   }, [
     applyUpdateState,
     refreshAllProjectsTree,
-    refreshProjectData,
+    refreshProjectDataInternal,
     scheduleCommitBoundRelease,
   ]);
+
+  const refreshAll = useCallback(async () => {
+    await refreshAllInternal();
+  }, [refreshAllInternal]);
 
   useEffect(() => {
     void refreshAll();
@@ -1276,6 +1375,9 @@ export function useMarisaStore(): MarisaStore {
           delete next[sid];
           changed = true;
         }
+      }
+      if (changed) {
+        liveSpeedBySessionRef.current = next;
       }
       return changed ? next : prev;
     });
@@ -1484,6 +1586,11 @@ export function useMarisaStore(): MarisaStore {
 
     const clearLiveSpeed = (sid: string) => {
       delete speedTrackersRef.current[sid];
+      if (sid in liveSpeedBySessionRef.current) {
+        const nextMap = { ...liveSpeedBySessionRef.current };
+        delete nextMap[sid];
+        liveSpeedBySessionRef.current = nextMap;
+      }
       setLiveSpeedBySession((prev) => {
         if (!(sid in prev)) return prev;
         const next = { ...prev };
@@ -1520,15 +1627,20 @@ export function useMarisaStore(): MarisaStore {
         elapsedMs >= 150 && estTokens > 0
           ? Math.round((estTokens / (elapsedMs / 1000)) * 10) / 10
           : null;
+      const nextEntry: LiveStreamingSpeed = {
+        messageId,
+        outputTokens: estTokens,
+        elapsedMs,
+        outputTokensPerSec: speed,
+        estimated: true,
+      };
+      liveSpeedBySessionRef.current = {
+        ...liveSpeedBySessionRef.current,
+        [sid]: nextEntry,
+      };
       setLiveSpeedBySession((prev) => ({
         ...prev,
-        [sid]: {
-          messageId,
-          outputTokens: estTokens,
-          elapsedMs,
-          outputTokensPerSec: speed,
-          estimated: true,
-        },
+        [sid]: nextEntry,
       }));
     };
 
@@ -1824,15 +1936,20 @@ export function useMarisaStore(): MarisaStore {
           if (tracker && tracker.messageId === payload.messageId) {
             tracker.hasExactProgress = true;
           }
+          const nextEntry: LiveStreamingSpeed = {
+            messageId: payload.messageId,
+            outputTokens: payload.outputTokens,
+            elapsedMs: payload.elapsedMs,
+            outputTokensPerSec: payload.outputTokensPerSec,
+            estimated: payload.estimated,
+          };
+          liveSpeedBySessionRef.current = {
+            ...liveSpeedBySessionRef.current,
+            [sessionId]: nextEntry,
+          };
           setLiveSpeedBySession((prev) => ({
             ...prev,
-            [sessionId]: {
-              messageId: payload.messageId,
-              outputTokens: payload.outputTokens,
-              elapsedMs: payload.elapsedMs,
-              outputTokensPerSec: payload.outputTokensPerSec,
-              estimated: payload.estimated,
-            },
+            [sessionId]: nextEntry,
           }));
           break;
         }
@@ -2604,19 +2721,38 @@ export function useMarisaStore(): MarisaStore {
           setSkillsRevision((r) => r + 1);
           setMcpRevision((r) => r + 1);
           historyLoadedBySessionRef.current.clear();
-          liveSessionStatusRef.current = {};
-          void refreshAll().then(() => {
-            if (disposed) return;
+          void refreshAllInternal().then((resyncResult) => {
+            if (disposed || !resyncResult.ok) return;
+            // Clear pre-reconnect live status overrides only for sessions whose status was
+            // freshly confirmed by this resync (preserving post-reconnect stream events).
+            for (const sid of Object.keys(liveSessionStatusRef.current)) {
+              if ((liveTurnTouchSeqRef.current[sid] ?? 0) > resyncSeq) continue;
+              if (
+                resyncResult.confirmedDeletedAll ||
+                resyncResult.allProjectsConfirmed ||
+                resyncResult.confirmedStatuses.has(sid)
+              ) {
+                delete liveSessionStatusRef.current[sid];
+              }
+            }
             const candidateSessionIds = new Set<string>([
               ...Object.keys(streamingMessageIdBySessionRef.current),
               ...Object.keys(activeTurnAssistantIdsRef.current),
               ...Object.keys(speedTrackersRef.current),
+              ...Object.keys(liveSpeedBySessionRef.current),
             ]);
             const staleTurnIds = selectStaleTurnSessionsAfterResync({
               candidateSessionIds,
               resyncSeq,
               touchSeqBySession: liveTurnTouchSeqRef.current,
-              isSessionActive: isSessionCurrentlyActive,
+              isConfirmedInactive: (sid) => {
+                if (resyncResult.confirmedDeletedAll) return true;
+                const freshStatus = resyncResult.confirmedStatuses.get(sid);
+                if (freshStatus !== undefined) {
+                  return !isSessionActiveStatus(freshStatus);
+                }
+                return resyncResult.allProjectsConfirmed;
+              },
             });
             if (staleTurnIds.length > 0) {
               const staleSet = new Set(staleTurnIds);
@@ -2648,35 +2784,38 @@ export function useMarisaStore(): MarisaStore {
                   return changed ? next : prev;
                 });
               }
-              setLiveSpeedBySession((prev) => {
-                let changed = false;
-                const next = { ...prev };
-                for (const sid of staleSet) {
-                  if (sid in next) {
-                    delete next[sid];
-                    changed = true;
-                  }
+              const nextLiveSpeed = { ...liveSpeedBySessionRef.current };
+              let speedChanged = false;
+              for (const sid of staleTurnIds) {
+                if (sid in nextLiveSpeed) {
+                  delete nextLiveSpeed[sid];
+                  speedChanged = true;
                 }
-                return changed ? next : prev;
-              });
-            }
-            const knownSessionIds = new Set<string>();
-            for (const s of sessionsRef.current) {
-              knownSessionIds.add(s.id);
-            }
-            for (const list of Object.values(sessionsByProjectRef.current)) {
-              for (const s of list) {
-                knownSessionIds.add(s.id);
+              }
+              if (speedChanged) {
+                liveSpeedBySessionRef.current = nextLiveSpeed;
+                setLiveSpeedBySession((prev) => {
+                  let changed = false;
+                  const next = { ...prev };
+                  for (const sid of staleSet) {
+                    if (sid in next) {
+                      delete next[sid];
+                      changed = true;
+                    }
+                  }
+                  return changed ? next : prev;
+                });
               }
             }
             const reloadIds = new Set<string>();
             const activeSid = activeSessionRef.current;
-            if (activeSid && sessionsRef.current.some((s) => s.id === activeSid)) {
+            if (activeSid && resyncResult.confirmedStatuses.has(activeSid)) {
               reloadIds.add(activeSid);
               for (const s of sessionsRef.current) {
                 if (
                   s.parentSessionId === activeSid &&
                   isSideChatSession(s) &&
+                  resyncResult.confirmedStatuses.has(s.id) &&
                   messagesBySessionRef.current[s.id] !== undefined
                 ) {
                   reloadIds.add(s.id);
@@ -2685,7 +2824,7 @@ export function useMarisaStore(): MarisaStore {
             }
             for (const sid of staleTurnIds) {
               if (
-                knownSessionIds.has(sid) &&
+                resyncResult.confirmedStatuses.has(sid) &&
                 messagesBySessionRef.current[sid] !== undefined
               ) {
                 reloadIds.add(sid);
@@ -2706,9 +2845,8 @@ export function useMarisaStore(): MarisaStore {
     };
   }, [
     fetchProjectSessions,
-    isSessionCurrentlyActive,
     loadSessionMessages,
-    refreshAll,
+    refreshAllInternal,
     refreshAllProjectsTree,
     refreshProjectData,
   ]);

@@ -68,13 +68,18 @@ export interface ResyncTurnReconcileInput {
   candidateSessionIds: Iterable<string>;
   resyncSeq: number;
   touchSeqBySession: Readonly<Record<string, number>>;
-  isSessionActive: (sessionId: string) => boolean;
+  /**
+   * Returns `true` only when the post-reconnect refresh confirmed that the session is no longer
+   * active (or was deleted). Returns `false` when still active or when refresh failed/omitted it.
+   */
+  isConfirmedInactive: (sessionId: string) => boolean;
 }
 
 /**
  * After a WebSocket resync refreshes session statuses, select sessions whose local in-flight turn
- * state predates the reconnect (`touchSeq <= resyncSeq`) and whose server status is no longer
- * active. Sessions touched by post-reconnect stream events or still active on the server are kept.
+ * state predates the reconnect (`touchSeq <= resyncSeq`) and whose refreshed server status is
+ * confirmed no longer active. Sessions touched by post-reconnect stream events, still active, or
+ * lacking a confirmed refresh snapshot are preserved.
  */
 export function selectStaleTurnSessionsAfterResync(
   input: ResyncTurnReconcileInput
@@ -87,7 +92,7 @@ export function selectStaleTurnSessionsAfterResync(
     if ((input.touchSeqBySession[sid] ?? 0) > input.resyncSeq) {
       continue;
     }
-    if (input.isSessionActive(sid)) {
+    if (!input.isConfirmedInactive(sid)) {
       continue;
     }
     stale.push(sid);

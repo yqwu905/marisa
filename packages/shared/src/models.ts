@@ -848,7 +848,9 @@ export type StateChangeScope =
   | "servers"
   | "tasks"
   | "settings"
-  | "models";
+  | "models"
+  | "skills"
+  | "mcp";
 
 export interface StateChangedEvent {
   scope: StateChangeScope;
@@ -984,4 +986,161 @@ export type PromptReference =
 export interface PromptSkillInvocation {
   id?: string | null;
   name: string;
+}
+
+export type SkillSourceKind =
+  | "marisa"
+  | "pi"
+  | "agents"
+  | "claude"
+  | "pi_settings"
+  | "custom";
+
+export interface ManagedSkillItem {
+  id: string;
+  name: string;
+  description: string;
+  source: SkillSourceKind;
+  filePath: string;
+  baseDir: string;
+  enabled: boolean;
+  disableModelInvocation: boolean;
+  editable: boolean;
+  deletable: boolean;
+  supportingFiles: string[];
+  shadowedBy?: string | null;
+}
+
+export interface SkillDiagnostic {
+  filePath: string;
+  source: SkillSourceKind;
+  message: string;
+}
+
+export interface SkillCustomPathEntry {
+  path: string;
+  resolvedPath: string;
+  exists: boolean;
+  source: "marisa" | "pi_settings";
+}
+
+export interface SkillsOverview {
+  marisaSkillsDir: string;
+  piSkillsDir: string | null;
+  skills: ManagedSkillItem[];
+  extraPaths: SkillCustomPathEntry[];
+  diagnostics: SkillDiagnostic[];
+}
+
+export interface SkillFileContent {
+  id: string;
+  filePath: string;
+  content: string;
+  editable: boolean;
+}
+
+export interface CreateSkillInput {
+  name: string;
+  description: string;
+  body: string;
+  disableModelInvocation?: boolean;
+}
+
+export interface UpdateSkillInput {
+  id: string;
+  content: string;
+}
+
+export interface SetSkillEnabledInput {
+  id: string;
+  enabled: boolean;
+}
+
+export interface SaveSkillPathsInput {
+  extraPaths: string[];
+}
+
+export type McpTransportType = "stdio" | "http";
+export type McpExposure = "direct" | "deferred" | "codemode" | "hidden";
+export type McpProtocolVersion = "auto" | "2026-07-28";
+
+export interface McpServerEntryConfig {
+  name: string;
+  transport: McpTransportType;
+  enabled: boolean;
+  exposure: McpExposure;
+  description?: string | null;
+  timeout?: number | null;
+  protocol?: McpProtocolVersion | null;
+  command?: string | null;
+  args?: string[];
+  cwd?: string | null;
+  env?: Record<string, string>;
+  url?: string | null;
+  headers?: Record<string, string>;
+  hasOAuth?: boolean;
+  authProvider?: string | null;
+  toolExposureCount?: number;
+}
+
+export interface McpSettingsOverview {
+  configPath: string;
+  exists: boolean;
+  servers: McpServerEntryConfig[];
+  errors: string[];
+  rawJson: string;
+}
+
+export interface SaveMcpServerInput {
+  originalName?: string | null;
+  name: string;
+  transport: McpTransportType;
+  enabled: boolean;
+  exposure: McpExposure;
+  description?: string | null;
+  timeout?: number | null;
+  protocol?: McpProtocolVersion | null;
+  command?: string | null;
+  args?: string[];
+  cwd?: string | null;
+  env?: Record<string, string>;
+  url?: string | null;
+  headers?: Record<string, string>;
+}
+
+export interface SetMcpServerEnabledInput {
+  name: string;
+  enabled: boolean;
+}
+
+export interface ImportMcpJsonInput {
+  json: string;
+  mode: "merge" | "replace";
+}
+
+export interface McpToolSummary {
+  name: string;
+  description: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
+export type McpConnectionTestStatus = "connected" | "needs_auth" | "failed";
+
+export interface McpConnectionTestResult {
+  name: string;
+  status: McpConnectionTestStatus;
+  tools: McpToolSummary[];
+  hasResources: boolean;
+  instructions?: string | null;
+  error?: string | null;
+  stderrTail?: string | null;
+  durationMs: number;
+}
+
+export interface TestMcpServerInput {
+  name: string;
+  server?: SaveMcpServerInput | null;
 }

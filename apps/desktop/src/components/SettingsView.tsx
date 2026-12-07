@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowUpCircle,
+  BookOpen,
   Check,
   CheckCircle2,
   Copy,
@@ -8,6 +9,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Plug,
   RefreshCw,
   Server,
   Settings,
@@ -15,26 +17,41 @@ import {
 } from "lucide-react";
 import type {
   AppSettings,
+  CreateSkillInput,
+  ImportMcpJsonInput,
   ImportSshServersResult,
+  ManagedSkillItem,
+  McpConnectionTestResult,
+  McpSettingsOverview,
   ModelCatalogItem,
   ModelSettings,
   ProxyMode,
+  SaveMcpServerInput,
   SaveModelSettingsInput,
+  SaveSkillPathsInput,
+  SetMcpServerEnabledInput,
+  SetSkillEnabledInput,
   SidebarProjectMode,
+  SkillFileContent,
+  SkillsOverview,
   SshConfigDiscoveryResult,
   SshImportConflictStrategy,
   SshServer,
   SshServerInput,
+  TestMcpServerInput,
   ThemeMode,
+  UpdateSkillInput,
   UpdateState,
   UpdateWebHostConfigInput,
   WebHostStatus,
 } from "@marisa/shared";
 import { invokeCmd, isWebHostRuntime } from "../lib/tauri";
 import { copyText } from "../lib/browserCompat";
+import { McpSettingsPanel } from "./McpSettingsPanel";
 import { ModelPicker } from "./ModelPicker";
 import { ApprovalModePicker } from "./OptionPicker";
 import { ModelSettingsPanel } from "./ModelSettingsPanel";
+import { SkillsPanel } from "./SkillsPanel";
 import { SshServersPanel } from "./SshServersPanel";
 import type { ModelOption } from "../lib/modelOptions";
 import {
@@ -57,7 +74,7 @@ import {
   type WebHostDraft,
 } from "../lib/settingsDraft";
 
-export type SettingsTabId = "general" | "models" | "ssh";
+export type SettingsTabId = "general" | "models" | "skills" | "mcp" | "ssh";
 
 interface SettingsViewProps {
   activeTab: SettingsTabId;
@@ -69,6 +86,26 @@ interface SettingsViewProps {
   modelSettings: ModelSettings;
   onRefreshModels: () => Promise<void>;
   onSaveModels: (input: SaveModelSettingsInput) => Promise<ModelSettings>;
+  skillsRevision: number;
+  onGetSkillsOverview: () => Promise<SkillsOverview>;
+  onReadSkillContent: (
+    id: string,
+    relativePath?: string | null
+  ) => Promise<SkillFileContent>;
+  onCreateSkill: (input: CreateSkillInput) => Promise<ManagedSkillItem>;
+  onUpdateSkill: (input: UpdateSkillInput) => Promise<ManagedSkillItem>;
+  onDeleteSkill: (id: string) => Promise<boolean>;
+  onSetSkillEnabled: (input: SetSkillEnabledInput) => Promise<SkillsOverview>;
+  onSaveSkillExtraPaths: (input: SaveSkillPathsInput) => Promise<SkillsOverview>;
+  mcpRevision: number;
+  onGetMcpSettings: () => Promise<McpSettingsOverview>;
+  onSaveMcpServer: (input: SaveMcpServerInput) => Promise<McpSettingsOverview>;
+  onDeleteMcpServer: (name: string) => Promise<McpSettingsOverview>;
+  onSetMcpServerEnabled: (
+    input: SetMcpServerEnabledInput
+  ) => Promise<McpSettingsOverview>;
+  onImportMcpJson: (input: ImportMcpJsonInput) => Promise<McpSettingsOverview>;
+  onTestMcpServer: (input: TestMcpServerInput) => Promise<McpConnectionTestResult>;
   updateState: UpdateState | null;
   webHostStatus?: WebHostStatus | null;
   onSaveWebHostConfig?: (input: UpdateWebHostConfigInput) => Promise<WebHostStatus>;
@@ -100,6 +137,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   modelSettings,
   onSaveModels,
   onRefreshModels,
+  skillsRevision,
+  onGetSkillsOverview,
+  onReadSkillContent,
+  onCreateSkill,
+  onUpdateSkill,
+  onDeleteSkill,
+  onSetSkillEnabled,
+  onSaveSkillExtraPaths,
+  mcpRevision,
+  onGetMcpSettings,
+  onSaveMcpServer,
+  onDeleteMcpServer,
+  onSetMcpServerEnabled,
+  onImportMcpJson,
+  onTestMcpServer,
   updateState,
   webHostStatus = null,
   onSaveWebHostConfig,
@@ -327,6 +379,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }> = [
     { id: "general", label: "通用", icon: <Settings className="h-4 w-4" /> },
     { id: "models", label: "模型配置", icon: <Sparkles className="h-4 w-4" /> },
+    { id: "skills", label: "Skills", icon: <BookOpen className="h-4 w-4" /> },
+    { id: "mcp", label: "MCP", icon: <Plug className="h-4 w-4" /> },
     { id: "ssh", label: "SSH 服务器", icon: <Server className="h-4 w-4" /> },
   ];
 
@@ -943,6 +997,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             catalog={builtinModels}
             onSave={onSaveModels}
             onRefreshModels={onRefreshModels}
+          />
+        )}
+
+        {activeTab === "skills" && (
+          <SkillsPanel
+            revision={skillsRevision}
+            onGetOverview={onGetSkillsOverview}
+            onReadContent={onReadSkillContent}
+            onCreateSkill={onCreateSkill}
+            onUpdateSkill={onUpdateSkill}
+            onDeleteSkill={onDeleteSkill}
+            onSetSkillEnabled={onSetSkillEnabled}
+            onSaveExtraPaths={onSaveSkillExtraPaths}
+          />
+        )}
+
+        {activeTab === "mcp" && (
+          <McpSettingsPanel
+            revision={mcpRevision}
+            onGetSettings={onGetMcpSettings}
+            onSaveServer={onSaveMcpServer}
+            onDeleteServer={onDeleteMcpServer}
+            onSetServerEnabled={onSetMcpServerEnabled}
+            onImportJson={onImportMcpJson}
+            onTestServer={onTestMcpServer}
           />
         )}
 

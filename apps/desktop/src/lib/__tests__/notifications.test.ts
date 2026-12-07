@@ -231,6 +231,77 @@ describe("desktop notification settings and draft isolation", () => {
         modelSettings: { builtinProviders: {}, customProviders: [] },
         onRefreshModels: async () => {},
         onSaveModels: async () => ({ builtinProviders: {}, customProviders: [] }),
+        skillsRevision: 0,
+        onGetSkillsOverview: async () => ({
+          marisaSkillsDir: "",
+          piSkillsDir: null,
+          skills: [],
+          extraPaths: [],
+          diagnostics: [],
+        }),
+        onReadSkillContent: async () => {
+          throw new Error("unused");
+        },
+        onCreateSkill: async () => {
+          throw new Error("unused");
+        },
+        onUpdateSkill: async () => {
+          throw new Error("unused");
+        },
+        onDeleteSkill: async () => false,
+        onSetSkillEnabled: async () => ({
+          marisaSkillsDir: "",
+          piSkillsDir: null,
+          skills: [],
+          extraPaths: [],
+          diagnostics: [],
+        }),
+        onSaveSkillExtraPaths: async () => ({
+          marisaSkillsDir: "",
+          piSkillsDir: null,
+          skills: [],
+          extraPaths: [],
+          diagnostics: [],
+        }),
+        mcpRevision: 0,
+        onGetMcpSettings: async () => ({
+          configPath: "",
+          exists: false,
+          servers: [],
+          errors: [],
+          rawJson: "",
+        }),
+        onSaveMcpServer: async () => ({
+          configPath: "",
+          exists: false,
+          servers: [],
+          errors: [],
+          rawJson: "",
+        }),
+        onDeleteMcpServer: async () => ({
+          configPath: "",
+          exists: false,
+          servers: [],
+          errors: [],
+          rawJson: "",
+        }),
+        onSetMcpServerEnabled: async () => ({
+          configPath: "",
+          exists: false,
+          servers: [],
+          errors: [],
+          rawJson: "",
+        }),
+        onImportMcpJson: async () => ({
+          configPath: "",
+          exists: false,
+          servers: [],
+          errors: [],
+          rawJson: "",
+        }),
+        onTestMcpServer: async () => {
+          throw new Error("unused");
+        },
         updateState: null,
         onSaveSettings: async () => {},
         onCheckForUpdates: async () => {},

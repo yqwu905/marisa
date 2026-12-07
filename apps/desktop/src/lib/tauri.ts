@@ -10,6 +10,7 @@ import {
   type AskUserQuestionResponse,
   type ChatMessageView,
   type CreateSideChatInput,
+  type CreateSkillInput,
   type DiscoverModelsInput,
   type FileContentPreview,
   type FileEntry,
@@ -17,8 +18,13 @@ import {
   type GitFileDiff,
   type GlobalTokenStatsQuery,
   type GlobalTokenStatsResponse,
+  type ImportMcpJsonInput,
   type ImportSshServersResult,
   type InstallUpdateResult,
+  type ManagedSkillItem,
+  type McpConnectionTestResult,
+  type McpServerEntryConfig,
+  type McpSettingsOverview,
   type MemoryFileEntry,
   type MessageTokenUsage,
   type ModelCatalogItem,
@@ -29,10 +35,16 @@ import {
   type ProjectTask,
   type PromptReference,
   type PromptSkillInvocation,
+  type SaveMcpServerInput,
   type SaveModelSettingsInput,
+  type SaveSkillPathsInput,
   type SessionTodoState,
   type SessionTokenStats,
+  type SetMcpServerEnabledInput,
+  type SetSkillEnabledInput,
   type SkillCatalogItem,
+  type SkillFileContent,
+  type SkillsOverview,
   type SshConfigDiscoveryResult,
   type SshImportConflictStrategy,
   type SshPathCompletionResult,
@@ -41,10 +53,12 @@ import {
   type TauriCommandMap,
   type TauriEventPayloadMap,
   type TerminalSessionInfo,
+  type TestMcpServerInput,
   type TokenStatsBreakdownItem,
   type TokenStatsTimeBucket,
   type TokenStatsTimeGranularity,
   type TokenUsageCounts,
+  type UpdateSkillInput,
   type UpdateState,
   type UpdateWebHostConfigInput,
   type WebHostStatus,
@@ -269,7 +283,43 @@ const mockState: {
   modelSettings: ModelSettings;
   updateState: UpdateState;
   tokenEvents: MockTokenUsageEvent[];
+  managedSkills: Array<ManagedSkillItem & { content: string }>;
+  skillExtraPaths: string[];
+  mcpServers: McpServerEntryConfig[];
 } = {
+  managedSkills: [
+    {
+      id: "~/.marisa/skills/commit/SKILL.md",
+      name: "commit",
+      description: "Inspect git diff and craft a clean commit.",
+      source: "marisa",
+      filePath: "~/.marisa/skills/commit/SKILL.md",
+      baseDir: "~/.marisa/skills/commit",
+      enabled: true,
+      disableModelInvocation: false,
+      editable: true,
+      deletable: true,
+      supportingFiles: [],
+      content:
+        "---\nname: commit\ndescription: Inspect git diff and craft a clean commit.\n---\n\n# Commit\n\nReview staged and unstaged changes before committing.\n",
+    },
+  ],
+  skillExtraPaths: [],
+  mcpServers: [
+    {
+      name: "filesystem",
+      transport: "stdio",
+      enabled: true,
+      exposure: "direct",
+      description: "Local workspace filesystem tools",
+      timeout: 60,
+      protocol: "auto",
+      command: "npx",
+      args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      cwd: null,
+      env: {},
+    },
+  ],
   modelSettings: EMPTY_MODEL_SETTINGS,
   settings: {
     defaultUpstreamProxyMode: "system",
@@ -1950,19 +2000,233 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
               },
             ]
           : []),
-        {
-          id: "user:local:~/.pi/agent/skills/commit/SKILL.md",
-          name: "commit",
-          description: "Inspect git diff and craft a clean commit.",
-          scope: "user",
-          folderId: null,
-          folderAlias: null,
-          filePath: "~/.pi/agent/skills/commit/SKILL.md",
-          baseDir: "~/.pi/agent/skills/commit",
-          nodeHost: "local",
-        },
+        ...mockState.managedSkills
+          .filter((s) => s.enabled)
+          .map((s) => ({
+            id: `user:local:${s.filePath}`,
+            name: s.name,
+            description: s.description,
+            scope: "user" as const,
+            folderId: null,
+            folderAlias: null,
+            filePath: s.filePath,
+            baseDir: s.baseDir,
+            nodeHost: "local",
+          })),
       ];
       return skills as TauriCommandMap[K]["result"];
+    }
+    case "get_skills_overview": {
+      const overview: SkillsOverview = {
+        marisaSkillsDir: "~/.marisa/skills",
+        piSkillsDir: "~/.pi/agent/skills",
+        skills: mockState.managedSkills.map(({ content: _c, ...item }) => item),
+        extraPaths: mockState.skillExtraPaths.map((path) => ({
+          path,
+          resolvedPath: path,
+          exists: true,
+          source: "marisa" as const,
+        })),
+        diagnostics: [],
+      };
+      return overview as TauriCommandMap[K]["result"];
+    }
+    case "read_skill_content": {
+      const id = String(a.id);
+      const found = mockState.managedSkills.find((s) => s.id === id);
+      if (!found) throw new Error("Skill not found");
+      const content: SkillFileContent = {
+        id: found.id,
+        filePath: found.filePath,
+        content: found.content,
+        editable: found.editable && !a.relativePath,
+      };
+      return content as TauriCommandMap[K]["result"];
+    }
+    case "create_skill": {
+      const input = a.input as CreateSkillInput;
+      const id = `~/.marisa/skills/${input.name}/SKILL.md`;
+      if (mockState.managedSkills.some((s) => s.id === id || s.name === input.name)) {
+        throw new Error(`Skill 已存在: ${input.name}`);
+      }
+      const fm = [
+        "---",
+        `name: ${input.name}`,
+        `description: ${JSON.stringify(input.description)}`,
+        ...(input.disableModelInvocation
+          ? ["disable-model-invocation: true"]
+          : []),
+        "---",
+        "",
+        input.body,
+      ].join("\n");
+      const created: ManagedSkillItem & { content: string } = {
+        id,
+        name: input.name,
+        description: input.description,
+        source: "marisa",
+        filePath: id,
+        baseDir: `~/.marisa/skills/${input.name}`,
+        enabled: true,
+        disableModelInvocation: Boolean(input.disableModelInvocation),
+        editable: true,
+        deletable: true,
+        supportingFiles: [],
+        content: fm,
+      };
+      mockState.managedSkills.push(created);
+      const { content: _c, ...item } = created;
+      return item as TauriCommandMap[K]["result"];
+    }
+    case "update_skill": {
+      const input = a.input as UpdateSkillInput;
+      const found = mockState.managedSkills.find((s) => s.id === input.id);
+      if (!found) throw new Error("Skill not found");
+      found.content = input.content;
+      const descMatch = /^description:\s*(.+)$/m.exec(input.content);
+      if (descMatch) {
+        found.description = descMatch[1].trim().replace(/^["']|["']$/g, "");
+      }
+      found.disableModelInvocation = /^disable-model-invocation:\s*true\s*$/m.test(
+        input.content
+      );
+      const { content: _c, ...item } = found;
+      return item as TauriCommandMap[K]["result"];
+    }
+    case "delete_skill": {
+      const id = String(a.id);
+      const prevLen = mockState.managedSkills.length;
+      mockState.managedSkills = mockState.managedSkills.filter((s) => s.id !== id);
+      return (mockState.managedSkills.length < prevLen) as TauriCommandMap[K]["result"];
+    }
+    case "set_skill_enabled": {
+      const input = a.input as SetSkillEnabledInput;
+      const found = mockState.managedSkills.find((s) => s.id === input.id);
+      if (found) found.enabled = input.enabled;
+      return mockInvoke("get_skills_overview", {}) as Promise<TauriCommandMap[K]["result"]>;
+    }
+    case "save_skill_extra_paths": {
+      const input = a.input as SaveSkillPathsInput;
+      mockState.skillExtraPaths = [...new Set(input.extraPaths.map((p) => p.trim()).filter(Boolean))];
+      return mockInvoke("get_skills_overview", {}) as Promise<TauriCommandMap[K]["result"]>;
+    }
+    case "get_mcp_settings": {
+      const mcpServersObj: Record<string, unknown> = {};
+      for (const s of mockState.mcpServers) {
+        mcpServersObj[s.name] =
+          s.transport === "http"
+            ? {
+                url: s.url,
+                headers: s.headers,
+                enabled: s.enabled,
+                exposure: s.exposure,
+                ...(s.description ? { description: s.description } : {}),
+                ...(s.timeout ? { timeout: s.timeout } : {}),
+                ...(s.protocol && s.protocol !== "auto" ? { protocol: s.protocol } : {}),
+              }
+            : {
+                command: s.command,
+                args: s.args,
+                cwd: s.cwd ?? undefined,
+                env: s.env,
+                enabled: s.enabled,
+                exposure: s.exposure,
+                ...(s.description ? { description: s.description } : {}),
+                ...(s.timeout ? { timeout: s.timeout } : {}),
+                ...(s.protocol && s.protocol !== "auto" ? { protocol: s.protocol } : {}),
+              };
+      }
+      const overview: McpSettingsOverview = {
+        configPath: "~/.pi/agent/mcp.json",
+        exists: true,
+        servers: [...mockState.mcpServers].sort((x, y) => x.name.localeCompare(y.name)),
+        errors: [],
+        rawJson: JSON.stringify({ mcpServers: mcpServersObj }, null, 2) + "\n",
+      };
+      return overview as TauriCommandMap[K]["result"];
+    }
+    case "save_mcp_server": {
+      const input = a.input as SaveMcpServerInput;
+      const removeName = input.originalName ?? input.name;
+      mockState.mcpServers = mockState.mcpServers.filter(
+        (s) => s.name !== removeName && s.name !== input.name
+      );
+      mockState.mcpServers.push({
+        name: input.name,
+        transport: input.transport,
+        enabled: input.enabled,
+        exposure: input.exposure,
+        description: input.description ?? null,
+        timeout: input.timeout ?? 60,
+        protocol: input.protocol ?? "auto",
+        command: input.command ?? null,
+        args: input.args ?? [],
+        cwd: input.cwd ?? null,
+        env: input.env ?? {},
+        url: input.url ?? null,
+        headers: input.headers ?? {},
+      });
+      return mockInvoke("get_mcp_settings", {}) as Promise<TauriCommandMap[K]["result"]>;
+    }
+    case "delete_mcp_server": {
+      const name = String(a.name);
+      mockState.mcpServers = mockState.mcpServers.filter((s) => s.name !== name);
+      return mockInvoke("get_mcp_settings", {}) as Promise<TauriCommandMap[K]["result"]>;
+    }
+    case "set_mcp_server_enabled": {
+      const input = a.input as SetMcpServerEnabledInput;
+      const found = mockState.mcpServers.find((s) => s.name === input.name);
+      if (found) found.enabled = input.enabled;
+      return mockInvoke("get_mcp_settings", {}) as Promise<TauriCommandMap[K]["result"]>;
+    }
+    case "import_mcp_json": {
+      const input = a.input as ImportMcpJsonInput;
+      const parsed = JSON.parse(input.json) as Record<string, unknown>;
+      const map = (
+        typeof parsed.mcpServers === "object" && parsed.mcpServers !== null
+          ? parsed.mcpServers
+          : parsed
+      ) as Record<string, Record<string, unknown>>;
+      if (input.mode === "replace") {
+        mockState.mcpServers = [];
+      }
+      for (const [name, raw] of Object.entries(map)) {
+        const isHttp = typeof raw.url === "string";
+        mockState.mcpServers = mockState.mcpServers.filter((s) => s.name !== name);
+        mockState.mcpServers.push({
+          name,
+          transport: isHttp ? "http" : "stdio",
+          enabled: raw.enabled !== false,
+          exposure: (raw.exposure as McpServerEntryConfig["exposure"]) ?? "direct",
+          description: typeof raw.description === "string" ? raw.description : null,
+          timeout: typeof raw.timeout === "number" ? raw.timeout : 60,
+          protocol: raw.protocol === "2026-07-28" ? "2026-07-28" : "auto",
+          command: typeof raw.command === "string" ? raw.command : null,
+          args: Array.isArray(raw.args) ? raw.args.map(String) : [],
+          cwd: typeof raw.cwd === "string" ? raw.cwd : null,
+          env: (raw.env as Record<string, string>) ?? {},
+          url: typeof raw.url === "string" ? raw.url : null,
+          headers: (raw.headers as Record<string, string>) ?? {},
+        });
+      }
+      return mockInvoke("get_mcp_settings", {}) as Promise<TauriCommandMap[K]["result"]>;
+    }
+    case "test_mcp_server": {
+      const input = a.input as TestMcpServerInput;
+      const res: McpConnectionTestResult = {
+        name: input.name,
+        status: "connected",
+        tools: [
+          {
+            name: "read_file",
+            description: "Read file contents",
+            readOnlyHint: true,
+          },
+        ],
+        hasResources: false,
+        durationMs: 42,
+      };
+      return res as TauriCommandMap[K]["result"];
     }
     case "get_git_diff_summary": {
       const summary: GitDiffSummary = {

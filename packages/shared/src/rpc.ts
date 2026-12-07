@@ -6,6 +6,7 @@ import type {
   ApprovalMode,
   ApprovalRequest,
   CreateTaskInput,
+  McpConnectionTestResult,
   MemoryFileEntry,
   MessageTokenUsage,
   ModelCatalogItem, CodexLoginRequest, CodexLoginStatus,
@@ -82,6 +83,18 @@ export interface CustomModelGateway {
   llmGatewayToken: string;
 }
 
+export interface SessionSkillsConfig {
+  /** Additional local skill directories/files beyond Pi's built-in defaults (e.g. ~/.marisa/skills, ~/.claude/skills, custom paths). */
+  extraPaths: string[];
+  /** Canonical file paths of user skills disabled in Settings. */
+  disabledPaths: string[];
+}
+
+export interface SessionMcpConfig {
+  /** Path to the user mcp.json file. Defaults to <agentDir>/mcp.json when omitted. */
+  configPath?: string | null;
+}
+
 export interface SessionInitContext {
   project: Project;
   folders: ProjectFolder[];
@@ -97,12 +110,22 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
     params: Record<string, never>;
     result: { models: ModelCatalogItem[] };
+  };
+  "runtime.testMcpServer": {
+    params: {
+      name: string;
+      /** Raw Pi mcp.json server entry object (stdio or streamable HTTP). */
+      config: Record<string, unknown>;
+      cwd?: string | null;
+      configPath?: string | null;
+    };
+    result: McpConnectionTestResult;
   };
   "runtime.generateSessionTitle": {
     params: {
@@ -132,6 +155,8 @@ export interface RuntimeRpcMethods {
       proxyConfig?: RemoteProxyConfig | null;
       customModelGateway?: CustomModelGateway | null;
       smartApprovalModel?: string | null;
+      skillsConfig?: SessionSkillsConfig | null;
+      mcpConfig?: SessionMcpConfig | null;
     };
     result: { sessionId: string; model: string | null };
   };

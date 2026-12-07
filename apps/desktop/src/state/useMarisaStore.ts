@@ -11,15 +11,22 @@ import {
   type ChatMessageView,
   type CreateSessionInput,
   type CreateSideChatInput,
+  type CreateSkillInput,
   type CreateTaskInput,
   type GlobalTokenStatsQuery,
   type GlobalTokenStatsResponse,
+  type ImportMcpJsonInput,
   type ImportSshServersResult,
   type InstallUpdateResult,
+  type ManagedSkillItem,
+  type McpConnectionTestResult,
+  type McpSettingsOverview,
   type MemoryFileEntry,
   type ModelCatalogItem,
   type ModelSettings,
+  type SaveMcpServerInput,
   type SaveModelSettingsInput,
+  type SaveSkillPathsInput,
   type Project,
   type ProjectFolder,
   type ProjectFolderInput,
@@ -31,13 +38,19 @@ import {
   type SessionStreamEvent,
   type SessionTodoState,
   type SessionTokenStats,
+  type SetMcpServerEnabledInput,
+  type SetSkillEnabledInput,
   type SkillCatalogItem,
+  type SkillFileContent,
+  type SkillsOverview,
   type SshConfigDiscoveryResult,
   type SshImportConflictStrategy,
   type SshPathCompletionResult,
   type SshServer,
   type SshServerInput,
   type StateChangeScope,
+  type TestMcpServerInput,
+  type UpdateSkillInput,
   type UpdateState,
   type UpdateTaskInput,
   type UpdateWebHostConfigInput,
@@ -168,6 +181,8 @@ export interface MarisaStore {
   recappingTitleBySession: Record<string, boolean>;
   tokenUsageRevision: number;
   workspaceTurnRevision: number;
+  skillsRevision: number;
+  mcpRevision: number;
   subagentsByParent: Record<string, SubagentRunSummary[]>;
   pendingQuestions: AskUserQuestionRequest[];
   pendingApprovals: ApprovalRequest[];
@@ -180,6 +195,24 @@ export interface MarisaStore {
   fetchProjectSessions: (projectId: string) => Promise<AgentSessionRecord[]>;
   refreshModels: () => Promise<void>;
   saveModelSettings: (input: SaveModelSettingsInput) => Promise<ModelSettings>;
+  getSkillsOverview: () => Promise<SkillsOverview>;
+  readSkillContent: (
+    id: string,
+    relativePath?: string | null
+  ) => Promise<SkillFileContent>;
+  createSkill: (input: CreateSkillInput) => Promise<ManagedSkillItem>;
+  updateSkill: (input: UpdateSkillInput) => Promise<ManagedSkillItem>;
+  deleteSkill: (id: string) => Promise<boolean>;
+  setSkillEnabled: (input: SetSkillEnabledInput) => Promise<SkillsOverview>;
+  saveSkillExtraPaths: (input: SaveSkillPathsInput) => Promise<SkillsOverview>;
+  getMcpSettings: () => Promise<McpSettingsOverview>;
+  saveMcpServer: (input: SaveMcpServerInput) => Promise<McpSettingsOverview>;
+  deleteMcpServer: (name: string) => Promise<McpSettingsOverview>;
+  setMcpServerEnabled: (
+    input: SetMcpServerEnabledInput
+  ) => Promise<McpSettingsOverview>;
+  importMcpJson: (input: ImportMcpJsonInput) => Promise<McpSettingsOverview>;
+  testMcpServer: (input: TestMcpServerInput) => Promise<McpConnectionTestResult>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   saveWebHostConfig: (input: UpdateWebHostConfigInput) => Promise<WebHostStatus>;
   checkForUpdates: (silent?: boolean) => Promise<UpdateState | null>;
@@ -339,6 +372,8 @@ export function useMarisaStore(): MarisaStore {
   >({});
   const [tokenUsageRevision, setTokenUsageRevision] = useState(0);
   const [workspaceTurnRevision, setWorkspaceTurnRevision] = useState(0);
+  const [skillsRevision, setSkillsRevision] = useState(0);
+  const [mcpRevision, setMcpRevision] = useState(0);
   const [subagentsByParent, setSubagentsByParent] = useState<
     Record<string, SubagentRunSummary[]>
   >({});
@@ -2224,6 +2259,14 @@ export function useMarisaStore(): MarisaStore {
           // Ignore transient sync errors
         }
       }
+
+      if (scopes.has("skills")) {
+        setSkillsRevision((r) => r + 1);
+      }
+
+      if (scopes.has("mcp")) {
+        setMcpRevision((r) => r + 1);
+      }
     };
 
     queueStateSyncRef.current = (scope, projectId) => {
@@ -2249,6 +2292,8 @@ export function useMarisaStore(): MarisaStore {
     const unsubResync = isWebHostRuntime()
       ? subscribeWebResync(() => {
           if (disposed) return;
+          setSkillsRevision((r) => r + 1);
+          setMcpRevision((r) => r + 1);
           void refreshAll().then(() => {
             const activeSid = activeSessionRef.current;
             if (
@@ -2379,6 +2424,74 @@ export function useMarisaStore(): MarisaStore {
     setModelSettings(next);
     return next;
   }, []);
+
+  const getSkillsOverview = useCallback(
+    () => invokeCmd("get_skills_overview", {}),
+    []
+  );
+
+  const readSkillContent = useCallback(
+    (id: string, relativePath?: string | null) =>
+      invokeCmd("read_skill_content", { id, relativePath: relativePath ?? null }),
+    []
+  );
+
+  const createSkill = useCallback(
+    (input: CreateSkillInput) => invokeCmd("create_skill", { input }),
+    []
+  );
+
+  const updateSkill = useCallback(
+    (input: UpdateSkillInput) => invokeCmd("update_skill", { input }),
+    []
+  );
+
+  const deleteSkill = useCallback(
+    (id: string) => invokeCmd("delete_skill", { id }),
+    []
+  );
+
+  const setSkillEnabled = useCallback(
+    (input: SetSkillEnabledInput) => invokeCmd("set_skill_enabled", { input }),
+    []
+  );
+
+  const saveSkillExtraPaths = useCallback(
+    (input: SaveSkillPathsInput) =>
+      invokeCmd("save_skill_extra_paths", { input }),
+    []
+  );
+
+  const getMcpSettings = useCallback(
+    () => invokeCmd("get_mcp_settings", {}),
+    []
+  );
+
+  const saveMcpServer = useCallback(
+    (input: SaveMcpServerInput) => invokeCmd("save_mcp_server", { input }),
+    []
+  );
+
+  const deleteMcpServer = useCallback(
+    (name: string) => invokeCmd("delete_mcp_server", { name }),
+    []
+  );
+
+  const setMcpServerEnabled = useCallback(
+    (input: SetMcpServerEnabledInput) =>
+      invokeCmd("set_mcp_server_enabled", { input }),
+    []
+  );
+
+  const importMcpJson = useCallback(
+    (input: ImportMcpJsonInput) => invokeCmd("import_mcp_json", { input }),
+    []
+  );
+
+  const testMcpServer = useCallback(
+    (input: TestMcpServerInput) => invokeCmd("test_mcp_server", { input }),
+    []
+  );
 
   const checkForUpdates = useCallback(
     async (silent = false) => {
@@ -3488,6 +3601,8 @@ export function useMarisaStore(): MarisaStore {
     recappingTitleBySession,
     tokenUsageRevision,
     workspaceTurnRevision,
+    skillsRevision,
+    mcpRevision,
     subagentsByParent,
     pendingQuestions,
     pendingApprovals,
@@ -3500,6 +3615,19 @@ export function useMarisaStore(): MarisaStore {
     saveWebHostConfig,
     refreshModels,
     saveModelSettings,
+    getSkillsOverview,
+    readSkillContent,
+    createSkill,
+    updateSkill,
+    deleteSkill,
+    setSkillEnabled,
+    saveSkillExtraPaths,
+    getMcpSettings,
+    saveMcpServer,
+    deleteMcpServer,
+    setMcpServerEnabled,
+    importMcpJson,
+    testMcpServer,
     checkForUpdates,
     downloadUpdate,
     cancelUpdateDownload,

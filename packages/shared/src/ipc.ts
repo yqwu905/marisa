@@ -5,19 +5,25 @@ import type {
   ApprovalMode,
   ApprovalRequest, AskUserQuestionRequest, AskUserQuestionResponse, SessionTodoState,
   ChatMessageView,
-  CreateSessionInput, CreateSideChatInput, GitDiffSummary, GitFileDiff,
+  CreateSessionInput, CreateSideChatInput, CreateSkillInput, GitDiffSummary, GitFileDiff,
   DeleteCascadeResult,
   CreateTaskInput,
   FileContentPreview,
   FileEntry,
   GlobalTokenStatsQuery,
   GlobalTokenStatsResponse,
+  ImportMcpJsonInput,
   ImportSshServersResult,
   InstallUpdateResult,
+  ManagedSkillItem,
+  McpConnectionTestResult,
+  McpSettingsOverview,
   MemoryFileEntry,
   ModelCatalogItem, CodexLoginRequest, CodexLoginStatus, SubscriptionCli,
   ModelSettings,
+  SaveMcpServerInput,
   SaveModelSettingsInput,
+  SaveSkillPathsInput,
   DiscoverModelsInput,
   CustomModel,
   Project,
@@ -30,8 +36,12 @@ import type {
   SessionKind,
   SessionStreamEvent,
   SessionTokenStats,
+  SetMcpServerEnabledInput,
+  SetSkillEnabledInput,
   ServerStatus,
   SkillCatalogItem,
+  SkillFileContent,
+  SkillsOverview,
   SshConfigDiscoveryResult,
   SshImportConflictStrategy,
   SshPathCompletionResult,
@@ -41,6 +51,8 @@ import type {
   TaskStatus,
   TerminalOutputEvent,
   TerminalSessionInfo,
+  TestMcpServerInput,
+  UpdateSkillInput,
   UpdateState,
   UpdateTaskInput,
   UpdateWebHostConfigInput,
@@ -266,6 +278,26 @@ export interface TauriCommandMap {
     };
     result: SkillCatalogItem[];
   };
+
+  // Skills Management
+  get_skills_overview: { args: Record<string, never>; result: SkillsOverview };
+  read_skill_content: {
+    args: { id: string; relativePath?: string | null };
+    result: SkillFileContent;
+  };
+  create_skill: { args: { input: CreateSkillInput }; result: ManagedSkillItem };
+  update_skill: { args: { input: UpdateSkillInput }; result: ManagedSkillItem };
+  delete_skill: { args: { id: string }; result: boolean };
+  set_skill_enabled: { args: { input: SetSkillEnabledInput }; result: SkillsOverview };
+  save_skill_extra_paths: { args: { input: SaveSkillPathsInput }; result: SkillsOverview };
+
+  // MCP Management
+  get_mcp_settings: { args: Record<string, never>; result: McpSettingsOverview };
+  save_mcp_server: { args: { input: SaveMcpServerInput }; result: McpSettingsOverview };
+  delete_mcp_server: { args: { name: string }; result: McpSettingsOverview };
+  set_mcp_server_enabled: { args: { input: SetMcpServerEnabledInput }; result: McpSettingsOverview };
+  import_mcp_json: { args: { input: ImportMcpJsonInput }; result: McpSettingsOverview };
+  test_mcp_server: { args: { input: TestMcpServerInput }; result: McpConnectionTestResult };
 
   // On-demand Embedded Terminal (Local or SSH PTY)
   open_terminal: {

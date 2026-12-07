@@ -706,6 +706,65 @@ fn timing_waits_for_exact_reply_despite_identical_recent_usage() -> Result<()> {
 }
 
 #[test]
+fn message_persisted_requires_an_appended_assistant_and_accepts_legacy_timing() -> Result<()> {
+    let dir = tempdir()?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let events = seen.clone();
+    let core = Core::new(
+        dir.path().into(),
+        dir.path().into(),
+        Arc::new(move |name, p| {
+            if name == "marisa://session-stream" {
+                events.lock().push(p);
+            }
+            Ok(())
+        }),
+    )?;
+    let project = database_project(&core.db, "Test")?;
+    let source = session(&core, &project, None, None)?;
+    let current = assistant("current", TIME, 2);
+    let legacy = assistant("legacy", TIME, 3);
+    let unmetered =
+        json!({"type":"message","id":"free","message":{"role":"assistant","content":"test"}});
+    let user = json!({"type":"message","id":"user","message":{"role":"user","content":"test"}});
+    let mut batch = json!({"sessionId":id(&source), "lines":["invalid"], "entryMessageIds":[
+        {"entryId":"current","messageId":"live1"},{"entryId":"free","messageId":"live2"},{"entryId":"user","messageId":"wrong"},
+        {"entryId":"absent","messageId":"wrong"}],
+        "entryTimings":[{"entryId":"current","messageId":"live1","usage":MessageTokenUsage::from_pi(&current["message"])},
+                        {"entryId":"legacy","messageId":"live3","usage":MessageTokenUsage::from_pi(&legacy["message"])}]});
+    assert!(core
+        .incoming("peer", "event.jsonlAppend", batch.clone())
+        .is_err());
+    assert!(seen.lock().is_empty());
+    batch["lines"] = json!([current, unmetered, user, legacy].map(|v| v.to_string()));
+    core.incoming("peer", "event.jsonlAppend", batch)?;
+    let frames = seen.lock().clone();
+    assert_eq!(
+        frames
+            .iter()
+            .map(|e| (&e["payload"]["messageId"], &e["payload"]["entryId"]))
+            .collect::<Vec<_>>(),
+        [
+            (&json!("live1"), &json!("current")),
+            (&json!("live2"), &json!("free")),
+            (&json!("live3"), &json!("legacy"))
+        ]
+    );
+    assert!(
+        frames
+            .iter()
+            .all(|e| e["payload"]["kind"] == "message_persisted"
+                && e["rootSessionId"] == source["id"])
+    );
+    let err = core
+        .incoming("peer", "event.session", frames[0].clone())
+        .unwrap_err();
+    assert!(err.to_string().contains("host-owned"));
+    assert_eq!(seen.lock().len(), 3);
+    Ok(())
+}
+
+#[test]
 fn append_timing_targets_only_the_exact_entry_among_identical_replies() -> Result<()> {
     let dir = tempdir()?;
     let core = Core::new(

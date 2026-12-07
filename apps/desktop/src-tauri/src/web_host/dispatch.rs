@@ -145,6 +145,7 @@ pub async fn invoke(
         "get_update_state" => call!(get_update_state),
         "check_for_updates" => call!(check_for_updates, "silent"),
         "create_side_chat" => call!(create_side_chat, "input"),
+        "fork_session" => call!(fork_session, "input"),
         "promote_side_chat" => call!(promote_side_chat, "sessionId", "title"),
         "get_git_diff_summary" => call!(get_git_diff_summary, "folderId"),
         "get_git_file_diff" => call!(get_git_file_diff, "folderId", "path", "maxBytes"),

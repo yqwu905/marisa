@@ -38,6 +38,7 @@ pub fn session_is_active(session: &Value) -> bool {
         Some("starting" | "running" | "waiting_approval" | "waiting_input")
     )
 }
+pub const MAX_MANUAL_TITLE_CHARS: usize = 120;
 pub const MAX_SUBAGENT_DEPTH: usize = 3;
 #[derive(Default)]
 pub struct ExpectedRole {
@@ -135,6 +136,9 @@ impl Db {
  project TEXT GENERATED ALWAYS AS (doc->>'projectId') REFERENCES projects(id) ON DELETE CASCADE,
  folder TEXT GENERATED ALWAYS AS (doc->>'folderId') REFERENCES folders(id) ON DELETE CASCADE,
  parent TEXT GENERATED ALWAYS AS (doc->>'parentSessionId') REFERENCES sessions(id) ON DELETE CASCADE);
+ CREATE TABLE IF NOT EXISTS session_forks(
+ session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+ source_session_id TEXT NOT NULL, source_message_id TEXT NOT NULL, inherited_lines INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS blockers(task TEXT REFERENCES tasks(id) ON DELETE CASCADE, blocker TEXT REFERENCES tasks(id) ON DELETE CASCADE,PRIMARY KEY(task,blocker));
  CREATE TABLE IF NOT EXISTS task_folders(task TEXT REFERENCES tasks(id) ON DELETE CASCADE,folder TEXT REFERENCES folders(id) ON DELETE CASCADE,PRIMARY KEY(task,folder));
  CREATE TABLE IF NOT EXISTS task_sessions(task TEXT REFERENCES tasks(id) ON DELETE CASCADE,session TEXT REFERENCES sessions(id) ON DELETE CASCADE,PRIMARY KEY(task,session));
@@ -922,6 +926,94 @@ impl Db {
         c.commit()?;
         Ok(session)
     }
+    // Publish the independent session and its inherited usage boundary together.
+    // An immediate transaction also serializes automatic title allocation across hosts.
+    pub fn record_session_fork(
+        &self,
+        new_id: &str,
+        input: &ForkSessionInput,
+        manual_title: Option<String>,
+        inherited: usize,
+    ) -> Result<AgentSessionRecord> {
+        let mut conn = self.0.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut session: AgentSessionRecord =
+            serde_json::from_value(Self::read(&tx, Sessions, &input.source_session_id)?)?;
+        ensure!(
+            session.session_kind != Some(SessionKind::SideChat)
+                && session.scope != SessionScope::Subagent,
+            "Only standard sessions can be forked"
+        );
+        let (title, title_source) = if let Some(title) = manual_title {
+            (title, SessionTitleSource::User)
+        } else {
+            let titles = strings(
+                &tx,
+                "SELECT doc->>'title' FROM sessions WHERE project=?1",
+                &session.project_id,
+            )?;
+            (
+                fork_title(&session.title, &titles),
+                SessionTitleSource::Auto,
+            )
+        };
+        if let Some(task) = &session.linked_task_id {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND project=?2)",
+                params![task, session.project_id],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                session.linked_task_id = None;
+            }
+        }
+        let folder = session
+            .folder_id
+            .as_deref()
+            .map(|id| Self::read(&tx, Folders, id))
+            .transpose()?;
+        let host = folder
+            .as_ref()
+            .and_then(|f| f["sshServerId"].as_str())
+            .unwrap_or("local");
+        let requested = session
+            .requested_approval_mode
+            .unwrap_or(session.approval_mode);
+        session.approval_mode = Self::approval_mode(&tx, host, &serde_json::to_value(&requested)?)?;
+        session.requested_approval_mode = Some(requested);
+        session.node_host = host.into();
+        session.id = new_id.into();
+        session.title = title;
+        session.title_source = Some(title_source);
+        session.session_kind = Some(SessionKind::Standard);
+        session.parent_session_id = None;
+        session.status = SessionStatus::Idle;
+        session.created_at = now();
+        session.updated_at = session.created_at.clone();
+
+        tx.execute(
+            "INSERT INTO sessions(id, doc) VALUES(?1, ?2)",
+            params![new_id, serde_json::to_string(&session)?],
+        )?;
+        tx.execute("INSERT INTO session_forks(session_id,source_session_id,source_message_id,inherited_lines) VALUES(?1,?2,?3,?4)",
+            params![new_id, input.source_session_id, input.message_id, inherited])?;
+        tx.commit()?;
+        Ok(session)
+    }
+
+    pub fn inherited_history_lines(&self, session_id: &str) -> Result<usize> {
+        Ok(self
+            .0
+            .lock()
+            .query_row(
+                "SELECT inherited_lines FROM session_forks WHERE session_id=?1",
+                [session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
     pub fn public_servers(&self, project: &str) -> Result<Vec<Value>> {
         let folders = self.list(Folders, Some(project))?;
         self.list(Servers, None)?
@@ -968,6 +1060,36 @@ fn with_target_revision(mut v: Value) -> Value {
     });
     v["updatedAt"] = json!(revision.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     v
+}
+
+fn fork_title(source: &str, titles: &[String]) -> String {
+    let source = source.trim_end();
+    let base = source
+        .strip_suffix(" (Fork)")
+        .or_else(|| {
+            let (base, number) = source.strip_suffix(')')?.rsplit_once(" (Fork ")?;
+            (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(base)
+        })
+        .unwrap_or(source)
+        .trim();
+    let base = if base.is_empty() { "新会话" } else { base };
+    let titles: std::collections::HashSet<_> = titles.iter().collect();
+    for n in 1.. {
+        let suffix = if n == 1 {
+            " (Fork)".to_owned()
+        } else {
+            format!(" (Fork {n})")
+        };
+        let prefix: String = base
+            .chars()
+            .take(MAX_MANUAL_TITLE_CHARS - suffix.len())
+            .collect();
+        let candidate = format!("{}{suffix}", prefix.trim_end());
+        if !titles.contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
 }
 
 fn save_checked<T: DeserializeOwned>(c: &Connection, t: Table, v: Value) -> Result<Value> {

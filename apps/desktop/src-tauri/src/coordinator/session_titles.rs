@@ -1,6 +1,6 @@
 use super::*;
 
-const MAX_MANUAL_TITLE_CHARS: usize = 120;
+use crate::db::MAX_MANUAL_TITLE_CHARS;
 const MAX_GENERATED_TITLE_CHARS: usize = 60;
 const MAX_INITIAL_PROMPT_CHARS: usize = 2_000;
 const MAX_RECAP_MESSAGE_CHARS: usize = 1_200;

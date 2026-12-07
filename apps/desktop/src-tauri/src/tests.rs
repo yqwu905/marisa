@@ -615,7 +615,26 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
         (&core, "A1", 512, "low"),
         (&other, "B1", 512, "low"),
         (&core, "A2", 512, "high"),
+        (&core, "Fork follow-up", 512, "high"),
     ] {
+        // Reopen the first turn through the ordinary prompt path after three later turns.
+        let mut session_id = session.id.clone();
+        if text == "Fork follow-up" {
+            let messages = core.history.messages(&session.id)?;
+            let reply = messages
+                .iter()
+                .find(|m| m.role == ChatMessageViewRole::Assistant)
+                .unwrap();
+            let fork = core
+                .fork_session(&ForkSessionInput {
+                    source_session_id: session.id.clone(),
+                    message_id: reply.id.clone(),
+                    title: None,
+                })
+                .await?;
+            session_id = fork.id;
+            expected_users.truncate(1);
+        }
         if text == "A2" {
             let before = core.history.contents(&session.id)?;
             core.config(&session.id, json!({"thinkingLevel":"high"}))
@@ -624,7 +643,7 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
         }
         assert!(
             desktop
-                .prompt(&session.id, text, None, Default::default())
+                .prompt(&session_id, text, None, Default::default())
                 .await?
         );
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -675,6 +694,18 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
             })
             .collect();
         assert_eq!(model_users, expected_users);
+        if text == "Fork follow-up" {
+            let assistants: Vec<_> = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "assistant")
+                .collect();
+            assert_eq!(assistants.len(), 1);
+            assert!(assistants[0]["content"]
+                .to_string()
+                .contains("Custom model reply"));
+        }
 
         if text != "Warmup" {
             continue;

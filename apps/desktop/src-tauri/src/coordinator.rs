@@ -2,6 +2,9 @@
 mod notification_tests;
 mod server_bash;
 mod session_context;
+mod session_fork;
+#[cfg(test)]
+mod session_fork_tests;
 mod session_titles;
 mod side_chats;
 mod subagents;
@@ -3639,13 +3642,31 @@ impl Core {
                 .and_then(|metadata| {
                     self.db.insert_usage(
                         &s,
-                        &entries,
+                        &entries.usage,
                         &metadata,
                         &mut self.pending_timings.lock(),
                         chrono::Utc::now(),
                     )
                 });
             self.usage_index_result(id, &s, result);
+            let mut emitted = HashSet::new();
+            // Older runtimes attach live IDs only to usage timings.
+            for mapping in ["entryMessageIds", "entryTimings"]
+                .iter()
+                .filter_map(|key| p[*key].as_array())
+                .flatten()
+            {
+                if let (Some(entry_id), Some(message_id)) =
+                    (mapping["entryId"].as_str(), mapping["messageId"].as_str())
+                {
+                    if entries.assistant_ids.contains(entry_id)
+                        && !message_id.is_empty()
+                        && emitted.insert((entry_id, message_id))
+                    {
+                        self.stream(&s, json!({"kind":"message_persisted","messageId":message_id,"entryId":entry_id}))?;
+                    }
+                }
+            }
             return Ok(Value::Null);
         }
         let mut event: SessionStreamEvent = serde_json::from_value(p)?;
@@ -3678,7 +3699,8 @@ impl Core {
         );
         if matches!(
             kind,
-            "subagent_spawned"
+            "message_persisted"
+                | "subagent_spawned"
                 | "subagent_updated"
                 | "subagent_completed"
                 | "approval_required"

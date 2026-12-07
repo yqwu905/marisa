@@ -374,6 +374,39 @@ async fn password_rotation_logout_and_rate_limiting() -> Result<()> {
 }
 
 #[tokio::test]
+async fn fork_session_dispatch_returns_created_session_and_emits_project_change() -> Result<()> {
+    let f = Fixture::new(None).await?;
+    let core = &f.host.core;
+    let project = core.db.project(
+        None,
+        &json!({"name":"Test"}),
+        &crate::models::ApprovalMode::Ask,
+    )?;
+    let source = core
+        .db
+        .session(&json!({"projectId":project["id"],"scope":"project"}), None)?;
+    core.history.append(source["id"].as_str().unwrap(), &[json!({"type":"message","id":"reply","message":{"role":"assistant","content":"answer"}}).to_string()])?;
+    let (mut ws, _) = f.socket(None).await?;
+    let result = parse(
+        f.invoke(
+            "fork_session",
+            json!({"input":{"sourceSessionId":source["id"],"messageId":"reply"}}),
+        )
+        .send()
+        .await?,
+    )
+    .await?;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_ne!(result["data"]["id"], source["id"]);
+    assert_eq!(result["data"]["titleSource"], "auto");
+    assert_eq!(
+        next_frame(&mut ws).await?,
+        json!({"type":"event","event":"marisa://state-changed","payload":{"scope":"sessions","projectId":project["id"]}})
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn mutations_and_terminal_lifetime_follow_the_socket() -> Result<()> {
     let f = Fixture::new(Some("test")).await?;
     let cookie = f.login("test").await?;

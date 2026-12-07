@@ -47,7 +47,8 @@ function messageUsage(m: AssistantMessage, startedAt: number | null, firstTokenA
 
 export function eventTranslator(emit: (event: SessionEventPayload) => void,
   entryIdFor?: (message: AssistantMessage) => string | undefined,
-  onUnpersistedUsage?: (message: AssistantMessage, messageId: string, usage: MessageTokenUsage) => void) {
+  onUnpersistedUsage?: (message: AssistantMessage, messageId: string, usage: MessageTokenUsage) => void,
+  onAssistantMessageEnd?: (message: AssistantMessage, messageId: string) => void) {
   const ids = { user: "", assistant: "" };
   let startedAt: number | null = null;
   let lastTokenAt: number | null = null;
@@ -112,7 +113,10 @@ export function eventTranslator(emit: (event: SessionEventPayload) => void,
           const entryId = m.role === "assistant" ? entryIdFor?.(m) : undefined;
           const usage = m.role === "assistant" && m.usage
             ? messageUsage(m, startedAt, firstTokenAt, lastTokenAt, outputDeltaCount) : undefined;
-          if (m.role === "assistant" && usage && !entryId) onUnpersistedUsage?.(m, ids.assistant, usage);
+          if (m.role === "assistant" && !entryId) {
+            onAssistantMessageEnd?.(m, ids.assistant);
+            if (usage) onUnpersistedUsage?.(m, ids.assistant, usage);
+          }
           emit({ kind: "message_end", messageId: ids[m.role], text: textOf(m.content), thinking: textOf(m.content, "thinking") || null,
             ...(entryId ? { entryId } : {}),
             ...(m.role === "assistant" && (m.usage || entryId) && Number.isSafeInteger(m.timestamp) && m.timestamp > 0

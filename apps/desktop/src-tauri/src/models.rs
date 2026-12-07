@@ -416,6 +416,14 @@ pub struct DeleteCascadeResult {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ForkSessionInput {
+    pub source_session_id: String,
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateSessionInput {
     pub project_id: String,
     pub scope: CreateSessionInputScope,
@@ -809,6 +817,8 @@ pub enum ChatMessageViewRole {
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessageView {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
     pub role: ChatMessageViewRole,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -877,6 +887,11 @@ pub enum SessionEventPayload {
         entry_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         assistant_timestamp_ms: Option<i64>,
+    },
+    #[serde(rename = "message_persisted")]
+    MessagePersisted {
+        message_id: String,
+        entry_id: String,
     },
     #[serde(rename = "tool_start")]
     ToolStart {

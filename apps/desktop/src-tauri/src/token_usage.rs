@@ -223,7 +223,12 @@ impl Db {
     pub fn backfill_usage(&self, history: &SessionStore) -> Result<()> {
         for s in self.list(Sessions, None)? {
             let result = field(&s, "id")
-                .and_then(|id| history.usage_entries(id))
+                .and_then(|id| {
+                    let inherited = self.inherited_history_lines(id)?;
+                    let mut entries = history.usage_entries(id)?;
+                    entries.retain(|entry| entry.line_index >= inherited);
+                    Ok(entries)
+                })
                 .and_then(|entries| {
                     self.insert_usage(
                         &s,

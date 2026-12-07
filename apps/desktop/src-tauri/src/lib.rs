@@ -134,6 +134,7 @@ pub fn run() {
             commands::create_session,
             commands::create_side_chat,
             commands::promote_side_chat,
+            commands::fork_session,
             commands::get_git_diff_summary,
             commands::get_git_file_diff,
             commands::delete_session,

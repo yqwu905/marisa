@@ -284,6 +284,7 @@ export class SessionHub {
     try {
       const manager = SessionManager.inMemory(cwd, { id: session.id }, entries.length ? entries : undefined);
       const assistantEntryIds = new WeakMap<object, string>();
+      const pendingMessageIds = new WeakMap<object, string>();
       const pendingTimings = new WeakMap<object, { messageId: string; usage: MessageTokenUsage }>();
       let cursor = manager.getEntryCount();
       let needsHeader = entries.length === 0;
@@ -291,9 +292,15 @@ export class SessionHub {
         if (!needsHeader && manager.getEntryCount() === cursor) return;
         const added = manager.getEntries().slice(cursor);
         const entryTimings = [];
+        const entryMessageIds = [];
         for (const entry of added) {
           if (entry.type !== "message" || entry.message.role !== "assistant" || !entry.id) continue;
           assistantEntryIds.set(entry.message, entry.id);
+          const messageId = pendingMessageIds.get(entry.message);
+          if (messageId) {
+            entryMessageIds.push({ entryId: entry.id, messageId });
+            pendingMessageIds.delete(entry.message);
+          }
           const timing = pendingTimings.get(entry.message);
           if (timing) {
             entryTimings.push({ entryId: entry.id, ...timing });
@@ -301,7 +308,7 @@ export class SessionHub {
           }
         }
         const lines = (needsHeader ? [manager.getHeader(), ...added] : added).map(e => JSON.stringify(e));
-        this.host.emit("event.jsonlAppend", { sessionId: session.id, lines, batchId: randomUUID(), entryTimings });
+        this.host.emit("event.jsonlAppend", { sessionId: session.id, lines, batchId: randomUUID(), entryTimings, entryMessageIds });
         cursor += added.length;
         needsHeader = false;
       };
@@ -443,7 +450,8 @@ export class SessionHub {
       const active = new Set(pi.getActiveToolNames());
       if (names.some(name => !active.has(name)) || [...active].some(name => !names.includes(name) && !(mcp && isExtensionTool(name)))) throw new Error("Pi tool registration mismatch");
       const translate = eventTranslator(emit, message => assistantEntryIds.get(message),
-        (message, messageId, usage) => pendingTimings.set(message, { messageId, usage }));
+        (message, messageId, usage) => pendingTimings.set(message, { messageId, usage }),
+        (message, messageId) => pendingMessageIds.set(message, messageId));
       let promptFinished: ((error?: string) => void) | undefined;
       let pendingSettlement: Extract<AgentSessionEvent, { type: "agent_settled" }> | undefined;
       const settle = (event: NonNullable<typeof pendingSettlement>) => {

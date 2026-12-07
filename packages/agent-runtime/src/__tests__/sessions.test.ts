@@ -6,7 +6,8 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
-import { AgentSession, DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
+import { AgentSession, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { loadGlobalMcpConfig } from "../mcp.js";
 import { SessionHub } from "../session-hub.js";
 import { RpcTransport } from "../rpc-transport.js";
@@ -209,6 +210,50 @@ it.each(["IPv6 callback", "rejected callback", "manual fallback"] as const)(
   },
 );
 
+it("maps live replies to their appended Pi entries with and without provider usage", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-entry-ids-"));
+  const input = new PassThrough(), output = new PassThrough();
+  const transport = new RpcTransport(input, output), host = new RpcTransport(output, input);
+  const hub = new SessionHub("remote-agent", transport, home);
+  const created = vi.spyOn(SessionManager, "inMemory");
+  const subscribed = vi.spyOn(AgentSession.prototype, "subscribe");
+  const batches: RuntimeToHostNotifications["event.jsonlAppend"][] = [];
+  const ends: string[] = [];
+  host.on("event.jsonlAppend", p => batches.push(p as typeof batches[number]));
+  host.on("event.session", p => {
+    const { payload } = p as SessionStreamEvent;
+    if (payload.kind === "message_end") ends.push(payload.messageId);
+  });
+  try {
+    await host.request("session.open", { ...openParams(), cwd: home });
+    const manager = created.mock.results[0].value as SessionManager;
+    const notify = subscribed.mock.calls.at(-1)![0];
+    const entryIds: string[] = [];
+    const metered: AssistantMessage["usage"] = { input: 1, output: 2, totalTokens: 3, cacheRead: 0, cacheWrite: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+    for (const usage of [metered, undefined]) {
+      const message = { role: "assistant", api: "anthropic-messages", provider: "anthropic", model: "test",
+        content: [], timestamp: 123, stopReason: "stop", usage } as AssistantMessage;
+      notify({ type: "message_start", message });
+      notify({ type: "message_end", message });
+      entryIds.push(manager.appendMessage(message));
+    }
+    await host.request("session.close", { sessionId: "s" });
+    expect(ends).toHaveLength(2);
+    expect(new Set(ends).size).toBe(2);
+    expect(batches.flatMap(batch => batch.entryMessageIds ?? [])).toEqual(
+      entryIds.map((entryId, i) => ({ entryId, messageId: ends[i] })));
+    expect(batches.flatMap(batch => batch.entryTimings ?? []).map(t => t.entryId)).toEqual([entryIds[0]]);
+  } finally {
+    subscribed.mockRestore();
+    created.mockRestore();
+    await hub.shutdown();
+    transport.close();
+    host.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 const model = "claude-haiku-4-5";
 type ToolUse = { name: string; input: Record<string, unknown> };
 const edit: ToolUse = { name: "edit", input: { path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] } };
@@ -343,6 +388,8 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
       for (const timing of batch.entryTimings ?? []) expect(ids).toContain(timing.entryId);
       return batch.entryTimings ?? [];
     });
+    expect(rt.batches.flatMap(batch => batch.entryMessageIds ?? [])).toEqual(
+      completions.map((completion, index) => ({ entryId: assistantEntries[index].id, messageId: completion.messageId })));
     expect(timings).toEqual(completions.map((completion, index) => {
       expect(completion.entryId).toBeUndefined();
       expect(completion.assistantTimestampMs).toBe(assistantEntries[index].message.timestamp);

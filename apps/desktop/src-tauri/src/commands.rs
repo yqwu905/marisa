@@ -616,6 +616,12 @@ pub async fn open_update_release_page(c: App<'_>) -> Reply<bool> {
 }
 
 #[tauri::command]
+pub async fn fork_session(c: App<'_>, input: ForkSessionInput) -> Reply<AgentSessionRecord> {
+    let result = c.fork_session(&input).await?;
+    c.emit_state_changed(StateChangeScope::Sessions, Some(result.project_id.clone()));
+    Ok(result)
+}
+#[tauri::command]
 pub async fn create_side_chat(c: App<'_>, input: CreateSideChatInput) -> Reply<AgentSessionRecord> {
     let result: AgentSessionRecord = c.create_side_chat(&input).await?;
     c.emit_state_changed(StateChangeScope::Sessions, Some(result.project_id.clone()));

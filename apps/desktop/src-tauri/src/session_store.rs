@@ -3,15 +3,20 @@ use crate::{
     models::*,
     token_usage::UsageEntry,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, ErrorKind, Write},
     path::{Path, PathBuf},
 };
+pub struct AppendedEntries {
+    pub usage: Vec<UsageEntry>,
+    pub assistant_ids: HashSet<String>,
+}
+
 pub struct SessionStore {
     dir: PathBuf,
     gate: Mutex<()>,
@@ -28,16 +33,24 @@ impl SessionStore {
     fn path(&self, id: &str) -> Result<PathBuf> {
         Ok(self.dir.join(format!("{}.jsonl", component(id)?)))
     }
-    pub fn append(&self, id: &str, lines: &[String]) -> Result<Vec<UsageEntry>> {
+    pub fn append(&self, id: &str, lines: &[String]) -> Result<AppendedEntries> {
         let path = self.path(id)?;
-        let mut entries = Vec::new();
+        let mut entries = AppendedEntries {
+            usage: Vec::new(),
+            assistant_ids: HashSet::new(),
+        };
         for (idx, line) in lines.iter().enumerate() {
             let value: Value = serde_json::from_str(line)?;
             ensure!(
                 !line.contains(['\r', '\n']) && value.is_object(),
                 "invalid JSONL entry"
             );
-            entries.extend(UsageEntry::parse(&value, idx));
+            if value["type"] == "message" && value["message"]["role"] == "assistant" {
+                if let Some(id) = value["id"].as_str() {
+                    entries.assistant_ids.insert(id.to_owned());
+                }
+            }
+            entries.usage.extend(UsageEntry::parse(&value, idx));
         }
         if lines.is_empty() {
             return Ok(entries);
@@ -45,7 +58,7 @@ impl SessionStore {
         let _g = self.gate.lock();
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
         let len = file.metadata()?.len();
-        if len > 0 && entries.iter().any(|entry| entry.id.is_none()) {
+        if len > 0 && entries.usage.iter().any(|entry| entry.id.is_none()) {
             // Line numbers only link the stats index to history views.
             // A write-only history can still accept the chat append.
             match fs::File::open(&path).and_then(|f| {
@@ -54,13 +67,13 @@ impl SessionStore {
                     .try_fold(0usize, |n, line| line.map(|_| n + 1))
             }) {
                 Ok(previous) => {
-                    for entry in &mut entries {
+                    for entry in &mut entries.usage {
                         entry.line_index += previous;
                     }
                 }
                 Err(e) => {
                     log::warn!("Could not locate idless token usage in {id}: {e}");
-                    entries.retain(|entry| entry.id.is_some());
+                    entries.usage.retain(|entry| entry.id.is_some());
                 }
             }
         }
@@ -106,6 +119,79 @@ impl SessionStore {
             .map(str::to_owned)
             .collect())
     }
+    pub fn fork_lines(
+        &self,
+        source_id: &str,
+        message_id: &str,
+        new_id: &str,
+        fallback_cwd: &str,
+    ) -> Result<Vec<String>> {
+        let lines = self.lines(source_id)?;
+        let entries = lines
+            .iter()
+            .map(|line| serde_json::from_str(line))
+            .collect::<serde_json::Result<Vec<Value>>>()?;
+        let target = entries
+            .iter()
+            .enumerate()
+            .position(|(idx, e)| {
+                e["type"] == "message"
+                    && e["id"].as_str().map_or_else(
+                        || format!("line-{idx}") == message_id,
+                        |id| id == message_id,
+                    )
+            })
+            .context("Fork target message was not found")?;
+        ensure!(
+            entries[target]["message"]["role"] == "assistant",
+            "Only assistant messages can be forked"
+        );
+        let header = entries.iter().find(|e| e["type"] == "session");
+        let version = header
+            .and_then(|h| h["version"].as_u64())
+            .unwrap_or_else(|| {
+                if header.is_none()
+                    && entries[target]["id"].is_string()
+                    && entries[target].get("parentId").is_some()
+                {
+                    3
+                } else {
+                    1
+                }
+            });
+        let path = fork_path(&entries, target, version)?;
+        let cwd = header
+            .and_then(|h| h["cwd"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_cwd);
+        let mut snapshot = vec![serde_json::json!({
+            "type":"session","version":version,"id":new_id,"timestamp":crate::db::now(),"cwd":cwd,"parentSession":source_id
+        }).to_string()];
+        snapshot.extend(path.into_iter().map(|idx| lines[idx].clone()));
+        Ok(snapshot)
+    }
+
+    pub fn write_lines(&self, id: &str, lines: &[String]) -> Result<()> {
+        let _gate = self.gate.lock();
+        let path = self.path(id)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let mut data = lines.join("\n");
+        data.push('\n');
+        if let Err(error) = file
+            .write_all(data.as_bytes())
+            .and_then(|_| file.sync_data())
+        {
+            drop(file);
+            fs::remove_file(path)
+                .with_context(|| format!("Failed to clean up fork after {error}"))?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     pub fn remove(&self, id: &str) -> Result<()> {
         let _g = self.gate.lock();
         if let Err(e) = fs::remove_file(self.path(id)?) {
@@ -141,6 +227,102 @@ impl SessionStore {
         parse(&self.lines(id)?)
     }
 }
+// Pi stores branches interleaved on disk. Only ancestors of the selected leaf
+// belong in its context, including changes to the model, todos and compactions.
+fn fork_path(entries: &[Value], target: usize, version: u64) -> Result<Vec<usize>> {
+    let by_id: HashMap<_, _> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e["type"] != "session")
+        .filter_map(|(i, e)| Some((e["id"].as_str()?, i)))
+        .collect();
+    let branch_to = |leaf: usize| -> Result<Vec<usize>> {
+        let prefix = || {
+            (0..=leaf)
+                .filter(|&i| entries[i]["type"] != "session")
+                .collect()
+        };
+        if !entries[leaf]["id"].is_string() || entries[leaf].get("parentId").is_none() {
+            return Ok(prefix());
+        }
+        let mut path = Vec::new();
+        let mut seen = HashSet::new();
+        let mut idx = leaf;
+        loop {
+            ensure!(seen.insert(idx), "Cycle in fork history");
+            path.push(idx);
+            let parent = &entries[idx]["parentId"];
+            if parent.is_null() {
+                break;
+            }
+            let parent_id = parent
+                .as_str()
+                .context("Invalid parentId in fork history")?;
+            if let Some(&parent_idx) = by_id.get(parent_id) {
+                idx = parent_idx;
+            } else if version == 1 {
+                // Pi assigns fresh in-memory IDs when opening a v1 history. A
+                // newly appended entry may reference one of those transient IDs.
+                return Ok(prefix());
+            } else {
+                anyhow::bail!("Missing parent entry in fork history");
+            }
+        }
+        path.reverse();
+        Ok(path)
+    };
+    let needed = entries[target]["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "toolCall")
+        .map(|part| {
+            part["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .context("Missing tool call ID")
+        })
+        .collect::<Result<HashSet<_>>>()?;
+    if needed.is_empty() {
+        return branch_to(target);
+    }
+    let mut found = HashSet::new();
+    for (idx, entry) in entries.iter().enumerate().skip(target + 1) {
+        if entry["type"] != "message" {
+            continue;
+        }
+        let message = &entry["message"];
+        match message["role"].as_str() {
+            Some("assistant" | "user") => break,
+            Some("toolResult") => {
+                let Some(id) = message["toolCallId"]
+                    .as_str()
+                    .filter(|id| needed.contains(id))
+                else {
+                    continue;
+                };
+                found.insert(id);
+                if found.len() == needed.len() {
+                    let path = branch_to(idx)?;
+                    if let Some(start) = path.iter().position(|&i| i == target) {
+                        let results: HashSet<_> = path[start + 1..]
+                            .iter()
+                            .map(|&i| &entries[i]["message"])
+                            .filter(|m| m["role"] == "toolResult")
+                            .filter_map(|m| m["toolCallId"].as_str())
+                            .collect();
+                        if needed.is_subset(&results) {
+                            return Ok(path);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    anyhow::bail!("Cannot fork before all tool results have been recorded on the selected branch")
+}
+
 fn content(v: &Value, kind: &str) -> String {
     if let Some(s) = v.as_str() {
         return if kind == "text" {
@@ -223,6 +405,7 @@ fn parse(lines: &[String]) -> Result<Vec<ChatMessageView>> {
         }
         let thinking = content(body, "thinking");
         out.push(ChatMessageView {
+            entry_id: None,
             id: e["id"]
                 .as_str()
                 .map(str::to_owned)

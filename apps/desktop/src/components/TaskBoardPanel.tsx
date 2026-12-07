@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ChevronDown,
   ChevronRight,
+  GripVertical,
   Link2,
   Maximize2,
   MessageSquarePlus,
@@ -18,6 +20,23 @@ import type {
   TaskStatus,
   UpdateTaskInput,
 } from "@marisa/shared";
+import {
+  TOUCH_LONG_PRESS_DELAY_MS,
+  applyOptimisticTaskStatuses,
+  clipRectToBounds,
+  computeContainerAutoScroll,
+  createTaskStatusCommitController,
+  getDrawerDockStatuses,
+  getKanbanColumns,
+  getPointerDragActivationMode,
+  getVisibleDrawerStatuses,
+  isDragActivationExceeded,
+  resolveDropTargetStatus,
+  resolveStatusTransition,
+  type DropZoneRect,
+  type OptimisticStatusMap,
+  type Point2D,
+} from "../lib/taskBoardDrag";
 
 interface TaskBoardPanelProps {
   variant?: "drawer" | "kanban";
@@ -31,6 +50,38 @@ interface TaskBoardPanelProps {
   onDeleteTask: (taskId: string) => Promise<void>;
   onLaunchTaskSession: (task: ProjectTask, folderId?: string | null) => void;
   onOpenFullBoard?: () => void;
+}
+
+interface PendingDragSession {
+  taskId: string;
+  originStatus: TaskStatus;
+  pointerId: number;
+  activationMode: "distance" | "long_press";
+  startX: number;
+  startY: number;
+  currentX: number;
+  currentY: number;
+  offsetX: number;
+  offsetY: number;
+  width: number;
+  longPressTimer: number | null;
+}
+
+interface ActiveDragState {
+  taskId: string;
+  originStatus: TaskStatus;
+  pointerId: number;
+  x: number;
+  y: number;
+  offsetX: number;
+  offsetY: number;
+  width: number;
+}
+
+interface RegisteredDropZone {
+  status: TaskStatus;
+  el: HTMLElement;
+  clipToScroll: boolean;
 }
 
 const STATUS_META: Record<TaskStatus, { label: string; dot: string }> = {
@@ -48,23 +99,6 @@ const PRIORITY_META: Record<TaskPriority, { label: string; cls: string }> = {
   high: { label: "高", cls: "bg-[var(--warning-bg)] text-[var(--warning-text)]" },
   urgent: { label: "紧急", cls: "bg-[var(--danger-bg)] text-[var(--danger)] font-semibold" },
 };
-
-const DRAWER_GROUP_ORDER: TaskStatus[] = [
-  "in_progress",
-  "blocked",
-  "in_review",
-  "todo",
-  "done",
-  "cancelled",
-];
-
-const KANBAN_COLUMNS: TaskStatus[] = [
-  "todo",
-  "in_progress",
-  "blocked",
-  "in_review",
-  "done",
-];
 
 export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
   variant = "drawer",
@@ -94,20 +128,73 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
     done: true,
     cancelled: true,
   });
-  const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null);
+  const [optimisticStatuses, setOptimisticStatuses] =
+    useState<OptimisticStatusMap>({});
+  const [activeDrag, setActiveDrag] = useState<ActiveDragState | null>(null);
   const [dragOverStatus, setDragOverStatus] = useState<TaskStatus | null>(null);
+
+  const onUpdateTaskRef = useRef(onUpdateTask);
+  onUpdateTaskRef.current = onUpdateTask;
+
+  const commitControllerRef = useRef<ReturnType<
+    typeof createTaskStatusCommitController
+  > | null>(null);
+
+  useEffect(() => {
+    const controller = createTaskStatusCommitController({
+      persistStatus: (taskId, status) =>
+        onUpdateTaskRef.current(taskId, { status }),
+      onOverrideChange: (taskId, override) => {
+        setOptimisticStatuses((prev) => {
+          if (override === null) {
+            if (!(taskId in prev)) return prev;
+            const next = { ...prev };
+            delete next[taskId];
+            return next;
+          }
+          const existing = prev[taskId];
+          if (
+            existing &&
+            existing.status === override.status &&
+            existing.seq === override.seq
+          ) {
+            return prev;
+          }
+          return { ...prev, [taskId]: override };
+        });
+      },
+    });
+    commitControllerRef.current = controller;
+    return () => {
+      controller.dispose();
+      if (commitControllerRef.current === controller) {
+        commitControllerRef.current = null;
+      }
+      setOptimisticStatuses({});
+    };
+  }, [projectId]);
+
+  const effectiveTasks = useMemo(
+    () => applyOptimisticTaskStatuses(tasks, optimisticStatuses),
+    [tasks, optimisticStatuses]
+  );
 
   const folderMap = useMemo(
     () => new Map(folders.map((f) => [f.id, f])),
     [folders]
   );
 
-  const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
+  const taskMap = useMemo(
+    () => new Map(effectiveTasks.map((t) => [t.id, t])),
+    [effectiveTasks]
+  );
+  const taskMapRef = useRef(taskMap);
+  taskMapRef.current = taskMap;
 
   const filteredTasks = useMemo(() => {
-    if (!filterFolderId) return tasks;
-    return tasks.filter((t) => t.folderIds.includes(filterFolderId));
-  }, [tasks, filterFolderId]);
+    if (!filterFolderId) return effectiveTasks;
+    return effectiveTasks.filter((t) => t.folderIds.includes(filterFolderId));
+  }, [effectiveTasks, filterFolderId]);
 
   const rootTasks = useMemo(
     () => filteredTasks.filter((t) => !t.parentTaskId),
@@ -127,6 +214,437 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
   }, [filteredTasks]);
 
   const selectedTask = focusedTaskId ? taskMap.get(focusedTaskId) ?? null : null;
+
+  const commitTaskStatus = useCallback(
+    (taskId: string, targetStatus: TaskStatus) => {
+      const currentTask = taskMapRef.current.get(taskId);
+      if (!currentTask) return;
+      const controller = commitControllerRef.current;
+      if (controller) {
+        void controller.commit(taskId, targetStatus, currentTask.status);
+      } else if (currentTask.status !== targetStatus) {
+        void onUpdateTaskRef.current(taskId, { status: targetStatus }).catch(
+          () => {}
+        );
+      }
+    },
+    []
+  );
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const dropZoneRefs = useRef<Map<string, RegisteredDropZone>>(new Map());
+  const pendingDragRef = useRef<PendingDragSession | null>(null);
+  const activeDragRef = useRef<ActiveDragState | null>(null);
+  const dragOverStatusRef = useRef<TaskStatus | null>(null);
+  const suppressNextClickRef = useRef(false);
+  const suppressClickTimerRef = useRef<number | null>(null);
+  const autoScrollFrameRef = useRef<number | null>(null);
+  const bodyStyleRestoreRef = useRef<{
+    userSelect: string;
+    cursor: string;
+  } | null>(null);
+  const cleanupListenersRef = useRef<(() => void) | null>(null);
+
+  const setDropZoneRef = useCallback(
+    (
+      key: string,
+      status: TaskStatus,
+      clipToScroll: boolean,
+      el: HTMLElement | null
+    ) => {
+      if (el) {
+        dropZoneRefs.current.set(key, { status, el, clipToScroll });
+      } else {
+        dropZoneRefs.current.delete(key);
+      }
+    },
+    []
+  );
+
+  const setDragOverStatusSynced = useCallback((next: TaskStatus | null) => {
+    if (dragOverStatusRef.current === next) return;
+    dragOverStatusRef.current = next;
+    setDragOverStatus(next);
+  }, []);
+
+  const measureDropTarget = useCallback(
+    (point: Point2D): TaskStatus | null => {
+      const containerRect = scrollContainerRef.current?.getBoundingClientRect();
+      const scrollBounds = containerRect
+        ? {
+            left: containerRect.left,
+            right: containerRect.right,
+            top: containerRect.top,
+            bottom: containerRect.bottom,
+          }
+        : null;
+
+      const zones: DropZoneRect[] = [];
+      for (const zone of dropZoneRefs.current.values()) {
+        const rect = zone.el.getBoundingClientRect();
+        const clipped = clipRectToBounds(
+          {
+            left: rect.left,
+            right: rect.right,
+            top: rect.top,
+            bottom: rect.bottom,
+          },
+          zone.clipToScroll ? scrollBounds : null
+        );
+        if (clipped) {
+          zones.push({ status: zone.status, ...clipped });
+        }
+      }
+      const next = resolveDropTargetStatus(point, zones);
+      setDragOverStatusSynced(next);
+      return next;
+    },
+    [setDragOverStatusSynced]
+  );
+
+  const restoreBodyDragStyles = useCallback(() => {
+    if (typeof document === "undefined" || !bodyStyleRestoreRef.current) return;
+    document.body.style.userSelect = bodyStyleRestoreRef.current.userSelect;
+    document.body.style.cursor = bodyStyleRestoreRef.current.cursor;
+    bodyStyleRestoreRef.current = null;
+  }, []);
+
+  const stopAutoScroll = useCallback(() => {
+    if (
+      autoScrollFrameRef.current !== null &&
+      typeof window !== "undefined"
+    ) {
+      window.cancelAnimationFrame(autoScrollFrameRef.current);
+      autoScrollFrameRef.current = null;
+    }
+  }, []);
+
+  const clearPendingDrag = useCallback(() => {
+    const pending = pendingDragRef.current;
+    if (
+      pending &&
+      pending.longPressTimer !== null &&
+      typeof window !== "undefined"
+    ) {
+      window.clearTimeout(pending.longPressTimer);
+    }
+    pendingDragRef.current = null;
+  }, []);
+
+  const finishDragSession = useCallback(
+    (wasActive: boolean) => {
+      clearPendingDrag();
+      stopAutoScroll();
+      cleanupListenersRef.current?.();
+      cleanupListenersRef.current = null;
+      restoreBodyDragStyles();
+      activeDragRef.current = null;
+      setActiveDrag(null);
+      setDragOverStatusSynced(null);
+
+      if (wasActive && typeof window !== "undefined") {
+        suppressNextClickRef.current = true;
+        if (suppressClickTimerRef.current !== null) {
+          window.clearTimeout(suppressClickTimerRef.current);
+        }
+        suppressClickTimerRef.current = window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+          suppressClickTimerRef.current = null;
+        }, 0);
+      }
+    },
+    [
+      clearPendingDrag,
+      restoreBodyDragStyles,
+      setDragOverStatusSynced,
+      stopAutoScroll,
+    ]
+  );
+
+  const startAutoScrollLoop = useCallback(() => {
+    if (typeof window === "undefined") return;
+    stopAutoScroll();
+
+    const tick = () => {
+      const drag = activeDragRef.current;
+      const container = scrollContainerRef.current;
+      if (!drag) {
+        autoScrollFrameRef.current = null;
+        return;
+      }
+      if (container) {
+        const rect = container.getBoundingClientRect();
+        const axis = variant === "kanban" ? "x" : "y";
+        const delta = computeContainerAutoScroll(
+          { x: drag.x, y: drag.y },
+          {
+            left: rect.left,
+            right: rect.right,
+            top: rect.top,
+            bottom: rect.bottom,
+          },
+          axis
+        );
+        if (delta !== 0) {
+          if (axis === "x") {
+            const before = container.scrollLeft;
+            container.scrollLeft += delta;
+            if (container.scrollLeft !== before) {
+              measureDropTarget({ x: drag.x, y: drag.y });
+            }
+          } else {
+            const before = container.scrollTop;
+            container.scrollTop += delta;
+            if (container.scrollTop !== before) {
+              measureDropTarget({ x: drag.x, y: drag.y });
+            }
+          }
+        }
+      }
+      autoScrollFrameRef.current = window.requestAnimationFrame(tick);
+    };
+
+    autoScrollFrameRef.current = window.requestAnimationFrame(tick);
+  }, [measureDropTarget, stopAutoScroll, variant]);
+
+  useEffect(() => {
+    if (!activeDrag) return;
+    if (!taskMap.has(activeDrag.taskId)) {
+      finishDragSession(true);
+    }
+  }, [activeDrag, finishDragSession, taskMap]);
+
+  const isDragActive = activeDrag !== null;
+
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!isDragActive || !container) return;
+    const handleScroll = () => {
+      const drag = activeDragRef.current;
+      if (drag) {
+        measureDropTarget({ x: drag.x, y: drag.y });
+      }
+    };
+    container.addEventListener("scroll", handleScroll, { passive: true });
+    return () => {
+      container.removeEventListener("scroll", handleScroll);
+    };
+  }, [isDragActive, measureDropTarget]);
+
+  useEffect(() => {
+    return () => {
+      finishDragSession(false);
+      if (
+        suppressClickTimerRef.current !== null &&
+        typeof window !== "undefined"
+      ) {
+        window.clearTimeout(suppressClickTimerRef.current);
+        suppressClickTimerRef.current = null;
+      }
+    };
+  }, [finishDragSession, projectId, variant]);
+
+  const handleCardPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>, task: ProjectTask) => {
+      if (typeof window === "undefined" || typeof document === "undefined") {
+        return;
+      }
+      const mode = getPointerDragActivationMode({
+        button: e.button,
+        pointerType: e.pointerType,
+        target: e.target as Element | null,
+      });
+      if (mode === "ignore") return;
+
+      finishDragSession(false);
+
+      const cardRect = e.currentTarget.getBoundingClientRect();
+      const pending: PendingDragSession = {
+        taskId: task.id,
+        originStatus: task.status,
+        pointerId: e.pointerId,
+        activationMode: mode,
+        startX: e.clientX,
+        startY: e.clientY,
+        currentX: e.clientX,
+        currentY: e.clientY,
+        offsetX: e.clientX - cardRect.left,
+        offsetY: e.clientY - cardRect.top,
+        width: cardRect.width,
+        longPressTimer: null,
+      };
+      pendingDragRef.current = pending;
+
+      const preventTouchScroll = (evt: TouchEvent) => {
+        if (activeDragRef.current) {
+          evt.preventDefault();
+        }
+      };
+
+      const activateDrag = (x: number, y: number) => {
+        const currentPending = pendingDragRef.current;
+        if (!currentPending) return;
+        clearPendingDrag();
+
+        window.getSelection()?.removeAllRanges();
+        if (!bodyStyleRestoreRef.current) {
+          bodyStyleRestoreRef.current = {
+            userSelect: document.body.style.userSelect,
+            cursor: document.body.style.cursor,
+          };
+          document.body.style.userSelect = "none";
+          document.body.style.cursor = "grabbing";
+        }
+
+        const nextActive: ActiveDragState = {
+          taskId: currentPending.taskId,
+          originStatus: currentPending.originStatus,
+          pointerId: currentPending.pointerId,
+          x,
+          y,
+          offsetX: currentPending.offsetX,
+          offsetY: currentPending.offsetY,
+          width: currentPending.width,
+        };
+        activeDragRef.current = nextActive;
+        setActiveDrag(nextActive);
+        measureDropTarget({ x, y });
+        window.requestAnimationFrame(() => {
+          const latest = activeDragRef.current;
+          if (latest) {
+            measureDropTarget({ x: latest.x, y: latest.y });
+          }
+        });
+        startAutoScrollLoop();
+      };
+
+      const handlePointerMove = (evt: PointerEvent) => {
+        const drag = activeDragRef.current;
+        if (drag) {
+          if (evt.pointerId !== drag.pointerId) return;
+          const updated: ActiveDragState = {
+            ...drag,
+            x: evt.clientX,
+            y: evt.clientY,
+          };
+          activeDragRef.current = updated;
+          setActiveDrag(updated);
+          measureDropTarget({ x: evt.clientX, y: evt.clientY });
+          return;
+        }
+
+        const currentPending = pendingDragRef.current;
+        if (!currentPending || evt.pointerId !== currentPending.pointerId) {
+          return;
+        }
+        currentPending.currentX = evt.clientX;
+        currentPending.currentY = evt.clientY;
+
+        if (
+          isDragActivationExceeded(
+            { x: currentPending.startX, y: currentPending.startY },
+            { x: evt.clientX, y: evt.clientY }
+          )
+        ) {
+          if (currentPending.activationMode === "distance") {
+            activateDrag(evt.clientX, evt.clientY);
+          } else {
+            finishDragSession(false);
+          }
+        }
+      };
+
+      const handlePointerUp = (evt: PointerEvent) => {
+        const drag = activeDragRef.current;
+        if (drag) {
+          if (evt.pointerId !== drag.pointerId) return;
+          const finalStatus =
+            measureDropTarget({ x: evt.clientX, y: evt.clientY }) ??
+            dragOverStatusRef.current;
+          const transition = resolveStatusTransition(
+            taskMapRef.current.get(drag.taskId),
+            finalStatus
+          );
+          finishDragSession(true);
+          if (transition) {
+            commitTaskStatus(transition.taskId, transition.toStatus);
+          }
+          return;
+        }
+
+        const currentPending = pendingDragRef.current;
+        if (currentPending && evt.pointerId === currentPending.pointerId) {
+          finishDragSession(false);
+        }
+      };
+
+      const handlePointerCancel = (evt: PointerEvent) => {
+        const drag = activeDragRef.current;
+        if (drag && evt.pointerId === drag.pointerId) {
+          finishDragSession(true);
+          return;
+        }
+        const currentPending = pendingDragRef.current;
+        if (currentPending && evt.pointerId === currentPending.pointerId) {
+          finishDragSession(false);
+        }
+      };
+
+      const handleKeyDown = (evt: KeyboardEvent) => {
+        if (evt.key === "Escape") {
+          finishDragSession(Boolean(activeDragRef.current));
+        }
+      };
+
+      const handleWindowBlur = () => {
+        finishDragSession(Boolean(activeDragRef.current));
+      };
+
+      window.addEventListener("pointermove", handlePointerMove);
+      window.addEventListener("pointerup", handlePointerUp);
+      window.addEventListener("pointercancel", handlePointerCancel);
+      window.addEventListener("keydown", handleKeyDown);
+      window.addEventListener("blur", handleWindowBlur);
+      window.addEventListener("touchmove", preventTouchScroll, {
+        passive: false,
+      });
+
+      cleanupListenersRef.current = () => {
+        window.removeEventListener("pointermove", handlePointerMove);
+        window.removeEventListener("pointerup", handlePointerUp);
+        window.removeEventListener("pointercancel", handlePointerCancel);
+        window.removeEventListener("keydown", handleKeyDown);
+        window.removeEventListener("blur", handleWindowBlur);
+        window.removeEventListener("touchmove", preventTouchScroll);
+      };
+
+      if (mode === "long_press") {
+        pending.longPressTimer = window.setTimeout(() => {
+          const currentPending = pendingDragRef.current;
+          if (!currentPending) return;
+          activateDrag(currentPending.currentX, currentPending.currentY);
+        }, TOUCH_LONG_PRESS_DELAY_MS);
+      }
+    },
+    [
+      clearPendingDrag,
+      commitTaskStatus,
+      finishDragSession,
+      measureDropTarget,
+      startAutoScrollLoop,
+    ]
+  );
+
+  const handleCardClick = useCallback(
+    (taskId: string) => {
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        return;
+      }
+      onSelectTask(taskId);
+    },
+    [onSelectTask]
+  );
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -155,6 +673,97 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
       appendNote: { author: "user", content: noteInput.trim() },
     });
     setNoteInput("");
+  };
+
+  const draggingTask = activeDrag
+    ? taskMap.get(activeDrag.taskId) ?? null
+    : null;
+  const isDragging = draggingTask !== null;
+
+  const renderDragOverlay = () => {
+    if (!activeDrag || !draggingTask || typeof document === "undefined") {
+      return null;
+    }
+    const prio = PRIORITY_META[draggingTask.priority];
+    const subs = subtasksByParent.get(draggingTask.id) ?? [];
+    const doneSubs = subs.filter((s) => s.status === "done").length;
+    const previewStatus = dragOverStatus ?? draggingTask.status;
+    const isKanban = variant === "kanban";
+
+    return createPortal(
+      <div
+        aria-hidden="true"
+        data-task-drag-overlay="true"
+        style={{
+          width: `${activeDrag.width}px`,
+          transform: `translate3d(${activeDrag.x - activeDrag.offsetX}px, ${
+            activeDrag.y - activeDrag.offsetY
+          }px, 0) scale(1.02)`,
+        }}
+        className={`pointer-events-none fixed left-0 top-0 z-50 border border-[var(--border-strong)] bg-[var(--surface)] shadow-[var(--shadow-popover)] ${
+          isKanban ? "rounded-[9px] p-3" : "rounded-[8px] p-2.5"
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${STATUS_META[previewStatus].dot}`}
+            />
+            <span
+              className={`font-mono-code text-[var(--fg-3)] ${
+                isKanban ? "text-[11px]" : "text-[10.5px]"
+              }`}
+            >
+              {draggingTask.key}
+            </span>
+          </span>
+          <span
+            className={`rounded-[4px] px-1.5 py-0.5 text-[10px] font-medium ${prio.cls}`}
+          >
+            {prio.label}
+          </span>
+        </div>
+
+        <div
+          className={`font-medium leading-snug text-[var(--fg)] ${
+            isKanban ? "mt-1.5 text-[13px]" : "mt-1 text-[12.5px]"
+          }`}
+        >
+          {draggingTask.title}
+        </div>
+
+        {(draggingTask.folderIds.length > 0 || subs.length > 0) && (
+          <div
+            className={`flex items-center justify-between gap-2 ${
+              isKanban ? "mt-2.5" : "mt-2"
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-1">
+              {draggingTask.folderIds.slice(0, 2).map((fid) => (
+                <span
+                  key={fid}
+                  className={`font-mono-code rounded-[4px] bg-[var(--surface-2)] px-1.5 py-0.5 text-[var(--fg-3)] ${
+                    isKanban ? "text-[10.5px]" : "text-[10px]"
+                  }`}
+                >
+                  {folderMap.get(fid)?.alias ?? fid}
+                </span>
+              ))}
+            </div>
+            {subs.length > 0 && (
+              <span
+                className={`font-mono-code shrink-0 text-[var(--fg-3)] ${
+                  isKanban ? "text-[10.5px]" : "text-[10px]"
+                }`}
+              >
+                {doneSubs}/{subs.length}
+              </span>
+            )}
+          </div>
+        )}
+      </div>,
+      document.body
+    );
   };
 
   const renderCreateForm = () => {
@@ -248,10 +857,10 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
           })}
         </div>
 
-        {tasks.length > 0 && (
+        {effectiveTasks.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
             <span className="text-[var(--fg-3)]">依赖</span>
-            {tasks.slice(0, 8).map((t) => {
+            {effectiveTasks.slice(0, 8).map((t) => {
               const selected = newBlockedBy.includes(t.id);
               return (
                 <button
@@ -341,9 +950,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
               <select
                 value={task.status}
                 onChange={(e) =>
-                  void onUpdateTask(task.id, {
-                    status: e.target.value as TaskStatus,
-                  })
+                  commitTaskStatus(task.id, e.target.value as TaskStatus)
                 }
                 aria-label="状态"
                 className="orca-input h-7 pl-2 pr-7 text-[11.5px]"
@@ -513,10 +1120,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
      VARIANT A: FULL-PAGE KANBAN BOARD
      ========================================================= */
   if (variant === "kanban") {
-    const hasCancelled = rootTasks.some((t) => t.status === "cancelled");
-    const columns: TaskStatus[] = hasCancelled
-      ? [...KANBAN_COLUMNS, "cancelled"]
-      : KANBAN_COLUMNS;
+    const columns = getKanbanColumns();
 
     return (
       <div className="flex h-full min-h-0 flex-1 flex-col bg-[var(--bg)]">
@@ -564,39 +1168,31 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
 
         <div className="flex min-h-0 flex-1">
           {/* Kanban Columns */}
-          <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto p-4">
+          <div
+            ref={scrollContainerRef}
+            className="flex min-h-0 flex-1 gap-3 overflow-x-auto p-4"
+          >
             {columns.map((status) => {
               const colTasks = rootTasks.filter((t) => t.status === status);
               const meta = STATUS_META[status];
               const isDropTarget = dragOverStatus === status;
+              const isTransferTarget =
+                isDropTarget &&
+                draggingTask !== null &&
+                draggingTask.status !== status;
 
               return (
                 <div
                   key={status}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDragOverStatus(status);
-                  }}
-                  onDragLeave={() => {
-                    if (dragOverStatus === status) setDragOverStatus(null);
-                  }}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    setDragOverStatus(null);
-                    const id =
-                      draggingTaskId ?? e.dataTransfer.getData("text/plain");
-                    setDraggingTaskId(null);
-                    if (id) {
-                      const task = taskMap.get(id);
-                      if (task && task.status !== status) {
-                        void onUpdateTask(id, { status });
-                      }
-                    }
-                  }}
+                  ref={(el) => setDropZoneRef(`kanban:${status}`, status, true, el)}
+                  data-task-drop-status={status}
+                  data-drop-active={isTransferTarget ? "true" : "false"}
                   className={`flex min-h-0 w-[236px] shrink-0 flex-col rounded-[11px] border transition xl:w-[252px] ${
-                    isDropTarget
-                      ? "border-[var(--fg-3)] bg-[var(--surface-2)]"
-                      : "border-[var(--border)] bg-[var(--bg-drawer)]"
+                    isTransferTarget
+                      ? "border-[var(--fg-3)] bg-[var(--surface-2)] ring-1 ring-[var(--fg-3)]/20"
+                      : isDropTarget
+                        ? "border-[var(--border-strong)] bg-[var(--bg-drawer)]"
+                        : "border-[var(--border)] bg-[var(--bg-drawer)]"
                   }`}
                 >
                   <div className="flex shrink-0 items-center justify-between border-b border-[var(--border)] px-3 py-2.5">
@@ -625,29 +1221,36 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
                       const doneSubs = subs.filter((s) => s.status === "done").length;
                       const prio = PRIORITY_META[task.priority];
                       const active = task.id === focusedTaskId;
+                      const isDraggingThis = activeDrag?.taskId === task.id;
 
                       return (
                         <div
                           key={task.id}
-                          draggable
-                          onDragStart={(e) => {
-                            setDraggingTaskId(task.id);
-                            e.dataTransfer.setData("text/plain", task.id);
-                          }}
-                          onDragEnd={() => {
-                            setDraggingTaskId(null);
-                            setDragOverStatus(null);
-                          }}
-                          onClick={() => onSelectTask(task.id)}
-                          className={`group cursor-pointer rounded-[9px] border bg-[var(--surface)] p-3 shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)] ${
-                            active
-                              ? "border-[var(--fg-3)]"
-                              : "border-[var(--border-card)]"
+                          data-task-card-id={task.id}
+                          data-dragging={isDraggingThis ? "true" : "false"}
+                          onDragStart={(e) => e.preventDefault()}
+                          onPointerDown={(e) => handleCardPointerDown(e, task)}
+                          onClick={() => handleCardClick(task.id)}
+                          className={`group select-none rounded-[9px] border bg-[var(--surface)] p-3 shadow-[var(--shadow-card)] transition ${
+                            isDraggingThis
+                              ? "cursor-grabbing border-dashed border-[var(--border-strong)] opacity-35"
+                              : active
+                                ? "cursor-grab border-[var(--fg-3)] hover:border-[var(--border-strong)]"
+                                : "cursor-grab border-[var(--border-card)] hover:border-[var(--border-strong)]"
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono-code text-[11px] text-[var(--fg-3)]">
-                              {task.key}
+                            <span className="inline-flex items-center gap-1">
+                              <span
+                                data-task-drag-handle="true"
+                                aria-hidden="true"
+                                className="inline-flex touch-none items-center text-[var(--fg-4)] opacity-45 transition group-hover:opacity-90"
+                              >
+                                <GripVertical className="h-3.5 w-3.5" />
+                              </span>
+                              <span className="font-mono-code text-[11px] text-[var(--fg-3)]">
+                                {task.key}
+                              </span>
                             </span>
                             <span
                               className={`rounded-[4px] px-1.5 py-0.5 text-[10px] font-medium ${prio.cls}`}
@@ -693,6 +1296,13 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
                         </div>
                       );
                     })}
+
+                    {isTransferTarget && (
+                      <div
+                        aria-hidden="true"
+                        className="h-14 rounded-[9px] border border-dashed border-[var(--border-strong)] bg-[var(--surface)]/55"
+                      />
+                    )}
                   </div>
                 </div>
               );
@@ -706,6 +1316,8 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
             </div>
           )}
         </div>
+
+        {renderDragOverlay()}
       </div>
     );
   }
@@ -713,6 +1325,9 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
   /* =========================================================
      VARIANT B: RIGHT SIDEBAR — GROUPED BY STATUS
      ========================================================= */
+  const visibleDrawerStatuses = getVisibleDrawerStatuses(rootTasks);
+  const drawerDockStatuses = getDrawerDockStatuses();
+
   return (
     <div className="flex h-full flex-col bg-[var(--bg-drawer)]">
       {/* Compact Drawer Toolbar */}
@@ -755,7 +1370,10 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
 
       {renderCreateForm()}
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-2.5">
+      <div
+        ref={scrollContainerRef}
+        className="min-h-0 flex-1 overflow-y-auto p-2.5"
+      >
         {selectedTask ? (
           renderTaskDetail(selectedTask, true)
         ) : rootTasks.length === 0 ? (
@@ -772,14 +1390,32 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
           </div>
         ) : (
           <div className="space-y-2.5">
-            {DRAWER_GROUP_ORDER.map((status) => {
+            {visibleDrawerStatuses.map((status) => {
               const groupTasks = rootTasks.filter((t) => t.status === status);
-              if (groupTasks.length === 0) return null;
               const meta = STATUS_META[status];
               const isCollapsed = Boolean(collapsedGroups[status]);
+              const isDropTarget = dragOverStatus === status;
+              const isTransferTarget =
+                isDropTarget &&
+                draggingTask !== null &&
+                draggingTask.status !== status;
 
               return (
-                <div key={status} className="space-y-1.5">
+                <div
+                  key={status}
+                  ref={(el) =>
+                    setDropZoneRef(`drawer-group:${status}`, status, true, el)
+                  }
+                  data-task-drop-status={status}
+                  data-drop-active={isTransferTarget ? "true" : "false"}
+                  className={`-mx-1 space-y-1.5 rounded-[9px] border p-1 transition ${
+                    isTransferTarget
+                      ? "border-[var(--fg-3)] bg-[var(--surface-2)] ring-1 ring-[var(--fg-3)]/20"
+                      : isDragging
+                        ? "border-dashed border-[var(--border)]"
+                        : "border-transparent"
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={() =>
@@ -812,16 +1448,34 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
                         const doneSubs = subs.filter(
                           (s) => s.status === "done"
                         ).length;
+                        const isDraggingThis = activeDrag?.taskId === task.id;
 
                         return (
                           <div
                             key={task.id}
-                            onClick={() => onSelectTask(task.id)}
-                            className="group cursor-pointer rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-2.5 shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)]"
+                            data-task-card-id={task.id}
+                            data-dragging={isDraggingThis ? "true" : "false"}
+                            onDragStart={(e) => e.preventDefault()}
+                            onPointerDown={(e) => handleCardPointerDown(e, task)}
+                            onClick={() => handleCardClick(task.id)}
+                            className={`group select-none rounded-[8px] border bg-[var(--surface)] p-2.5 shadow-[var(--shadow-card)] transition ${
+                              isDraggingThis
+                                ? "cursor-grabbing border-dashed border-[var(--border-strong)] opacity-35"
+                                : "cursor-grab border-[var(--border)] hover:border-[var(--border-strong)]"
+                            }`}
                           >
                             <div className="flex items-center justify-between gap-1.5">
-                              <span className="font-mono-code text-[10.5px] text-[var(--fg-3)]">
-                                {task.key}
+                              <span className="inline-flex items-center gap-1">
+                                <span
+                                  data-task-drag-handle="true"
+                                  aria-hidden="true"
+                                  className="inline-flex touch-none items-center text-[var(--fg-4)] opacity-45 transition group-hover:opacity-90"
+                                >
+                                  <GripVertical className="h-3 w-3" />
+                                </span>
+                                <span className="font-mono-code text-[10.5px] text-[var(--fg-3)]">
+                                  {task.key}
+                                </span>
                               </span>
                               <span
                                 className={`rounded-[4px] px-1.5 py-0.5 text-[10px] font-medium ${prio.cls}`}
@@ -864,6 +1518,43 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
           </div>
         )}
       </div>
+
+      {isDragging && !selectedTask && (
+        <div
+          data-task-status-dock="true"
+          className="grid shrink-0 grid-cols-3 gap-1.5 border-t border-[var(--border)] bg-[var(--bg-drawer)] p-2"
+        >
+          {drawerDockStatuses.map((status) => {
+            const meta = STATUS_META[status];
+            const isCurrentOrigin = draggingTask?.status === status;
+            const isTransferTarget =
+              dragOverStatus === status && !isCurrentOrigin;
+
+            return (
+              <div
+                key={status}
+                ref={(el) =>
+                  setDropZoneRef(`drawer-dock:${status}`, status, false, el)
+                }
+                data-task-drop-status={status}
+                data-drop-active={isTransferTarget ? "true" : "false"}
+                className={`flex items-center justify-center gap-1.5 rounded-[7px] border px-2 py-2 text-[11.5px] font-medium transition ${
+                  isTransferTarget
+                    ? "border-[var(--fg-3)] bg-[var(--surface-2)] text-[var(--fg)] ring-1 ring-[var(--fg-3)]/20"
+                    : isCurrentOrigin
+                      ? "border-[var(--border)] bg-[var(--surface)]/40 text-[var(--fg-4)]"
+                      : "border-[var(--border)] bg-[var(--surface)] text-[var(--fg-2)]"
+                }`}
+              >
+                <span className={`h-2 w-2 shrink-0 rounded-full ${meta.dot}`} />
+                <span className="truncate">{meta.label}</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {renderDragOverlay()}
     </div>
   );
 };

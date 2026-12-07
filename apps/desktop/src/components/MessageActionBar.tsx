@@ -24,6 +24,7 @@ export const MessageActionBar: React.FC<MessageActionBarProps> = ({
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const copyRequestSeqRef = useRef(0);
 
   const clearCopiedTimer = useCallback(() => {
     if (timerRef.current !== null && typeof window !== "undefined") {
@@ -35,26 +36,29 @@ export const MessageActionBar: React.FC<MessageActionBarProps> = ({
   useEffect(() => {
     mountedRef.current = true;
     return () => {
+      copyRequestSeqRef.current += 1;
       mountedRef.current = false;
       clearCopiedTimer();
     };
   }, [clearCopiedTimer]);
 
   useEffect(() => {
+    copyRequestSeqRef.current += 1;
     clearCopiedTimer();
     setCopied(false);
   }, [copyText, clearCopiedTimer]);
 
   const handleCopy = useCallback(() => {
     if (!canCopy) return;
+    const seq = ++copyRequestSeqRef.current;
     void copyToClipboard(copyText).then((ok) => {
-      if (!mountedRef.current || !ok) return;
+      if (!mountedRef.current || copyRequestSeqRef.current !== seq || !ok) return;
       setCopied(true);
       if (typeof window !== "undefined") {
         clearCopiedTimer();
         timerRef.current = window.setTimeout(() => {
           timerRef.current = null;
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || copyRequestSeqRef.current !== seq) return;
           setCopied(false);
         }, 1500);
       }

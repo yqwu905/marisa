@@ -5,6 +5,8 @@ export interface ForkFallbackHint {
   assistantOrdinal: number;
   content: string;
   toolCallIds?: string[];
+  /** 0-based occurrence index of matching `(content, toolCallIds)` among assistant messages. */
+  sameContentOccurrence?: number;
 }
 
 export interface AssistantMessageActionState {
@@ -19,6 +21,8 @@ export interface AssistantMessageActionState {
   forkTargetId: string | null;
   /** 0-based index among all assistant messages in the current message list. */
   assistantOrdinal: number;
+  /** 0-based occurrence index of matching `(content, toolCallIds)` among assistant messages. */
+  sameContentOccurrence: number;
   showBar: boolean;
 }
 
@@ -32,10 +36,12 @@ export function isOptimisticUserMessage(msg: ChatMessageView): boolean {
   return msg.role === "user" && msg.id.startsWith("optimistic-user-");
 }
 
-export function isFailedOrAbortedAssistantMessage(msg: ChatMessageView): boolean {
+export function isIncompleteAssistantMessage(msg: ChatMessageView): boolean {
   return (
     msg.role === "assistant" &&
-    (msg.stopReason === "error" || msg.stopReason === "aborted")
+    (msg.stopReason === "error" ||
+      msg.stopReason === "aborted" ||
+      msg.stopReason === "toolUse")
   );
 }
 
@@ -49,9 +55,14 @@ export function hasMeaningfulAssistantOutput(msg: ChatMessageView): boolean {
 export function isCompletedAssistantCandidate(msg: ChatMessageView): boolean {
   return (
     msg.role === "assistant" &&
-    !isFailedOrAbortedAssistantMessage(msg) &&
+    !isIncompleteAssistantMessage(msg) &&
     hasMeaningfulAssistantOutput(msg)
   );
+}
+
+function assistantContentKey(msg: ChatMessageView): string {
+  const toolIds = (msg.toolCalls ?? []).map((tc) => tc.toolCallId).join(",");
+  return `${msg.content}\0${toolIds}`;
 }
 
 /**
@@ -60,8 +71,8 @@ export function isCompletedAssistantCandidate(msg: ChatMessageView): boolean {
  *
  * Actions appear only on the final meaningful assistant message of each completed turn:
  * - Unconfirmed optimistic user messages (`optimistic-user-*`) do not close an active turn.
- * - Failed or aborted assistant messages (`stopReason: "error" | "aborted"`) and empty
- *   assistant stubs (even if carrying zeroed usage metadata) do not receive actions and do
+ * - Incomplete, failed, or aborted assistant messages (`stopReason: "toolUse" | "error" | "aborted"`)
+ *   and empty assistant stubs (even if carrying zeroed usage metadata) do not receive actions and do
  *   not shadow an earlier completed assistant message in the same turn.
  * - Past turns (followed by a confirmed user message) are already finished.
  * - The latest turn is finished once the session is no longer running and the message is
@@ -73,12 +84,16 @@ export function resolveAssistantMessageActions(
 ): Map<string, AssistantMessageActionState> {
   const { isRunning, activeStreamingMessageId = null, allowFork = true } = options;
   const result = new Map<string, AssistantMessageActionState>();
+  const occurrenceCounts = new Map<string, number>();
 
   let assistantOrdinal = -1;
   for (let i = 0; i < messages.length; i += 1) {
     const msg = messages[i];
     if (msg.role !== "assistant") continue;
     assistantOrdinal += 1;
+    const key = assistantContentKey(msg);
+    const sameContentOccurrence = occurrenceCounts.get(key) ?? 0;
+    occurrenceCounts.set(key, sameContentOccurrence + 1);
 
     // Look ahead until the next confirmed user message (turn boundary).
     let hasLaterAssistantInTurn = false;
@@ -134,6 +149,7 @@ export function resolveAssistantMessageActions(
       canFork,
       forkTargetId,
       assistantOrdinal,
+      sameContentOccurrence,
       showBar: true,
     });
   }
@@ -148,13 +164,21 @@ export function resolveAssistantMessageActions(
  */
 export function resolvePersistedForkTarget(
   persistedMessages: readonly ChatMessageView[],
-  fallback?: ForkFallbackHint | null
+  fallback?: ForkFallbackHint | null,
+  claimedEntryIds?: ReadonlySet<string>
 ): string | null {
   if (!fallback) return null;
   const persistedAssistants = persistedMessages.filter(
     (m) => m.role === "assistant"
   );
   if (persistedAssistants.length === 0) return null;
+
+  const entryIdOf = (candidate: ChatMessageView): string =>
+    candidate.entryId?.trim() || candidate.id.trim();
+  const isAvailable = (candidate: ChatMessageView): boolean => {
+    const id = entryIdOf(candidate);
+    return Boolean(id) && !(claimedEntryIds?.has(id));
+  };
 
   const targetToolIds = (fallback.toolCallIds ?? []).filter(Boolean);
   const matchesToolIds = (candidate: ChatMessageView): boolean => {
@@ -166,9 +190,8 @@ export function resolvePersistedForkTarget(
 
   if (targetToolIds.length > 0) {
     const toolMatches = persistedAssistants.filter(matchesToolIds);
-    if (toolMatches.length === 1) {
-      const only = toolMatches[0];
-      return only.entryId?.trim() || only.id;
+    if (toolMatches.length === 1 && isAvailable(toolMatches[0])) {
+      return entryIdOf(toolMatches[0]);
     }
   }
 
@@ -176,18 +199,23 @@ export function resolvePersistedForkTarget(
   if (
     byOrdinal &&
     byOrdinal.content === fallback.content &&
-    matchesToolIds(byOrdinal)
+    matchesToolIds(byOrdinal) &&
+    isAvailable(byOrdinal)
   ) {
-    return byOrdinal.entryId?.trim() || byOrdinal.id;
+    return entryIdOf(byOrdinal);
   }
 
   if (fallback.content.trim().length > 0) {
     const contentMatches = persistedAssistants.filter(
       (m) => m.content === fallback.content && matchesToolIds(m)
     );
-    if (contentMatches.length === 1) {
-      const only = contentMatches[0];
-      return only.entryId?.trim() || only.id;
+    if (fallback.sameContentOccurrence !== undefined) {
+      const matched = contentMatches[fallback.sameContentOccurrence];
+      if (matched && isAvailable(matched)) {
+        return entryIdOf(matched);
+      }
+    } else if (contentMatches.length === 1 && isAvailable(contentMatches[0])) {
+      return entryIdOf(contentMatches[0]);
     }
   }
 

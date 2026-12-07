@@ -210,12 +210,7 @@ export const App: React.FC = () => {
   const skipNextManualResetRef = useRef(false);
 
   const [activeTabId, setActiveTabId] = useState<CenterTabId>("chat");
-  const tabNavGenRef = useRef(0);
-  const prevTabIdRef = useRef<CenterTabId>(activeTabId);
-  if (prevTabIdRef.current !== activeTabId) {
-    prevTabIdRef.current = activeTabId;
-    tabNavGenRef.current += 1;
-  }
+  const uiNavGenRef = useRef(0);
   const [tokenStatsTabOpen, setTokenStatsTabOpen] = useState(false);
   const [settingsTabOpen, setSettingsTabOpen] = useState(false);
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsTabId>("general");
@@ -662,6 +657,15 @@ export const App: React.FC = () => {
     return activeSessionSubagents[0] ?? null;
   }, [activeSessionSubagents, selectedSubagentId]);
 
+  const uiNavKey = `${activeTabId}|${
+    rightPanelState.open ? rightPanelState.panel : "closed"
+  }|${activeSideChatId ?? ""}|${selectedSubagentRun?.run.subSession.id ?? ""}`;
+  const prevUiNavKeyRef = useRef(uiNavKey);
+  if (prevUiNavKeyRef.current !== uiNavKey) {
+    prevUiNavKeyRef.current = uiNavKey;
+    uiNavGenRef.current += 1;
+  }
+
   useEffect(() => {
     setSelectedSubagentId(null);
     setRightPanelState((curr) =>
@@ -688,6 +692,7 @@ export const App: React.FC = () => {
   }, [activeSessionSubagents, selectedSubagentId]);
 
   const handleSelectSubagent = (subSessionId: string) => {
+    uiNavGenRef.current += 1;
     setSelectedSubagentId(subSessionId);
     if (
       activeTabId === "tasks" ||
@@ -816,6 +821,7 @@ export const App: React.FC = () => {
     : null;
 
   const handleSelectRightPanel = (panel: RightPanelId) => {
+    uiNavGenRef.current += 1;
     const next = toggleRightPanelState(rightPanelState, panel, activeTabId);
     setRightPanelState({ open: next.open, panel: next.panel });
     if (next.switchToChat) {
@@ -1149,12 +1155,12 @@ export const App: React.FC = () => {
 
   const handleForkSession = useCallback(
     async (request: ForkSessionRequest) => {
-      const startTabGen = tabNavGenRef.current;
+      const startUiNavGen = uiNavGenRef.current;
       const outcome = await store.forkSession({
         ...request,
-        shouldAutoNavigate: () => tabNavGenRef.current === startTabGen,
+        shouldAutoNavigate: () => uiNavGenRef.current === startUiNavGen,
       });
-      if (outcome.navigated && tabNavGenRef.current === startTabGen) {
+      if (outcome.navigated && uiNavGenRef.current === startUiNavGen) {
         setActiveTabId("chat");
       }
       return outcome;
@@ -1788,9 +1794,10 @@ export const App: React.FC = () => {
               servers={store.servers}
               targetFolder={targetFolder}
               onSelectFolder={setManualFolderId}
-              onClose={() =>
-                setRightPanelState((prev) => ({ ...prev, open: false }))
-              }
+              onClose={() => {
+                uiNavGenRef.current += 1;
+                setRightPanelState((prev) => ({ ...prev, open: false }));
+              }}
               tasks={activeProjectTasks}
               focusedTaskId={focusedTaskId}
               onSelectTask={setFocusedTaskId}
@@ -1847,6 +1854,7 @@ export const App: React.FC = () => {
               modelCatalog={store.modelCatalog}
               onSelectSideChat={(sid) => {
                 if (!activeSession) return;
+                uiNavGenRef.current += 1;
                 setActiveSideChatByMain((prev) => ({
                   ...prev,
                   [activeSession.id]: sid,

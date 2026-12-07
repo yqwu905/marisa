@@ -1346,6 +1346,26 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     await vi.waitFor(() => expect(requests).toHaveLength(3));
     expect(requests[2].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "todo", "memory_edit"]));
     expect(JSON.stringify(requests[2].system)).not.toContain("parent snapshot");
+    await rt.call("session.close", { sessionId: "s" });
+
+    // Standard session forked from a Side Chat keeps its snapshotted mainSessionContext via marisa-fork-context.
+    const forkLines = [
+      JSON.stringify({ type: "session", version: 3, id: "forked-side", timestamp: "2026-12-07T00:00:00Z", cwd: p.cwd ?? home }),
+      JSON.stringify({ type: "custom", customType: "marisa-fork-context", id: "fork-ctx-1", parentId: null, timestamp: "2026-12-07T00:00:00Z", data: { mainSessionContext: "User: inherited main secret" } }),
+      JSON.stringify({ type: "message", id: "m1", parentId: "fork-ctx-1", timestamp: "2026-12-07T00:00:01Z", message: { role: "user", content: "side q", timestamp: 1 } }),
+      JSON.stringify({ type: "message", id: "m2", parentId: "m1", timestamp: "2026-12-07T00:00:02Z", message: { role: "assistant", content: [{ type: "text", text: "side a" }], api: "anthropic-messages", provider: "anthropic", model, stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: 2 } }),
+    ];
+    await rt.call("session.open", {
+      ...p,
+      readOnly: false,
+      initialJsonlLines: forkLines,
+      mainSessionContext: null,
+      session: { ...p.session, id: "forked-side", sessionKind: "standard", parentSessionId: null },
+    });
+    await rt.call("session.prompt", { sessionId: "forked-side", text: "follow up" });
+    await vi.waitFor(() => expect(requests).toHaveLength(4));
+    expect(requests[3].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "todo", "memory_edit"]));
+    expect(JSON.stringify(requests[3].system)).toContain("User: inherited main secret");
   } finally {
     await rt.end();
     gateway.closeAllConnections();

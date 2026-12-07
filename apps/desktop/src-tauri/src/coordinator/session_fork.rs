@@ -17,9 +17,19 @@ impl Core {
         let root = self.root.to_string_lossy();
         let cwd = folder.as_ref().map(|f| f.path.as_str()).unwrap_or(&root);
         let id = db::id();
-        let lines = self
-            .history
-            .fork_lines(&input.source_session_id, message_id, &id, cwd)?;
+        let inherited_context = if source["sessionKind"] == "side_chat" {
+            let transcript = self.parent_transcript(&source)?;
+            (!transcript.trim().is_empty()).then_some(transcript)
+        } else {
+            None
+        };
+        let lines = self.history.fork_lines(
+            &input.source_session_id,
+            message_id,
+            &id,
+            cwd,
+            inherited_context.as_deref(),
+        )?;
         let manual_title = input
             .title
             .as_deref()

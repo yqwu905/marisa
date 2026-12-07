@@ -753,6 +753,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           assistantOrdinal: action.assistantOrdinal,
           content: msg.content,
           toolCallIds: msg.toolCalls?.map((tc) => tc.toolCallId),
+          sameContentOccurrence: action.sameContentOccurrence,
         },
       });
     } catch {

@@ -112,7 +112,9 @@ fn fork_of_resumed_v1_history_keeps_entries_with_transient_pi_parent_ids() -> Re
             added.clone(),
         ],
     )?;
-    let lines = core.history.fork_lines(id, "new", "fork", "/fallback")?;
+    let lines = core
+        .history
+        .fork_lines(id, "new", "fork", "/fallback", None)?;
     assert_eq!(lines[1..], [old.to_string(), added.to_string()]);
     Ok(())
 }
@@ -136,7 +138,9 @@ fn forks_exact_ancestor_chain_through_all_tool_results() -> Result<()> {
         msg("later", "assistant"),
     ];
     append(&core, id, &entries)?;
-    let snapshot = core.history.fork_lines(id, "calls", "new", "/fallback")?;
+    let snapshot = core
+        .history
+        .fork_lines(id, "calls", "new", "/fallback", None)?;
     let parsed = snapshot
         .iter()
         .map(|s| serde_json::from_str(s))
@@ -176,7 +180,7 @@ fn interleaved_branches_must_complete_the_calls_on_one_uninterrupted_path() -> R
     )?;
     assert!(core
         .history
-        .fork_lines(id, "calls", "fork", "/")
+        .fork_lines(id, "calls", "fork", "/", None)
         .unwrap_err()
         .to_string()
         .contains("tool results"));
@@ -190,7 +194,7 @@ fn interleaved_branches_must_complete_the_calls_on_one_uninterrupted_path() -> R
     )?;
     let ids = core
         .history
-        .fork_lines(id, "calls", "fork", "/")?
+        .fork_lines(id, "calls", "fork", "/", None)?
         .iter()
         .map(|line| Ok(serde_json::from_str::<Value>(line)?["id"].clone()))
         .collect::<Result<Vec<_>>>()?;
@@ -316,8 +320,21 @@ async fn side_chat_and_subagent_forks_become_independent_folder_sessions() -> Re
         json!({"requestedApprovalMode":"auto"}),
         &["requestedApprovalMode"],
     )?;
+    append(
+        &core,
+        parent_id,
+        &[
+            json!({"type":"message","id":"main-q","parentId":null,"message":{"role":"user","content":"MAIN-CTX-TOKEN"}}),
+        ],
+    )?;
     for id in [side_id, sub_id] {
-        append(&core, id, &[msg("reply", "assistant")])?;
+        let mut reply = msg("reply", "assistant");
+        reply["parentId"] = Value::Null;
+        append(
+            &core,
+            id,
+            &[json!({"type":"session","version":3,"id":id}), reply],
+        )?;
     }
     let side_fork = core.fork_session(&input(side_id, "  reply  ")).await?;
     let sub_fork = core.fork_session(&input(sub_id, "reply")).await?;
@@ -336,7 +353,27 @@ async fn side_chat_and_subagent_forks_become_independent_folder_sessions() -> Re
     core.delete_session(side_id).await?;
     core.delete_session(parent_id).await?;
     assert!(core.get_session(sub_id).is_err());
-    for fork in [&side_fork, &sub_fork] {
+    let side_fork_entries = core
+        .history
+        .lines(&side_fork.id)?
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(side_fork_entries[1]["type"], "custom");
+    assert_eq!(side_fork_entries[1]["customType"], "marisa-fork-context");
+    assert!(side_fork_entries[1]["data"]["mainSessionContext"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("MAIN-CTX-TOKEN"));
+    assert_eq!(side_fork_entries[2]["id"], "reply");
+    assert_eq!(side_fork_entries[2]["parentId"], side_fork_entries[1]["id"]);
+    let nested_side_fork = core.fork_session(&input(&side_fork.id, "reply")).await?;
+    assert!(core
+        .history
+        .lines(&nested_side_fork.id)?
+        .join("\n")
+        .contains("MAIN-CTX-TOKEN"));
+    for fork in [&side_fork, &sub_fork, &nested_side_fork] {
         assert_eq!(core.get_session(&fork.id)?, serde_json::to_value(fork)?);
         assert_eq!(fork.session_kind, Some(SessionKind::Standard));
         assert_eq!(fork.scope, SessionScope::Folder);
@@ -345,7 +382,9 @@ async fn side_chat_and_subagent_forks_become_independent_folder_sessions() -> Re
         assert_eq!(fork.node_host, "remote");
         assert_eq!(fork.status, SessionStatus::Idle);
         assert_eq!(fork.parent_session_id, None);
-        assert_eq!(core.history.messages(&fork.id)?[0].id, "reply");
+        let msgs = core.history.messages(&fork.id)?;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].id, "reply");
     }
     Ok(())
 }

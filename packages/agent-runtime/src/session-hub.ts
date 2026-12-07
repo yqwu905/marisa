@@ -67,6 +67,22 @@ function thinkingLevel(level?: string | null): ThinkingLevel | undefined {
   }
 }
 
+function replayForkMainContext(entries: readonly FileEntry[]): string | null {
+  let ctx: string | null = null;
+  for (const entry of entries) {
+    if (
+      entry.type === "custom" &&
+      entry.customType === "marisa-fork-context" &&
+      isRecord(entry.data) &&
+      typeof entry.data.mainSessionContext === "string" &&
+      entry.data.mainSessionContext.trim().length > 0
+    ) {
+      ctx = entry.data.mainSessionContext;
+    }
+  }
+  return ctx;
+}
+
 interface Live {
   pi: AgentSession;
   acceptingQueue: boolean;
@@ -342,14 +358,18 @@ export class SessionHub {
       ];
       const questions = new Questions();
       const initialTodos = replayFromBranch(entries);
+      const inheritedMainContext = replayForkMainContext(manager.getBranch());
       const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn, guarded, readOnly)];
       if (!readOnly) tools.push(questions.tool(this.host, {
         sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
       }, currentTurn));
       let sidePromptBase: string | undefined;
-      const sideSystemPrompt = (base: string) => params.mainSessionContext
-        ? base + "\n\nMain conversation transcript (reference only)\n" + params.mainSessionContext
-        : base;
+      const sideSystemPrompt = (base: string) => {
+        const mainCtx = params.mainSessionContext || inheritedMainContext;
+        return mainCtx
+          ? base + "\n\nMain conversation transcript (reference only)\n" + mainCtx
+          : base;
+      };
       const workspaceSkills = new Map<string, WorkspaceSkillRef>();
       const userSkills = new Map<string, SessionSkillEntry>();
       const mcp = !remote && !readOnly;
@@ -415,7 +435,7 @@ export class SessionHub {
           });
           extension.on("before_agent_start", e => {
             const base = orientation(session, context, readOnly) + "\n\n" + e.systemPrompt;
-            if (!readOnly) return { systemPrompt: base };
+            if (!readOnly) return { systemPrompt: sideSystemPrompt(base) };
             sidePromptBase = base;
             return { systemPrompt: sideSystemPrompt(base) };
           });

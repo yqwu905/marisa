@@ -125,6 +125,7 @@ impl SessionStore {
         message_id: &str,
         new_id: &str,
         fallback_cwd: &str,
+        inherited_context: Option<&str>,
     ) -> Result<Vec<String>> {
         let lines = self.lines(source_id)?;
         let entries = lines
@@ -167,6 +168,40 @@ impl SessionStore {
         let mut snapshot = vec![serde_json::json!({
             "type":"session","version":version,"id":new_id,"timestamp":crate::db::now(),"cwd":cwd,"parentSession":source_id
         }).to_string()];
+        let extra_ctx = inherited_context.filter(|s| !s.trim().is_empty());
+        if let Some(ctx) = extra_ctx {
+            let used_ids: HashSet<&str> = path
+                .iter()
+                .filter_map(|&idx| entries[idx]["id"].as_str())
+                .collect();
+            let mut ctx_id = format!("fork-ctx-{}", &crate::db::id()[..8]);
+            while used_ids.contains(ctx_id.as_str()) {
+                ctx_id = format!("fork-ctx-{}", &crate::db::id()[..8]);
+            }
+            snapshot.push(
+                serde_json::json!({
+                    "type": "custom",
+                    "customType": "marisa-fork-context",
+                    "id": ctx_id,
+                    "parentId": Value::Null,
+                    "timestamp": crate::db::now(),
+                    "data": { "mainSessionContext": ctx }
+                })
+                .to_string(),
+            );
+            if version >= 2
+                && path.first().is_some_and(|&idx| {
+                    entries[idx]["id"].is_string()
+                        && entries[idx].get("parentId").is_some_and(Value::is_null)
+                })
+            {
+                let mut first = entries[path[0]].clone();
+                first["parentId"] = serde_json::json!(ctx_id);
+                snapshot.push(first.to_string());
+                snapshot.extend(path.into_iter().skip(1).map(|idx| lines[idx].clone()));
+                return Ok(snapshot);
+            }
+        }
         snapshot.extend(path.into_iter().map(|idx| lines[idx].clone()));
         Ok(snapshot)
     }

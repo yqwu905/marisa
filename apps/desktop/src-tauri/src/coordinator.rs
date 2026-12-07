@@ -132,11 +132,17 @@ struct Binding {
 #[derive(Default)]
 struct LiveMessages {
     roles: HashMap<String, SessionEventPayloadRole>,
+    persisted_assistant_entries: HashSet<String>,
     persisted_message_to_entry: HashMap<String, String>,
     persisted_entry_to_message: HashMap<String, String>,
 }
 
 impl LiveMessages {
+    fn record_persisted_entries(&mut self, entries: &HashSet<String>) {
+        self.persisted_assistant_entries
+            .extend(entries.iter().cloned());
+    }
+
     fn allows(&self, message: &str, entry: &str) -> bool {
         // Older runtimes can send append metadata without any stream events.
         !message.trim().is_empty()
@@ -184,11 +190,13 @@ impl LiveMessages {
                     .entry(message_id.clone())
                     .or_insert(SessionEventPayloadRole::Assistant);
                 if let Some(entry) = entry_id {
-                    if self.allows(message_id, entry) {
+                    if self.persisted_assistant_entries.contains(entry.as_str())
+                        && self.allows(message_id, entry)
+                    {
                         self.bind(message_id, entry);
                     } else {
                         log::warn!(
-                            "Ignoring conflicting message_end entry mapping for {message_id}"
+                            "Ignoring unverified or conflicting message_end entry mapping for {message_id}"
                         );
                         *entry_id = None;
                     }
@@ -3739,6 +3747,8 @@ impl Core {
             let entries = self.history.append(id, &lines)?;
             if let Some(b) = self.bindings.lock().get_mut(id) {
                 b.history_digest.append(&lines);
+                b.live_messages
+                    .record_persisted_entries(&entries.assistant_ids);
             }
             let result = serde::Deserialize::deserialize(&p)
                 .map_err(anyhow::Error::from)
@@ -3780,9 +3790,6 @@ impl Core {
         let mut event: SessionStreamEvent = serde_json::from_value(p)?;
         let id = &event.session_id;
         event.root_session_id = self.db.root_session_id(id)?;
-        if let Some(binding) = self.bindings.lock().get_mut(id) {
-            binding.live_messages.observe(&mut event.payload);
-        }
         if let SessionEventPayload::MessageEnd {
             message_id,
             usage: Some(usage),
@@ -3801,6 +3808,9 @@ impl Core {
                 .db
                 .record_timing(id, timing, &mut self.pending_timings.lock());
             self.usage_index_result(id, &s, result);
+        }
+        if let Some(binding) = self.bindings.lock().get_mut(id) {
+            binding.live_messages.observe(&mut event.payload);
         }
         let payload = serde_json::to_value(&event.payload)?;
         let kind = field(&payload, "kind")?;

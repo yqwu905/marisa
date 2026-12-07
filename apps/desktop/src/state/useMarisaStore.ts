@@ -374,6 +374,10 @@ export function useMarisaStore(): MarisaStore {
   const [messagesBySession, setMessagesBySession] = useState<
     Record<string, ChatMessageView[]>
   >({});
+  const messagesBySessionRef = useRef<Record<string, ChatMessageView[]>>(
+    messagesBySession
+  );
+  messagesBySessionRef.current = messagesBySession;
   const [todosBySession, setTodosBySession] = useState<
     Record<string, SessionTodoState>
   >({});
@@ -396,6 +400,7 @@ export function useMarisaStore(): MarisaStore {
     streamingMessageIdBySession
   );
   streamingMessageIdBySessionRef.current = streamingMessageIdBySession;
+  const activeTurnLastAssistantIdRef = useRef<Record<string, string>>({});
   const [recappingTitleBySession, setRecappingTitleBySession] = useState<
     Record<string, boolean>
   >({});
@@ -1119,7 +1124,12 @@ export function useMarisaStore(): MarisaStore {
       const normalized = msgs.map((m) =>
         m.entryId === undefined ? { ...m, entryId: m.id } : m
       );
+      messagesBySessionRef.current = {
+        ...messagesBySessionRef.current,
+        [sessionId]: normalized,
+      };
       setMessagesBySession((prev) => ({ ...prev, [sessionId]: normalized }));
+      delete activeTurnLastAssistantIdRef.current[sessionId];
       if (sessionId in streamingMessageIdBySessionRef.current) {
         const nextMap = { ...streamingMessageIdBySessionRef.current };
         delete nextMap[sessionId];
@@ -1159,6 +1169,7 @@ export function useMarisaStore(): MarisaStore {
       sessionStatsLoadedRef.current.delete(sid);
       sessionStatsAttemptedRef.current.delete(sid);
       delete speedTrackersRef.current[sid];
+      delete activeTurnLastAssistantIdRef.current[sid];
     }
     setSessionStatsBySession((prev) => {
       let changed = false;
@@ -1550,15 +1561,23 @@ export function useMarisaStore(): MarisaStore {
             }
             return changed ? next : prev;
           });
+          if (payload.status === "running") {
+            if (!streamingMessageIdBySessionRef.current[sessionId]) {
+              delete activeTurnLastAssistantIdRef.current[sessionId];
+            }
+          }
           if (
             payload.status === "idle" ||
             payload.status === "paused" ||
             payload.status === "error" ||
             payload.status === "closed"
           ) {
-            const unfinishedId = streamingMessageIdBySessionRef.current[sessionId];
+            const lastTurnAssistantId =
+              streamingMessageIdBySessionRef.current[sessionId] ??
+              activeTurnLastAssistantIdRef.current[sessionId];
+            delete activeTurnLastAssistantIdRef.current[sessionId];
             if (
-              unfinishedId &&
+              lastTurnAssistantId &&
               (payload.outcome === "aborted" || payload.outcome === "failed")
             ) {
               const fallbackStopReason =
@@ -1566,7 +1585,7 @@ export function useMarisaStore(): MarisaStore {
               setMessagesBySession((prev) => {
                 const list = prev[sessionId];
                 if (!list) return prev;
-                const idx = list.findIndex((m) => m.id === unfinishedId);
+                const idx = list.findIndex((m) => m.id === lastTurnAssistantId);
                 if (idx < 0 || list[idx].stopReason) return prev;
                 const next = [...list];
                 next[idx] = { ...next[idx], stopReason: fallbackStopReason };
@@ -1580,6 +1599,7 @@ export function useMarisaStore(): MarisaStore {
         }
         case "message_start": {
           if (payload.role === "user") {
+            delete activeTurnLastAssistantIdRef.current[sessionId];
             const currentTodos = todosBySessionRef.current[sessionId];
             if (currentTodos && currentTodos.tasks.length > 0) {
               const completedIds = currentTodos.tasks
@@ -1594,6 +1614,7 @@ export function useMarisaStore(): MarisaStore {
             }
           }
           if (payload.role === "assistant") {
+            activeTurnLastAssistantIdRef.current[sessionId] = payload.messageId;
             setStreamingMessageId(sessionId, payload.messageId);
             speedTrackersRef.current[sessionId] = {
               messageId: payload.messageId,
@@ -1635,6 +1656,7 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "text_delta": {
+          activeTurnLastAssistantIdRef.current[sessionId] = payload.messageId;
           setStreamingMessageId(sessionId, payload.messageId);
           recordEstimatedDelta(sessionId, payload.messageId, payload.delta);
           setMessagesBySession((prev) => {
@@ -1661,6 +1683,7 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "thinking_delta": {
+          activeTurnLastAssistantIdRef.current[sessionId] = payload.messageId;
           setStreamingMessageId(sessionId, payload.messageId);
           recordEstimatedDelta(sessionId, payload.messageId, payload.delta);
           setMessagesBySession((prev) => {
@@ -3110,22 +3133,53 @@ export function useMarisaStore(): MarisaStore {
           const persisted = await invokeCmd("get_session_messages", {
             sessionId: request.sourceSessionId,
           });
-          const recovered = resolvePersistedForkTarget(
-            persisted,
-            request.fallback
-          );
-          if (!recovered) {
-            throw new Error("当前回复尚未持久化，请稍后重试");
-          }
-          resolvedMessageId = recovered;
-          if (request.fallback?.uiMessageId) {
-            const uiMessageId = request.fallback.uiMessageId;
-            setMessagesBySession((prev) => {
-              const current = prev[request.sourceSessionId];
-              if (!current) return prev;
-              const next = bindMessageEntryId(current, uiMessageId, recovered);
-              return next ? { ...prev, [request.sourceSessionId]: next } : prev;
-            });
+          const uiMessageId = request.fallback?.uiMessageId ?? null;
+          const currentMessages =
+            messagesBySessionRef.current[request.sourceSessionId] ?? [];
+          const existingBound = uiMessageId
+            ? currentMessages.find((m) => m.id === uiMessageId)?.entryId
+            : null;
+          if (typeof existingBound === "string" && existingBound.trim()) {
+            resolvedMessageId = existingBound.trim();
+          } else {
+            const claimedEntryIds = new Set<string>();
+            for (const m of currentMessages) {
+              if (uiMessageId && m.id === uiMessageId) continue;
+              if (typeof m.entryId === "string" && m.entryId.trim()) {
+                claimedEntryIds.add(m.entryId.trim());
+              } else if (m.entryId === undefined && m.id.trim()) {
+                claimedEntryIds.add(m.id.trim());
+              }
+            }
+            const recovered = resolvePersistedForkTarget(
+              persisted,
+              request.fallback,
+              claimedEntryIds
+            );
+            if (!recovered || claimedEntryIds.has(recovered)) {
+              throw new Error("当前回复尚未持久化，请稍后重试");
+            }
+            if (uiMessageId && currentMessages.length > 0) {
+              const bound = bindMessageEntryId(
+                currentMessages,
+                uiMessageId,
+                recovered
+              );
+              if (!bound) {
+                throw new Error("当前回复尚未持久化，请稍后重试");
+              }
+              messagesBySessionRef.current = {
+                ...messagesBySessionRef.current,
+                [request.sourceSessionId]: bound,
+              };
+              setMessagesBySession((prev) => {
+                const latest = prev[request.sourceSessionId];
+                if (!latest) return prev;
+                const next = bindMessageEntryId(latest, uiMessageId, recovered);
+                return next ? { ...prev, [request.sourceSessionId]: next } : prev;
+              });
+            }
+            resolvedMessageId = recovered;
           }
         }
 

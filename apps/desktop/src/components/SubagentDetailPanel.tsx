@@ -228,6 +228,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
           assistantOrdinal: action.assistantOrdinal,
           content: msg.content,
           toolCallIds: msg.toolCalls?.map((tc) => tc.toolCallId),
+          sameContentOccurrence: action.sameContentOccurrence,
         },
       });
     } catch {

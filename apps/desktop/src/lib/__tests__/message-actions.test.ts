@@ -157,6 +157,7 @@ describe("resolveAssistantMessageActions", () => {
       canFork: true,
       forkTargetId: "entry-a2",
       assistantOrdinal: 1,
+      sameContentOccurrence: 0,
       showBar: true,
     });
     expect(actions.get("a-3")).toEqual({
@@ -165,6 +166,7 @@ describe("resolveAssistantMessageActions", () => {
       canFork: true,
       forkTargetId: "a-3",
       assistantOrdinal: 2,
+      sameContentOccurrence: 0,
       showBar: true,
     });
   });
@@ -250,7 +252,7 @@ describe("resolveAssistantMessageActions", () => {
     expect(actions.get("live-uuid-99")?.assistantOrdinal).toBe(1);
   });
 
-  it("skips empty failed messages even with zeroed usage, skips error/aborted messages, and does not shadow earlier completed output", () => {
+  it("skips empty failed messages even with zeroed usage, skips toolUse/error/aborted messages, and does not shadow earlier completed output", () => {
     const toolOnly: ChatMessageView[] = [
       makeMessage("u-1", "user", "创建文件"),
       makeMessage("a-1", "assistant", "   ", {
@@ -274,8 +276,33 @@ describe("resolveAssistantMessageActions", () => {
       canFork: true,
       forkTargetId: "a-1",
       assistantOrdinal: 0,
+      sameContentOccurrence: 0,
       showBar: true,
     });
+
+    const toolUseThenFailed: ChatMessageView[] = [
+      makeMessage("u-1", "user", "查看文件并总结"),
+      makeMessage("a-tool", "assistant", "我先读取一下", {
+        stopReason: "toolUse",
+        toolCalls: [
+          {
+            toolCallId: "tc-tool",
+            toolName: "read",
+            args: { path: "README.md" },
+            status: "done",
+            output: "ok",
+          },
+        ],
+      }),
+      makeMessage("a-err", "assistant", "", {
+        stopReason: "error",
+        usage: makeZeroUsage(),
+      }),
+      makeMessage("err-1", "system", "错误：429"),
+    ];
+    expect(
+      resolveAssistantMessageActions(toolUseThenFailed, { isRunning: false }).size
+    ).toBe(0);
 
     const emptyFailedWithZeroUsage: ChatMessageView[] = [
       makeMessage("u-1", "user", "测试"),
@@ -294,15 +321,7 @@ describe("resolveAssistantMessageActions", () => {
     const completedThenZeroUsageFail: ChatMessageView[] = [
       makeMessage("u-1", "user", "测试"),
       makeMessage("a-real", "assistant", "先执行一步", {
-        toolCalls: [
-          {
-            toolCallId: "tc-1",
-            toolName: "read",
-            args: {},
-            status: "done",
-            output: "ok",
-          },
-        ],
+        stopReason: "stop",
       }),
       makeMessage("a-empty", "assistant", "", {
         usage: makeZeroUsage(),
@@ -319,15 +338,7 @@ describe("resolveAssistantMessageActions", () => {
     const completedThenAbortedPartial: ChatMessageView[] = [
       makeMessage("u-1", "user", "测试中止"),
       makeMessage("a-real", "assistant", "已完成第一步", {
-        toolCalls: [
-          {
-            toolCallId: "tc-2",
-            toolName: "read",
-            args: {},
-            status: "done",
-            output: "ok",
-          },
-        ],
+        stopReason: "stop",
       }),
       makeMessage("a-aborted", "assistant", "说到一半被中止", {
         stopReason: "aborted",
@@ -357,6 +368,7 @@ describe("resolveAssistantMessageActions", () => {
       canFork: false,
       forkTargetId: "a-1",
       assistantOrdinal: 0,
+      sameContentOccurrence: 0,
       showBar: true,
     });
   });
@@ -405,6 +417,62 @@ describe("resolvePersistedForkTarget & bindMessageEntryId", () => {
         content: "尚未落盘的内容",
       })
     ).toBeNull();
+
+    // Repeated identical replies ("好的"): if Turn 2 is not yet persisted, never return Turn 1's ID.
+    const repeatedPersistedOnlyTurn1: ChatMessageView[] = [
+      makeMessage("u-1", "user", "第一轮"),
+      makeMessage("entry-ok-1", "assistant", "好的"),
+    ];
+    const liveTwoOkTurns: ChatMessageView[] = [
+      makeMessage("u-1", "user", "第一轮"),
+      makeMessage("live-1", "assistant", "好的", { entryId: "entry-ok-1" }),
+      makeMessage("u-2", "user", "第二轮"),
+      makeMessage("live-2", "assistant", "好的", { entryId: null }),
+    ];
+    const liveActions = resolveAssistantMessageActions(liveTwoOkTurns, {
+      isRunning: false,
+    });
+    const turn2Action = liveActions.get("live-2")!;
+    expect(turn2Action.sameContentOccurrence).toBe(1);
+    expect(
+      resolvePersistedForkTarget(
+        repeatedPersistedOnlyTurn1,
+        {
+          uiMessageId: "live-2",
+          assistantOrdinal: turn2Action.assistantOrdinal,
+          content: "好的",
+          sameContentOccurrence: turn2Action.sameContentOccurrence,
+        },
+        new Set(["entry-ok-1"])
+      )
+    ).toBeNull();
+    // Even if Turn 1 was also unmapped (empty claimedEntryIds), sameContentOccurrence prevents matching Turn 1.
+    expect(
+      resolvePersistedForkTarget(repeatedPersistedOnlyTurn1, {
+        uiMessageId: "live-2",
+        assistantOrdinal: turn2Action.assistantOrdinal,
+        content: "好的",
+        sameContentOccurrence: turn2Action.sameContentOccurrence,
+      })
+    ).toBeNull();
+    // Once Turn 2 is persisted, it resolves cleanly to entry-ok-2.
+    const repeatedPersistedBoth: ChatMessageView[] = [
+      ...repeatedPersistedOnlyTurn1,
+      makeMessage("u-2", "user", "第二轮"),
+      makeMessage("entry-ok-2", "assistant", "好的"),
+    ];
+    expect(
+      resolvePersistedForkTarget(
+        repeatedPersistedBoth,
+        {
+          uiMessageId: "live-2",
+          assistantOrdinal: turn2Action.assistantOrdinal,
+          content: "好的",
+          sameContentOccurrence: turn2Action.sameContentOccurrence,
+        },
+        new Set(["entry-ok-1"])
+      )
+    ).toBe("entry-ok-2");
   });
 
   it("enforces assistant-only, non-overwriting, 1-to-1 entryId bindings", () => {

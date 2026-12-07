@@ -234,6 +234,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
           assistantOrdinal: action.assistantOrdinal,
           content: msg.content,
           toolCallIds: msg.toolCalls?.map((tc) => tc.toolCallId),
+          sameContentOccurrence: action.sameContentOccurrence,
         },
       });
     } catch {

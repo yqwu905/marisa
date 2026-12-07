@@ -841,6 +841,87 @@ fn conflicting_live_ids_are_never_published_and_replays_are_idempotent() -> Resu
 }
 
 #[test]
+fn unverified_message_end_entry_id_is_stripped_and_does_not_block_verified_append() -> Result<()> {
+    let dir = tempdir()?;
+    let forwarded = Arc::new(Mutex::new(Vec::new()));
+    let events = forwarded.clone();
+    let core = Core::new(
+        dir.path().into(),
+        dir.path().into(),
+        Arc::new(move |name, p| {
+            if name == "marisa://session-stream" {
+                events.lock().push(p["payload"].clone());
+            }
+            Ok(())
+        }),
+    )?;
+    let project = database_project(&core.db, "MessageEndVerify")?;
+    let source = session(&core, &project, None, None)?;
+    let sid = id(&source);
+    let stream = |payload| {
+        core.incoming(
+            "peer",
+            "event.session",
+            json!({"sessionId":sid,"rootSessionId":sid,"timestamp":TIME,"payload":payload}),
+        )
+    };
+
+    // Unpersisted entryId on message_end must be stripped and must not lock LiveMessages.
+    stream(json!({"kind":"message_start","role":"assistant","messageId":"m1"}))?;
+    stream(json!({"kind":"message_end","text":"hello","messageId":"m1","entryId":"bogus"}))?;
+    let m1_end = forwarded
+        .lock()
+        .iter()
+        .find(|p| p["kind"] == "message_end" && p["messageId"] == "m1")
+        .cloned()
+        .expect("m1 message_end forwarded");
+    assert!(m1_end.get("entryId").is_none());
+
+    // Subsequent verified JSONL append still binds m1 -> real1 cleanly.
+    core.incoming(
+        "peer",
+        "event.jsonlAppend",
+        json!({
+            "sessionId": sid,
+            "lines": [assistant("real1", TIME, 2).to_string(), assistant("prewritten", TIME, 2).to_string()],
+            "entryMessageIds": [{"messageId": "m1", "entryId": "real1"}],
+            "entryTimings": []
+        }),
+    )?;
+    assert!(forwarded.lock().iter().any(|p| {
+        p["kind"] == "message_persisted" && p["messageId"] == "m1" && p["entryId"] == "real1"
+    }));
+
+    // An already-persisted assistant entryId on message_end is allowed and binds m2 -> prewritten.
+    stream(json!({"kind":"message_start","role":"assistant","messageId":"m2"}))?;
+    stream(json!({"kind":"message_end","text":"done","messageId":"m2","entryId":"prewritten"}))?;
+    let m2_end = forwarded
+        .lock()
+        .iter()
+        .find(|p| p["kind"] == "message_end" && p["messageId"] == "m2")
+        .cloned()
+        .expect("m2 message_end forwarded");
+    assert_eq!(m2_end["entryId"], "prewritten");
+
+    // Rebinding m2 to another persisted entry in a later append is rejected.
+    core.incoming(
+        "peer",
+        "event.jsonlAppend",
+        json!({
+            "sessionId": sid,
+            "lines": [assistant("other", TIME, 2).to_string()],
+            "entryMessageIds": [{"messageId": "m2", "entryId": "other"}],
+            "entryTimings": []
+        }),
+    )?;
+    assert!(!forwarded
+        .lock()
+        .iter()
+        .any(|p| p["kind"] == "message_persisted" && p["messageId"] == "m2"));
+    Ok(())
+}
+
+#[test]
 fn append_timing_targets_only_the_exact_entry_among_identical_replies() -> Result<()> {
     let dir = tempdir()?;
     let core = Core::new(

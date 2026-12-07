@@ -78,6 +78,8 @@ import {
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
 import { UserMessageContent } from "./UserMessageContent";
 import { ChatTurnNavigator } from "./ChatTurnNavigator";
+import { MessageActionBar } from "./MessageActionBar";
+import { resolveAssistantMessageActions } from "../lib/messageActions";
 import {
   computeTurnScrollTop,
   extractUserTurnNavItems,
@@ -126,6 +128,7 @@ interface ChatPaneProps {
   ) => Promise<boolean | void>;
   onRenameSession?: (sessionId: string, title: string) => Promise<unknown>;
   onRecapTitle?: (sessionId: string, hint?: string) => Promise<unknown>;
+  onForkSession?: (sessionId: string, messageId: string) => Promise<unknown>;
   onSearchPaths?: (args: {
     projectId: string;
     folderId?: string | null;
@@ -189,6 +192,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onSendBtw,
   onRenameSession,
   onRecapTitle,
+  onForkSession,
   onSearchPaths,
   onListSkills,
   onAbort,
@@ -211,6 +215,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     Record<string, boolean>
   >({});
   const [openThinkingIds, setOpenThinkingIds] = useState<Record<string, boolean>>({});
+  const [forkingMessageId, setForkingMessageId] = useState<string | null>(null);
   const [statsExpanded, setStatsExpanded] = useState(false);
   const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
   const [headerTitleDraft, setHeaderTitleDraft] = useState("");
@@ -369,6 +374,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     setStatsExpanded(false);
     setEditingHeaderTitle(false);
     setHeaderTitleDraft("");
+    setForkingMessageId(null);
     scrollPinRef.current = null;
     setActiveUserTurnId(null);
     setHighlightedUserMessageId(null);
@@ -501,6 +507,29 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     [subagentRuns]
   );
 
+  const isRunning = Boolean(
+    session &&
+      (session.status === "running" ||
+        session.status === "starting" ||
+        session.status === "waiting_approval" ||
+        session.status === "waiting_input")
+  );
+  const canForkSession = Boolean(
+    session &&
+      onForkSession &&
+      session.sessionKind !== "side_chat" &&
+      session.scope !== "subagent"
+  );
+  const assistantActions = React.useMemo(
+    () =>
+      resolveAssistantMessageActions(messages, {
+        isRunning,
+        activeStreamingMessageId: liveSpeed?.messageId ?? null,
+        allowFork: canForkSession,
+      }),
+    [messages, isRunning, liveSpeed?.messageId, canForkSession]
+  );
+
   useEffect(() => {
     scrollPinRef.current = null;
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -605,11 +634,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     defaultThinking
   );
 
-  const isRunning =
-    session.status === "running" ||
-    session.status === "starting" ||
-    session.status === "waiting_approval" ||
-    session.status === "waiting_input";
   const folder = session.folderId ? folderMap.get(session.folderId) : undefined;
   const sshServer =
     session.nodeHost !== "local" ? serverMap.get(session.nodeHost) : undefined;
@@ -705,6 +729,22 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     headerRenameCancelledRef.current = false;
     setHeaderTitleDraft(session.title);
     setEditingHeaderTitle(true);
+  };
+
+  const handleForkMessage = async (
+    uiMessageId: string,
+    forkTargetId: string
+  ) => {
+    if (!onForkSession || forkingMessageId !== null) return;
+    const sourceSessionId = session.id;
+    setForkingMessageId(uiMessageId);
+    try {
+      await onForkSession(sourceSessionId, forkTargetId);
+    } catch {
+      // Store surfaces error banner
+    } finally {
+      setForkingMessageId((curr) => (curr === uiMessageId ? null : curr));
+    }
   };
 
   return (
@@ -1085,29 +1125,58 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
                 {msg.content && <LightweightMarkdown content={msg.content} copyLabel="复制消息" />}
 
-                {msg.usage && (
-                  <div className="font-mono-code flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-[var(--fg-3)]">
-                    {msg.usage.model && <span>{msg.usage.model}</span>}
-                    <span
-                      title={`入 ${formatTokenExact(msg.usage.inputTokens)} / 出 ${formatTokenExact(msg.usage.outputTokens)}`}
-                    >
-                      入 {formatTokenCount(msg.usage.inputTokens)} · 出{" "}
-                      {formatTokenCount(msg.usage.outputTokens)}
-                    </span>
-                    {msg.usage.outputTokensPerSec != null && (
-                      <span className="inline-flex items-center gap-0.5 text-[var(--success-text)]">
-                        <Zap className="h-2.5 w-2.5" />
-                        {formatTokenSpeed(msg.usage.outputTokensPerSec)}
-                      </span>
-                    )}
-                    {msg.usage.durationMs != null && (
-                      <span>{formatDurationMs(msg.usage.durationMs)}</span>
-                    )}
-                    {msg.usage.costUsd > 0 && (
-                      <span>{formatCostUsd(msg.usage.costUsd)}</span>
-                    )}
-                  </div>
-                )}
+                {(() => {
+                  const action = assistantActions.get(msg.id);
+                  if (!action?.showBar && !msg.usage) return null;
+                  return (
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                      {action?.showBar && (
+                        <MessageActionBar
+                          canCopy={action.canCopy}
+                          copyText={action.copyText}
+                          canFork={action.canFork}
+                          forking={forkingMessageId === msg.id}
+                          forkDisabled={
+                            forkingMessageId !== null &&
+                            forkingMessageId !== msg.id
+                          }
+                          onFork={
+                            action.canFork
+                              ? () =>
+                                  void handleForkMessage(
+                                    msg.id,
+                                    action.forkTargetId
+                                  )
+                              : undefined
+                          }
+                        />
+                      )}
+                      {msg.usage && (
+                        <div className="font-mono-code flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-[var(--fg-3)]">
+                          {msg.usage.model && <span>{msg.usage.model}</span>}
+                          <span
+                            title={`入 ${formatTokenExact(msg.usage.inputTokens)} / 出 ${formatTokenExact(msg.usage.outputTokens)}`}
+                          >
+                            入 {formatTokenCount(msg.usage.inputTokens)} · 出{" "}
+                            {formatTokenCount(msg.usage.outputTokens)}
+                          </span>
+                          {msg.usage.outputTokensPerSec != null && (
+                            <span className="inline-flex items-center gap-0.5 text-[var(--success-text)]">
+                              <Zap className="h-2.5 w-2.5" />
+                              {formatTokenSpeed(msg.usage.outputTokensPerSec)}
+                            </span>
+                          )}
+                          {msg.usage.durationMs != null && (
+                            <span>{formatDurationMs(msg.usage.durationMs)}</span>
+                          )}
+                          {msg.usage.costUsd > 0 && (
+                            <span>{formatCostUsd(msg.usage.costUsd)}</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             );
           })}

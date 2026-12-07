@@ -13,6 +13,7 @@ import {
   type CreateSideChatInput,
   type CreateSkillInput,
   type CreateTaskInput,
+  type ForkSessionInput,
   type GlobalTokenStatsQuery,
   type GlobalTokenStatsResponse,
   type ImportMcpJsonInput,
@@ -262,6 +263,7 @@ export interface MarisaStore {
   deleteMemoryFile: (projectId: string, path: string) => Promise<void>;
 
   createSession: (input: CreateSessionInput) => Promise<AgentSessionRecord>;
+  forkSession: (input: ForkSessionInput) => Promise<AgentSessionRecord>;
   createSideChat: (input: CreateSideChatInput) => Promise<AgentSessionRecord>;
   promoteSideChat: (
     sessionId: string,
@@ -1582,11 +1584,29 @@ export function useMarisaStore(): MarisaStore {
             if (idx >= 0) {
               list[idx] = {
                 ...list[idx],
+                ...(payload.entryId ? { entryId: payload.entryId } : {}),
                 content: payload.text || list[idx].content,
                 thinking: payload.thinking ?? list[idx].thinking,
                 usage: payload.usage ?? list[idx].usage,
               };
             }
+            return { ...prev, [sessionId]: list };
+          });
+          break;
+        }
+        case "message_persisted": {
+          setMessagesBySession((prev) => {
+            const current = prev[sessionId];
+            if (!current) return prev;
+            const idx = current.findIndex((m) => m.id === payload.messageId);
+            if (idx < 0 || current[idx].entryId === payload.entryId) {
+              return prev;
+            }
+            const list = [...current];
+            list[idx] = {
+              ...list[idx],
+              entryId: payload.entryId,
+            };
             return { ...prev, [sessionId]: list };
           });
           break;
@@ -2944,6 +2964,53 @@ export function useMarisaStore(): MarisaStore {
     [selectProjectSession, wrapErr]
   );
 
+  const forkSession = useCallback(
+    (input: ForkSessionInput) =>
+      wrapErr(async () => {
+        const rec = await invokeCmd("fork_session", { input });
+        recordSessionStatusEvent(statusTrackerRef.current, rec.id, true);
+        sessionSnapshotEpochRef.current.invalidate(rec.projectId);
+        const existingProjectSessions =
+          sessionsByProjectRef.current[rec.projectId] ?? [];
+        const nextProjectSessions = existingProjectSessions.some(
+          (s) => s.id === rec.id
+        )
+          ? existingProjectSessions
+          : [rec, ...existingProjectSessions];
+        sessionsByProjectRef.current = {
+          ...sessionsByProjectRef.current,
+          [rec.projectId]: nextProjectSessions,
+        };
+        setSessionsByProject((prev) => {
+          const existing = prev[rec.projectId] ?? [];
+          return {
+            ...prev,
+            [rec.projectId]: existing.some((s) => s.id === rec.id)
+              ? existing
+              : [rec, ...existing],
+          };
+        });
+        await Promise.allSettled([
+          loadSessionMessages(rec.id),
+          loadSessionTodos(rec.id),
+        ]);
+        if (activeProjectRef.current === rec.projectId) {
+          sessionsRef.current = sessionsRef.current.some((s) => s.id === rec.id)
+            ? sessionsRef.current
+            : [rec, ...sessionsRef.current];
+          setSessions((prev) =>
+            prev.some((s) => s.id === rec.id) ? prev : [rec, ...prev]
+          );
+          activeSessionRef.current = rec.id;
+          setActiveSessionId(rec.id);
+        } else {
+          selectProjectSession(rec.projectId, rec.id);
+        }
+        return rec;
+      }),
+    [loadSessionMessages, loadSessionTodos, selectProjectSession, wrapErr]
+  );
+
   const createSideChat = useCallback(
     (input: CreateSideChatInput) =>
       wrapErr(async () => {
@@ -3655,6 +3722,7 @@ export function useMarisaStore(): MarisaStore {
     writeMemoryFile,
     deleteMemoryFile,
     createSession,
+    forkSession,
     createSideChat,
     promoteSideChat,
     deleteSession,

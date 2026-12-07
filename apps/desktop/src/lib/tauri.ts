@@ -14,6 +14,7 @@ import {
   type DiscoverModelsInput,
   type FileContentPreview,
   type FileEntry,
+  type ForkSessionInput,
   type GitDiffSummary,
   type GitFileDiff,
   type GlobalTokenStatsQuery,
@@ -1789,6 +1790,74 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       mockState.messages[rec.id] = [];
       return rec as TauriCommandMap[K]["result"];
     }
+    case "fork_session": {
+      const input = a.input as ForkSessionInput;
+      const source = mockState.sessions.find((s) => s.id === input.sourceSessionId);
+      if (!source) throw new Error("Source session not found");
+      if (source.sessionKind === "side_chat" || source.scope === "subagent") {
+        throw new Error("Only standard sessions can be forked");
+      }
+      const sourceMessages = mockState.messages[source.id] ?? [];
+      const targetIdx = sourceMessages.findIndex(
+        (m) => (m.entryId ?? m.id) === input.messageId || m.id === input.messageId
+      );
+      if (targetIdx < 0) throw new Error("Target message not found");
+      const targetMessage = sourceMessages[targetIdx];
+      if (targetMessage.role !== "assistant") {
+        throw new Error("Can only fork from an assistant message");
+      }
+      if (targetMessage.toolCalls?.some((tc) => tc.status === "running")) {
+        throw new Error("Cannot fork while tool calls are still running");
+      }
+      const existingTitles = new Set(
+        mockState.sessions
+          .filter((s) => s.projectId === source.projectId)
+          .map((s) => s.title)
+      );
+      const explicitTitle = input.title?.replace(/\s+/g, " ").trim();
+      let title = explicitTitle ?? "";
+      let titleSource: AgentSessionRecord["titleSource"] = explicitTitle
+        ? "user"
+        : "auto";
+      if (!title) {
+        const base =
+          source.title.replace(/\s+\(Fork(?:\s+\d+)?\)$/, "").trim() || "新会话";
+        let candidate = `${base} (Fork)`;
+        let seq = 2;
+        while (existingTitles.has(candidate)) {
+          candidate = `${base} (Fork ${seq})`;
+          seq += 1;
+        }
+        title = candidate;
+      }
+      const now = nowIso();
+      const rec: AgentSessionRecord = {
+        ...source,
+        id: `sess-fork-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        sessionKind: "standard",
+        parentSessionId: null,
+        title,
+        titleSource,
+        status: "idle",
+        createdAt: now,
+        updatedAt: now,
+      };
+      mockState.sessions.unshift(rec);
+      mockState.messages[rec.id] = sourceMessages
+        .slice(0, targetIdx + 1)
+        .map((m) => ({
+          ...m,
+          toolCalls: m.toolCalls?.map((tc) => ({ ...tc, args: { ...tc.args } })),
+          usage: m.usage ? { ...m.usage } : m.usage,
+        }));
+      if (mockState.todos[source.id]) {
+        mockState.todos[rec.id] = {
+          nextId: mockState.todos[source.id].nextId,
+          tasks: mockState.todos[source.id].tasks.map((t) => ({ ...t })),
+        };
+      }
+      return rec as TauriCommandMap[K]["result"];
+    }
     case "create_side_chat": {
       const input = a.input as CreateSideChatInput;
       const parent = mockState.sessions.find((s) => s.id === input.parentSessionId);
@@ -1914,7 +1983,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         parts.push(remainingText.trim());
       }
       list.push({
-        id: `msg-${Date.now()}-u`,
+        id: `msg-${Date.now()}-${list.length}-u`,
         role: "user",
         content: parts.join("\n\n") || text,
         timestamp: nowIso(),
@@ -1943,7 +2012,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         outputTokensPerSec: calcSpeed(outputTokens, generationDurationMs, durationMs),
       };
       const ts = nowIso();
-      const msgId = `msg-${Date.now()}-a`;
+      const msgId = `msg-${Date.now()}-${list.length}-a`;
       list.push({
         id: msgId,
         role: "assistant",

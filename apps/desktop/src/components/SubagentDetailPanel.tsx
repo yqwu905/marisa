@@ -70,6 +70,8 @@ import {
 } from "../lib/composer";
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
 import { UserMessageContent } from "./UserMessageContent";
+import { MessageActionBar } from "./MessageActionBar";
+import { resolveAssistantMessageActions } from "../lib/messageActions";
 
 export interface SubagentDetailPanelProps {
   runs: FlattenedSubagentRun[];
@@ -180,6 +182,16 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
     status === "waiting_input";
   const isPaused = status === "paused";
   const isClosed = status === "closed";
+
+  const assistantActions = useMemo(
+    () =>
+      resolveAssistantMessageActions(messages, {
+        isRunning: isActive,
+        activeStreamingMessageId: liveSpeed?.messageId ?? null,
+        allowFork: false,
+      }),
+    [messages, isActive, liveSpeed?.messageId]
+  );
 
   useEffect(() => {
     if (!fetchedMessagesRef.current.has(subId)) {
@@ -614,28 +626,44 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
                     />
                   )}
 
-                  {msg.usage && (
-                    <div className="font-mono-code flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-[var(--fg-3)]">
-                      <span
-                        title={`入 ${formatTokenExact(msg.usage.inputTokens)} / 出 ${formatTokenExact(msg.usage.outputTokens)}`}
-                      >
-                        入 {formatTokenCount(msg.usage.inputTokens)} · 出{" "}
-                        {formatTokenCount(msg.usage.outputTokens)}
-                      </span>
-                      {msg.usage.outputTokensPerSec != null && (
-                        <span className="inline-flex items-center gap-0.5 text-[var(--success-text)]">
-                          <Zap className="h-2.5 w-2.5" />
-                          {formatTokenSpeed(msg.usage.outputTokensPerSec)}
-                        </span>
-                      )}
-                      {msg.usage.durationMs != null && (
-                        <span>{formatDurationMs(msg.usage.durationMs)}</span>
-                      )}
-                      {msg.usage.costUsd > 0 && (
-                        <span>{formatCostUsd(msg.usage.costUsd)}</span>
-                      )}
-                    </div>
-                  )}
+                  {(() => {
+                    const action = assistantActions.get(msg.id);
+                    if (!action?.canCopy && !msg.usage) return null;
+                    return (
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        {action?.canCopy && (
+                          <MessageActionBar
+                            canCopy={action.canCopy}
+                            copyText={action.copyText}
+                            canFork={false}
+                            compact
+                          />
+                        )}
+                        {msg.usage && (
+                          <div className="font-mono-code flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-[var(--fg-3)]">
+                            <span
+                              title={`入 ${formatTokenExact(msg.usage.inputTokens)} / 出 ${formatTokenExact(msg.usage.outputTokens)}`}
+                            >
+                              入 {formatTokenCount(msg.usage.inputTokens)} · 出{" "}
+                              {formatTokenCount(msg.usage.outputTokens)}
+                            </span>
+                            {msg.usage.outputTokensPerSec != null && (
+                              <span className="inline-flex items-center gap-0.5 text-[var(--success-text)]">
+                                <Zap className="h-2.5 w-2.5" />
+                                {formatTokenSpeed(msg.usage.outputTokensPerSec)}
+                              </span>
+                            )}
+                            {msg.usage.durationMs != null && (
+                              <span>{formatDurationMs(msg.usage.durationMs)}</span>
+                            )}
+                            {msg.usage.costUsd > 0 && (
+                              <span>{formatCostUsd(msg.usage.costUsd)}</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })}

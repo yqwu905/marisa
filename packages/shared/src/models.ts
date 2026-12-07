@@ -335,6 +335,12 @@ export interface CreateSessionInput {
   approvalMode?: ApprovalMode;
 }
 
+export interface ForkSessionInput {
+  sourceSessionId: string;
+  messageId: string;
+  title?: string;
+}
+
 export interface MemoryFileEntry {
   path: string;
   sizeBytes: number;
@@ -603,6 +609,8 @@ export interface GlobalTokenStatsResponse {
 
 export interface ChatMessageView {
   id: string;
+  /** Stable persisted JSONL entry ID when known (live-streamed messages may have an ephemeral `id`). */
+  entryId?: string | null;
   role: "user" | "assistant" | "system";
   content: string;
   thinking?: string;
@@ -642,6 +650,11 @@ export type SessionEventPayload =
       entryId?: string | null;
       /** Assistant request start timestamp (Unix ms) from Pi AssistantMessage, for fallback exact correlation. */
       assistantTimestampMs?: number | null;
+    }
+  | {
+      kind: "message_persisted";
+      messageId: string;
+      entryId: string;
     }
   | {
       kind: "tool_start";

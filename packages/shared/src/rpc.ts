@@ -390,5 +390,10 @@ export interface RuntimeToHostNotifications {
       messageId: string;
       usage: MessageTokenUsage;
     }>;
+    /** Optional exact mapping from newly appended JSONL entry IDs to live stream message IDs. */
+    entryMessageIds?: Array<{
+      entryId: string;
+      messageId: string;
+    }>;
   };
 }

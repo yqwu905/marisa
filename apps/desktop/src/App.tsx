@@ -1585,6 +1585,13 @@ export const App: React.FC = () => {
                   onSendBtw={handleSendBtwFromMainChat}
                   onRenameSession={store.renameSession}
                   onRecapTitle={store.recapSessionTitle}
+                  onForkSession={async (sessionId, messageId) => {
+                    await store.forkSession({
+                      sourceSessionId: sessionId,
+                      messageId,
+                    });
+                    setActiveTabId("chat");
+                  }}
                   onSearchPaths={store.searchProjectPaths}
                   onListSkills={store.listSkills}
                   onAbort={store.abortSession}

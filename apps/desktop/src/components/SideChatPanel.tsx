@@ -43,6 +43,8 @@ import {
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
 import { UserMessageContent } from "./UserMessageContent";
 import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
+import { MessageActionBar } from "./MessageActionBar";
+import { resolveAssistantMessageActions } from "../lib/messageActions";
 
 export { sideChatDraftKey };
 
@@ -176,6 +178,22 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   const liveSpeed = activeSideChat
     ? liveSpeedBySession[activeSideChat.id] ?? null
     : null;
+  const isRunning = Boolean(
+    activeSideChat &&
+      (activeSideChat.status === "running" ||
+        activeSideChat.status === "starting" ||
+        activeSideChat.status === "waiting_approval" ||
+        activeSideChat.status === "waiting_input")
+  );
+  const assistantActions = React.useMemo(
+    () =>
+      resolveAssistantMessageActions(messages, {
+        isRunning,
+        activeStreamingMessageId: liveSpeed?.messageId ?? null,
+        allowFork: false,
+      }),
+    [messages, isRunning, liveSpeed?.messageId]
+  );
 
   useEffect(() => {
     if (!activeSideChat) return;
@@ -195,14 +213,6 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
       </div>
     );
   }
-
-  const isRunning = Boolean(
-    activeSideChat &&
-      (activeSideChat.status === "running" ||
-        activeSideChat.status === "starting" ||
-        activeSideChat.status === "waiting_approval" ||
-        activeSideChat.status === "waiting_input")
-  );
 
   // Resolve inherited model identically to backend: sideChat -> mainSession -> project default
   const effectiveModelId =
@@ -463,6 +473,20 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                       className="text-[12.5px]"
                     />
                   )}
+                  {(() => {
+                    const action = assistantActions.get(msg.id);
+                    if (!action?.canCopy) return null;
+                    return (
+                      <div className="flex items-center">
+                        <MessageActionBar
+                          canCopy={action.canCopy}
+                          copyText={action.copyText}
+                          canFork={false}
+                          compact
+                        />
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })}

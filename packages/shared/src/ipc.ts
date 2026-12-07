@@ -5,7 +5,7 @@ import type {
   ApprovalMode,
   ApprovalRequest, AskUserQuestionRequest, AskUserQuestionResponse, SessionTodoState,
   ChatMessageView,
-  CreateSessionInput, CreateSideChatInput, CreateSkillInput, GitDiffSummary, GitFileDiff,
+  CreateSessionInput, CreateSideChatInput, CreateSkillInput, ForkSessionInput, GitDiffSummary, GitFileDiff,
   DeleteCascadeResult,
   CreateTaskInput,
   FileContentPreview,
@@ -207,6 +207,7 @@ export interface TauriCommandMap {
   promote_side_chat: { args: { sessionId: string; title?: string }; result: AgentSessionRecord };
   list_sessions: { args: { projectId: string }; result: AgentSessionRecord[] };
   create_session: { args: { input: CreateSessionInput }; result: AgentSessionRecord };
+  fork_session: { args: { input: ForkSessionInput }; result: AgentSessionRecord };
   delete_session: {
     args: {
       sessionId: string;

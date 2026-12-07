@@ -73,6 +73,7 @@ import { createSerializedSettingsUpdater } from "../lib/settingsDraft";
 import { estimateTokensFromText } from "../lib/tokenFormat";
 import {
   bindMessageEntryId,
+  evaluateHistoryLoadGuard,
   isOptimisticUserMessage,
   resolvePersistedForkTarget,
   type ForkFallbackHint,
@@ -403,6 +404,9 @@ export function useMarisaStore(): MarisaStore {
   streamingMessageIdBySessionRef.current = streamingMessageIdBySession;
   const activeTurnAssistantIdsRef = useRef<Record<string, string[]>>({});
   const historyLoadedBySessionRef = useRef<Set<string>>(new Set());
+  const liveSessionStatusRef = useRef<
+    Record<string, AgentSessionRecord["status"]>
+  >({});
   const [recappingTitleBySession, setRecappingTitleBySession] = useState<
     Record<string, boolean>
   >({});
@@ -1114,13 +1118,54 @@ export function useMarisaStore(): MarisaStore {
     void refreshProjectData(activeProjectId);
   }, [activeProjectId, refreshProjectData]);
 
+  const getHistoryLoadGuard = useCallback((sessionId: string) => {
+    const liveStatus = liveSessionStatusRef.current[sessionId];
+    let isSessionActive = false;
+    if (liveStatus !== undefined) {
+      isSessionActive = isSessionActiveStatus(liveStatus);
+    } else {
+      const fromActive = sessionsRef.current.find((s) => s.id === sessionId);
+      if (fromActive) {
+        isSessionActive = isSessionActiveStatus(fromActive.status);
+      } else {
+        outer: for (const list of Object.values(sessionsByProjectRef.current)) {
+          const found = list.find((s) => s.id === sessionId);
+          if (found) {
+            isSessionActive = isSessionActiveStatus(found.status);
+            break outer;
+          }
+        }
+        if (!isSessionActive) {
+          outerSub: for (const list of Object.values(subagentsByParentRef.current)) {
+            const found = list.find((x) => x.subSession.id === sessionId);
+            if (found) {
+              isSessionActive = isSessionActiveStatus(found.subSession.status);
+              break outerSub;
+            }
+          }
+        }
+      }
+    }
+    return evaluateHistoryLoadGuard({
+      hasStreamingMessage: Boolean(streamingMessageIdBySessionRef.current[sessionId]),
+      hasActiveTurnAssistants:
+        (activeTurnAssistantIdsRef.current[sessionId]?.length ?? 0) > 0,
+      isSessionActive,
+      hasLocalMessages: messagesBySessionRef.current[sessionId] !== undefined,
+    });
+  }, []);
+
   const loadSessionMessages = useCallback(async (sessionId: string) => {
+    if (getHistoryLoadGuard(sessionId).skipLoad) {
+      return;
+    }
     const guard = streamEpochGuardRef.current;
     const startEpoch = guard.begin(sessionId);
     try {
       const msgs = await invokeCmd("get_session_messages", { sessionId });
-      // Avoid overwriting newer live streaming events received while snapshot was in flight
-      if (!guard.isCurrent(sessionId, startEpoch)) {
+      // Avoid overwriting newer live streaming events or an active turn
+      const postGuard = getHistoryLoadGuard(sessionId);
+      if (!guard.isCurrent(sessionId, startEpoch) || postGuard.skipLoad) {
         return;
       }
       const normalized = msgs.map((m) =>
@@ -1130,7 +1175,9 @@ export function useMarisaStore(): MarisaStore {
         ...messagesBySessionRef.current,
         [sessionId]: normalized,
       };
-      historyLoadedBySessionRef.current.add(sessionId);
+      if (postGuard.markHistoryComplete) {
+        historyLoadedBySessionRef.current.add(sessionId);
+      }
       setMessagesBySession((prev) => ({ ...prev, [sessionId]: normalized }));
       delete activeTurnAssistantIdsRef.current[sessionId];
       if (sessionId in streamingMessageIdBySessionRef.current) {
@@ -1147,7 +1194,7 @@ export function useMarisaStore(): MarisaStore {
     } finally {
       guard.end(sessionId);
     }
-  }, []);
+  }, [getHistoryLoadGuard]);
 
   const loadSessionTodos = useCallback(async (sessionId: string) => {
     const guard = todoEpochGuardRef.current;
@@ -1174,6 +1221,7 @@ export function useMarisaStore(): MarisaStore {
       delete speedTrackersRef.current[sid];
       delete activeTurnAssistantIdsRef.current[sid];
       historyLoadedBySessionRef.current.delete(sid);
+      delete liveSessionStatusRef.current[sid];
     }
     setSessionStatsBySession((prev) => {
       let changed = false;
@@ -1524,6 +1572,7 @@ export function useMarisaStore(): MarisaStore {
         }
         case "status_changed": {
           recordSessionStatusEvent(statusTracker, sessionId);
+          liveSessionStatusRef.current[sessionId] = payload.status;
           setSessions((prev) =>
             prev.map((s) =>
               s.id === sessionId ? { ...s, status: payload.status } : s
@@ -1768,6 +1817,26 @@ export function useMarisaStore(): MarisaStore {
             setStreamingMessageId(sessionId, null);
           }
           clearLiveSpeed(sessionId);
+          const hasMatchingLocalRow =
+            Boolean(
+              messagesBySessionRef.current[sessionId]?.some(
+                (m) => m.id === payload.messageId
+              )
+            ) ||
+            Boolean(
+              activeTurnAssistantIdsRef.current[sessionId]?.includes(
+                payload.messageId
+              )
+            );
+          if (
+            !hasMatchingLocalRow &&
+            (payload.usage !== undefined ||
+              payload.entryId !== undefined ||
+              payload.stopReason !== undefined ||
+              Boolean(payload.thinking))
+          ) {
+            historyLoadedBySessionRef.current.delete(sessionId);
+          }
           setMessagesBySession((prev) => {
             const list = [...(prev[sessionId] ?? [])];
             const idx = list.findIndex((m) => m.id === payload.messageId);
@@ -2510,6 +2579,7 @@ export function useMarisaStore(): MarisaStore {
           setSkillsRevision((r) => r + 1);
           setMcpRevision((r) => r + 1);
           historyLoadedBySessionRef.current.clear();
+          liveSessionStatusRef.current = {};
           void refreshAll().then(() => {
             const activeSid = activeSessionRef.current;
             if (

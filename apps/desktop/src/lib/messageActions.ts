@@ -38,6 +38,32 @@ export interface ResolveAssistantMessageActionsOptions {
   allowFork?: boolean;
 }
 
+export interface HistoryLoadGuardState {
+  hasStreamingMessage: boolean;
+  hasActiveTurnAssistants: boolean;
+  isSessionActive: boolean;
+  hasLocalMessages: boolean;
+}
+
+/**
+ * Decide whether a persisted-history reload (`get_session_messages`) must be skipped to avoid
+ * wiping an active live reply, in-flight tool call, or queued prompt, and whether a completed
+ * reload may mark the session's history as complete.
+ */
+export function evaluateHistoryLoadGuard(state: HistoryLoadGuardState): {
+  skipLoad: boolean;
+  markHistoryComplete: boolean;
+} {
+  const skipLoad =
+    state.hasStreamingMessage ||
+    state.hasActiveTurnAssistants ||
+    (state.isSessionActive && state.hasLocalMessages);
+  return {
+    skipLoad,
+    markHistoryComplete: !skipLoad && !state.isSessionActive,
+  };
+}
+
 export function isOptimisticUserMessage(msg: ChatMessageView): boolean {
   return msg.role === "user" && msg.id.startsWith("optimistic-user-");
 }

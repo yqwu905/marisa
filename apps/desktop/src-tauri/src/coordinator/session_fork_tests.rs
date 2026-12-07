@@ -515,7 +515,7 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
             closing: false,
             notification_turn: None,
             deferred_abort_notification: None,
-            last_side_context: Some(snap_c.clone()),
+            unambiguous_side_context: Some(snap_c.clone()),
             known_side_contexts,
         },
     );
@@ -580,6 +580,31 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
     assert!(!fork3_text.contains("FORGED-UNVERIFIED-CONTEXT"));
     assert!(!fork3_text.contains("marisa-fork-context"));
     assert!(!fork3_text.contains("MAIN-TURN-2-FUTURE"));
+
+    // Older runtime omitting `entrySideContexts` after a steer invalidated `unambiguous_side_context`
+    // must NOT record the steer's newer snapshot onto the earlier reply; fork uses timestamp cutoff.
+    if let Some(binding) = core.bindings.lock().get_mut(side_id) {
+        binding.unambiguous_side_context = None;
+    }
+    core.incoming(
+        "peer",
+        "event.jsonlAppend",
+        json!({
+            "sessionId": side_id,
+            "lines": [
+                json!({"type":"message","id":"r4-old-steered","parentId":"r3","timestamp":"2026-12-07T01:30:00Z","message":{"role":"assistant","content":"old-runtime-steered"}}).to_string(),
+            ],
+        }),
+    )?;
+    assert_eq!(
+        core.db.side_chat_reply_context(side_id, "r4-old-steered")?,
+        None
+    );
+    let fork4 = core.fork_session(&input(side_id, "r4-old-steered")).await?;
+    let fork4_text = core.history.lines(&fork4.id)?.join("\n");
+    assert!(fork4_text.contains("MAIN-TURN-1"));
+    assert!(!fork4_text.contains("LATE-TOOL-RESULT-SECRET"));
+    assert!(!fork4_text.contains("MAIN-TURN-2-FUTURE"));
 
     // Legacy fallback (no recorded DB snapshot) uses the target reply's timestamp cutoff BEFORE
     // attaching tool results so neither late toolResults nor late user turns leak.

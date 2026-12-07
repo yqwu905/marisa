@@ -128,7 +128,7 @@ struct Binding {
     closing: bool,
     notification_turn: Option<NotificationTurn>,
     deferred_abort_notification: Option<DeferredAbortNotification>,
-    last_side_context: Option<String>,
+    unambiguous_side_context: Option<String>,
     known_side_contexts: HashSet<String>,
 }
 #[derive(Default)]
@@ -506,7 +506,8 @@ impl Core {
             settings: Mutex::new(settings),
             smart_approval_model_gen: AtomicU64::new(1),
             policy_trees: Default::default(),
-            model_settings: Arc::new(ModelSettings::new(&root)?),            updater: crate::updater::Updater::new(&root, version, events.clone()),
+            model_settings: Arc::new(ModelSettings::new(&root)?),
+            updater: crate::updater::Updater::new(&root, version, events.clone()),
             work_admission: Default::default(),
             prompt_expansion_stop: Default::default(),
             deleting_container: Default::default(),
@@ -2210,7 +2211,7 @@ impl Core {
                 notification_turn: None,
                 deferred_abort_notification: None,
                 known_side_contexts: initial_side_context.iter().cloned().collect(),
-                last_side_context: initial_side_context,
+                unambiguous_side_context: initial_side_context,
             },
         );
         let (smart_model, model_gen) = self.approval_model_snapshot();
@@ -2489,7 +2490,15 @@ impl Core {
             p["mainSessionContext"] = json!(&context);
             if let Some(binding) = self.bindings.lock().get_mut(id) {
                 binding.known_side_contexts.insert(context.clone());
-                prev_side_context = Some(binding.last_side_context.replace(context));
+                if already_running {
+                    // A queued steer or follow-up mutates the runtime's live mainSessionContext
+                    // while an earlier reply is still in flight, so an older runtime that omits
+                    // `entrySideContexts` must fall back to the timestamp cutoff instead of
+                    // attaching the steer's newer snapshot to the earlier reply.
+                    binding.unambiguous_side_context = None;
+                } else {
+                    prev_side_context = Some(binding.unambiguous_side_context.replace(context));
+                }
             }
         }
         let r = n.peer.request("session.prompt", p).await;
@@ -2497,7 +2506,7 @@ impl Core {
         if !accepted {
             if let Some(prev) = prev_side_context {
                 if let Some(binding) = self.bindings.lock().get_mut(id) {
-                    binding.last_side_context = prev;
+                    binding.unambiguous_side_context = prev;
                 }
             }
         }
@@ -3800,7 +3809,7 @@ impl Core {
                                         }
                                     } else if !has_reported {
                                         binding
-                                            .last_side_context
+                                            .unambiguous_side_context
                                             .as_ref()
                                             .map(|ctx| (entry_id.clone(), ctx.clone()))
                                     } else {

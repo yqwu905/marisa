@@ -8,6 +8,7 @@ import type {
 } from "@marisa/shared";
 import {
   bindMessageEntryId,
+  evaluateHistoryLoadGuard,
   resolveAssistantMessageActions,
   resolvePersistedForkTarget,
 } from "../messageActions";
@@ -587,6 +588,58 @@ describe("resolvePersistedForkTarget & bindMessageEntryId", () => {
     // Distinct entryId for the second message succeeds
     const afterSecond = bindMessageEntryId(afterFirst!, "a-live-2", "entry-2");
     expect(afterSecond![2]!.entryId).toBe("entry-2");
+  });
+
+  it("prevents history reloads from dropping active streaming replies and defers historyComplete until settled", () => {
+    // Reopening a streaming Side Chat between last text_delta and message_end must skip reload.
+    expect(
+      evaluateHistoryLoadGuard({
+        hasStreamingMessage: true,
+        hasActiveTurnAssistants: true,
+        isSessionActive: true,
+        hasLocalMessages: true,
+      })
+    ).toEqual({ skipLoad: true, markHistoryComplete: false });
+
+    // Reopening during tool execution (after message_end, before next message_start) must skip reload.
+    expect(
+      evaluateHistoryLoadGuard({
+        hasStreamingMessage: false,
+        hasActiveTurnAssistants: true,
+        isSessionActive: true,
+        hasLocalMessages: true,
+      })
+    ).toEqual({ skipLoad: true, markHistoryComplete: false });
+
+    // Reopening a running session with local messages (e.g. optimistic prompt or steer gap) must skip reload.
+    expect(
+      evaluateHistoryLoadGuard({
+        hasStreamingMessage: false,
+        hasActiveTurnAssistants: false,
+        isSessionActive: true,
+        hasLocalMessages: true,
+      })
+    ).toEqual({ skipLoad: true, markHistoryComplete: false });
+
+    // First-time open of an already-running session loads prior history but does NOT mark historyComplete.
+    expect(
+      evaluateHistoryLoadGuard({
+        hasStreamingMessage: false,
+        hasActiveTurnAssistants: false,
+        isSessionActive: true,
+        hasLocalMessages: false,
+      })
+    ).toEqual({ skipLoad: false, markHistoryComplete: false });
+
+    // Once settled (idle/paused/error), reload proceeds and marks historyComplete.
+    expect(
+      evaluateHistoryLoadGuard({
+        hasStreamingMessage: false,
+        hasActiveTurnAssistants: false,
+        isSessionActive: false,
+        hasLocalMessages: true,
+      })
+    ).toEqual({ skipLoad: false, markHistoryComplete: true });
   });
 });
 

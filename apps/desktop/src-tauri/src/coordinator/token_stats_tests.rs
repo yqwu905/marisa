@@ -67,7 +67,7 @@ fn session(
             closing: false,
             notification_turn: None,
             deferred_abort_notification: None,
-            last_side_context: None,
+            unambiguous_side_context: None,
             known_side_contexts: HashSet::new(),
         },
     );

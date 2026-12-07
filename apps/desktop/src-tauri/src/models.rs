@@ -827,6 +827,8 @@ pub struct ChatMessageView {
     pub tool_calls: Option<Vec<ChatToolCallView>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<MessageTokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
     pub timestamp: String,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -887,6 +889,8 @@ pub enum SessionEventPayload {
         entry_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         assistant_timestamp_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<String>,
     },
     #[serde(rename = "message_persisted")]
     MessagePersisted {

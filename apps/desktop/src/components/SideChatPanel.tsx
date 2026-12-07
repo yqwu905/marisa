@@ -23,7 +23,10 @@ import type {
   WorkspacePathSearchKind,
   WorkspacePathSearchResult,
 } from "@marisa/shared";
-import type { LiveStreamingSpeed } from "../state/useMarisaStore";
+import type {
+  ForkSessionRequest,
+  LiveStreamingSpeed,
+} from "../state/useMarisaStore";
 import type { ModelOption } from "../lib/modelOptions";
 import { LightweightMarkdown } from "../lib/markdown";
 import { formatTokenSpeed } from "../lib/tokenFormat";
@@ -44,7 +47,10 @@ import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
 import { UserMessageContent } from "./UserMessageContent";
 import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 import { MessageActionBar } from "./MessageActionBar";
-import { resolveAssistantMessageActions } from "../lib/messageActions";
+import {
+  resolveAssistantMessageActions,
+  type AssistantMessageActionState,
+} from "../lib/messageActions";
 
 export { sideChatDraftKey };
 
@@ -64,6 +70,7 @@ interface SideChatPanelProps {
   onRestoreDraft: (key: string, failedDraft: ComposerDraft) => void;
   messagesBySession: Record<string, ChatMessageView[]>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
+  streamingMessageIdBySession?: Record<string, string>;
   models: ModelOption[];
   modelCatalog: Map<string, ModelOption>;
   projectModel: string | null;
@@ -96,6 +103,7 @@ interface SideChatPanelProps {
   ) => Promise<void>;
   onDeleteSideChat: (sessionId: string) => Promise<void>;
   onLoadSessionMessages: (sessionId: string) => Promise<void>;
+  onForkSession?: (request: ForkSessionRequest) => Promise<unknown>;
 }
 
 export const SideChatPanel: React.FC<SideChatPanelProps> = ({
@@ -112,6 +120,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   onRestoreDraft,
   messagesBySession,
   liveSpeedBySession,
+  streamingMessageIdBySession,
   models,
   modelCatalog,
   projectModel,
@@ -124,8 +133,10 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   onUpdateConfig,
   onDeleteSideChat,
   onLoadSessionMessages,
+  onForkSession,
 }) => {
   const [sendingKeys, setSendingKeys] = useState<Set<string>>(() => new Set());
+  const [forkingMessageId, setForkingMessageId] = useState<string | null>(null);
   const [openThinkingIds, setOpenThinkingIds] = useState<Set<string>>(
     () => new Set()
   );
@@ -185,15 +196,52 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
         activeSideChat.status === "waiting_approval" ||
         activeSideChat.status === "waiting_input")
   );
+  const activeStreamingMessageId =
+    (activeSideChat
+      ? streamingMessageIdBySession?.[activeSideChat.id]
+      : null) ??
+    liveSpeed?.messageId ??
+    null;
+  const allowFork = Boolean(activeSideChat && onForkSession);
   const assistantActions = React.useMemo(
     () =>
       resolveAssistantMessageActions(messages, {
         isRunning,
-        activeStreamingMessageId: liveSpeed?.messageId ?? null,
-        allowFork: false,
+        activeStreamingMessageId,
+        allowFork,
       }),
-    [messages, isRunning, liveSpeed?.messageId]
+    [messages, isRunning, activeStreamingMessageId, allowFork]
   );
+
+  useEffect(() => {
+    setForkingMessageId(null);
+  }, [activeSideChat?.id]);
+
+  const handleForkMessage = async (
+    msg: ChatMessageView,
+    action: AssistantMessageActionState
+  ) => {
+    if (!activeSideChat || !onForkSession || forkingMessageId !== null) return;
+    const sourceSessionId = activeSideChat.id;
+    const uiMessageId = msg.id;
+    setForkingMessageId(uiMessageId);
+    try {
+      await onForkSession({
+        sourceSessionId,
+        messageId: action.forkTargetId,
+        fallback: {
+          uiMessageId,
+          assistantOrdinal: action.assistantOrdinal,
+          content: msg.content,
+          toolCallIds: msg.toolCalls?.map((tc) => tc.toolCallId),
+        },
+      });
+    } catch {
+      // Store surfaces error banner
+    } finally {
+      setForkingMessageId((curr) => (curr === uiMessageId ? null : curr));
+    }
+  };
 
   useEffect(() => {
     if (!activeSideChat) return;
@@ -475,13 +523,24 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                   )}
                   {(() => {
                     const action = assistantActions.get(msg.id);
-                    if (!action?.canCopy) return null;
+                    if (!action?.showBar) return null;
                     return (
                       <div className="flex items-center">
                         <MessageActionBar
+                          key={`${activeSideChat?.id ?? "side"}:${msg.id}`}
                           canCopy={action.canCopy}
                           copyText={action.copyText}
-                          canFork={false}
+                          canFork={action.canFork}
+                          forking={forkingMessageId === msg.id}
+                          forkDisabled={
+                            forkingMessageId !== null &&
+                            forkingMessageId !== msg.id
+                          }
+                          onFork={
+                            action.canFork
+                              ? () => void handleForkMessage(msg, action)
+                              : undefined
+                          }
                           compact
                         />
                       </div>

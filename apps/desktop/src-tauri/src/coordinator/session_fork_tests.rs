@@ -153,6 +153,54 @@ fn forks_exact_ancestor_chain_through_all_tool_results() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn interleaved_branches_must_complete_the_calls_on_one_uninterrupted_path() -> Result<()> {
+    let (_dir, core, source) = setup()?;
+    let id = field(&source, "id")?;
+    let result = |id: &str, parent: &str, call: &str| json!({"type":"message","id":id,"parentId":parent,"message":{"role":"toolResult","toolCallId":call}});
+    append(
+        &core,
+        id,
+        &[
+            json!({"type":"session","version":2,"id":id}),
+            json!({"type":"message","id":"root","parentId":null,"message":{"role":"user"}}),
+            json!({"type":"message","id":"calls","parentId":"root","message":{"role":"assistant","content":[{"type":"toolCall","id":"a"},{"type":"toolCall","id":"b"}]}}),
+            json!({"type":"message","id":"sibling-user","parentId":"root","message":{"role":"user"}}),
+            json!({"type":"message","id":"sibling-assistant","parentId":"sibling-user","message":{"role":"assistant"}}),
+            result("first-a", "calls", "a"),
+            result("other-b", "calls", "b"),
+            json!({"type":"message","id":"new-turn","parentId":"first-a","message":{"role":"user"}}),
+            result("too-late", "new-turn", "b"),
+            json!({"type":"custom","id":"todo","parentId":"first-a","customType":"rpiv-todo-state"}),
+        ],
+    )?;
+    assert!(core
+        .history
+        .fork_lines(id, "calls", "fork", "/")
+        .unwrap_err()
+        .to_string()
+        .contains("tool results"));
+    append(
+        &core,
+        id,
+        &[
+            result("first-complete", "todo", "b"),
+            result("later-complete", "other-b", "a"),
+        ],
+    )?;
+    let ids = core
+        .history
+        .fork_lines(id, "calls", "fork", "/")?
+        .iter()
+        .map(|line| Ok(serde_json::from_str::<Value>(line)?["id"].clone()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        ids,
+        ["fork", "root", "calls", "first-a", "todo", "first-complete"]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn rejects_invalid_targets_and_rolls_back_failed_publication() -> Result<()> {
     let (dir, core, source) = setup()?;
@@ -204,7 +252,7 @@ async fn rejects_invalid_targets_and_rolls_back_failed_publication() -> Result<(
 }
 
 #[tokio::test]
-async fn inherits_offline_folder_configuration_and_refuses_child_sessions() -> Result<()> {
+async fn inherits_offline_folder_configuration() -> Result<()> {
     let (_dir, core, project_session) = setup()?;
     let project = &project_session["projectId"];
     let task = core
@@ -241,17 +289,63 @@ async fn inherits_offline_folder_configuration_and_refuses_child_sessions() -> R
             .linked_task_id,
         None
     );
-    for (scope, kind) in [("subagent", "standard"), ("folder", "side_chat")] {
-        let child = core.db.session(
-            &json!({"projectId":project,"folderId":folder["id"],"scope":scope,"sessionKind":kind}),
-            Some(id),
-        )?;
-        assert!(core
-            .fork_session(&input(field(&child, "id")?, "line-0"))
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("standard"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn side_chat_and_subagent_forks_become_independent_folder_sessions() -> Result<()> {
+    let (_dir, core, project_session) = setup()?;
+    let project = &project_session["projectId"];
+    core.db.server("remote",false,&json!({"name":"Remote","host":"example.test","username":"dev","authMethod":"key","defaultApprovalMode":"ask"}), false, &defaults())?;
+    let folder = core.db.folder(None, &json!({"projectId":project,"alias":"remote","locationType":"ssh","sshServerId":"remote","path":"/offline"}))?;
+    let parent = core.db.session(
+        &json!({"projectId":project,"folderId":folder["id"],"scope":"folder",
+        "model":"main/model","thinkingLevel":"high","approvalMode":"auto"}),
+        None,
+    )?;
+    let parent_id = field(&parent, "id")?;
+    let side_chat = core.db.session(&json!({"projectId":project,"folderId":folder["id"],"scope":"folder","sessionKind":"side_chat"}), Some(parent_id))?;
+    let subagent = core.db.session(&json!({"projectId":project,"folderId":folder["id"],"scope":"subagent","model":"child/model","thinkingLevel":"low"}), Some(parent_id))?;
+    let side_id = field(&side_chat, "id")?;
+    let sub_id = field(&subagent, "id")?;
+    assert!(side_chat["model"].is_null());
+    assert_eq!(subagent["approvalMode"], "ask");
+    core.db.update::<AgentSessionRecord>(
+        Sessions,
+        sub_id,
+        json!({"requestedApprovalMode":"auto"}),
+        &["requestedApprovalMode"],
+    )?;
+    for id in [side_id, sub_id] {
+        append(&core, id, &[msg("reply", "assistant")])?;
+    }
+    let side_fork = core.fork_session(&input(side_id, "  reply  ")).await?;
+    let sub_fork = core.fork_session(&input(sub_id, "reply")).await?;
+    assert_eq!(side_fork.model.as_deref(), Some("main/model"));
+    assert_eq!(side_fork.thinking_level.as_deref(), Some("high"));
+    assert_eq!(side_fork.requested_approval_mode, Some(ApprovalMode::Auto));
+    let target: String = core.db.0.lock().query_row(
+        "SELECT source_message_id FROM session_forks WHERE session_id=?1",
+        [&side_fork.id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(target, "reply");
+    assert_eq!(sub_fork.model.as_deref(), Some("child/model"));
+    assert_eq!(sub_fork.thinking_level.as_deref(), Some("low"));
+    assert_eq!(sub_fork.requested_approval_mode, Some(ApprovalMode::Ask));
+    core.delete_session(side_id).await?;
+    core.delete_session(parent_id).await?;
+    assert!(core.get_session(sub_id).is_err());
+    for fork in [&side_fork, &sub_fork] {
+        assert_eq!(core.get_session(&fork.id)?, serde_json::to_value(fork)?);
+        assert_eq!(fork.session_kind, Some(SessionKind::Standard));
+        assert_eq!(fork.scope, SessionScope::Folder);
+        assert_eq!(fork.folder_id.as_deref(), folder["id"].as_str());
+        assert_eq!(fork.approval_mode, ApprovalMode::Ask);
+        assert_eq!(fork.node_host, "remote");
+        assert_eq!(fork.status, SessionStatus::Idle);
+        assert_eq!(fork.parent_session_id, None);
+        assert_eq!(core.history.messages(&fork.id)?[0].id, "reply");
     }
     Ok(())
 }
@@ -290,6 +384,25 @@ async fn restart_backfill_counts_only_new_usage_at_each_fork_level() -> Result<(
     let messages = reopened.history.messages(&nested.id)?;
     assert_eq!(messages.len(), 3);
     assert_eq!(messages[0].usage.as_ref().unwrap().counts.total_tokens, 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_messages_preserve_assistant_stop_reason() -> Result<()> {
+    let (_dir, core, source) = setup()?;
+    let id = field(&source, "id")?;
+    let mut failed = msg("failed", "assistant");
+    failed["message"]["content"] = json!([]);
+    failed["message"]["stopReason"] = json!("error");
+    failed["message"]["usage"] = json!({"input":0,"output":0,"cost":{"total":0.0}});
+    let mut stopped = msg("stopped", "assistant");
+    stopped["message"]["stopReason"] = json!("stop");
+    append(&core, id, &[msg("u1", "user"), stopped, failed])?;
+    let messages = core.history.messages(id)?;
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0].stop_reason, None);
+    assert_eq!(messages[1].stop_reason.as_deref(), Some("stop"));
+    assert_eq!(messages[2].stop_reason.as_deref(), Some("error"));
     Ok(())
 }
 

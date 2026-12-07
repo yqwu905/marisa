@@ -616,6 +616,8 @@ export interface ChatMessageView {
   thinking?: string;
   toolCalls?: ChatToolCallView[];
   usage?: MessageTokenUsage | null;
+  /** Model stop reason when known (e.g. "stop", "length", "toolUse", "error", "aborted"). */
+  stopReason?: string | null;
   timestamp: string;
 }
 
@@ -650,6 +652,8 @@ export type SessionEventPayload =
       entryId?: string | null;
       /** Assistant request start timestamp (Unix ms) from Pi AssistantMessage, for fallback exact correlation. */
       assistantTimestampMs?: number | null;
+      /** Model stop reason when known (e.g. "stop", "length", "toolUse", "error", "aborted"). */
+      stopReason?: string | null;
     }
   | {
       kind: "message_persisted";

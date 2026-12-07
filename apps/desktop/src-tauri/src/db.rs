@@ -1,4 +1,4 @@
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
@@ -931,19 +931,15 @@ impl Db {
     pub fn record_session_fork(
         &self,
         new_id: &str,
-        input: &ForkSessionInput,
+        source_id: &str,
+        message_id: &str,
         manual_title: Option<String>,
         inherited: usize,
     ) -> Result<AgentSessionRecord> {
         let mut conn = self.0.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut session: AgentSessionRecord =
-            serde_json::from_value(Self::read(&tx, Sessions, &input.source_session_id)?)?;
-        ensure!(
-            session.session_kind != Some(SessionKind::SideChat)
-                && session.scope != SessionScope::Subagent,
-            "Only standard sessions can be forked"
-        );
+            serde_json::from_value(Self::read(&tx, Sessions, source_id)?)?;
         let (title, title_source) = if let Some(title) = manual_title {
             (title, SessionTitleSource::User)
         } else {
@@ -976,9 +972,30 @@ impl Db {
             .as_ref()
             .and_then(|f| f["sshServerId"].as_str())
             .unwrap_or("local");
-        let requested = session
-            .requested_approval_mode
-            .unwrap_or(session.approval_mode);
+        let requested = if session.scope == SessionScope::Subagent {
+            ensure!(folder.is_some(), "Subagent fork requires a folder");
+            session.scope = SessionScope::Folder;
+            session.approval_mode
+        } else if session.session_kind == Some(SessionKind::SideChat) {
+            let parent_id = session
+                .parent_session_id
+                .as_deref()
+                .context("Side Chat requires a parent session")?;
+            let parent = Self::read(&tx, Sessions, parent_id)?;
+            if session.model.is_none() {
+                session.model = parent["model"].as_str().map(str::to_owned);
+            }
+            if session.thinking_level.is_none() {
+                session.thinking_level = parent["thinkingLevel"].as_str().map(str::to_owned);
+            }
+            serde_json::from_value::<Option<ApprovalMode>>(parent["requestedApprovalMode"].clone())?
+                .or(serde_json::from_value(parent["approvalMode"].clone())?)
+                .unwrap_or(session.approval_mode)
+        } else {
+            session
+                .requested_approval_mode
+                .unwrap_or(session.approval_mode)
+        };
         session.approval_mode = Self::approval_mode(&tx, host, &serde_json::to_value(&requested)?)?;
         session.requested_approval_mode = Some(requested);
         session.node_host = host.into();
@@ -996,7 +1013,7 @@ impl Db {
             params![new_id, serde_json::to_string(&session)?],
         )?;
         tx.execute("INSERT INTO session_forks(session_id,source_session_id,source_message_id,inherited_lines) VALUES(?1,?2,?3,?4)",
-            params![new_id, input.source_session_id, input.message_id, inherited])?;
+            params![new_id, source_id, message_id, inherited])?;
         tx.commit()?;
         Ok(session)
     }

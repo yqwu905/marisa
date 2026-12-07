@@ -264,6 +264,32 @@ function calcSpeed(
   return Math.round((outputTokens / (dur / 1000)) * 10) / 10;
 }
 
+export function deriveSessionTodosFromMessages(
+  messages: readonly ChatMessageView[]
+): SessionTodoState {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const calls = messages[i].toolCalls ?? [];
+    for (let j = calls.length - 1; j >= 0; j -= 1) {
+      const tc = calls[j];
+      if (
+        tc.toolName === "todo" &&
+        tc.status === "done" &&
+        tc.details &&
+        Array.isArray(tc.details.tasks) &&
+        typeof tc.details.nextId === "number"
+      ) {
+        return {
+          nextId: tc.details.nextId,
+          tasks: (tc.details.tasks as SessionTodoState["tasks"]).map((t) => ({
+            ...t,
+          })),
+        };
+      }
+    }
+  }
+  return { tasks: [], nextId: 1 };
+}
+
 const mockNowMs = Date.now();
 const hoursAgo = (h: number) => new Date(mockNowMs - h * 3600_000).toISOString();
 
@@ -1794,12 +1820,13 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const input = a.input as ForkSessionInput;
       const source = mockState.sessions.find((s) => s.id === input.sourceSessionId);
       if (!source) throw new Error("Source session not found");
-      if (source.sessionKind === "side_chat" || source.scope === "subagent") {
-        throw new Error("Only standard sessions can be forked");
+      const targetMessageId = input.messageId.trim();
+      if (!targetMessageId) {
+        throw new Error("Fork target message ID is required");
       }
       const sourceMessages = mockState.messages[source.id] ?? [];
       const targetIdx = sourceMessages.findIndex(
-        (m) => (m.entryId ?? m.id) === input.messageId || m.id === input.messageId
+        (m) => (m.entryId ?? m.id) === targetMessageId || m.id === targetMessageId
       );
       if (targetIdx < 0) throw new Error("Target message not found");
       const targetMessage = sourceMessages[targetIdx];
@@ -1809,6 +1836,60 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       if (targetMessage.toolCalls?.some((tc) => tc.status === "running")) {
         throw new Error("Cannot fork while tool calls are still running");
       }
+      const folder = source.folderId
+        ? mockState.folders.find((f) => f.id === source.folderId)
+        : null;
+      const host =
+        folder && folder.locationType === "ssh" && folder.sshServerId
+          ? folder.sshServerId
+          : "local";
+      const rank: Record<AgentSessionRecord["approvalMode"], number> = {
+        auto: 0,
+        smart: 1,
+        ask: 2,
+      };
+      const stricter = (
+        x: AgentSessionRecord["approvalMode"],
+        y: AgentSessionRecord["approvalMode"]
+      ) => (rank[x] >= rank[y] ? x : y);
+      const hostFloor: AgentSessionRecord["approvalMode"] =
+        host === "local"
+          ? "auto"
+          : mockState.servers.find((srv) => srv.id === host)?.defaultApprovalMode ??
+            "auto";
+
+      let nextScope: AgentSessionRecord["scope"] = source.scope;
+      let nextModel = source.model;
+      let nextThinking = source.thinkingLevel;
+      let requestedApproval: AgentSessionRecord["approvalMode"] =
+        source.requestedApprovalMode ?? source.approvalMode;
+
+      if (source.scope === "subagent") {
+        if (!folder) {
+          throw new Error("Subagent fork requires a folder");
+        }
+        nextScope = "folder";
+        requestedApproval = source.approvalMode;
+      } else if (source.sessionKind === "side_chat") {
+        const parent = source.parentSessionId
+          ? mockState.sessions.find((s) => s.id === source.parentSessionId)
+          : null;
+        if (!parent) {
+          throw new Error("Side Chat requires a parent session");
+        }
+        if (nextModel == null) nextModel = parent.model;
+        if (nextThinking == null) nextThinking = parent.thinkingLevel;
+        requestedApproval = parent.requestedApprovalMode ?? parent.approvalMode;
+      }
+      const effectiveApproval = stricter(requestedApproval, hostFloor);
+      const linkedTaskId =
+        source.linkedTaskId &&
+        mockState.tasks.some(
+          (t) => t.id === source.linkedTaskId && t.projectId === source.projectId
+        )
+          ? source.linkedTaskId
+          : null;
+
       const existingTitles = new Set(
         mockState.sessions
           .filter((s) => s.projectId === source.projectId)
@@ -1834,28 +1915,37 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const rec: AgentSessionRecord = {
         ...source,
         id: `sess-fork-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        scope: nextScope,
+        linkedTaskId,
         sessionKind: "standard",
         parentSessionId: null,
+        model: nextModel,
+        thinkingLevel: nextThinking,
+        approvalMode: effectiveApproval,
+        requestedApprovalMode: requestedApproval,
+        nodeHost: host,
         title,
         titleSource,
         status: "idle",
         createdAt: now,
         updatedAt: now,
       };
-      mockState.sessions.unshift(rec);
-      mockState.messages[rec.id] = sourceMessages
+      const truncatedMessages = sourceMessages
         .slice(0, targetIdx + 1)
         .map((m) => ({
           ...m,
-          toolCalls: m.toolCalls?.map((tc) => ({ ...tc, args: { ...tc.args } })),
+          toolCalls: m.toolCalls?.map((tc) => ({
+            ...tc,
+            args: { ...tc.args },
+            details: tc.details ? structuredClone(tc.details) : tc.details,
+          })),
           usage: m.usage ? { ...m.usage } : m.usage,
         }));
-      if (mockState.todos[source.id]) {
-        mockState.todos[rec.id] = {
-          nextId: mockState.todos[source.id].nextId,
-          tasks: mockState.todos[source.id].tasks.map((t) => ({ ...t })),
-        };
-      }
+      mockState.sessions.unshift(rec);
+      mockState.messages[rec.id] = truncatedMessages;
+
+      // Derive Todo state strictly from the truncated history (never copy later mutations).
+      mockState.todos[rec.id] = deriveSessionTodosFromMessages(truncatedMessages);
       return rec as TauriCommandMap[K]["result"];
     }
     case "create_side_chat": {
@@ -2223,8 +2313,13 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     }
     case "get_session_todos": {
       const sessionId = String(a.sessionId);
-      const state = mockState.todos[sessionId] ?? { tasks: [], nextId: 1 };
-      return { tasks: [...state.tasks], nextId: state.nextId } as TauriCommandMap[K]["result"];
+      const state =
+        mockState.todos[sessionId] ??
+        deriveSessionTodosFromMessages(mockState.messages[sessionId] ?? []);
+      return {
+        tasks: state.tasks.map((t) => ({ ...t })),
+        nextId: state.nextId,
+      } as TauriCommandMap[K]["result"];
     }
     case "pause_subagent": {
       const sessionId = String(a.sessionId);

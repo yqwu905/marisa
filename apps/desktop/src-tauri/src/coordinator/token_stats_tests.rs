@@ -50,6 +50,7 @@ fn session(
             owner: Weak::new(),
             runtime_skills_gen: Some(1),
             runtime_mcp_gen: Some(1),
+            live_messages: LiveMessages::default(),
             history_digest: HistoryDigest::new(""),
             retiring: false,
             retire_error: false,
@@ -761,6 +762,81 @@ fn message_persisted_requires_an_appended_assistant_and_accepts_legacy_timing() 
         .unwrap_err();
     assert!(err.to_string().contains("host-owned"));
     assert_eq!(seen.lock().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn conflicting_live_ids_are_never_published_and_replays_are_idempotent() -> Result<()> {
+    let dir = tempdir()?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let events = seen.clone();
+    let core = Core::new(
+        dir.path().into(),
+        dir.path().into(),
+        Arc::new(move |name, p| {
+            if name == "marisa://session-stream" && p["payload"]["kind"] == "message_persisted" {
+                events.lock().push(p["payload"].clone());
+            }
+            Ok(())
+        }),
+    )?;
+    let project = database_project(&core.db, "Mappings")?;
+    let source = session(&core, &project, None, None)?;
+    let sid = id(&source);
+    let stream = |payload| {
+        core.incoming(
+            "peer",
+            "event.session",
+            json!({"sessionId":sid,"rootSessionId":sid,"timestamp":TIME,"payload":payload}),
+        )
+    };
+    for (message, role) in [
+        ("m1", "assistant"),
+        ("m2", "assistant"),
+        ("m3", "assistant"),
+        ("m4", "assistant"),
+        ("user", "user"),
+    ] {
+        stream(json!({"kind":"message_start","role":role,"messageId":message}))?;
+    }
+    stream(json!({"kind":"message_end","text":"question","messageId":"user"}))?;
+    stream(json!({"kind":"message_end","text":"done","messageId":"ended"}))?;
+    let pair = |message: &str, entry: &str| json!({"messageId":message, "entryId":entry});
+    let usage = MessageTokenUsage::from_pi(&assistant("e1", TIME, 2)["message"]);
+    let publish = |ids: &[&str], pairs: &[Value], timings: &[Value]| {
+        core.incoming(
+            "peer",
+            "event.jsonlAppend",
+            json!({"sessionId":sid,
+            "lines":ids.iter().map(|id| assistant(id, TIME, 2).to_string()).collect::<Vec<_>>(),
+            "entryMessageIds":pairs,"entryTimings":timings}),
+        )
+    };
+    let mut timing = pair("m1", "e2");
+    timing["usage"] = json!(usage);
+    publish(
+        &["e1", "e2", "e3", "valid", "u", "unknown", "last"],
+        &[
+            pair("m1", "e1"),
+            pair("m2", "e3"),
+            pair("m3", "e3"),
+            pair("m4", "valid"),
+            pair("user", "u"),
+            pair("unseen", "unknown"),
+            pair("ended", "last"),
+        ],
+        &[timing],
+    )?;
+    let expected = [
+        json!({"kind":"message_persisted","messageId":"m4","entryId":"valid"}),
+        json!({"kind":"message_persisted","messageId":"ended","entryId":"last"}),
+    ];
+    assert_eq!(seen.lock().as_slice(), expected);
+    publish(&["new"], &[pair("m4", "new")], &[])?;
+    publish(&["valid"], &[pair("m2", "valid")], &[])?;
+    publish(&["valid"], &[pair("m4", "valid"), pair("m4", "valid")], &[])?;
+    assert_eq!(seen.lock().as_slice(), expected);
+    assert_eq!(core.history.lines(sid)?.len(), 10);
     Ok(())
 }
 

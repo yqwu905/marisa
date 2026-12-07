@@ -72,6 +72,11 @@ import { stripMessageDecorationsForTitle } from "../lib/composer";
 import { createSerializedSettingsUpdater } from "../lib/settingsDraft";
 import { estimateTokensFromText } from "../lib/tokenFormat";
 import {
+  bindMessageEntryId,
+  resolvePersistedForkTarget,
+  type ForkFallbackHint,
+} from "../lib/messageActions";
+import {
   collectAncestorSessionIds,
   collectDescendantSubagents,
 } from "../lib/subagents";
@@ -110,6 +115,20 @@ import {
   shouldApplySessionCommandResult,
   shouldApplySessionConfigResult,
 } from "./storeReconcile";
+
+export interface ForkSessionRequest {
+  sourceSessionId: string;
+  messageId?: string | null;
+  title?: string;
+  fallback?: ForkFallbackHint | null;
+  /** Optional guard checked right before auto-navigating after async loads finish. */
+  shouldAutoNavigate?: () => boolean;
+}
+
+export interface ForkSessionOutcome {
+  session: AgentSessionRecord;
+  navigated: boolean;
+}
 
 export interface LiveStreamingSpeed {
   messageId: string;
@@ -179,6 +198,7 @@ export interface MarisaStore {
   sessionStatsBySession: Record<string, SessionTokenStats>;
   sessionStatsStateBySession: Record<string, SessionStatsLoadState>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
+  streamingMessageIdBySession: Record<string, string>;
   recappingTitleBySession: Record<string, boolean>;
   tokenUsageRevision: number;
   workspaceTurnRevision: number;
@@ -263,7 +283,7 @@ export interface MarisaStore {
   deleteMemoryFile: (projectId: string, path: string) => Promise<void>;
 
   createSession: (input: CreateSessionInput) => Promise<AgentSessionRecord>;
-  forkSession: (input: ForkSessionInput) => Promise<AgentSessionRecord>;
+  forkSession: (request: ForkSessionRequest) => Promise<ForkSessionOutcome>;
   createSideChat: (input: CreateSideChatInput) => Promise<AgentSessionRecord>;
   promoteSideChat: (
     sessionId: string,
@@ -341,7 +361,7 @@ export function useMarisaStore(): MarisaStore {
   const modelOptions = useMemo(() => buildModelOptions(builtinModels, modelSettings), [builtinModels, modelSettings]);
   const [servers, setServers] = useState<SshServer[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [activeProjectId, setActiveProjectIdState] = useState<string | null>(null);
   const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
   const [projectDataError, setProjectDataError] = useState<string | null>(null);
   const [folders, setFolders] = useState<ProjectFolder[]>([]);
@@ -350,7 +370,7 @@ export function useMarisaStore(): MarisaStore {
   const [memoryFiles, setMemoryFiles] = useState<MemoryFileEntry[]>([]);
   const [sessions, setSessions] = useState<AgentSessionRecord[]>([]);
   const [sessionsByProject, setSessionsByProject] = useState<Record<string, AgentSessionRecord[]>>({});
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [activeSessionId, setActiveSessionIdState] = useState<string | null>(null);
   const [messagesBySession, setMessagesBySession] = useState<
     Record<string, ChatMessageView[]>
   >({});
@@ -369,6 +389,13 @@ export function useMarisaStore(): MarisaStore {
   const [liveSpeedBySession, setLiveSpeedBySession] = useState<
     Record<string, LiveStreamingSpeed>
   >({});
+  const [streamingMessageIdBySession, setStreamingMessageIdBySession] = useState<
+    Record<string, string>
+  >({});
+  const streamingMessageIdBySessionRef = useRef<Record<string, string>>(
+    streamingMessageIdBySession
+  );
+  streamingMessageIdBySessionRef.current = streamingMessageIdBySession;
   const [recappingTitleBySession, setRecappingTitleBySession] = useState<
     Record<string, boolean>
   >({});
@@ -386,6 +413,7 @@ export function useMarisaStore(): MarisaStore {
 
   const activeProjectRef = useRef<string | null>(null);
   activeProjectRef.current = activeProjectId;
+  const navigationGenRef = useRef(0);
   const projectRefreshSeqRef = useRef(0);
   const projectTreeRefreshSeqRef = useRef(0);
   const pendingSessionSwitchRef = useRef<{ projectId: string; sessionId: string | null } | null>(null);
@@ -395,6 +423,22 @@ export function useMarisaStore(): MarisaStore {
   sessionsByProjectRef.current = sessionsByProject;
   const activeSessionRef = useRef<string | null>(null);
   activeSessionRef.current = activeSessionId;
+
+  const setActiveProjectId = useCallback((id: string | null) => {
+    if (activeProjectRef.current !== id) {
+      navigationGenRef.current += 1;
+    }
+    activeProjectRef.current = id;
+    setActiveProjectIdState(id);
+  }, []);
+
+  const setActiveSessionId = useCallback((id: string | null) => {
+    if (activeSessionRef.current !== id) {
+      navigationGenRef.current += 1;
+    }
+    activeSessionRef.current = id;
+    setActiveSessionIdState(id);
+  }, []);
   const sessionsRef = useRef<AgentSessionRecord[]>(sessions);
   sessionsRef.current = sessions;
   const subagentsByParentRef = useRef<Record<string, SubagentRunSummary[]>>(subagentsByParent);
@@ -1072,7 +1116,21 @@ export function useMarisaStore(): MarisaStore {
       if (!guard.isCurrent(sessionId, startEpoch)) {
         return;
       }
-      setMessagesBySession((prev) => ({ ...prev, [sessionId]: msgs }));
+      const normalized = msgs.map((m) =>
+        m.entryId === undefined ? { ...m, entryId: m.id } : m
+      );
+      setMessagesBySession((prev) => ({ ...prev, [sessionId]: normalized }));
+      if (sessionId in streamingMessageIdBySessionRef.current) {
+        const nextMap = { ...streamingMessageIdBySessionRef.current };
+        delete nextMap[sessionId];
+        streamingMessageIdBySessionRef.current = nextMap;
+        setStreamingMessageIdBySession((prev) => {
+          if (!(sessionId in prev)) return prev;
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
+      }
     } finally {
       guard.end(sessionId);
     }
@@ -1132,6 +1190,20 @@ export function useMarisaStore(): MarisaStore {
           delete next[sid];
           changed = true;
         }
+      }
+      return changed ? next : prev;
+    });
+    setStreamingMessageIdBySession((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const sid of removed) {
+        if (sid in next) {
+          delete next[sid];
+          changed = true;
+        }
+      }
+      if (changed) {
+        streamingMessageIdBySessionRef.current = next;
       }
       return changed ? next : prev;
     });
@@ -1218,7 +1290,14 @@ export function useMarisaStore(): MarisaStore {
         prev.filter((q) => !deletedIds.has(q.sessionId) && !deletedIds.has(q.rootSessionId))
       );
       evictSessionStats(deletedIds);
-      setActiveSessionId((curr) => (curr && deletedIds.has(curr) ? null : curr));
+      setActiveSessionIdState((curr) => {
+        if (curr && deletedIds.has(curr)) {
+          navigationGenRef.current += 1;
+          activeSessionRef.current = null;
+          return null;
+        }
+        return curr;
+      });
     },
     [evictSessionStats]
   );
@@ -1292,6 +1371,30 @@ export function useMarisaStore(): MarisaStore {
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
+
+    const setStreamingMessageId = (sid: string, messageId: string | null) => {
+      if (messageId) {
+        if (streamingMessageIdBySessionRef.current[sid] === messageId) return;
+        streamingMessageIdBySessionRef.current = {
+          ...streamingMessageIdBySessionRef.current,
+          [sid]: messageId,
+        };
+        setStreamingMessageIdBySession((prev) =>
+          prev[sid] === messageId ? prev : { ...prev, [sid]: messageId }
+        );
+      } else {
+        if (!(sid in streamingMessageIdBySessionRef.current)) return;
+        const nextMap = { ...streamingMessageIdBySessionRef.current };
+        delete nextMap[sid];
+        streamingMessageIdBySessionRef.current = nextMap;
+        setStreamingMessageIdBySession((prev) => {
+          if (!(sid in prev)) return prev;
+          const next = { ...prev };
+          delete next[sid];
+          return next;
+        });
+      }
+    };
 
     const clearLiveSpeed = (sid: string) => {
       delete speedTrackersRef.current[sid];
@@ -1453,6 +1556,24 @@ export function useMarisaStore(): MarisaStore {
             payload.status === "error" ||
             payload.status === "closed"
           ) {
+            const unfinishedId = streamingMessageIdBySessionRef.current[sessionId];
+            if (
+              unfinishedId &&
+              (payload.outcome === "aborted" || payload.outcome === "failed")
+            ) {
+              const fallbackStopReason =
+                payload.outcome === "aborted" ? "aborted" : "error";
+              setMessagesBySession((prev) => {
+                const list = prev[sessionId];
+                if (!list) return prev;
+                const idx = list.findIndex((m) => m.id === unfinishedId);
+                if (idx < 0 || list[idx].stopReason) return prev;
+                const next = [...list];
+                next[idx] = { ...next[idx], stopReason: fallbackStopReason };
+                return { ...prev, [sessionId]: next };
+              });
+            }
+            setStreamingMessageId(sessionId, null);
             clearLiveSpeed(sessionId);
           }
           break;
@@ -1473,6 +1594,7 @@ export function useMarisaStore(): MarisaStore {
             }
           }
           if (payload.role === "assistant") {
+            setStreamingMessageId(sessionId, payload.messageId);
             speedTrackersRef.current[sessionId] = {
               messageId: payload.messageId,
               startedAt: performance.now(),
@@ -1500,6 +1622,7 @@ export function useMarisaStore(): MarisaStore {
             if (!list.some((m) => m.id === payload.messageId)) {
               list.push({
                 id: payload.messageId,
+                ...(payload.role === "assistant" ? { entryId: null } : {}),
                 role: payload.role,
                 content: "",
                 thinking: "",
@@ -1512,6 +1635,7 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "text_delta": {
+          setStreamingMessageId(sessionId, payload.messageId);
           recordEstimatedDelta(sessionId, payload.messageId, payload.delta);
           setMessagesBySession((prev) => {
             const list = [...(prev[sessionId] ?? [])];
@@ -1524,6 +1648,7 @@ export function useMarisaStore(): MarisaStore {
             } else {
               list.push({
                 id: payload.messageId,
+                entryId: null,
                 role: "assistant",
                 content: payload.delta,
                 thinking: "",
@@ -1536,6 +1661,7 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "thinking_delta": {
+          setStreamingMessageId(sessionId, payload.messageId);
           recordEstimatedDelta(sessionId, payload.messageId, payload.delta);
           setMessagesBySession((prev) => {
             const list = [...(prev[sessionId] ?? [])];
@@ -1548,6 +1674,7 @@ export function useMarisaStore(): MarisaStore {
             } else {
               list.push({
                 id: payload.messageId,
+                entryId: null,
                 role: "assistant",
                 content: "",
                 thinking: payload.delta,
@@ -1577,6 +1704,9 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "message_end": {
+          if (streamingMessageIdBySessionRef.current[sessionId] === payload.messageId) {
+            setStreamingMessageId(sessionId, null);
+          }
           clearLiveSpeed(sessionId);
           setMessagesBySession((prev) => {
             const list = [...(prev[sessionId] ?? [])];
@@ -1584,11 +1714,17 @@ export function useMarisaStore(): MarisaStore {
             if (idx >= 0) {
               list[idx] = {
                 ...list[idx],
-                ...(payload.entryId ? { entryId: payload.entryId } : {}),
                 content: payload.text || list[idx].content,
                 thinking: payload.thinking ?? list[idx].thinking,
                 usage: payload.usage ?? list[idx].usage,
+                ...(payload.stopReason !== undefined
+                  ? { stopReason: payload.stopReason }
+                  : {}),
               };
+              const bound = payload.entryId
+                ? bindMessageEntryId(list, payload.messageId, payload.entryId)
+                : null;
+              return { ...prev, [sessionId]: bound ?? list };
             }
             return { ...prev, [sessionId]: list };
           });
@@ -1598,16 +1734,13 @@ export function useMarisaStore(): MarisaStore {
           setMessagesBySession((prev) => {
             const current = prev[sessionId];
             if (!current) return prev;
-            const idx = current.findIndex((m) => m.id === payload.messageId);
-            if (idx < 0 || current[idx].entryId === payload.entryId) {
-              return prev;
-            }
-            const list = [...current];
-            list[idx] = {
-              ...list[idx],
-              entryId: payload.entryId,
-            };
-            return { ...prev, [sessionId]: list };
+            const next = bindMessageEntryId(
+              current,
+              payload.messageId,
+              payload.entryId
+            );
+            if (!next) return prev;
+            return { ...prev, [sessionId]: next };
           });
           break;
         }
@@ -1618,6 +1751,7 @@ export function useMarisaStore(): MarisaStore {
             if (!target || target.role !== "assistant") {
               target = {
                 id: `assist-${timestamp}`,
+                entryId: null,
                 role: "assistant",
                 content: "",
                 toolCalls: [],
@@ -1935,6 +2069,7 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "agent_end": {
+          setStreamingMessageId(sessionId, null);
           clearLiveSpeed(sessionId);
           setWorkspaceTurnRevision((r) => r + 1);
           break;
@@ -2965,9 +3100,45 @@ export function useMarisaStore(): MarisaStore {
   );
 
   const forkSession = useCallback(
-    (input: ForkSessionInput) =>
+    (request: ForkSessionRequest): Promise<ForkSessionOutcome> =>
       wrapErr(async () => {
+        const startNavGen = navigationGenRef.current;
+        let resolvedMessageId = request.messageId?.trim() || "";
+        if (!resolvedMessageId) {
+          // Live-streamed reply without a persistence mapping (e.g. older remote runtime):
+          // recover the authoritative persisted JSONL entry ID before calling fork_session.
+          const persisted = await invokeCmd("get_session_messages", {
+            sessionId: request.sourceSessionId,
+          });
+          const recovered = resolvePersistedForkTarget(
+            persisted,
+            request.fallback
+          );
+          if (!recovered) {
+            throw new Error("当前回复尚未持久化，请稍后重试");
+          }
+          resolvedMessageId = recovered;
+          if (request.fallback?.uiMessageId) {
+            const uiMessageId = request.fallback.uiMessageId;
+            setMessagesBySession((prev) => {
+              const current = prev[request.sourceSessionId];
+              if (!current) return prev;
+              const next = bindMessageEntryId(current, uiMessageId, recovered);
+              return next ? { ...prev, [request.sourceSessionId]: next } : prev;
+            });
+          }
+        }
+
+        const input: ForkSessionInput = {
+          sourceSessionId: request.sourceSessionId,
+          messageId: resolvedMessageId,
+          ...(request.title ? { title: request.title } : {}),
+        };
         const rec = await invokeCmd("fork_session", { input });
+        if (isSessionRecordDeleted(statusTrackerRef.current, rec)) {
+          return { session: rec, navigated: false };
+        }
+
         recordSessionStatusEvent(statusTrackerRef.current, rec.id, true);
         sessionSnapshotEpochRef.current.invalidate(rec.projectId);
         const existingProjectSessions =
@@ -2982,6 +3153,9 @@ export function useMarisaStore(): MarisaStore {
           [rec.projectId]: nextProjectSessions,
         };
         setSessionsByProject((prev) => {
+          if (isSessionRecordDeleted(statusTrackerRef.current, rec)) {
+            return prev;
+          }
           const existing = prev[rec.projectId] ?? [];
           return {
             ...prev,
@@ -2990,25 +3164,60 @@ export function useMarisaStore(): MarisaStore {
               : [rec, ...existing],
           };
         });
-        await Promise.allSettled([
-          loadSessionMessages(rec.id),
-          loadSessionTodos(rec.id),
-        ]);
         if (activeProjectRef.current === rec.projectId) {
           sessionsRef.current = sessionsRef.current.some((s) => s.id === rec.id)
             ? sessionsRef.current
             : [rec, ...sessionsRef.current];
-          setSessions((prev) =>
-            prev.some((s) => s.id === rec.id) ? prev : [rec, ...prev]
+          setSessions((prev) => {
+            if (isSessionRecordDeleted(statusTrackerRef.current, rec)) {
+              return prev;
+            }
+            return prev.some((s) => s.id === rec.id) ? prev : [rec, ...prev];
+          });
+        }
+
+        const [messagesRes] = await Promise.allSettled([
+          loadSessionMessages(rec.id),
+          loadSessionTodos(rec.id),
+        ]);
+        if (
+          messagesRes.status === "rejected" &&
+          /not found/i.test(String(messagesRes.reason))
+        ) {
+          evictSessionsCascade([rec.id], { exactIds: true });
+          return { session: rec, navigated: false };
+        }
+
+        // Only auto-navigate if the user did not navigate elsewhere while loading,
+        // and the newly created fork was not deleted by another client in the meantime.
+        const stillExists =
+          !isSessionRecordDeleted(statusTrackerRef.current, rec) &&
+          (sessionsByProjectRef.current[rec.projectId] ?? []).some(
+            (s) => s.id === rec.id
           );
-          activeSessionRef.current = rec.id;
+        if (
+          !stillExists ||
+          navigationGenRef.current !== startNavGen ||
+          (request.shouldAutoNavigate && !request.shouldAutoNavigate())
+        ) {
+          return { session: rec, navigated: false };
+        }
+
+        if (activeProjectRef.current === rec.projectId) {
           setActiveSessionId(rec.id);
         } else {
           selectProjectSession(rec.projectId, rec.id);
         }
-        return rec;
+        return { session: rec, navigated: true };
       }),
-    [loadSessionMessages, loadSessionTodos, selectProjectSession, wrapErr]
+    [
+      evictSessionsCascade,
+      loadSessionMessages,
+      loadSessionTodos,
+      selectProjectSession,
+      setActiveSessionId,
+      wrapErr,
+    ]
   );
 
   const createSideChat = useCallback(
@@ -3665,6 +3874,7 @@ export function useMarisaStore(): MarisaStore {
     sessionStatsBySession,
     sessionStatsStateBySession,
     liveSpeedBySession,
+    streamingMessageIdBySession,
     recappingTitleBySession,
     tokenUsageRevision,
     workspaceTurnRevision,

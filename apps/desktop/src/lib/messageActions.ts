@@ -1,10 +1,24 @@
 import type { ChatMessageView } from "@marisa/shared";
 
+export interface ForkFallbackHint {
+  uiMessageId: string;
+  assistantOrdinal: number;
+  content: string;
+  toolCallIds?: string[];
+}
+
 export interface AssistantMessageActionState {
   canCopy: boolean;
   copyText: string;
   canFork: boolean;
-  forkTargetId: string;
+  /**
+   * Authoritative persisted JSONL entry ID when known.
+   * `null` explicitly indicates a live-streamed message whose persistence mapping
+   * has not arrived yet (must be resolved from authoritative history before forking).
+   */
+  forkTargetId: string | null;
+  /** 0-based index among all assistant messages in the current message list. */
+  assistantOrdinal: number;
   showBar: boolean;
 }
 
@@ -14,20 +28,42 @@ export interface ResolveAssistantMessageActionsOptions {
   allowFork?: boolean;
 }
 
-function hasMeaningfulAssistantOutput(msg: ChatMessageView): boolean {
+export function isOptimisticUserMessage(msg: ChatMessageView): boolean {
+  return msg.role === "user" && msg.id.startsWith("optimistic-user-");
+}
+
+export function isFailedOrAbortedAssistantMessage(msg: ChatMessageView): boolean {
+  return (
+    msg.role === "assistant" &&
+    (msg.stopReason === "error" || msg.stopReason === "aborted")
+  );
+}
+
+export function hasMeaningfulAssistantOutput(msg: ChatMessageView): boolean {
   if (msg.content.trim().length > 0) return true;
   if (msg.thinking && msg.thinking.trim().length > 0) return true;
   if (msg.toolCalls && msg.toolCalls.length > 0) return true;
-  if (msg.usage != null) return true;
   return false;
+}
+
+export function isCompletedAssistantCandidate(msg: ChatMessageView): boolean {
+  return (
+    msg.role === "assistant" &&
+    !isFailedOrAbortedAssistantMessage(msg) &&
+    hasMeaningfulAssistantOutput(msg)
+  );
 }
 
 /**
  * Determine which assistant messages have completed model output and should display
  * copy / fork actions.
  *
- * Actions appear only on the final assistant message of each completed turn:
- * - Past turns (any assistant turn followed by a later user message) are already finished.
+ * Actions appear only on the final meaningful assistant message of each completed turn:
+ * - Unconfirmed optimistic user messages (`optimistic-user-*`) do not close an active turn.
+ * - Failed or aborted assistant messages (`stopReason: "error" | "aborted"`) and empty
+ *   assistant stubs (even if carrying zeroed usage metadata) do not receive actions and do
+ *   not shadow an earlier completed assistant message in the same turn.
+ * - Past turns (followed by a confirmed user message) are already finished.
  * - The latest turn is finished once the session is no longer running and the message is
  *   not actively streaming or executing a tool call.
  */
@@ -38,20 +74,25 @@ export function resolveAssistantMessageActions(
   const { isRunning, activeStreamingMessageId = null, allowFork = true } = options;
   const result = new Map<string, AssistantMessageActionState>();
 
+  let assistantOrdinal = -1;
   for (let i = 0; i < messages.length; i += 1) {
     const msg = messages[i];
     if (msg.role !== "assistant") continue;
+    assistantOrdinal += 1;
 
-    // Look ahead until the next user message (turn boundary).
+    // Look ahead until the next confirmed user message (turn boundary).
     let hasLaterAssistantInTurn = false;
-    let hasLaterUserMessage = false;
+    let hasLaterConfirmedUser = false;
     for (let j = i + 1; j < messages.length; j += 1) {
       const next = messages[j];
       if (next.role === "user") {
-        hasLaterUserMessage = true;
+        if (isOptimisticUserMessage(next)) {
+          continue;
+        }
+        hasLaterConfirmedUser = true;
         break;
       }
-      if (next.role === "assistant" && hasMeaningfulAssistantOutput(next)) {
+      if (next.role === "assistant" && isCompletedAssistantCandidate(next)) {
         hasLaterAssistantInTurn = true;
         break;
       }
@@ -61,12 +102,12 @@ export function resolveAssistantMessageActions(
     if (hasLaterAssistantInTurn) continue;
 
     // Latest turn is still in progress.
-    if (!hasLaterUserMessage && isRunning) continue;
+    if (!hasLaterConfirmedUser && isRunning) continue;
 
-    // Active delta streaming on this message.
+    // Active streaming before message_end arrives.
     if (activeStreamingMessageId && msg.id === activeStreamingMessageId) continue;
 
-    if (!hasMeaningfulAssistantOutput(msg)) continue;
+    if (!isCompletedAssistantCandidate(msg)) continue;
 
     const hasRunningTool = Boolean(
       msg.toolCalls?.some((tc) => tc.status === "running")
@@ -74,8 +115,16 @@ export function resolveAssistantMessageActions(
     if (hasRunningTool) continue;
 
     const canCopy = msg.content.trim().length > 0;
-    const forkTargetId = msg.entryId?.trim() || msg.id;
-    const canFork = Boolean(allowFork && forkTargetId);
+    // `entryId === null` marks an unmapped live-streamed message (never submit its ephemeral UUID).
+    // `typeof entryId === "string"` is an explicit persisted ID.
+    // `entryId === undefined` represents a history-loaded message whose `id` is already persisted.
+    const forkTargetId =
+      msg.entryId === null
+        ? null
+        : typeof msg.entryId === "string"
+        ? msg.entryId.trim() || null
+        : msg.id.trim() || null;
+    const canFork = Boolean(allowFork);
 
     if (!canCopy && !canFork) continue;
 
@@ -84,9 +133,105 @@ export function resolveAssistantMessageActions(
       copyText: msg.content,
       canFork,
       forkTargetId,
+      assistantOrdinal,
       showBar: true,
     });
   }
 
   return result;
+}
+
+/**
+ * Resolve an authoritative persisted JSONL entry ID from `get_session_messages` output
+ * when a live-streamed assistant reply did not receive a `message_persisted` mapping
+ * (e.g. an older remote agent binary on a usage-less reply).
+ */
+export function resolvePersistedForkTarget(
+  persistedMessages: readonly ChatMessageView[],
+  fallback?: ForkFallbackHint | null
+): string | null {
+  if (!fallback) return null;
+  const persistedAssistants = persistedMessages.filter(
+    (m) => m.role === "assistant"
+  );
+  if (persistedAssistants.length === 0) return null;
+
+  const targetToolIds = (fallback.toolCallIds ?? []).filter(Boolean);
+  const matchesToolIds = (candidate: ChatMessageView): boolean => {
+    const candidateIds = (candidate.toolCalls ?? []).map((tc) => tc.toolCallId);
+    if (targetToolIds.length === 0) return candidateIds.length === 0;
+    if (candidateIds.length !== targetToolIds.length) return false;
+    return targetToolIds.every((id) => candidateIds.includes(id));
+  };
+
+  if (targetToolIds.length > 0) {
+    const toolMatches = persistedAssistants.filter(matchesToolIds);
+    if (toolMatches.length === 1) {
+      const only = toolMatches[0];
+      return only.entryId?.trim() || only.id;
+    }
+  }
+
+  const byOrdinal = persistedAssistants[fallback.assistantOrdinal];
+  if (
+    byOrdinal &&
+    byOrdinal.content === fallback.content &&
+    matchesToolIds(byOrdinal)
+  ) {
+    return byOrdinal.entryId?.trim() || byOrdinal.id;
+  }
+
+  if (fallback.content.trim().length > 0) {
+    const contentMatches = persistedAssistants.filter(
+      (m) => m.content === fallback.content && matchesToolIds(m)
+    );
+    if (contentMatches.length === 1) {
+      const only = contentMatches[0];
+      return only.entryId?.trim() || only.id;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Pure helper to apply a `message_persisted` or `message_end` entryId binding to a session's
+ * live messages without allowing overwrites, non-assistant bindings, or duplicate entryId claims.
+ */
+export function bindMessageEntryId(
+  messages: readonly ChatMessageView[],
+  messageId: string,
+  entryId: string
+): ChatMessageView[] | null {
+  const cleanEntryId = entryId.trim();
+  if (!messageId || !cleanEntryId) return null;
+
+  const idx = messages.findIndex((m) => m.id === messageId);
+  if (idx < 0) return null;
+  const target = messages[idx];
+  if (target.role !== "assistant") return null;
+
+  // Never overwrite an already-bound entryId (idempotent when equal, reject conflicts).
+  if (typeof target.entryId === "string" && target.entryId.length > 0) {
+    return null;
+  }
+
+  // Enforce 1-to-1 bijection within the session: reject if another message already owns this entryId.
+  if (
+    messages.some(
+      (m, i) =>
+        i !== idx &&
+        ((typeof m.entryId === "string" && m.entryId === cleanEntryId) ||
+          (m.entryId === undefined && m.id === cleanEntryId))
+    )
+  ) {
+    return null;
+  }
+
+  const next = [...messages];
+  next[idx] = {
+    ...target,
+    entryId: cleanEntryId,
+  };
+  return next;
 }

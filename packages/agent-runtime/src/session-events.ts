@@ -121,6 +121,7 @@ export function eventTranslator(emit: (event: SessionEventPayload) => void,
             ...(entryId ? { entryId } : {}),
             ...(m.role === "assistant" && (m.usage || entryId) && Number.isSafeInteger(m.timestamp) && m.timestamp > 0
               ? { assistantTimestampMs: m.timestamp } : {}),
+            ...(m.role === "assistant" && m.stopReason ? { stopReason: m.stopReason } : {}),
             ...(usage ? { usage } : {}),
           });
           if (m.role === "assistant") {

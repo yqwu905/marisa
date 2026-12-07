@@ -32,7 +32,10 @@ import type {
   WorkspacePathSearchKind,
   WorkspacePathSearchResult,
 } from "@marisa/shared";
-import type { LiveStreamingSpeed } from "../state/useMarisaStore";
+import type {
+  ForkSessionRequest,
+  LiveStreamingSpeed,
+} from "../state/useMarisaStore";
 import {
   isSubagentActiveStatus,
   resolveSubagentName,
@@ -71,7 +74,10 @@ import {
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
 import { UserMessageContent } from "./UserMessageContent";
 import { MessageActionBar } from "./MessageActionBar";
-import { resolveAssistantMessageActions } from "../lib/messageActions";
+import {
+  resolveAssistantMessageActions,
+  type AssistantMessageActionState,
+} from "../lib/messageActions";
 
 export interface SubagentDetailPanelProps {
   runs: FlattenedSubagentRun[];
@@ -84,6 +90,7 @@ export interface SubagentDetailPanelProps {
   todosBySession: Record<string, SessionTodoState>;
   sessionStatsBySession: Record<string, SessionTokenStats>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
+  streamingMessageIdBySession?: Record<string, string>;
   pendingQuestions: AskUserQuestionRequest[];
   pendingApprovals: ApprovalRequest[];
   folderMap: ReadonlyMap<string, ProjectFolder>;
@@ -123,6 +130,7 @@ export interface SubagentDetailPanelProps {
   ) => Promise<AgentSessionRecord>;
   onRespondQuestion: (response: AskUserQuestionResponse) => Promise<void>;
   onRespondApproval: (decision: ApprovalDecision) => Promise<void>;
+  onForkSession?: (request: ForkSessionRequest) => Promise<unknown>;
 }
 
 export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
@@ -136,6 +144,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   todosBySession,
   sessionStatsBySession,
   liveSpeedBySession,
+  streamingMessageIdBySession,
   pendingQuestions,
   pendingApprovals,
   folderMap,
@@ -151,6 +160,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   onResumeSubagent,
   onRespondQuestion,
   onRespondApproval,
+  onForkSession,
 }) => {
   const { run } = selectedRun;
   const { subSession, isError, summary } = run;
@@ -160,6 +170,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
     Record<string, ComposerDraft>
   >({});
   const [busyAction, setBusyAction] = useState(false);
+  const [forkingMessageId, setForkingMessageId] = useState<string | null>(null);
   const [openThinkingIds, setOpenThinkingIds] = useState<
     Record<string, boolean>
   >({});
@@ -183,15 +194,48 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   const isPaused = status === "paused";
   const isClosed = status === "closed";
 
+  const activeStreamingMessageId =
+    streamingMessageIdBySession?.[subId] ?? liveSpeed?.messageId ?? null;
+  const allowFork = Boolean(onForkSession);
   const assistantActions = useMemo(
     () =>
       resolveAssistantMessageActions(messages, {
         isRunning: isActive,
-        activeStreamingMessageId: liveSpeed?.messageId ?? null,
-        allowFork: false,
+        activeStreamingMessageId,
+        allowFork,
       }),
-    [messages, isActive, liveSpeed?.messageId]
+    [messages, isActive, activeStreamingMessageId, allowFork]
   );
+
+  useEffect(() => {
+    setForkingMessageId(null);
+  }, [subId]);
+
+  const handleForkMessage = async (
+    msg: ChatMessageView,
+    action: AssistantMessageActionState
+  ) => {
+    if (!onForkSession || forkingMessageId !== null) return;
+    const sourceSessionId = subId;
+    const uiMessageId = msg.id;
+    setForkingMessageId(uiMessageId);
+    try {
+      await onForkSession({
+        sourceSessionId,
+        messageId: action.forkTargetId,
+        fallback: {
+          uiMessageId,
+          assistantOrdinal: action.assistantOrdinal,
+          content: msg.content,
+          toolCallIds: msg.toolCalls?.map((tc) => tc.toolCallId),
+        },
+      });
+    } catch {
+      // Store surfaces error banner
+    } finally {
+      setForkingMessageId((curr) => (curr === uiMessageId ? null : curr));
+    }
+  };
 
   useEffect(() => {
     if (!fetchedMessagesRef.current.has(subId)) {
@@ -628,14 +672,25 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
 
                   {(() => {
                     const action = assistantActions.get(msg.id);
-                    if (!action?.canCopy && !msg.usage) return null;
+                    if (!action?.showBar && !msg.usage) return null;
                     return (
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                        {action?.canCopy && (
+                        {action?.showBar && (
                           <MessageActionBar
+                            key={`${subId}:${msg.id}`}
                             canCopy={action.canCopy}
                             copyText={action.copyText}
-                            canFork={false}
+                            canFork={action.canFork}
+                            forking={forkingMessageId === msg.id}
+                            forkDisabled={
+                              forkingMessageId !== null &&
+                              forkingMessageId !== msg.id
+                            }
+                            onFork={
+                              action.canFork
+                                ? () => void handleForkMessage(msg, action)
+                                : undefined
+                            }
                             compact
                           />
                         )}

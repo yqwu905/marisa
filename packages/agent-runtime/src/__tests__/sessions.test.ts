@@ -218,11 +218,13 @@ it("maps live replies to their appended Pi entries with and without provider usa
   const created = vi.spyOn(SessionManager, "inMemory");
   const subscribed = vi.spyOn(AgentSession.prototype, "subscribe");
   const batches: RuntimeToHostNotifications["event.jsonlAppend"][] = [];
-  const ends: string[] = [];
+  const ends: Array<{ messageId: string; stopReason?: string | null }> = [];
   host.on("event.jsonlAppend", p => batches.push(p as typeof batches[number]));
   host.on("event.session", p => {
     const { payload } = p as SessionStreamEvent;
-    if (payload.kind === "message_end") ends.push(payload.messageId);
+    if (payload.kind === "message_end") {
+      ends.push({ messageId: payload.messageId, stopReason: payload.stopReason });
+    }
   });
   try {
     await host.request("session.open", { ...openParams(), cwd: home });
@@ -231,18 +233,19 @@ it("maps live replies to their appended Pi entries with and without provider usa
     const entryIds: string[] = [];
     const metered: AssistantMessage["usage"] = { input: 1, output: 2, totalTokens: 3, cacheRead: 0, cacheWrite: 0,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-    for (const usage of [metered, undefined]) {
+    for (const [usage, stopReason] of [[metered, "stop"], [undefined, "error"]] as const) {
       const message = { role: "assistant", api: "anthropic-messages", provider: "anthropic", model: "test",
-        content: [], timestamp: 123, stopReason: "stop", usage } as AssistantMessage;
+        content: [], timestamp: 123, stopReason, usage } as AssistantMessage;
       notify({ type: "message_start", message });
       notify({ type: "message_end", message });
       entryIds.push(manager.appendMessage(message));
     }
     await host.request("session.close", { sessionId: "s" });
     expect(ends).toHaveLength(2);
-    expect(new Set(ends).size).toBe(2);
+    expect(new Set(ends.map(e => e.messageId)).size).toBe(2);
+    expect(ends.map(e => e.stopReason)).toEqual(["stop", "error"]);
     expect(batches.flatMap(batch => batch.entryMessageIds ?? [])).toEqual(
-      entryIds.map((entryId, i) => ({ entryId, messageId: ends[i] })));
+      entryIds.map((entryId, i) => ({ entryId, messageId: ends[i].messageId })));
     expect(batches.flatMap(batch => batch.entryTimings ?? []).map(t => t.entryId)).toEqual([entryIds[0]]);
   } finally {
     subscribed.mockRestore();

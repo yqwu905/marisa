@@ -32,7 +32,10 @@ import type {
   WorkspacePathSearchKind,
   WorkspacePathSearchResult,
 } from "@marisa/shared";
-import type { LiveStreamingSpeed } from "../state/useMarisaStore";
+import type {
+  ForkSessionRequest,
+  LiveStreamingSpeed,
+} from "../state/useMarisaStore";
 import type { ModelOption } from "../lib/modelOptions";
 import type { RightPanelId, TerminalInstance } from "../lib/rightPanel";
 import type { ComposerDraft } from "../lib/composer";
@@ -118,6 +121,7 @@ interface RightPanelShellProps {
   onRestoreSideChatDraft: (key: string, failedDraft: ComposerDraft) => void;
   messagesBySession: Record<string, ChatMessageView[]>;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
+  streamingMessageIdBySession?: Record<string, string>;
   models: ModelOption[];
   modelCatalog: Map<string, ModelOption>;
   onSelectSideChat: (sessionId: string) => void;
@@ -150,6 +154,7 @@ interface RightPanelShellProps {
   onDeleteSideChat: (sessionId: string) => Promise<void>;
   onPromoteSideChat: (sessionId: string) => Promise<void>;
   onLoadSessionMessages: (sessionId: string) => Promise<void>;
+  onForkSession?: (request: ForkSessionRequest) => Promise<unknown>;
 
   // Subagent detail
   subagentRuns: FlattenedSubagentRun[];
@@ -233,6 +238,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
   onRestoreSideChatDraft,
   messagesBySession,
   liveSpeedBySession,
+  streamingMessageIdBySession,
   models,
   modelCatalog,
   onSelectSideChat,
@@ -245,6 +251,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
   onDeleteSideChat,
   onPromoteSideChat,
   onLoadSessionMessages,
+  onForkSession,
   subagentRuns,
   selectedSubagentRun,
   todosBySession,
@@ -567,6 +574,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
             onRestoreDraft={onRestoreSideChatDraft}
             messagesBySession={messagesBySession}
             liveSpeedBySession={liveSpeedBySession}
+            streamingMessageIdBySession={streamingMessageIdBySession}
             models={models}
             modelCatalog={modelCatalog}
             projectModel={project?.defaultModel ?? null}
@@ -579,6 +587,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
             onUpdateConfig={onUpdateSideChatConfig}
             onDeleteSideChat={onDeleteSideChat}
             onLoadSessionMessages={onLoadSessionMessages}
+            onForkSession={onForkSession}
           />
         </div>
 
@@ -619,6 +628,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
               todosBySession={todosBySession}
               sessionStatsBySession={sessionStatsBySession}
               liveSpeedBySession={liveSpeedBySession}
+              streamingMessageIdBySession={streamingMessageIdBySession}
               pendingQuestions={pendingQuestions}
               pendingApprovals={pendingApprovals}
               folderMap={folderMap}
@@ -634,6 +644,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
               onResumeSubagent={onResumeSubagent}
               onRespondQuestion={onRespondQuestion}
               onRespondApproval={onRespondApproval}
+              onForkSession={onForkSession}
             />
           </div>
         )}

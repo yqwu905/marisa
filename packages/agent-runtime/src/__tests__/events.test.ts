@@ -20,7 +20,7 @@ it("correlates thinking and text, converts cumulative tool output to deltas and 
   const id = first.kind === "message_start" && first.messageId;
   expect(events.slice(1)).toEqual([
     { kind: "thinking_delta", messageId: id, delta: "think" }, { kind: "text_delta", messageId: id, delta: "say" },
-    { kind: "message_end", messageId: id, text: "say", thinking: "think" }, { kind: "error", message: "fixture error" },
+    { kind: "message_end", messageId: id, text: "say", thinking: "think", stopReason: "error" }, { kind: "error", message: "fixture error" },
     { kind: "tool_update", toolCallId: "tool", outputDelta: "one" }, { kind: "tool_update", toolCallId: "tool", outputDelta: " two" },
   ]);
 });

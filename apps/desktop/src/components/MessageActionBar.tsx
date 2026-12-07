@@ -23,32 +23,43 @@ export const MessageActionBar: React.FC<MessageActionBarProps> = ({
 }) => {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  const clearCopiedTimer = useCallback(() => {
+    if (timerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (timerRef.current !== null && typeof window !== "undefined") {
-        window.clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
+      mountedRef.current = false;
+      clearCopiedTimer();
     };
-  }, []);
+  }, [clearCopiedTimer]);
+
+  useEffect(() => {
+    clearCopiedTimer();
+    setCopied(false);
+  }, [copyText, clearCopiedTimer]);
 
   const handleCopy = useCallback(() => {
     if (!canCopy) return;
     void copyToClipboard(copyText).then((ok) => {
-      if (!ok) return;
+      if (!mountedRef.current || !ok) return;
       setCopied(true);
       if (typeof window !== "undefined") {
-        if (timerRef.current !== null) {
-          window.clearTimeout(timerRef.current);
-        }
+        clearCopiedTimer();
         timerRef.current = window.setTimeout(() => {
-          setCopied(false);
           timerRef.current = null;
+          if (!mountedRef.current) return;
+          setCopied(false);
         }, 1500);
       }
     });
-  }, [canCopy, copyText]);
+  }, [canCopy, copyText, clearCopiedTimer]);
 
   const showFork = Boolean(canFork && onFork);
   if (!canCopy && !showFork) return null;

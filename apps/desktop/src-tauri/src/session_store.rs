@@ -286,38 +286,76 @@ fn fork_path(entries: &[Value], target: usize, version: u64) -> Result<Vec<usize
     if needed.is_empty() {
         return branch_to(target);
     }
-    let mut found = HashSet::new();
-    for (idx, entry) in entries.iter().enumerate().skip(target + 1) {
-        if entry["type"] != "message" {
-            continue;
+    fn role(entry: &Value) -> Option<&str> {
+        if entry["type"] == "message" {
+            entry["message"]["role"].as_str()
+        } else {
+            None
         }
-        let message = &entry["message"];
-        match message["role"].as_str() {
-            Some("assistant" | "user") => break,
-            Some("toolResult") => {
-                let Some(id) = message["toolCallId"]
-                    .as_str()
-                    .filter(|id| needed.contains(id))
-                else {
-                    continue;
-                };
-                found.insert(id);
-                if found.len() == needed.len() {
-                    let path = branch_to(idx)?;
-                    if let Some(start) = path.iter().position(|&i| i == target) {
-                        let results: HashSet<_> = path[start + 1..]
-                            .iter()
-                            .map(|&i| &entries[i]["message"])
-                            .filter(|m| m["role"] == "toolResult")
-                            .filter_map(|m| m["toolCallId"].as_str())
-                            .collect();
-                        if needed.is_subset(&results) {
-                            return Ok(path);
+    }
+    let tree_target = entries[target]["id"]
+        .as_str()
+        .filter(|_| version >= 2 && entries[target].get("parentId").is_some());
+    let remaining = entries.iter().enumerate().skip(target + 1);
+    if let Some(target_id) = tree_target {
+        // Parents precede their children in Pi's append-only log. Track only
+        // uninterrupted paths from the target, sharing the set across custom entries.
+        let mut descendants = HashMap::from([(target_id, std::rc::Rc::new(HashSet::new()))]);
+        for (idx, entry) in remaining {
+            let (Some(id), Some(parent)) = (entry["id"].as_str(), entry["parentId"].as_str())
+            else {
+                continue;
+            };
+            let Some(mut found) = descendants.get(parent).cloned() else {
+                continue;
+            };
+            match role(entry) {
+                Some("assistant" | "user") => continue,
+                Some("toolResult") => {
+                    if let Some(call) = entry["message"]["toolCallId"]
+                        .as_str()
+                        .filter(|id| needed.contains(id))
+                    {
+                        std::rc::Rc::make_mut(&mut found).insert(call);
+                        if found.len() == needed.len() {
+                            return branch_to(idx);
                         }
                     }
                 }
+                _ => {}
             }
-            _ => {}
+            descendants.insert(id, found);
+        }
+    } else {
+        // Legacy Pi histories may mix idless entries and resumed tree entries.
+        let mut found = HashSet::new();
+        for (idx, entry) in remaining {
+            match role(entry) {
+                Some("user" | "assistant") => break,
+                Some("toolResult") => {
+                    let Some(call) = entry["message"]["toolCallId"]
+                        .as_str()
+                        .filter(|id| needed.contains(id))
+                    else {
+                        continue;
+                    };
+                    found.insert(call);
+                    if found.len() == needed.len() {
+                        let path = branch_to(idx)?;
+                        if let Some(start) = path.iter().position(|&i| i == target) {
+                            let results = path[start + 1..]
+                                .iter()
+                                .filter(|&&i| role(&entries[i]) == Some("toolResult"))
+                                .filter_map(|&i| entries[i]["message"]["toolCallId"].as_str())
+                                .collect();
+                            if needed.is_subset(&results) {
+                                return Ok(path);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
     anyhow::bail!("Cannot fork before all tool results have been recorded on the selected branch")
@@ -412,6 +450,11 @@ fn parse(lines: &[String]) -> Result<Vec<ChatMessageView>> {
                 .unwrap_or_else(|| format!("line-{idx}")),
             usage: if role == ChatMessageViewRole::Assistant {
                 MessageTokenUsage::from_pi(m)
+            } else {
+                None
+            },
+            stop_reason: if role == ChatMessageViewRole::Assistant {
+                m["stopReason"].as_str().map(str::to_owned)
             } else {
                 None
             },

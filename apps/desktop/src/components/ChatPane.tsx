@@ -39,7 +39,10 @@ import type {
   WorkspacePathSearchKind,
   WorkspacePathSearchResult,
 } from "@marisa/shared";
-import type { LiveStreamingSpeed } from "../state/useMarisaStore";
+import type {
+  ForkSessionRequest,
+  LiveStreamingSpeed,
+} from "../state/useMarisaStore";
 import type { FlattenedSubagentRun } from "../lib/subagents";
 import {
   formatCostUsd,
@@ -79,7 +82,10 @@ import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
 import { UserMessageContent } from "./UserMessageContent";
 import { ChatTurnNavigator } from "./ChatTurnNavigator";
 import { MessageActionBar } from "./MessageActionBar";
-import { resolveAssistantMessageActions } from "../lib/messageActions";
+import {
+  resolveAssistantMessageActions,
+  type AssistantMessageActionState,
+} from "../lib/messageActions";
 import {
   computeTurnScrollTop,
   extractUserTurnNavItems,
@@ -102,6 +108,7 @@ interface ChatPaneProps {
   sessionStatsError: string | null;
   liveSpeed: LiveStreamingSpeed | null;
   liveSpeedBySession: Record<string, LiveStreamingSpeed>;
+  streamingMessageId?: string | null;
   recappingTitle?: boolean;
   subagentRuns: FlattenedSubagentRun[];
   selectedSubagentId: string | null;
@@ -128,7 +135,7 @@ interface ChatPaneProps {
   ) => Promise<boolean | void>;
   onRenameSession?: (sessionId: string, title: string) => Promise<unknown>;
   onRecapTitle?: (sessionId: string, hint?: string) => Promise<unknown>;
-  onForkSession?: (sessionId: string, messageId: string) => Promise<unknown>;
+  onForkSession?: (request: ForkSessionRequest) => Promise<unknown>;
   onSearchPaths?: (args: {
     projectId: string;
     folderId?: string | null;
@@ -177,6 +184,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   sessionStatsError,
   liveSpeed,
   liveSpeedBySession,
+  streamingMessageId = null,
   recappingTitle = false,
   subagentRuns,
   selectedSubagentId,
@@ -514,20 +522,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         session.status === "waiting_approval" ||
         session.status === "waiting_input")
   );
-  const canForkSession = Boolean(
-    session &&
-      onForkSession &&
-      session.sessionKind !== "side_chat" &&
-      session.scope !== "subagent"
-  );
+  const canForkSession = Boolean(session && onForkSession);
+  const activeStreamingMessageId =
+    streamingMessageId ?? liveSpeed?.messageId ?? null;
   const assistantActions = React.useMemo(
     () =>
       resolveAssistantMessageActions(messages, {
         isRunning,
-        activeStreamingMessageId: liveSpeed?.messageId ?? null,
+        activeStreamingMessageId,
         allowFork: canForkSession,
       }),
-    [messages, isRunning, liveSpeed?.messageId, canForkSession]
+    [messages, isRunning, activeStreamingMessageId, canForkSession]
   );
 
   useEffect(() => {
@@ -732,14 +737,24 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   };
 
   const handleForkMessage = async (
-    uiMessageId: string,
-    forkTargetId: string
+    msg: ChatMessageView,
+    action: AssistantMessageActionState
   ) => {
     if (!onForkSession || forkingMessageId !== null) return;
     const sourceSessionId = session.id;
+    const uiMessageId = msg.id;
     setForkingMessageId(uiMessageId);
     try {
-      await onForkSession(sourceSessionId, forkTargetId);
+      await onForkSession({
+        sourceSessionId,
+        messageId: action.forkTargetId,
+        fallback: {
+          uiMessageId,
+          assistantOrdinal: action.assistantOrdinal,
+          content: msg.content,
+          toolCallIds: msg.toolCalls?.map((tc) => tc.toolCallId),
+        },
+      });
     } catch {
       // Store surfaces error banner
     } finally {
@@ -1132,6 +1147,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                       {action?.showBar && (
                         <MessageActionBar
+                          key={`${session.id}:${msg.id}`}
                           canCopy={action.canCopy}
                           copyText={action.copyText}
                           canFork={action.canFork}
@@ -1142,11 +1158,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                           }
                           onFork={
                             action.canFork
-                              ? () =>
-                                  void handleForkMessage(
-                                    msg.id,
-                                    action.forkTargetId
-                                  )
+                              ? () => void handleForkMessage(msg, action)
                               : undefined
                           }
                         />

@@ -111,6 +111,7 @@ struct Binding {
     owner: Weak<Core>,
     runtime_skills_gen: Option<u64>,
     runtime_mcp_gen: Option<u64>,
+    live_messages: LiveMessages,
     history_digest: HistoryDigest,
     retiring: bool,
     retire_error: bool,
@@ -128,6 +129,107 @@ struct Binding {
     notification_turn: Option<NotificationTurn>,
     deferred_abort_notification: Option<DeferredAbortNotification>,
 }
+#[derive(Default)]
+struct LiveMessages {
+    roles: HashMap<String, SessionEventPayloadRole>,
+    persisted_message_to_entry: HashMap<String, String>,
+    persisted_entry_to_message: HashMap<String, String>,
+}
+
+impl LiveMessages {
+    fn allows(&self, message: &str, entry: &str) -> bool {
+        // Older runtimes can send append metadata without any stream events.
+        !message.trim().is_empty()
+            && !entry.trim().is_empty()
+            && (self.roles.is_empty()
+                || self.roles.get(message) == Some(&SessionEventPayloadRole::Assistant))
+            && self
+                .persisted_message_to_entry
+                .get(message)
+                .is_none_or(|bound| bound == entry)
+            && self
+                .persisted_entry_to_message
+                .get(entry)
+                .is_none_or(|bound| bound == message)
+    }
+
+    fn bind(&mut self, message: &str, entry: &str) {
+        self.persisted_message_to_entry
+            .insert(message.into(), entry.into());
+        self.persisted_entry_to_message
+            .insert(entry.into(), message.into());
+    }
+
+    fn observe(&mut self, event: &mut SessionEventPayload) {
+        match event {
+            SessionEventPayload::MessageStart {
+                role: SessionEventPayloadRole::User,
+                message_id,
+            } => {
+                self.roles
+                    .insert(message_id.clone(), SessionEventPayloadRole::User);
+            }
+            SessionEventPayload::MessageStart { message_id, .. } => {
+                self.roles
+                    .entry(message_id.clone())
+                    .or_insert(SessionEventPayloadRole::Assistant);
+            }
+            SessionEventPayload::MessageEnd {
+                message_id,
+                entry_id,
+                ..
+            } => {
+                // MessageEnd has no role. A preceding user start stays authoritative.
+                self.roles
+                    .entry(message_id.clone())
+                    .or_insert(SessionEventPayloadRole::Assistant);
+                if let Some(entry) = entry_id {
+                    if self.allows(message_id, entry) {
+                        self.bind(message_id, entry);
+                    } else {
+                        log::warn!(
+                            "Ignoring conflicting message_end entry mapping for {message_id}"
+                        );
+                        *entry_id = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Both metadata arrays describe the same relation. Identify every ambiguous
+// endpoint before emitting any pair, preserving the order of the valid pairs.
+fn persisted_pairs(batch: &Value) -> Vec<(&str, &str)> {
+    fn conflicts<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> HashSet<&'a str> {
+        let mut first = HashMap::new();
+        pairs
+            .filter_map(|(key, value)| {
+                first
+                    .insert(key, value)
+                    .is_some_and(|other| other != value)
+                    .then_some(key)
+            })
+            .collect()
+    }
+    let pairs: Vec<_> = ["entryMessageIds", "entryTimings"]
+        .iter()
+        .filter_map(|key| batch[*key].as_array())
+        .flatten()
+        .filter_map(|item| Some((item["messageId"].as_str()?, item["entryId"].as_str()?)))
+        .collect();
+    let messages = conflicts(pairs.iter().copied());
+    let entries = conflicts(pairs.iter().map(|&(m, e)| (e, m)));
+    if !messages.is_empty() || !entries.is_empty() {
+        log::warn!("Ignoring conflicting message mappings in JSONL append");
+    }
+    pairs
+        .into_iter()
+        .filter(|(m, e)| !messages.contains(m) && !entries.contains(e))
+        .collect()
+}
+
 struct DeferredAbortNotification {
     notification: DesktopNotification,
     explicit_outcome: bool,
@@ -2076,6 +2178,7 @@ impl Core {
                 owner: Arc::downgrade(self),
                 runtime_mcp_gen,
                 runtime_skills_gen,
+                live_messages: LiveMessages::default(),
                 history_digest: HistoryDigest::new(&contents),
                 retiring: false,
                 retire_error: false,
@@ -3649,22 +3752,27 @@ impl Core {
                     )
                 });
             self.usage_index_result(id, &s, result);
-            let mut emitted = HashSet::new();
-            // Older runtimes attach live IDs only to usage timings.
-            for mapping in ["entryMessageIds", "entryTimings"]
-                .iter()
-                .filter_map(|key| p[*key].as_array())
-                .flatten()
-            {
-                if let (Some(entry_id), Some(message_id)) =
-                    (mapping["entryId"].as_str(), mapping["messageId"].as_str())
+            for (message, entry) in persisted_pairs(&p) {
                 {
-                    if entries.assistant_ids.contains(entry_id)
-                        && !message_id.is_empty()
-                        && emitted.insert((entry_id, message_id))
-                    {
-                        self.stream(&s, json!({"kind":"message_persisted","messageId":message_id,"entryId":entry_id}))?;
+                    let bindings = self.bindings.lock();
+                    let Some(binding) = bindings.get(id) else {
+                        break;
+                    };
+                    let live = &binding.live_messages;
+                    if !entries.assistant_ids.contains(entry) || !live.allows(message, entry) {
+                        log::warn!("Ignoring invalid message mapping in session {id}: {message} -> {entry}");
+                        continue;
                     }
+                    if live.persisted_message_to_entry.contains_key(message) {
+                        continue;
+                    }
+                }
+                self.stream(
+                    &s,
+                    json!({"kind":"message_persisted","messageId":message,"entryId":entry}),
+                )?;
+                if let Some(binding) = self.bindings.lock().get_mut(id) {
+                    binding.live_messages.bind(message, entry);
                 }
             }
             return Ok(Value::Null);
@@ -3672,6 +3780,9 @@ impl Core {
         let mut event: SessionStreamEvent = serde_json::from_value(p)?;
         let id = &event.session_id;
         event.root_session_id = self.db.root_session_id(id)?;
+        if let Some(binding) = self.bindings.lock().get_mut(id) {
+            binding.live_messages.observe(&mut event.payload);
+        }
         if let SessionEventPayload::MessageEnd {
             message_id,
             usage: Some(usage),

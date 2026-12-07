@@ -41,7 +41,7 @@ import {
   shouldRetryFailedNotificationClick,
   subscribeNotificationModalBlock,
 } from "./lib/notifications";
-import { useMarisaStore } from "./state/useMarisaStore";
+import { useMarisaStore, type ForkSessionRequest } from "./state/useMarisaStore";
 import { Sidebar } from "./components/Sidebar";
 import { SidebarResizeHandle } from "./components/SidebarResizeHandle";
 import { ChatPane } from "./components/ChatPane";
@@ -210,6 +210,12 @@ export const App: React.FC = () => {
   const skipNextManualResetRef = useRef(false);
 
   const [activeTabId, setActiveTabId] = useState<CenterTabId>("chat");
+  const tabNavGenRef = useRef(0);
+  const prevTabIdRef = useRef<CenterTabId>(activeTabId);
+  if (prevTabIdRef.current !== activeTabId) {
+    prevTabIdRef.current = activeTabId;
+    tabNavGenRef.current += 1;
+  }
   const [tokenStatsTabOpen, setTokenStatsTabOpen] = useState(false);
   const [settingsTabOpen, setSettingsTabOpen] = useState(false);
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsTabId>("general");
@@ -1141,6 +1147,21 @@ export const App: React.FC = () => {
     setTerminals(syncFolder);
   }, [store.folders, store.foldersByProject]);
 
+  const handleForkSession = useCallback(
+    async (request: ForkSessionRequest) => {
+      const startTabGen = tabNavGenRef.current;
+      const outcome = await store.forkSession({
+        ...request,
+        shouldAutoNavigate: () => tabNavGenRef.current === startTabGen,
+      });
+      if (outcome.navigated && tabNavGenRef.current === startTabGen) {
+        setActiveTabId("chat");
+      }
+      return outcome;
+    },
+    [store.forkSession]
+  );
+
   const handleCreateProjectSession = async (projectId?: string) => {
     const target =
       (projectId ? store.projects.find((p) => p.id === projectId) : activeProject) ??
@@ -1562,6 +1583,11 @@ export const App: React.FC = () => {
                       : null
                   }
                   liveSpeedBySession={store.liveSpeedBySession}
+                  streamingMessageId={
+                    activeSession
+                      ? store.streamingMessageIdBySession[activeSession.id] ?? null
+                      : null
+                  }
                   recappingTitle={
                     activeSession
                       ? Boolean(store.recappingTitleBySession[activeSession.id])
@@ -1585,13 +1611,7 @@ export const App: React.FC = () => {
                   onSendBtw={handleSendBtwFromMainChat}
                   onRenameSession={store.renameSession}
                   onRecapTitle={store.recapSessionTitle}
-                  onForkSession={async (sessionId, messageId) => {
-                    await store.forkSession({
-                      sourceSessionId: sessionId,
-                      messageId,
-                    });
-                    setActiveTabId("chat");
-                  }}
+                  onForkSession={handleForkSession}
                   onSearchPaths={store.searchProjectPaths}
                   onListSkills={store.listSkills}
                   onAbort={store.abortSession}
@@ -1822,6 +1842,7 @@ export const App: React.FC = () => {
               onRestoreSideChatDraft={restoreSideChatDraft}
               messagesBySession={store.messagesBySession}
               liveSpeedBySession={store.liveSpeedBySession}
+              streamingMessageIdBySession={store.streamingMessageIdBySession}
               models={store.models}
               modelCatalog={store.modelCatalog}
               onSelectSideChat={(sid) => {
@@ -1840,6 +1861,7 @@ export const App: React.FC = () => {
               onDeleteSideChat={handleDeleteSideChat}
               onPromoteSideChat={handlePromoteSideChat}
               onLoadSessionMessages={store.loadSessionMessages}
+              onForkSession={handleForkSession}
               subagentRuns={activeSessionSubagents}
               selectedSubagentRun={selectedSubagentRun}
               todosBySession={store.todosBySession}

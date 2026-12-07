@@ -1,10 +1,21 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { AgentSessionRecord, ChatMessageView } from "@marisa/shared";
-import { resolveAssistantMessageActions } from "../messageActions";
+import type {
+  AgentSessionRecord,
+  ChatMessageView,
+  MessageTokenUsage,
+} from "@marisa/shared";
+import {
+  bindMessageEntryId,
+  resolveAssistantMessageActions,
+  resolvePersistedForkTarget,
+} from "../messageActions";
 import { ChatPane } from "../../components/ChatPane";
-import { invokeCmd } from "../tauri";
+import { SideChatPanel } from "../../components/SideChatPanel";
+import { SubagentDetailPanel } from "../../components/SubagentDetailPanel";
+import { deriveSessionTodosFromMessages, invokeCmd } from "../tauri";
+import type { FlattenedSubagentRun } from "../subagents";
 
 function makeMessage(
   id: string,
@@ -18,6 +29,24 @@ function makeMessage(
     content,
     timestamp: "2026-12-07T00:00:00Z",
     ...overrides,
+  };
+}
+
+function makeZeroUsage(): MessageTokenUsage {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+    totalTokens: 0,
+    costUsd: 0,
+    provider: "anthropic",
+    model: "anthropic/claude-sonnet-4-5",
+    durationMs: 120,
+    ttftMs: null,
+    generationDurationMs: null,
+    outputTokensPerSec: null,
   };
 }
 
@@ -127,6 +156,7 @@ describe("resolveAssistantMessageActions", () => {
       copyText: "总结如下：\n- 使用 pnpm monorepo",
       canFork: true,
       forkTargetId: "entry-a2",
+      assistantOrdinal: 1,
       showBar: true,
     });
     expect(actions.get("a-3")).toEqual({
@@ -134,16 +164,30 @@ describe("resolveAssistantMessageActions", () => {
       copyText: "运行 `pnpm build:desktop` 即可。",
       canFork: true,
       forkTargetId: "a-3",
+      assistantOrdinal: 2,
       showBar: true,
     });
   });
 
-  it("hides actions on the active turn while running, while preserving actions on earlier completed turns", () => {
+  it("hides actions on the active turn while running, even when an optimistic queued user message is appended", () => {
     const messages: ChatMessageView[] = [
       makeMessage("u-1", "user", "第一轮"),
       makeMessage("a-1", "assistant", "第一轮回答"),
       makeMessage("u-2", "user", "第二轮"),
-      makeMessage("a-2", "assistant", "正在输出中..."),
+      makeMessage("a-2-step", "assistant", "先读一下文件", {
+        entryId: null,
+        toolCalls: [
+          {
+            toolCallId: "tc-1",
+            toolName: "read",
+            args: { path: "README.md" },
+            status: "done",
+            output: "ok",
+          },
+        ],
+      }),
+      // Queued followUp/steer user message not yet accepted by runtime:
+      makeMessage("optimistic-user-1700000000-abcd", "user", "顺便检查测试"),
     ];
 
     const actions = resolveAssistantMessageActions(messages, {
@@ -151,7 +195,7 @@ describe("resolveAssistantMessageActions", () => {
     });
 
     expect(actions.has("a-1")).toBe(true);
-    expect(actions.has("a-2")).toBe(false);
+    expect(actions.has("a-2-step")).toBe(false);
   });
 
   it("hides actions while streaming delta or tool execution is still active", () => {
@@ -176,7 +220,7 @@ describe("resolveAssistantMessageActions", () => {
 
     const streamingOnly = [
       makeMessage("u-1", "user", "你好"),
-      makeMessage("a-live", "assistant", "半句话"),
+      makeMessage("a-live", "assistant", "半句话", { entryId: null }),
     ];
     expect(
       resolveAssistantMessageActions(streamingOnly, {
@@ -186,7 +230,27 @@ describe("resolveAssistantMessageActions", () => {
     ).toBe(0);
   });
 
-  it("omits copy for tool-only completed responses while allowing fork, and skips empty failed stubs", () => {
+  it("distinguishes unmapped live UUIDs (entryId: null) from persisted history IDs", () => {
+    const messages: ChatMessageView[] = [
+      makeMessage("u-1", "user", "第一轮"),
+      makeMessage("history-e1", "assistant", "历史消息"),
+      makeMessage("u-2", "user", "第二轮"),
+      makeMessage("live-uuid-99", "assistant", "直播未映射消息", {
+        entryId: null,
+      }),
+    ];
+
+    const actions = resolveAssistantMessageActions(messages, {
+      isRunning: false,
+    });
+
+    expect(actions.get("history-e1")?.forkTargetId).toBe("history-e1");
+    expect(actions.get("live-uuid-99")?.forkTargetId).toBeNull();
+    expect(actions.get("live-uuid-99")?.canFork).toBe(true);
+    expect(actions.get("live-uuid-99")?.assistantOrdinal).toBe(1);
+  });
+
+  it("skips empty failed messages even with zeroed usage, skips error/aborted messages, and does not shadow earlier completed output", () => {
     const toolOnly: ChatMessageView[] = [
       makeMessage("u-1", "user", "创建文件"),
       makeMessage("a-1", "assistant", "   ", {
@@ -209,19 +273,25 @@ describe("resolveAssistantMessageActions", () => {
       copyText: "   ",
       canFork: true,
       forkTargetId: "a-1",
+      assistantOrdinal: 0,
       showBar: true,
     });
 
-    const emptyFailed: ChatMessageView[] = [
+    const emptyFailedWithZeroUsage: ChatMessageView[] = [
       makeMessage("u-1", "user", "测试"),
-      makeMessage("a-empty", "assistant", ""),
+      makeMessage("a-empty", "assistant", "", {
+        usage: makeZeroUsage(),
+        stopReason: "error",
+      }),
       makeMessage("err-1", "system", "错误：429"),
     ];
     expect(
-      resolveAssistantMessageActions(emptyFailed, { isRunning: false }).size
+      resolveAssistantMessageActions(emptyFailedWithZeroUsage, {
+        isRunning: false,
+      }).size
     ).toBe(0);
 
-    const completedThenEmptyFail: ChatMessageView[] = [
+    const completedThenZeroUsageFail: ChatMessageView[] = [
       makeMessage("u-1", "user", "测试"),
       makeMessage("a-real", "assistant", "先执行一步", {
         toolCalls: [
@@ -234,15 +304,42 @@ describe("resolveAssistantMessageActions", () => {
           },
         ],
       }),
-      makeMessage("a-empty", "assistant", ""),
+      makeMessage("a-empty", "assistant", "", {
+        usage: makeZeroUsage(),
+      }),
       makeMessage("err-1", "system", "错误：超时"),
     ];
     const fallbackActions = resolveAssistantMessageActions(
-      completedThenEmptyFail,
+      completedThenZeroUsageFail,
       { isRunning: false }
     );
     expect(fallbackActions.has("a-real")).toBe(true);
     expect(fallbackActions.has("a-empty")).toBe(false);
+
+    const completedThenAbortedPartial: ChatMessageView[] = [
+      makeMessage("u-1", "user", "测试中止"),
+      makeMessage("a-real", "assistant", "已完成第一步", {
+        toolCalls: [
+          {
+            toolCallId: "tc-2",
+            toolName: "read",
+            args: {},
+            status: "done",
+            output: "ok",
+          },
+        ],
+      }),
+      makeMessage("a-aborted", "assistant", "说到一半被中止", {
+        stopReason: "aborted",
+        usage: makeZeroUsage(),
+      }),
+    ];
+    const abortedActions = resolveAssistantMessageActions(
+      completedThenAbortedPartial,
+      { isRunning: false }
+    );
+    expect(abortedActions.has("a-real")).toBe(true);
+    expect(abortedActions.has("a-aborted")).toBe(false);
   });
 
   it("supports copy-only mode when fork is disabled", () => {
@@ -259,13 +356,86 @@ describe("resolveAssistantMessageActions", () => {
       copyText: "简要答复",
       canFork: false,
       forkTargetId: "a-1",
+      assistantOrdinal: 0,
       showBar: true,
     });
   });
 });
 
-describe("ChatPane message action bar rendering", () => {
-  it("renders copy and fork buttons below completed assistant turns only", () => {
+describe("resolvePersistedForkTarget & bindMessageEntryId", () => {
+  it("recovers persisted JSONL entry IDs by toolCallIds, ordinal, or unique content", () => {
+    const persisted: ChatMessageView[] = [
+      makeMessage("u-1", "user", "一"),
+      makeMessage("entry-1", "assistant", "", {
+        toolCalls: [
+          {
+            toolCallId: "tc-uniq-1",
+            toolName: "write",
+            args: {},
+            status: "done",
+            output: "ok",
+          },
+        ],
+      }),
+      makeMessage("u-2", "user", "二"),
+      makeMessage("entry-2", "assistant", "第二轮回答"),
+    ];
+
+    expect(
+      resolvePersistedForkTarget(persisted, {
+        uiMessageId: "live-1",
+        assistantOrdinal: 99,
+        content: "",
+        toolCallIds: ["tc-uniq-1"],
+      })
+    ).toBe("entry-1");
+
+    expect(
+      resolvePersistedForkTarget(persisted, {
+        uiMessageId: "live-2",
+        assistantOrdinal: 1,
+        content: "第二轮回答",
+      })
+    ).toBe("entry-2");
+
+    expect(
+      resolvePersistedForkTarget(persisted, {
+        uiMessageId: "live-missing",
+        assistantOrdinal: 5,
+        content: "尚未落盘的内容",
+      })
+    ).toBeNull();
+  });
+
+  it("enforces assistant-only, non-overwriting, 1-to-1 entryId bindings", () => {
+    const initial: ChatMessageView[] = [
+      makeMessage("u-1", "user", "hi"),
+      makeMessage("a-live-1", "assistant", "one", { entryId: null }),
+      makeMessage("a-live-2", "assistant", "two", { entryId: null }),
+    ];
+
+    // Rejects binding user messages
+    expect(bindMessageEntryId(initial, "u-1", "e-user")).toBeNull();
+
+    // First valid binding succeeds
+    const afterFirst = bindMessageEntryId(initial, "a-live-1", "entry-1");
+    expect(afterFirst).not.toBeNull();
+    expect(afterFirst![1]!.entryId).toBe("entry-1");
+
+    // Rejects overwriting an already-bound message with a conflicting entryId
+    expect(bindMessageEntryId(afterFirst!, "a-live-1", "entry-other")).toBeNull();
+
+    // Rejects binding the same entryId to a different assistant message
+    expect(bindMessageEntryId(afterFirst!, "a-live-2", "entry-1")).toBeNull();
+
+    // Distinct entryId for the second message succeeds
+    const afterSecond = bindMessageEntryId(afterFirst!, "a-live-2", "entry-2");
+    expect(afterSecond![2]!.entryId).toBe("entry-2");
+  });
+});
+
+describe("Message action bar rendering across ChatPane, SideChatPanel, and SubagentDetailPanel", () => {
+  it("renders copy and fork buttons below completed assistant turns only in ChatPane", () => {
     const messages: ChatMessageView[] = [
       makeMessage("u-1", "user", "第一问"),
       makeMessage("a-1-step", "assistant", "中间步骤", {
@@ -284,7 +454,10 @@ describe("ChatPane message action bar rendering", () => {
       makeMessage("a-2-final", "assistant", "第二轮最终回答"),
     ];
 
-    const idleHtml = renderChatPaneMarkup(makeSession("s1", { status: "idle" }), messages);
+    const idleHtml = renderChatPaneMarkup(
+      makeSession("s1", { status: "idle" }),
+      messages
+    );
     expect(idleHtml.match(/data-action="copy"/g)).toHaveLength(2);
     expect(idleHtml.match(/data-action="fork"/g)).toHaveLength(2);
 
@@ -294,11 +467,103 @@ describe("ChatPane message action bar rendering", () => {
     );
     expect(runningHtml.match(/data-action="copy"/g)).toHaveLength(1);
     expect(runningHtml.match(/data-action="fork"/g)).toHaveLength(1);
+
+    // Active streamingMessageId suppresses the in-flight message even if status is idle
+    const streamingHtml = renderChatPaneMarkup(
+      makeSession("s1", { status: "idle" }),
+      messages,
+      { streamingMessageId: "a-2-final" }
+    );
+    expect(streamingHtml.match(/data-action="copy"/g)).toHaveLength(1);
+    expect(streamingHtml.match(/data-action="fork"/g)).toHaveLength(1);
+  });
+
+  it("renders both copy and fork buttons in SideChatPanel and SubagentDetailPanel", () => {
+    const mainSession = makeSession("main-1");
+    const sideSession = makeSession("side-1", {
+      sessionKind: "side_chat",
+      parentSessionId: "main-1",
+      title: "Side Chat",
+    });
+    const subSession = makeSession("sub-1", {
+      scope: "subagent",
+      folderId: "fld-local",
+      parentSessionId: "main-1",
+      title: "子任务",
+    });
+    const msgs: ChatMessageView[] = [
+      makeMessage("u-1", "user", "帮我查一下"),
+      makeMessage("a-1", "assistant", "查询结果在这里"),
+    ];
+
+    const sideHtml = renderToStaticMarkup(
+      React.createElement(SideChatPanel, {
+        mainSession,
+        sideChats: [sideSession],
+        activeSideChatId: sideSession.id,
+        draftsByKey: new Map(),
+        onChangeDraft: () => {},
+        onTransferDraft: () => {},
+        onRestoreDraft: () => {},
+        messagesBySession: { [sideSession.id]: msgs },
+        liveSpeedBySession: {},
+        models: [],
+        modelCatalog: new Map(),
+        projectModel: null,
+        onSelectSideChat: () => {},
+        onCreateSideChat: async () => null,
+        onSendSidePrompt: async () => {},
+        onAbort: async () => {},
+        onUpdateConfig: async () => {},
+        onDeleteSideChat: async () => {},
+        onLoadSessionMessages: async () => {},
+        onForkSession: async () => {},
+      })
+    );
+    expect(sideHtml.match(/data-action="copy"/g)).toHaveLength(1);
+    expect(sideHtml.match(/data-action="fork"/g)).toHaveLength(1);
+
+    const run: FlattenedSubagentRun = {
+      parentSessionId: "main-1",
+      depth: 0,
+      run: {
+        subSession,
+        folderAlias: "web-client",
+        prompt: "检查文件",
+        completed: true,
+      },
+    };
+    const subHtml = renderToStaticMarkup(
+      React.createElement(SubagentDetailPanel, {
+        runs: [run],
+        selectedRun: run,
+        messagesBySession: { [subSession.id]: msgs },
+        todosBySession: {},
+        sessionStatsBySession: {},
+        liveSpeedBySession: {},
+        pendingQuestions: [],
+        pendingApprovals: [],
+        folderMap: new Map(),
+        serverMap: new Map(),
+        onSelectSubagent: () => {},
+        onLoadMessages: async () => {},
+        onLoadTodos: async () => {},
+        onLoadTokenStats: async () => null,
+        onSendPrompt: async () => {},
+        onPauseSubagent: async () => subSession,
+        onResumeSubagent: async () => subSession,
+        onRespondQuestion: async () => {},
+        onRespondApproval: async () => {},
+        onForkSession: async () => {},
+      })
+    );
+    expect(subHtml.match(/data-action="copy"/g)).toHaveLength(1);
+    expect(subHtml.match(/data-action="fork"/g)).toHaveLength(1);
   });
 });
 
 describe("mock fork_session command", () => {
-  it("forks a session up to the target assistant message with deduplicated title", async () => {
+  it("forks a session up to the target assistant message with deduplicated title and point-in-time todos", async () => {
     const projects = await invokeCmd("list_projects", {});
     const project = projects[0]!;
     const created = await invokeCmd("create_session", {
@@ -324,10 +589,43 @@ describe("mock fork_session command", () => {
     const assistants = sourceMessages.filter((m) => m.role === "assistant");
     expect(assistants).toHaveLength(2);
 
+    // Attach distinct point-in-time Todo tool states to turn 1 and turn 2
+    assistants[0]!.toolCalls = [
+      {
+        toolCallId: "todo-call-1",
+        toolName: "todo",
+        args: { action: "create", subject: "任务一" },
+        status: "done",
+        output: "created",
+        details: {
+          nextId: 2,
+          tasks: [{ id: 1, subject: "任务一", status: "pending" }],
+        },
+      },
+    ];
+    assistants[1]!.toolCalls = [
+      {
+        toolCallId: "todo-call-2",
+        toolName: "todo",
+        args: { action: "create", subject: "任务二" },
+        status: "done",
+        output: "created",
+        details: {
+          nextId: 3,
+          tasks: [
+            { id: 1, subject: "任务一", status: "completed" },
+            { id: 2, subject: "任务二", status: "pending" },
+          ],
+        },
+      },
+    ];
+
+    expect(deriveSessionTodosFromMessages(sourceMessages).tasks).toHaveLength(2);
+
     const fork1 = await invokeCmd("fork_session", {
       input: {
         sourceSessionId: created.id,
-        messageId: assistants[0]!.id,
+        messageId: `  ${assistants[0]!.id}  `,
       },
     });
     expect(fork1.id).not.toBe(created.id);
@@ -342,6 +640,15 @@ describe("mock fork_session command", () => {
     expect(fork1Messages).toHaveLength(2);
     expect(fork1Messages[1]!.id).toBe(assistants[0]!.id);
 
+    // Earlier fork must NOT inherit Todo mutations from turn 2
+    const fork1Todos = await invokeCmd("get_session_todos", {
+      sessionId: fork1.id,
+    });
+    expect(fork1Todos).toEqual({
+      nextId: 2,
+      tasks: [{ id: 1, subject: "任务一", status: "pending" }],
+    });
+
     const fork2 = await invokeCmd("fork_session", {
       input: {
         sourceSessionId: created.id,
@@ -354,8 +661,41 @@ describe("mock fork_session command", () => {
       sessionId: fork2.id,
     });
     expect(fork2Messages).toHaveLength(4);
+    const fork2Todos = await invokeCmd("get_session_todos", {
+      sessionId: fork2.id,
+    });
+    expect(fork2Todos.tasks).toHaveLength(2);
+
+    // Forking a Side Chat inherits parent model/thinking/approval as a standalone standard session
+    const sideChat = await invokeCmd("create_side_chat", {
+      input: {
+        parentSessionId: created.id,
+        title: "旁路追问",
+      },
+    });
+    await invokeCmd("send_session_prompt", {
+      sessionId: sideChat.id,
+      text: "补充提问",
+    });
+    const sideMsgs = await invokeCmd("get_session_messages", {
+      sessionId: sideChat.id,
+    });
+    const sideAssistant = sideMsgs.find((m) => m.role === "assistant")!;
+    const forkedSide = await invokeCmd("fork_session", {
+      input: {
+        sourceSessionId: sideChat.id,
+        messageId: sideAssistant.id,
+      },
+    });
+    expect(forkedSide.sessionKind).toBe("standard");
+    expect(forkedSide.parentSessionId).toBeNull();
+    expect(forkedSide.model).toBe(created.model);
+    expect(forkedSide.thinkingLevel).toBe(created.thinkingLevel);
+    expect(forkedSide.approvalMode).toBe(created.approvalMode);
 
     // Cleanup mock sessions
+    await invokeCmd("delete_session", { sessionId: forkedSide.id });
+    await invokeCmd("delete_session", { sessionId: sideChat.id });
     await invokeCmd("delete_session", { sessionId: fork2.id });
     await invokeCmd("delete_session", { sessionId: fork1.id });
     await invokeCmd("delete_session", { sessionId: created.id });

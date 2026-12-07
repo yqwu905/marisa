@@ -1470,13 +1470,20 @@ it("blocks credentialed cross-origin redirects in probes and live MCP sessions",
       expect(await rt.call("runtime.testMcpServer", { name: "probe", config: config("/probe-" + status) }))
         .toMatchObject({ status: "failed", error: expect.stringContaining("cross-origin MCP redirect") });
     }
+    // Even credential-free cross-origin redirects must be refused so destination Mcp-Session-Id cannot reflect back.
+    expect(await rt.call("runtime.testMcpServer", {
+      name: "probe-unauth",
+      config: { url: sourceUrl + "/unauth-307", exposure: "direct", timeout: 2 },
+    })).toMatchObject({ status: "failed", error: expect.stringContaining("cross-origin MCP redirect") });
     await writeFile(join(home, "mcp.json"), JSON.stringify({ mcpServers: {
       first: config("/live-302"), second: config("/live-307"),
     } }));
     await rt.call("session.open", openParams("project"));
-    await vi.waitFor(() => expect([...received.keys()].sort()).toEqual(["/live-302", "/live-307", "/probe-302", "/probe-307"]));
+    await vi.waitFor(() => expect([...received.keys()].sort()).toEqual(["/live-302", "/live-307", "/probe-302", "/probe-307", "/unauth-307"]));
     await rt.call("session.close", { sessionId: "s" });
-    for (const h of received.values()) expect(h).toMatchObject({ authorization: "Bearer fixture", "x-api-key": "fixture-key" });
+    for (const [path, h] of received.entries()) {
+      if (path !== "/unauth-307") expect(h).toMatchObject({ authorization: "Bearer fixture", "x-api-key": "fixture-key" });
+    }
     expect(forwarded).toEqual([]);
   } finally {
     await rt.end();

@@ -207,18 +207,31 @@ describe("skillsAndMcp helpers", () => {
     expect(hasInheritedHeadersAcrossOrigin(reenteredHeader)).toBe(false);
     expect(buildSaveMcpServerInput(reenteredHeader, ["docs"]).error).toBeNull();
 
-    // JSON editor cross-origin inherited header detection
+    // JSON editor cross-origin inherited header (OWS-normalized) & auth.provider detection
     expect(
       hasJsonCrossOriginInheritedHeaders(
         JSON.stringify({
           mcpServers: {
             docs: {
               url: "https://new.example.com/mcp",
-              headers: { authorization: "Bearer secret-token" },
+              headers: { authorization: "  Bearer secret-token\t" },
             },
           },
         }),
         [savedHttp]
+      )
+    ).toBe(true);
+    expect(
+      hasJsonCrossOriginInheritedHeaders(
+        JSON.stringify({
+          mcpServers: {
+            docs: {
+              url: "https://new.example.com/mcp",
+              auth: { provider: "anthropic" },
+            },
+          },
+        }),
+        [{ ...savedHttp, headers: {}, authProvider: "anthropic" }]
       )
     ).toBe(true);
     expect(
@@ -386,6 +399,9 @@ describe("skillsAndMcp helpers", () => {
     ).rejects.toThrow();
     await expect(
       invokeCmd("read_skill_content", { id: commitSkill.id, relativePath: "Skill.MD" })
+    ).rejects.toThrow();
+    await expect(
+      invokeCmd("read_skill_content", { id: commitSkill.id, relativePath: "sub/skill.md" })
     ).rejects.toThrow();
     await expect(
       invokeCmd("read_skill_content", {

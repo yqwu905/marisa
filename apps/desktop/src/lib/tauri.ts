@@ -877,7 +877,7 @@ function validateMockMcpFormInput(
     if (prevOrigin !== nextOrigin && prevEntries.length > 0 && !input.allowCrossOriginHeaders) {
       const carriesInherited = Object.entries(headers).some(([k, v]) =>
         prevEntries.some(
-          ([pk, pv]) => pk.toLowerCase() === k.toLowerCase() && pv === v
+          ([pk, pv]) => pk.toLowerCase() === k.toLowerCase() && pv.trim() === v.trim()
         )
       );
       if (carriesInherited) {
@@ -2345,14 +2345,14 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
           relPath.startsWith("/") ||
           relPath.includes("\\") ||
           relPath.includes("\0") ||
-          relPath.toLowerCase() === "skill.md" ||
           parts.some(
             (part) =>
               !part ||
               part === "." ||
               part === ".." ||
               part.startsWith(".") ||
-              part.toLowerCase() === "node_modules"
+              part.toLowerCase() === "node_modules" ||
+              part.toLowerCase() === "skill.md"
           )
         ) {
           throw new Error("无效的附属文件路径");
@@ -2532,15 +2532,21 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
           const prevOrigin = mockHttpOrigin(prev.url);
           const nextOrigin = mockHttpOrigin(entry.url);
           const prevEntries = Object.entries(prev.headers ?? {});
-          if (prevOrigin !== nextOrigin && prevEntries.length > 0) {
-            const carries = Object.entries(entry.headers ?? {}).some(([k, v]) =>
-              prevEntries.some(
-                ([pk, pv]) => pk.toLowerCase() === k.toLowerCase() && pv === v
-              )
-            );
-            if (carries) {
+          if (prevOrigin !== nextOrigin) {
+            const carriesHeader =
+              prevEntries.length > 0 &&
+              Object.entries(entry.headers ?? {}).some(([k, v]) =>
+                prevEntries.some(
+                  ([pk, pv]) =>
+                    pk.toLowerCase() === k.toLowerCase() && pv.trim() === v.trim()
+                )
+              );
+            const carriesProvider =
+              Boolean(prev.authProvider?.trim()) &&
+              prev.authProvider?.trim() === entry.authProvider?.trim();
+            if (carriesHeader || carriesProvider) {
               throw new Error(
-                "目标地址源已变更，不能自动发送原请求头，请清除请求头或明确确认沿用"
+                "目标地址源已变更，不能自动发送原凭据/请求头，请清除或明确确认沿用"
               );
             }
           }

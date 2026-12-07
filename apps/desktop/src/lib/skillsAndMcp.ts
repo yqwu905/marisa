@@ -226,7 +226,7 @@ export function hasInheritedHeadersAcrossOrigin(draft: McpServerDraft): boolean 
     if (!key) return false;
     return prevEntries.some(
       ([origKey, origVal]) =>
-        origKey.trim().toLowerCase() === key && origVal === row.value
+        origKey.trim().toLowerCase() === key && origVal.trim() === row.value.trim()
     );
   });
 }
@@ -254,12 +254,7 @@ export function hasJsonCrossOriginInheritedHeaders(
   const byName = new Map(existingServers.map((s) => [s.name, s]));
   for (const [name, raw] of Object.entries(map as Record<string, unknown>)) {
     const existing = byName.get(name);
-    if (
-      !existing ||
-      existing.transport !== "http" ||
-      !existing.url ||
-      !existing.headers
-    ) {
+    if (!existing || existing.transport !== "http" || !existing.url) {
       continue;
     }
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
@@ -268,7 +263,25 @@ export function hasJsonCrossOriginInheritedHeaders(
     const prevOrigin = getHttpOrigin(existing.url);
     const nextOrigin = getHttpOrigin(obj.url);
     if (!prevOrigin || !nextOrigin || prevOrigin === nextOrigin) continue;
-    if (!obj.headers || typeof obj.headers !== "object" || Array.isArray(obj.headers)) {
+
+    if (
+      existing.authProvider &&
+      obj.auth &&
+      typeof obj.auth === "object" &&
+      !Array.isArray(obj.auth) &&
+      typeof (obj.auth as Record<string, unknown>).provider === "string" &&
+      String((obj.auth as Record<string, unknown>).provider).trim() ===
+        existing.authProvider.trim()
+    ) {
+      return true;
+    }
+
+    if (
+      !existing.headers ||
+      !obj.headers ||
+      typeof obj.headers !== "object" ||
+      Array.isArray(obj.headers)
+    ) {
       continue;
     }
     const prevEntries = Object.entries(existing.headers);
@@ -279,7 +292,7 @@ export function hasJsonCrossOriginInheritedHeaders(
         prevEntries.some(
           ([origKey, origVal]) =>
             origKey.trim().toLowerCase() === key.trim().toLowerCase() &&
-            origVal === val
+            origVal.trim() === val.trim()
         )
     );
     if (carries) return true;

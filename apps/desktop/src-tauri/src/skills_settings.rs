@@ -168,9 +168,7 @@ fn entries(dir: &Dir, path: &Path) -> Vec<PathBuf> {
         .map(|entry| entry.file_name())
         .filter(|name| {
             let name = name.to_string_lossy();
-            !name.starts_with('.')
-                && !name.eq_ignore_ascii_case("node_modules")
-                && !name.eq_ignore_ascii_case("SKILL.md")
+            !name.starts_with('.') && !name.eq_ignore_ascii_case("node_modules")
         })
         .map(|name| path.join(name))
         .collect();
@@ -981,6 +979,38 @@ mod tests {
         }
         assert!(settings.delete_skill(&item.id)?);
         assert!(marker.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn root_lowercase_skill_md_remains_discoverable_while_supporting_excludes_nested_skill_md()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let settings = SkillsSettings::new(root.path());
+        // On case-sensitive filesystems, a root-level `skill.md` is a standalone skill;
+        // on case-insensitive filesystems it resolves to `SKILL.md` in the root. Either way,
+        // discovery must not hide it via the supporting-file filter.
+        let standalone = root.path().join("skills/skill.md");
+        write(&standalone, "---\ndescription: standalone root skill\n---\nbody")?;
+        let overview = settings.get_skills_overview()?;
+        assert_eq!(overview.skills.len(), 1);
+        assert_eq!(overview.skills[0].description, "standalone root skill");
+        fs::remove_file(&standalone)?;
+
+        let managed = settings.create_skill(create_input("nested-check"))?;
+        let base = Path::new(&managed.base_dir);
+        write(&base.join("sub/skill.md"), "hidden nested skill md")?;
+        write(&base.join("sub/ok.md"), "allowed support")?;
+        let updated = settings.get_skills_overview()?;
+        let found = updated.skills.iter().find(|s| s.id == managed.id).unwrap();
+        assert_eq!(found.supporting_files, vec!["sub/ok.md"]);
+        assert!(settings
+            .read_skill_content(&managed.id, Some("sub/skill.md"))
+            .is_err());
+        assert_eq!(
+            settings.read_skill_content(&managed.id, Some("sub/ok.md"))?.content,
+            "allowed support"
+        );
         Ok(())
     }
 }

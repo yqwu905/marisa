@@ -44,15 +44,14 @@ function globalServerConfig(name: string, raw: unknown, agentDir: string) {
   return config;
 }
 
-const credentialHeaders = ["authorization", "cookie", "proxy-authorization", "mcp-session-id"];
-
-function redirectSafeFetch(configuredHeaders: string[], hasAuthProvider: boolean, signal: AbortSignal): McpFetch {
+function redirectSafeFetch(): McpFetch {
   return async (input, init = {}) => {
     let url = new URL(input);
     const initialOrigin = url.origin;
     const headers = new Headers(init.headers);
-    const request = { ...init, headers, redirect: "manual" as const,
-      signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal };
+    // Preserve init.signal untouched: Pi passes its transport controller signal on MCP requests,
+    // and omits init.signal during OAuth token refresh so rotated refresh tokens are saved.
+    const request = { ...init, headers, redirect: "manual" as const };
     for (let redirects = 0; ; redirects++) {
       const response = await fetch(url, request);
       const location = response.headers.get("location");
@@ -63,10 +62,7 @@ function redirectSafeFetch(configuredHeaders: string[], hasAuthProvider: boolean
       const next = new URL(location, url);
       if (next.protocol !== "http:" && next.protocol !== "https:") throw new Error("Invalid MCP HTTP redirect scheme");
       if (next.origin !== initialOrigin || next.origin !== url.origin) {
-        if (hasAuthProvider || [...configuredHeaders, ...credentialHeaders].some(key => headers.has(key))) {
-          throw new Error("Refused cross-origin MCP redirect carrying credentials or configured headers");
-        }
-        for (const key of credentialHeaders) headers.delete(key);
+        throw new Error("Refused cross-origin MCP redirect");
       }
       const method = request.method?.toUpperCase() ?? "GET";
       if ((status === 303 && method !== "HEAD") || ((status === 301 || status === 302) && method === "POST")) {
@@ -84,12 +80,14 @@ function redirectSafeFetch(configuredHeaders: string[], hasAuthProvider: boolean
 function abortableTransport(signal: AbortSignal, ...args: Parameters<typeof createDefaultTransport>) {
   signal.throwIfAborted();
   const [entry, , authProvider] = args;
-  if ("url" in entry.config) {
-    const headers = resolveHeadersOrThrow(entry.config.headers, `MCP server "${entry.name}"`);
-    return new StreamableHttpTransport({ url: entry.config.url, headers, authProvider,
-      fetch: redirectSafeFetch(Object.keys(headers ?? {}), !!authProvider, signal) });
-  }
-  const transport = createDefaultTransport(...args);
+  const transport = "url" in entry.config
+    ? new StreamableHttpTransport({
+        url: entry.config.url,
+        headers: resolveHeadersOrThrow(entry.config.headers, `MCP server "${entry.name}"`),
+        authProvider,
+        fetch: redirectSafeFetch(),
+      })
+    : createDefaultTransport(...args);
   const close = transport.close.bind(transport);
   let closing: Promise<void> | undefined;
   const listener = addAbortListener(signal, () => { void transport.close().catch(() => {}); });

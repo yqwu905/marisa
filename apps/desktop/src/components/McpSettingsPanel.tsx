@@ -288,6 +288,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
 
   const reloadLatestJson = () => {
     if (!overview) return;
+    selectionSeqRef.current += 1;
     jsonVersionRef.current += 1;
     jsonDirtyRef.current = false;
     setJsonDirty(false);
@@ -838,6 +839,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                         key={mode}
                         type="button"
                         onClick={() => {
+                          selectionSeqRef.current += 1;
                           jsonVersionRef.current += 1;
                           jsonDirtyRef.current = false;
                           setJsonDirty(false);

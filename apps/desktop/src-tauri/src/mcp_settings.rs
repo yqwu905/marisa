@@ -241,24 +241,35 @@ fn check_header_origin(previous: &Value, incoming: &Value) -> Result<()> {
     else {
         return Ok(());
     };
-    let (Some(old_headers), Some(new_headers)) = (
-        previous["headers"].as_object(),
-        incoming["headers"].as_object(),
-    ) else {
-        return Ok(());
-    };
     let next = http_url(new_url)?.origin();
     if http_url(old_url).is_ok_and(|url| url.origin() == next) {
         return Ok(());
     }
-    let carried = new_headers.iter().any(|(name, value)| {
-        old_headers
-            .iter()
-            .any(|(old_name, old_value)| name.eq_ignore_ascii_case(old_name) && value == old_value)
-    });
+    let carried_header = match (
+        previous["headers"].as_object(),
+        incoming["headers"].as_object(),
+    ) {
+        (Some(old_headers), Some(new_headers)) => new_headers.iter().any(|(name, value)| {
+            old_headers.iter().any(|(old_name, old_value)| {
+                name.eq_ignore_ascii_case(old_name)
+                    && match (value.as_str(), old_value.as_str()) {
+                        (Some(a), Some(b)) => a.trim() == b.trim(),
+                        _ => value == old_value,
+                    }
+            })
+        }),
+        _ => false,
+    };
+    let carried_provider_auth = match (
+        previous["auth"]["provider"].as_str().map(str::trim),
+        incoming["auth"]["provider"].as_str().map(str::trim),
+    ) {
+        (Some(old_p), Some(new_p)) if !old_p.is_empty() => old_p == new_p,
+        _ => false,
+    };
     ensure!(
-        !carried,
-        "HTTP 来源已改变，请清除或更换原请求头，或明确允许跨来源发送"
+        !carried_header && !carried_provider_auth,
+        "HTTP 来源已改变，请清除或更换原凭据/请求头，或明确允许跨来源发送"
     );
     Ok(())
 }
@@ -1063,6 +1074,83 @@ mod tests {
         )?
         .errors
         .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cross_origin_json_rejects_trimmed_headers_and_inherited_provider_auth() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let settings = McpSettings::from_path(root.path().join("mcp.json"));
+        let initial = import(
+            &settings,
+            json!({
+                "mcpServers": {
+                    "hdr": {
+                        "url": "https://origin-a.example.com/mcp",
+                        "headers": { "Authorization": "Bearer secret-1" }
+                    },
+                    "prov": {
+                        "url": "https://origin-a.example.com/mcp",
+                        "auth": { "provider": "anthropic" }
+                    }
+                }
+            }),
+            McpImportMode::Merge,
+        )?;
+        // OWS-padded header value must still be treated as carried over across origins.
+        assert!(settings
+            .import_mcp_json(ImportMcpJsonInput {
+                json: json!({
+                    "mcpServers": {
+                        "hdr": {
+                            "url": "https://origin-b.example.com/mcp",
+                            "headers": { "authorization": "  Bearer secret-1\t" }
+                        }
+                    }
+                })
+                .to_string(),
+                mode: McpImportMode::Merge,
+                expected_revision: None,
+                allow_cross_origin_headers: false,
+            })
+            .is_err());
+        // Inherited auth.provider must also require cross-origin consent in Merge and Replace.
+        assert!(settings
+            .import_mcp_json(ImportMcpJsonInput {
+                json: json!({
+                    "mcpServers": {
+                        "prov": {
+                            "url": "https://origin-b.example.com/mcp",
+                            "auth": { "provider": "anthropic" }
+                        }
+                    }
+                })
+                .to_string(),
+                mode: McpImportMode::Replace,
+                expected_revision: Some(initial.revision.clone()),
+                allow_cross_origin_headers: false,
+            })
+            .is_err());
+        // Explicit consent allows cross-origin migration of both.
+        let allowed = settings.import_mcp_json(ImportMcpJsonInput {
+            json: json!({
+                "mcpServers": {
+                    "hdr": {
+                        "url": "https://origin-b.example.com/mcp",
+                        "headers": { "authorization": "  Bearer secret-1\t" }
+                    },
+                    "prov": {
+                        "url": "https://origin-b.example.com/mcp",
+                        "auth": { "provider": "anthropic" }
+                    }
+                }
+            })
+            .to_string(),
+            mode: McpImportMode::Replace,
+            expected_revision: Some(initial.revision),
+            allow_cross_origin_headers: true,
+        })?;
+        assert_eq!(allowed.servers.len(), 2);
         Ok(())
     }
 }

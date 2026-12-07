@@ -26,7 +26,7 @@ fn exposure(value: &Value) -> Result<McpExposure> {
     if value == "codemode-deferred" {
         return Ok(McpExposure::Codemode);
     }
-    Ok(serde_json::from_value(value.clone()).context("无效的 exposure")?)
+    serde_json::from_value(value.clone()).context("无效的 exposure")
 }
 fn http_url(value: &str) -> Result<Url> {
     let url = Url::parse(value).context("无效的 URL")?;

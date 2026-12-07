@@ -983,15 +983,18 @@ mod tests {
     }
 
     #[test]
-    fn root_lowercase_skill_md_remains_discoverable_while_supporting_excludes_nested_skill_md()
-    -> Result<()> {
+    fn root_lowercase_skill_md_remains_discoverable_while_supporting_excludes_nested_skill_md(
+    ) -> Result<()> {
         let root = tempfile::tempdir()?;
         let settings = SkillsSettings::new(root.path());
         // On case-sensitive filesystems, a root-level `skill.md` is a standalone skill;
         // on case-insensitive filesystems it resolves to `SKILL.md` in the root. Either way,
         // discovery must not hide it via the supporting-file filter.
         let standalone = root.path().join("skills/skill.md");
-        write(&standalone, "---\ndescription: standalone root skill\n---\nbody")?;
+        write(
+            &standalone,
+            "---\ndescription: standalone root skill\n---\nbody",
+        )?;
         let overview = settings.get_skills_overview()?;
         assert_eq!(overview.skills.len(), 1);
         assert_eq!(overview.skills[0].description, "standalone root skill");
@@ -1008,7 +1011,9 @@ mod tests {
             .read_skill_content(&managed.id, Some("sub/skill.md"))
             .is_err());
         assert_eq!(
-            settings.read_skill_content(&managed.id, Some("sub/ok.md"))?.content,
+            settings
+                .read_skill_content(&managed.id, Some("sub/ok.md"))?
+                .content,
             "allowed support"
         );
         Ok(())

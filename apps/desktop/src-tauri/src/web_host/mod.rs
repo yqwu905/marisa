@@ -355,7 +355,10 @@ impl WebHostManager {
         client
             .terminals
             .retain(|tid, &mut committed| !committed || self.core.has_terminal(tid));
-        (client.resync_seq, client.terminals.keys().cloned().collect())
+        (
+            client.resync_seq,
+            client.terminals.keys().cloned().collect(),
+        )
     }
     fn authorized_client(&self, id: &str, identity: &Identity, terminal: Option<&str>) -> bool {
         self.state.lock().clients.get(id).is_some_and(|c| {

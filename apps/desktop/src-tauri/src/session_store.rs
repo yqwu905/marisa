@@ -548,7 +548,7 @@ fn parse_until(
             continue;
         }
         if let Some(limit) = cutoff {
-            if !entry_utc(&e).is_some_and(|ts| ts <= limit) {
+            if entry_utc(&e).is_none_or(|ts| ts > limit) {
                 continue;
             }
         }

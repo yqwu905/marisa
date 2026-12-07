@@ -776,7 +776,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let settings = SkillsSettings::new(tmp.path());
         let marisa = settings.create_skill(create_input("review"))?;
-        let pi = settings.agent_dir.join("skills/review.md");
+        let pi = settings.agent_dir.join("skills").join("review.md");
         let home = settings.home.as_ref().unwrap();
         for path in [
             &pi,

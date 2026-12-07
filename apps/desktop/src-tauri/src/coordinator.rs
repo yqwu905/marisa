@@ -7000,7 +7000,7 @@ pub(super) mod tests {
             assert_eq!(open["skillsConfig"]["skills"], json!([]));
             assert_eq!(
                 open["mcpConfig"]["configPath"],
-                json!(root.path().join("pi-agent/mcp.json"))
+                json!(root.path().join("pi-agent").join("mcp.json"))
             );
         }
         let status = |status: &str| {

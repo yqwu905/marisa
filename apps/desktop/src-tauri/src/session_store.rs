@@ -124,7 +124,10 @@ impl SessionStore {
         let mut counts = self.line_counts.lock();
         let path = self.path(id)?;
         match fs::metadata(&path) {
-            Ok(metadata) => Ok(cached_count(&mut counts, &path, metadata.len())?),
+            Ok(metadata) => {
+                ensure!(metadata.is_file(), "history path is not a regular file");
+                Ok(cached_count(&mut counts, &path, metadata.len())?)
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
             Err(e) => Err(e.into()),
         }

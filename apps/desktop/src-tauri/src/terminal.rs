@@ -204,6 +204,23 @@ impl Terminals {
         drop(pair.slave);
         let killer = child.clone_killer();
         let id = info.id.clone();
+        let reader = {
+            let events = events.clone();
+            let id = id.clone();
+            std::thread::Builder::new()
+                .name("marisa-pty-read".into())
+                .spawn(move || {
+                    let mut buf = [0; 8192];
+                    let mut decoder = Decoder::default();
+                    while let Ok(n) = read.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        decoder.emit(&events, &id, &buf[..n]);
+                    }
+                    decoder.finish(&events, &id);
+                })?
+        };
         self.0.lock().insert(
             id.clone(),
             Handle::Local {
@@ -213,24 +230,30 @@ impl Terminals {
             },
         );
         let registry = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut buf = [0; 8192];
-            let mut decoder = Decoder::default();
-            while let Ok(n) = read.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                decoder.emit(&events, &id, &buf[..n]);
-            }
-            decoder.finish(&events, &id);
-            let code = child.wait().ok().map(|s| s.exit_code());
-            registry.finished(&events, &id, code);
-        });
+        let wait_id = id.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("marisa-pty-wait".into())
+            .spawn(move || {
+                let code = child.wait().ok().map(|s| s.exit_code());
+                // Drop master outside the lock. On Windows ConPTY, ClosePseudoConsole
+                // flushes remaining output and signals EOF to `marisa-pty-read`, which
+                // must drain concurrently to avoid deadlocking.
+                let handle = registry.0.lock().remove(&wait_id);
+                drop(handle);
+                let _ = reader.join();
+                registry.finished(&events, &wait_id, code);
+            })
+        {
+            let handle = self.0.lock().remove(&id);
+            drop(handle);
+            return Err(err.into());
+        }
         Ok(())
     }
 
     fn finished(&self, events: &Events, id: &str, code: Option<u32>) {
-        self.0.lock().remove(id);
+        let handle = self.0.lock().remove(id);
+        drop(handle);
         let _ = events(
             "marisa://terminal-closed",
             json!({"terminalId":id,"exitCode":code}),
@@ -287,10 +310,17 @@ impl Terminals {
         let h = self.0.lock().remove(id);
         match h {
             Some(Handle::Local {
-                writer, mut killer, ..
+                master,
+                writer,
+                mut killer,
             }) => {
                 drop(writer);
-                killer.kill()?;
+                // portable-pty's WinChildKiller::kill() returns Err on TerminateProcess
+                // success, and a concurrently exiting child can also fail on Unix.
+                let _ = killer.kill();
+                let _ = std::thread::Builder::new()
+                    .name("marisa-pty-close".into())
+                    .spawn(move || drop(master));
             }
             Some(Handle::Remote(ch, stop)) => {
                 stop.cancel();
@@ -376,11 +406,112 @@ async fn wait_success(ch: &mut russh::Channel<client::Msg>) -> Result<()> {
     .await?
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
 
+    #[tokio::test]
+    async fn local_terminal_exits_and_emits_closed_event() -> Result<()> {
+        let terms = Terminals::default();
+        let id = crate::db::id();
+        let cwd = std::env::temp_dir();
+        let info = TerminalSessionInfo {
+            id: id.clone(),
+            folder_id: String::new(),
+            location_type: FolderLocationType::Local,
+            node_host: "local".into(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            cols: 80,
+            rows: 24,
+        };
+        #[cfg(windows)]
+        let cmd = {
+            let mut cmd = CommandBuilder::new("cmd.exe");
+            cmd.args(["/C", "echo marisa-pty-done"]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let cmd = {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "printf marisa-pty-done"]);
+            cmd
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        terms.open_local(
+            &info,
+            size(80, 24)?,
+            cmd,
+            Arc::new(move |e, v| {
+                tx.send((e.to_owned(), v))?;
+                Ok(())
+            }),
+        )?;
+        let (output, exit_code) = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut output = String::new();
+            let mut answered_dsr = false;
+            while let Some((name, v)) = rx.recv().await {
+                if name == "marisa://terminal-output" {
+                    if let Some(data) = v["data"].as_str() {
+                        output.push_str(data);
+                        if !answered_dsr && output.contains("\x1b[6n") {
+                            answered_dsr = true;
+                            let _ = terms.write(&id, "\x1b[1;1R".into()).await;
+                        }
+                    }
+                } else if name == "marisa://terminal-closed" {
+                    return Ok::<_, anyhow::Error>((output, v["exitCode"].as_u64()));
+                }
+            }
+            anyhow::bail!("missing PTY closed event")
+        })
+        .await??;
+        assert!(output.contains("marisa-pty-done"), "output={output:?}");
+        assert_eq!(exit_code, Some(0));
+        assert_eq!(terms.active_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_terminal_close_terminates_running_child() -> Result<()> {
+        let terms = Terminals::default();
+        let id = crate::db::id();
+        let cwd = std::env::temp_dir();
+        let info = TerminalSessionInfo {
+            id: id.clone(),
+            folder_id: String::new(),
+            location_type: FolderLocationType::Local,
+            node_host: "local".into(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            cols: 80,
+            rows: 24,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        terms.open_local(
+            &info,
+            size(80, 24)?,
+            CommandBuilder::new_default_prog(),
+            Arc::new(move |e, v| {
+                tx.send((e.to_owned(), v))?;
+                Ok(())
+            }),
+        )?;
+        assert!(terms.close(&id).await?);
+        assert!(!terms.close(&id).await?);
+        assert_eq!(terms.active_count(), 0);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some((name, _)) = rx.recv().await {
+                if name == "marisa://terminal-closed" {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+            anyhow::bail!("missing PTY closed event after close")
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn full_local_input_does_not_block_close_or_shutdown() -> Result<()> {
         for shutdown in [false, true] {

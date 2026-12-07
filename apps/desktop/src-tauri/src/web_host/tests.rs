@@ -150,6 +150,41 @@ async fn next_frame(ws: &mut Socket) -> Result<Value> {
     })
     .await?
 }
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev_esc = false;
+                    for ch in chars.by_ref() {
+                        if ch == '\x07' || (prev_esc && ch == '\\') {
+                            break;
+                        }
+                        prev_esc = ch == '\x1b';
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
 
 #[tokio::test]
 async fn anonymous_http_static_and_invoke_contract() -> Result<()> {
@@ -501,37 +536,55 @@ async fn mutations_and_terminal_lifetime_follow_the_socket() -> Result<()> {
         .as_str()
         .with_context(|| format!("PTY open failed: {r}"))?;
     assert_eq!(f.host.core.active_work_count(), 1);
-    for msg in [
-        json!({"type":"terminal_resize","terminalId":terminal,"cols":95,"rows":32}),
-        json!({"type":"terminal_write","terminalId":terminal,"data":"echo marisa-ws-pty\r"}),
-    ] {
-        ws.send(Message::text(msg.to_string())).await?;
-    }
-    timeout(Duration::from_secs(8), async {
-        loop {
-            let msg = next_frame(&mut ws).await?;
-            if msg["event"] == "marisa://terminal-output"
-                && msg["payload"]["terminalId"] == terminal
-                && msg["payload"]["data"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("marisa-ws-pty"))
-            {
-                break;
+    let result: Result<()> = async {
+        for msg in [
+            json!({"type":"terminal_resize","terminalId":terminal,"cols":95,"rows":32}),
+            json!({"type":"terminal_write","terminalId":terminal,"data":"echo marisa-ws-pty\r"}),
+        ] {
+            ws.send(Message::text(msg.to_string())).await?;
+        }
+        timeout(Duration::from_secs(15), async {
+            let mut output = String::new();
+            let mut answered_dsr = false;
+            loop {
+                let msg = next_frame(&mut ws).await?;
+                if msg["event"] == "marisa://terminal-output"
+                    && msg["payload"]["terminalId"] == terminal
+                {
+                    if let Some(data) = msg["payload"]["data"].as_str() {
+                        output.push_str(data);
+                        if !answered_dsr && output.contains("\x1b[6n") {
+                            answered_dsr = true;
+                            for reply in ["\x1b[1;1R", "echo marisa-ws-pty\r"] {
+                                ws.send(Message::text(
+                                    json!({"type":"terminal_write","terminalId":terminal,"data":reply})
+                                        .to_string(),
+                                ))
+                                .await?;
+                            }
+                        }
+                        if strip_ansi(&output).contains("marisa-ws-pty") {
+                            break;
+                        }
+                    }
+                }
             }
-        }
-        Ok::<(), anyhow::Error>(())
-    })
-    .await??;
-    ws.close(None).await?;
-    timeout(Duration::from_secs(5), async {
-        while f.host.status().connected_clients != 0 || f.host.core.active_work_count() != 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    assert!(!f.host.core.close_terminal(terminal).await?);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        let _ = timeout(Duration::from_secs(5), ws.close(None)).await;
+        timeout(Duration::from_secs(5), async {
+            while f.host.status().connected_clients != 0 || f.host.core.active_work_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        anyhow::ensure!(!f.host.core.close_terminal(terminal).await?);
+        Ok(())
+    }
+    .await;
     f.host.shutdown().await;
-    Ok(())
+    result
 }
 
 #[tokio::test]
@@ -583,6 +636,7 @@ async fn slow_subscriber_receives_resync_before_replay() -> Result<()> {
     let f = Fixture::new(None).await?;
     let folder = f.folder()?;
     let (mut ws, client) = f.socket(None).await?;
+    let mut probe = f.host.hub.0.subscribe();
     let result: Result<()> = async {
         let exited = f
             .invoke(
@@ -592,10 +646,10 @@ async fn slow_subscriber_receives_resync_before_replay() -> Result<()> {
             .header("X-Marisa-Web-Client-Id", &client)
             .send()
             .await?;
-        assert_eq!(exited.headers()["x-marisa-resync-seq"], "0");
+        anyhow::ensure!(exited.headers()["x-marisa-resync-seq"] == "0");
         let exited_id = parse(exited).await?["data"]["id"]
             .as_str()
-            .unwrap()
+            .context("missing exited terminal id")?
             .to_owned();
         let live = f
             .invoke(
@@ -605,21 +659,48 @@ async fn slow_subscriber_receives_resync_before_replay() -> Result<()> {
             .header("X-Marisa-Web-Client-Id", &client)
             .send()
             .await?;
-        assert_eq!(live.headers()["x-marisa-resync-seq"], "0");
+        anyhow::ensure!(live.headers()["x-marisa-resync-seq"] == "0");
         let live_id = parse(live).await?["data"]["id"]
             .as_str()
-            .unwrap()
+            .context("missing live terminal id")?
             .to_owned();
+
+        // Wait for the shell to finish startup (and answer Windows ConPTY's
+        // initial cursor query if emitted) before exiting without yielding.
+        let mut boot_output = String::new();
+        let mut answered_dsr = false;
+        let _ = timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = probe.recv().await {
+                if ev.name != "marisa://terminal-output" || ev.payload["terminalId"] != exited_id {
+                    continue;
+                }
+                if let Some(data) = ev.payload["data"].as_str() {
+                    boot_output.push_str(data);
+                    if !answered_dsr && boot_output.contains("\x1b[6n") {
+                        answered_dsr = true;
+                        let _ = f
+                            .host
+                            .core
+                            .write_terminal(&exited_id, "\x1b[1;1R".into())
+                            .await;
+                        continue;
+                    }
+                    if !strip_ansi(&boot_output).trim().is_empty() {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
 
         // Exit the first terminal without yielding to the current-thread runtime,
         // then overflow the broadcast buffer so its terminal-closed event is
         // evicted before the WebSocket task consumes it.
-        let mut probe = f.host.hub.0.subscribe();
         f.host
             .core
             .write_terminal(&exited_id, "exit\r".into())
             .await?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut saw_closed = false;
         while std::time::Instant::now() < deadline {
             match probe.try_recv() {
@@ -637,15 +718,15 @@ async fn slow_subscriber_receives_resync_before_replay() -> Result<()> {
                 Err(err) => return Err(err.into()),
             }
         }
-        assert!(saw_closed, "expected PTY to emit terminal-closed");
-        assert!(!f.host.core.has_terminal(&exited_id));
-        assert!(
+        anyhow::ensure!(saw_closed, "expected PTY to emit terminal-closed");
+        anyhow::ensure!(!f.host.core.has_terminal(&exited_id));
+        anyhow::ensure!(
             f.host
                 .state
                 .lock()
                 .clients
                 .get(&client)
-                .unwrap()
+                .context("missing client")?
                 .terminals
                 .contains_key(&exited_id),
             "WS task should not have consumed terminal-closed before lag burst"
@@ -958,64 +1039,145 @@ async fn terminal_streams_match_source_only_on_the_owning_socket() -> Result<()>
         sockets.push((f.socket(Some(grant)).await?, grant));
     }
 
-    let desktop = f
-        .host
-        .core
-        .open_terminal(crate::db::id(), &folder, 80, 24)
-        .await?;
-    let mut web = Vec::new();
-    for ((_, client), grant) in &sockets {
-        web.push(f.terminal(&folder, grant, client).await?);
-    }
-    for id in web.iter().chain([&desktop.id]) {
-        f.host
+    let result: Result<()> = async {
+        let desktop = f
+            .host
             .core
-            .write_terminal(id, format!("echo {id}\r"))
+            .open_terminal(crate::db::id(), &folder, 80, 24)
             .await?;
-        f.host.core.write_terminal(id, "exit\r".into()).await?;
-    }
-    // Record every source frame, including the prompt and the final close. A
-    // common marker then delimits the same interval on all three real sockets.
-    let mut expected: HashMap<String, Vec<Value>> = HashMap::new();
-    let mut closed = HashSet::new();
-    timeout(Duration::from_secs(10), async {
-        while closed.len() < 4 {
-            let event = source.recv().await?;
-            if !matches!(
-                event.name.as_str(),
-                "marisa://terminal-output" | "marisa://terminal-closed"
-            ) {
-                continue;
-            }
-            let id = event.payload["terminalId"].as_str().unwrap().to_owned();
-            if event.name == "marisa://terminal-closed" {
-                closed.insert(id.clone());
-            }
-            expected
-                .entry(id)
-                .or_default()
-                .push(json!({"type":"event", "event":event.name, "payload":event.payload}));
+        let mut web = Vec::new();
+        for ((_, client), grant) in &sockets {
+            web.push(f.terminal(&folder, grant, client).await?);
         }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
-    (f.host.core.events())("marisa://stream-test-end", Value::Null)?;
-    for (((mut socket, _), _), id) in sockets.into_iter().zip(web) {
-        let mut got = Vec::new();
-        loop {
-            let frame = next_frame(&mut socket).await?;
-            if frame["event"] == "marisa://stream-test-end" {
-                break;
+        let all_ids: Vec<String> = web.iter().cloned().chain([desktop.id.clone()]).collect();
+        // Record every source frame, including the prompt and the final close. A
+        // common marker then delimits the same interval on all three real sockets.
+        let mut expected: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut seen_output: HashMap<String, String> = HashMap::new();
+        let mut dsr_answered = HashSet::new();
+        let mut sent_commands = HashSet::new();
+        let mut closed = HashSet::new();
+
+        // Wait briefly for each shell to print its initial prompt (and reply to
+        // Windows ConPTY's initial cursor query if emitted) before writing.
+        let _ = timeout(Duration::from_secs(5), async {
+            while sent_commands.len() < all_ids.len() {
+                let event = source.recv().await?;
+                if !matches!(
+                    event.name.as_str(),
+                    "marisa://terminal-output" | "marisa://terminal-closed"
+                ) {
+                    continue;
+                }
+                let id = event.payload["terminalId"]
+                    .as_str()
+                    .context("missing terminalId")?
+                    .to_owned();
+                expected
+                    .entry(id.clone())
+                    .or_default()
+                    .push(json!({"type":"event", "event":event.name, "payload":event.payload}));
+                if event.name == "marisa://terminal-closed" {
+                    closed.insert(id.clone());
+                    sent_commands.insert(id);
+                    continue;
+                }
+                if let Some(data) = event.payload["data"].as_str() {
+                    let buf = seen_output.entry(id.clone()).or_default();
+                    buf.push_str(data);
+                    if !dsr_answered.contains(&id) && buf.contains("\x1b[6n") {
+                        dsr_answered.insert(id.clone());
+                        let _ = f.host.core.write_terminal(&id, "\x1b[1;1R".into()).await;
+                        continue;
+                    }
+                    if !sent_commands.contains(&id) && !strip_ansi(buf).trim().is_empty() {
+                        sent_commands.insert(id.clone());
+                        f.host
+                            .core
+                            .write_terminal(&id, format!("echo {id}\r"))
+                            .await?;
+                        f.host.core.write_terminal(&id, "exit\r".into()).await?;
+                    }
+                }
             }
-            got.push(frame);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+
+        for id in &all_ids {
+            if sent_commands.insert(id.clone()) {
+                f.host
+                    .core
+                    .write_terminal(id, format!("echo {id}\r"))
+                    .await?;
+                f.host.core.write_terminal(id, "exit\r".into()).await?;
+            }
         }
-        assert_eq!(got, expected[&id]);
-        assert!(got.iter().any(|v| v["event"] == "marisa://terminal-output"
-            && v["payload"]["data"].as_str().unwrap().contains(&id)));
-        socket.close(None).await?;
+
+        timeout(Duration::from_secs(20), async {
+            while closed.len() < all_ids.len() {
+                let event = source.recv().await?;
+                if !matches!(
+                    event.name.as_str(),
+                    "marisa://terminal-output" | "marisa://terminal-closed"
+                ) {
+                    continue;
+                }
+                let id = event.payload["terminalId"]
+                    .as_str()
+                    .context("missing terminalId")?
+                    .to_owned();
+                if event.name == "marisa://terminal-closed" {
+                    closed.insert(id.clone());
+                } else if let Some(data) = event.payload["data"].as_str() {
+                    let buf = seen_output.entry(id.clone()).or_default();
+                    buf.push_str(data);
+                    if !dsr_answered.contains(&id) && buf.contains("\x1b[6n") {
+                        dsr_answered.insert(id.clone());
+                        let _ = f.host.core.write_terminal(&id, "\x1b[1;1R".into()).await;
+                        let _ = f
+                            .host
+                            .core
+                            .write_terminal(&id, format!("echo {id}\r"))
+                            .await;
+                        let _ = f.host.core.write_terminal(&id, "exit\r".into()).await;
+                    }
+                }
+                expected
+                    .entry(id)
+                    .or_default()
+                    .push(json!({"type":"event", "event":event.name, "payload":event.payload}));
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        (f.host.core.events())("marisa://stream-test-end", Value::Null)?;
+        for (((mut socket, _), _), id) in sockets.into_iter().zip(web) {
+            let mut got = Vec::new();
+            loop {
+                let frame = next_frame(&mut socket).await?;
+                if frame["event"] == "marisa://stream-test-end" {
+                    break;
+                }
+                got.push(frame);
+            }
+            anyhow::ensure!(got == expected[&id], "socket frames mismatch for {id}");
+            let combined: String = got
+                .iter()
+                .filter(|v| v["event"] == "marisa://terminal-output")
+                .filter_map(|v| v["payload"]["data"].as_str())
+                .collect();
+            anyhow::ensure!(
+                strip_ansi(&combined).contains(&id),
+                "missing terminal echo for {id}: {combined:?}"
+            );
+            let _ = timeout(Duration::from_secs(5), socket.close(None)).await;
+        }
+        Ok(())
     }
+    .await;
     f.host.shutdown().await;
-    Ok(())
+    result
 }
 
 #[tokio::test]

@@ -8,10 +8,10 @@ import type {
 } from "@marisa/shared";
 import {
   bindMessageEntryId,
+  collectConfirmedResyncStatuses,
   evaluateHistoryLoadGuard,
   resolveAssistantMessageActions,
   resolvePersistedForkTarget,
-  resolveWinningProjectSessionSnapshots,
   selectStaleTurnSessionsAfterResync,
 } from "../messageActions";
 import { ChatPane } from "../../components/ChatPane";
@@ -667,54 +667,47 @@ describe("resolvePersistedForkTarget & bindMessageEntryId", () => {
     });
     expect(stale).toEqual(["finished-offline", "usage-only-speed"]);
 
-    // Per-project snapshot selection picks strictly the single highest fetchedSeq per project:
-    // 1. Even if project-2 delayed the tree batch, project-1's newer active-project read (seq 2, idle)
-    //    beats project-1's older tree read (seq 1, running).
-    // 2. A deleted session present only in the losing snapshot (seq 1, running) is dropped completely
-    //    instead of surviving in confirmedStatuses.
-    const resolved = resolveWinningProjectSessionSnapshots({
-      activeProjectId: "proj-1",
-      activeProjectSnapshot: {
-        fetchedSeq: 2,
-        sessions: [{ id: "s1", status: "idle" }],
-      },
-      treeSnapshotsByProject: {
+    // Collecting confirmed resync statuses reads strictly the latest applied snapshot per project
+    // newer than startFetchSeq, skipping unrefreshed projects and excluding sessions omitted by the winner.
+    const confirmed = collectConfirmedResyncStatuses({
+      projectIds: ["proj-1", "proj-2", "proj-failed"],
+      startFetchSeq: 5,
+      latestByProject: {
         "proj-1": {
-          fetchedSeq: 1,
+          fetchedSeq: 7,
           sessions: [
-            { id: "s1", status: "running" },
-            { id: "s-deleted", status: "running" },
+            { id: "s1", status: "idle" },
+            { id: "s-new", status: "idle" },
           ],
         },
         "proj-2": {
-          fetchedSeq: 3,
+          fetchedSeq: 6,
           sessions: [{ id: "s2", status: "idle" }],
         },
-      },
-    });
-    expect(resolved.activeProjectWonByTree).toBe(false);
-    expect(resolved.confirmedStatuses.get("s1")).toBe("idle");
-    expect(resolved.confirmedStatuses.has("s-deleted")).toBe(false);
-    expect(resolved.confirmedStatuses.get("s2")).toBe("idle");
-    expect(resolved.confirmedProjectIds.has("proj-1")).toBe(true);
-    expect(resolved.confirmedProjectIds.has("proj-2")).toBe(true);
-
-    // Conversely, if the tree read for proj-1 resolved later (seq 4) or active-project failed, tree wins.
-    const resolvedTreeWins = resolveWinningProjectSessionSnapshots({
-      activeProjectId: "proj-1",
-      activeProjectSnapshot: {
-        fetchedSeq: 2,
-        sessions: [{ id: "s1", status: "running" }],
-      },
-      treeSnapshotsByProject: {
-        "proj-1": {
-          fetchedSeq: 4,
-          sessions: [{ id: "s1", status: "idle" }],
+        "proj-failed": {
+          fetchedSeq: 4, // predates startFetchSeq -> must NOT be treated as confirmed
+          sessions: [{ id: "s-stale", status: "running" }],
         },
       },
     });
-    expect(resolvedTreeWins.activeProjectWonByTree).toBe(true);
-    expect(resolvedTreeWins.confirmedStatuses.get("s1")).toBe("idle");
+    expect(confirmed.allProjectsConfirmed).toBe(false);
+    expect(confirmed.confirmedProjectIds.has("proj-1")).toBe(true);
+    expect(confirmed.confirmedProjectIds.has("proj-2")).toBe(true);
+    expect(confirmed.confirmedProjectIds.has("proj-failed")).toBe(false);
+    expect(confirmed.confirmedStatuses.get("s1")).toBe("idle");
+    expect(confirmed.confirmedStatuses.get("s-new")).toBe("idle");
+    expect(confirmed.confirmedStatuses.has("s-deleted")).toBe(false);
+    expect(confirmed.confirmedStatuses.has("s-stale")).toBe(false);
+
+    const allConfirmed = collectConfirmedResyncStatuses({
+      projectIds: ["proj-1", "proj-2"],
+      startFetchSeq: 5,
+      latestByProject: {
+        "proj-1": { fetchedSeq: 7, sessions: [{ id: "s1", status: "idle" }] },
+        "proj-2": { fetchedSeq: 6, sessions: [{ id: "s2", status: "idle" }] },
+      },
+    });
+    expect(allConfirmed.allProjectsConfirmed).toBe(true);
   });
 });
 

@@ -1158,15 +1158,10 @@ async fn remove_folder_emits_sessions_change_and_unknown_ws_terminal_write_retur
     let f = Fixture::new(None).await?;
     let folder = f.folder()?;
     let project_id = f.host.core.folder(&folder)?.project_id;
-    let create = f
-        .invoke(
-            "create_session",
-            json!({"input":{"projectId":project_id,"scope":"folder","folderId":folder}}),
-        )
-        .send()
-        .await?;
-    assert_eq!(create.status(), 200);
-    assert_eq!(parse(create).await?["ok"], true);
+    let session = f.host.core.db.session(
+        &json!({"projectId":project_id,"scope":"folder","folderId":folder}),
+        None,
+    )?;
     let (mut ws, _) = f.socket(None).await?;
 
     let removed = f
@@ -1176,10 +1171,7 @@ async fn remove_folder_emits_sessions_change_and_unknown_ws_terminal_write_retur
     assert_eq!(removed.status(), 200);
     let body = parse(removed).await?;
     assert_eq!(body["ok"], true);
-    assert_eq!(
-        body["data"]["deletedSessionIds"].as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(body["data"]["deletedSessionIds"], json!([session["id"]]));
 
     let mut scopes = Vec::new();
     while scopes.len() < 2 {

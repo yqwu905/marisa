@@ -231,6 +231,62 @@ export function hasInheritedHeadersAcrossOrigin(draft: McpServerDraft): boolean 
   });
 }
 
+export function hasJsonCrossOriginInheritedHeaders(
+  jsonText: string,
+  existingServers: McpServerEntryConfig[]
+): boolean {
+  const trimmed = jsonText.replace(/^\uFEFF/, "").trim();
+  if (!trimmed) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return false;
+  }
+  const root = parsed as Record<string, unknown>;
+  const map = "mcpServers" in root ? root.mcpServers : root;
+  if (!map || typeof map !== "object" || Array.isArray(map)) {
+    return false;
+  }
+  const byName = new Map(existingServers.map((s) => [s.name, s]));
+  for (const [name, raw] of Object.entries(map as Record<string, unknown>)) {
+    const existing = byName.get(name);
+    if (
+      !existing ||
+      existing.transport !== "http" ||
+      !existing.url ||
+      !existing.headers
+    ) {
+      continue;
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.url !== "string") continue;
+    const prevOrigin = getHttpOrigin(existing.url);
+    const nextOrigin = getHttpOrigin(obj.url);
+    if (!prevOrigin || !nextOrigin || prevOrigin === nextOrigin) continue;
+    if (!obj.headers || typeof obj.headers !== "object" || Array.isArray(obj.headers)) {
+      continue;
+    }
+    const prevEntries = Object.entries(existing.headers);
+    if (prevEntries.length === 0) continue;
+    const carries = Object.entries(obj.headers as Record<string, unknown>).some(
+      ([key, val]) =>
+        typeof val === "string" &&
+        prevEntries.some(
+          ([origKey, origVal]) =>
+            origKey.trim().toLowerCase() === key.trim().toLowerCase() &&
+            origVal === val
+        )
+    );
+    if (carries) return true;
+  }
+  return false;
+}
+
 export function normalizeMcpNamespace(name: string): string {
   return name.replace(/-/g, "_");
 }
@@ -433,9 +489,12 @@ export function reconcileMcpJsonApplyCompletion(params: {
   currentSelectionSeq: number;
   originJsonVersion: number;
   currentJsonVersion: number;
-}): boolean {
-  return (
-    params.currentSelectionSeq === params.originSelectionSeq &&
-    params.currentJsonVersion === params.originJsonVersion
-  );
+}): "ignore" | "reset_to_saved" | "advance_base_revision" {
+  if (params.currentSelectionSeq !== params.originSelectionSeq) {
+    return "ignore";
+  }
+  if (params.currentJsonVersion === params.originJsonVersion) {
+    return "reset_to_saved";
+  }
+  return "advance_base_revision";
 }

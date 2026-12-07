@@ -19,6 +19,7 @@ import {
   filterSkills,
   formatMcpEndpoint,
   hasInheritedHeadersAcrossOrigin,
+  hasJsonCrossOriginInheritedHeaders,
   keyValueRowsToRecord,
   mcpServerToDraft,
   reconcileMcpDeleteCompletion,
@@ -205,6 +206,34 @@ describe("skillsAndMcp helpers", () => {
     };
     expect(hasInheritedHeadersAcrossOrigin(reenteredHeader)).toBe(false);
     expect(buildSaveMcpServerInput(reenteredHeader, ["docs"]).error).toBeNull();
+
+    // JSON editor cross-origin inherited header detection
+    expect(
+      hasJsonCrossOriginInheritedHeaders(
+        JSON.stringify({
+          mcpServers: {
+            docs: {
+              url: "https://new.example.com/mcp",
+              headers: { authorization: "Bearer secret-token" },
+            },
+          },
+        }),
+        [savedHttp]
+      )
+    ).toBe(true);
+    expect(
+      hasJsonCrossOriginInheritedHeaders(
+        JSON.stringify({
+          mcpServers: {
+            docs: {
+              url: "https://new.example.com/mcp",
+              headers: { Authorization: "Bearer fresh-token" },
+            },
+          },
+        }),
+        [savedHttp]
+      )
+    ).toBe(false);
   });
 
   it("round-trips McpServerEntryConfig through draft and formats endpoints", () => {
@@ -310,7 +339,7 @@ describe("skillsAndMcp helpers", () => {
       })
     ).toBe(true);
 
-    // Delayed JSON apply while user continued editing -> do not wipe editor
+    // Delayed JSON apply while user continued editing -> preserve edits and advance base revision
     expect(
       reconcileMcpJsonApplyCompletion({
         originSelectionSeq: 2,
@@ -318,12 +347,31 @@ describe("skillsAndMcp helpers", () => {
         originJsonVersion: 7,
         currentJsonVersion: 8,
       })
-    ).toBe(false);
+    ).toBe("advance_base_revision");
+    expect(
+      reconcileMcpJsonApplyCompletion({
+        originSelectionSeq: 2,
+        currentSelectionSeq: 2,
+        originJsonVersion: 7,
+        currentJsonVersion: 7,
+      })
+    ).toBe("reset_to_saved");
+    expect(
+      reconcileMcpJsonApplyCompletion({
+        originSelectionSeq: 2,
+        currentSelectionSeq: 3,
+        originJsonVersion: 7,
+        currentJsonVersion: 7,
+      })
+    ).toBe("ignore");
   });
 
   it("enforces production-parity validation in browser-preview mocks", async () => {
     const skillsOverview = await invokeCmd("get_skills_overview", {});
     const commitSkill = skillsOverview.skills.find((s) => s.name === "commit")!;
+    const readOnlySkill = skillsOverview.skills.find(
+      (s) => s.name === "readonly-guide"
+    )!;
     expect(commitSkill.supportingFiles).toContain("checklist.md");
 
     const checklist = await invokeCmd("read_skill_content", {
@@ -337,11 +385,52 @@ describe("skillsAndMcp helpers", () => {
       invokeCmd("read_skill_content", { id: commitSkill.id, relativePath: ".env" })
     ).rejects.toThrow();
     await expect(
+      invokeCmd("read_skill_content", { id: commitSkill.id, relativePath: "Skill.MD" })
+    ).rejects.toThrow();
+    await expect(
+      invokeCmd("read_skill_content", {
+        id: commitSkill.id,
+        relativePath: "NODE_MODULES/a.js",
+      })
+    ).rejects.toThrow();
+    await expect(
       invokeCmd("read_skill_content", { id: commitSkill.id, relativePath: "missing.md" })
+    ).rejects.toThrow();
+
+    // Production parity: reject read-only edit, invalid frontmatter edit, and non-deletable delete
+    await expect(
+      invokeCmd("update_skill", {
+        input: {
+          id: readOnlySkill.id,
+          content: "---\nname: readonly-guide\ndescription: x\n---\nbody",
+        },
+      })
+    ).rejects.toThrow();
+    await expect(
+      invokeCmd("update_skill", {
+        input: { id: commitSkill.id, content: "missing frontmatter" },
+      })
+    ).rejects.toThrow();
+    await expect(
+      invokeCmd("delete_skill", { id: readOnlySkill.id })
     ).rejects.toThrow();
 
     const mcpBefore = await invokeCmd("get_mcp_settings", {});
     expect(mcpBefore.revision).toBeTruthy();
+
+    // Reject typed save with contradictory stdio + HTTP fields
+    await expect(
+      invokeCmd("save_mcp_server", {
+        input: {
+          name: "mixed-typed",
+          transport: "http",
+          enabled: true,
+          exposure: "direct",
+          url: "https://example.com/mcp",
+          command: "npx",
+        },
+      })
+    ).rejects.toThrow();
 
     // Reject legacy SSE
     await expect(
@@ -369,7 +458,15 @@ describe("skillsAndMcp helpers", () => {
       })
     ).rejects.toThrow();
 
-    // Reject stale expectedRevision on replace
+    // Reject missing or stale expectedRevision on replace
+    await expect(
+      invokeCmd("import_mcp_json", {
+        input: {
+          mode: "replace",
+          json: JSON.stringify({ mcpServers: {} }),
+        },
+      })
+    ).rejects.toThrow();
     await expect(
       invokeCmd("import_mcp_json", {
         input: {
@@ -379,6 +476,35 @@ describe("skillsAndMcp helpers", () => {
         },
       })
     ).rejects.toThrow();
+
+    // Cross-origin JSON merge rejects unchanged inherited headers unless confirmed
+    const savedRemote = await invokeCmd("save_mcp_server", {
+      input: {
+        name: "remote-json-check",
+        transport: "http",
+        enabled: true,
+        exposure: "deferred",
+        url: "https://a.example.com/mcp",
+        headers: { Authorization: "Bearer secret" },
+      },
+    });
+    expect(savedRemote.servers.some((s) => s.name === "remote-json-check")).toBe(true);
+    await expect(
+      invokeCmd("import_mcp_json", {
+        input: {
+          mode: "merge",
+          json: JSON.stringify({
+            mcpServers: {
+              "remote-json-check": {
+                url: "https://b.example.com/mcp",
+                headers: { Authorization: "Bearer secret" },
+              },
+            },
+          }),
+        },
+      })
+    ).rejects.toThrow();
+    await invokeCmd("delete_mcp_server", { name: "remote-json-check" });
 
     // Test connection reports failed and needs_auth states accurately
     const failedTest = await invokeCmd("test_mcp_server", {
@@ -631,6 +757,48 @@ describe("skillsAndMcp helpers", () => {
     expect(mcpJsonConflictHtml).toContain("配置已更新");
     expect(mcpJsonConflictHtml).toContain("重新加载");
     assertNoExplanatoryCopy(mcpJsonConflictHtml);
+
+    const mcpJsonCrossOriginHtml = renderToStaticMarkup(
+      React.createElement(McpSettingsPanel, {
+        ...mcpCallbacks,
+        initialState: {
+          overview: mcpOverview,
+          loading: false,
+          panelMode: { kind: "json" },
+          jsonMode: "replace",
+          jsonText: JSON.stringify({
+            mcpServers: {
+              docs: {
+                url: "https://other.example.com/mcp",
+                headers: { Authorization: "Bearer token" },
+              },
+            },
+          }),
+          jsonBaseRevision: "rev-2",
+          jsonDirty: true,
+        },
+      })
+    );
+    expect(mcpJsonCrossOriginHtml).toContain("地址源已变更");
+    expect(mcpJsonCrossOriginHtml).toContain("沿用原请求头");
+    assertNoExplanatoryCopy(mcpJsonCrossOriginHtml);
+
+    // Replace apply button stays disabled before a base revision has loaded
+    const mcpJsonUnloadedHtml = renderToStaticMarkup(
+      React.createElement(McpSettingsPanel, {
+        ...mcpCallbacks,
+        initialState: {
+          overview: null,
+          loading: true,
+          panelMode: { kind: "json" },
+          jsonMode: "replace",
+          jsonText: '{"mcpServers":{}}',
+          jsonBaseRevision: null,
+        },
+      })
+    );
+    expect(mcpJsonUnloadedHtml).toMatch(/<button[^>]*type="submit"[^>]*disabled=""/);
+    assertNoExplanatoryCopy(mcpJsonUnloadedHtml);
 
     const sampleSettings: AppSettings = {
       defaultUpstreamProxyMode: "system",

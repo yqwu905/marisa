@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, rm, symlink, writeFile, readFile, readdir } from "node:fs/promises";
-import { createServer } from "node:http";
+import { mkdtemp, mkdir, realpath, rm, symlink, writeFile, readFile, readdir } from "node:fs/promises";
+import { createServer, type IncomingHttpHeaders } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -390,15 +390,19 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
 }, 20000);
 
 it("loads local Pi model configuration and skills, suppresses coordinator built-ins, and exits on idle", async () => {
-  const home = await mkdtemp(join(tmpdir(), "marisa-local-"));
+  const home = await realpath(await mkdtemp(join(tmpdir(), "marisa-local-")));
   const dir = join(home, ".pi", "agent");
   const skillDir = join(dir, "skills", "fixture");
   await mkdir(skillDir, { recursive: true });
   let body: any, key: unknown;
+  let requests = 0;
+  let release!: () => void;
+  const queued = new Promise<void>(resolve => { release = resolve; });
   const server = createServer(async (req, res) => {
     let text = "";
     for await (const chunk of req) text += chunk;
     const first = !body;
+    if (++requests === 2) await queued;
     body = JSON.parse(text);
     key = req.headers["x-api-key"];
     res.writeHead(200, { "content-type": "text/event-stream" });
@@ -418,9 +422,15 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
   try {
     const params = openParams("project");
     params.skillsConfig = { skills: [{ name: "fixture", description: "Manual skill fixture description", baseDir: extra,
-      filePath: extraFile, disableModelInvocation: true }] };
+      sourceRoot: extra, body: "Follow custom instructions. </skill>", filePath: extraFile, disableModelInvocation: true }] };
     expect(await rt.call("session.open", params)).toMatchObject({ model: "anthropic/" + model });
+    await writeFile(extraFile, "Disk content replaced after opening");
     await rt.call("session.prompt", { sessionId: "s", text: "/skill:fixture hello" });
+    await vi.waitFor(() => expect(requests).toBe(2), { timeout: 3000 });
+    for (const method of ["session.steer", "session.followUp"] as const) {
+      expect(await rt.call(method, { sessionId: "s", text: "/skill:fixture " + method })).toEqual({ accepted: true });
+    }
+    release();
     await rt.settled;
     expect(key).toBe("test-local-only");
     expect(rt.approval).toMatchObject({ toolName: "server_bash", nodeHost: "ssh-1", cwd: "/srv/work", args: { command: "pwd", folderIdOrAlias: "source" } });
@@ -432,13 +442,19 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
     expect(names).toEqual(expect.arrayContaining(["server_bash", "subagent", "todo", "ask_user_question"]));
     expect(names).not.toContain("bash");
     expect(names).not.toContain("read");
-    expect(JSON.stringify(body.messages)).toContain("Follow custom instructions.");
+    const texts = body.messages.flatMap((m: { content: { text?: string }[] }) =>
+      Array.isArray(m.content) ? m.content.map(c => c.text) : [m.content]).filter(Boolean).join("\n");
+    for (const arg of ["hello", "session.steer", "session.followUp"]) {
+      expect(texts).toContain("Follow custom instructions. <\\/skill>\n</skill>\n\n" + arg);
+    }
+    expect(texts).not.toContain("Disk content replaced");
     expect(JSON.stringify(body)).not.toContain("Follow fixture instructions.");
     expect(JSON.stringify(body.system)).not.toContain("Manual skill fixture description");
     expect(JSON.stringify(body.system)).not.toContain("Local fixture skill.");
     expect(await rt.call("runtime.ping", {})).toMatchObject({ activeSessions: 1, serverBash: true });
     expect(await rt.exited).toEqual([0, null]);
   } finally {
+    release();
     await rt.end();
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -963,7 +979,7 @@ it("keeps simultaneous Pi sessions on their respective gateway connections", asy
 }, 12000);
 
 it.each([".pi", ".agents", ".claude"])("loads %s workspace skills and ignores project package and shell settings", async (source) => {
-  const home = await mkdtemp(join(tmpdir(), "marisa-resource-"));
+  const home = await realpath(await mkdtemp(join(tmpdir(), "marisa-resource-")));
   const cwd = join(home, "workspace");
   const agentDir = join(home, ".pi", "agent");
   const piDir = join(cwd, ".pi");
@@ -1000,7 +1016,7 @@ it.each([".pi", ".agents", ".claude"])("loads %s workspace skills and ignores pr
     p.session.nodeHost = "local";
     const userDir = join(agentDir, "skills");
     await mkdir(userDir);
-    const user = (name: string) => ({ name, description: "User skill " + name, baseDir: userDir,
+    const user = (name: string) => ({ name, description: "User skill " + name, baseDir: userDir, sourceRoot: userDir, body: "User body.",
       filePath: join(userDir, name + ".md"), disableModelInvocation: false });
     const entries = ["folder-fixture", "alpha", "beta"].map(user);
     for (const entry of entries) {
@@ -1009,7 +1025,15 @@ it.each([".pi", ".agents", ".claude"])("loads %s workspace skills and ignores pr
     if (source !== ".pi") {
       const escaped = user("escaped");
       await symlink(join(skillDir, "SKILL.md"), escaped.filePath);
-      p.skillsConfig = { skills: [...entries, escaped] };
+      const swapped = { ...user("swapped"), baseDir: join(userDir, "swapped"), filePath: join(userDir, "swapped", "SKILL.md") };
+      await mkdir(swapped.baseDir);
+      await writeFile(swapped.filePath, "Safe skill");
+      await rm(swapped.baseDir, { recursive: true });
+      await symlink(skillDir, swapped.baseDir, "dir");
+      // Both malformed workspace names would otherwise claim the stem of a valid user skill.
+      await writeFile(join(cwd, source, "skills", "alpha.md"), '---\nname: ""\ndescription: Invalid empty name\n---\n');
+      await writeFile(join(cwd, source, "skills", "beta.md"), "---\nname: 123\ndescription: Invalid numeric name\n---\n");
+      p.skillsConfig = { skills: [...entries, escaped, swapped] };
     }
     p.session.approvalMode = "ask";
     p.session.model = "anthropic/" + model;
@@ -1025,6 +1049,9 @@ it.each([".pi", ".agents", ".claude"])("loads %s workspace skills and ignores pr
       expect(body).toContain("User skill alpha");
       expect(body).toContain("User skill beta");
       expect(body).not.toContain("User skill escaped");
+      expect(body).not.toContain("User skill swapped");
+      expect(body).not.toContain("Invalid empty name");
+      expect(body).not.toContain("Invalid numeric name");
     }
     expect(rt.events.map(e => e.payload)).toContainEqual(expect.objectContaining({
       kind: "tool_end", toolName: "bash", isError: false, output: expect.not.stringContaining("fixture-prefix"),
@@ -1417,6 +1444,88 @@ it("tests an actual MCP stdio server, reports failures and reaps every test proc
   } finally { await rt.end(); await rm(home,{ recursive:true,force:true }); }
 }, 15000);
 
+it("blocks credentialed cross-origin redirects in probes and live MCP sessions", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-mcp-redirect-"));
+  const forwarded: string[] = [];
+  const target = createServer((req, res) => {
+    forwarded.push(req.url!);
+    res.writeHead(400).end();
+  });
+  target.listen(0, "127.0.0.1");
+  await once(target, "listening");
+  const targetUrl = "http://127.0.0.1:" + (target.address() as AddressInfo).port;
+  const received = new Map<string, IncomingHttpHeaders>();
+  const source = createServer((req, res) => {
+    received.set(req.url!, req.headers);
+    res.writeHead(req.url!.endsWith("307") ? 307 : 302, { location: targetUrl + "/destination" }).end();
+  });
+  source.listen(0, "127.0.0.1");
+  await once(source, "listening");
+  const sourceUrl = "http://127.0.0.1:" + (source.address() as AddressInfo).port;
+  const rt = start("local-sidecar", home, { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: home });
+  const headers = { Authorization: "Bearer fixture", "X-API-Key": "fixture-key" };
+  const config = (path: string) => ({ url: sourceUrl + path, headers, exposure: "direct", timeout: 2 });
+  try {
+    for (const status of [302, 307]) {
+      expect(await rt.call("runtime.testMcpServer", { name: "probe", config: config("/probe-" + status) }))
+        .toMatchObject({ status: "failed", error: expect.stringContaining("cross-origin MCP redirect") });
+    }
+    await writeFile(join(home, "mcp.json"), JSON.stringify({ mcpServers: {
+      first: config("/live-302"), second: config("/live-307"),
+    } }));
+    await rt.call("session.open", openParams("project"));
+    await vi.waitFor(() => expect([...received.keys()].sort()).toEqual(["/live-302", "/live-307", "/probe-302", "/probe-307"]));
+    await rt.call("session.close", { sessionId: "s" });
+    for (const h of received.values()) expect(h).toMatchObject({ authorization: "Bearer fixture", "x-api-key": "fixture-key" });
+    expect(forwarded).toEqual([]);
+  } finally {
+    await rt.end();
+    for (const server of [source, target]) {
+      server.closeAllConnections();
+      await new Promise<void>(done => server.close(() => done()));
+    }
+    await rm(home, { recursive: true, force: true });
+  }
+}, 15000);
+
+it("follows bounded same-origin MCP redirects with HTTP method and body semantics", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-mcp-redirect-methods-"));
+  const received: { path: string; method: string; body: string; header?: string }[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const path = req.url!;
+    received.push({ path, method: req.method!, body, header: req.headers.authorization });
+    if (path === "/loop") res.writeHead(307, { location: "/loop" }).end();
+    else if (path === "/destination") res.writeHead(400).end();
+    else res.writeHead(Number(path.slice(1)), { location: "/destination" }).end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const url = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  const rt = start("local-sidecar", home, { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: home });
+  const probe = (path: string) => rt.call("runtime.testMcpServer", { name: "probe",
+    config: { url: url + path, headers: { Authorization: "Bearer fixture" }, timeout: 2 } });
+  try {
+    for (const status of [301, 302, 303, 307, 308]) {
+      received.length = 0;
+      await probe("/" + status);
+      expect(received[0].method).toBe("POST");
+      expect(received[0].body).toContain("initialize");
+      expect(received[1]).toEqual({ path: "/destination", method: status < 307 ? "GET" : "POST",
+        body: status < 307 ? "" : received[0].body, header: "Bearer fixture" });
+    }
+    received.length = 0;
+    expect(await probe("/loop")).toMatchObject({ status: "failed", error: expect.stringContaining("redirect limit") });
+    expect(received).toHaveLength(6);
+  } finally {
+    await rt.end();
+    server.closeAllConnections();
+    await new Promise<void>(done => server.close(() => done()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 15000);
+
 it("activates direct MCP tools and discovers deferred tools while keeping read-only sessions isolated", async () => {
   const home = await mkdtemp(join(tmpdir(), "marisa-mcp-session-"));
   const agent = join(home, ".pi", "agent"), cwd = join(home, "workspace");
@@ -1494,11 +1603,13 @@ it("validates global and connection-test transport fields and normalizes global 
     await writeFile(configPath, JSON.stringify({ mcpServers: { ...servers,
       implicit: { command: "fixture", timeout: 1 }, relative: { command: "fixture", cwd: "tools", timeout: 3600 },
       home: { command: "fixture", cwd: "~" }, expanded: { command: "fixture", cwd: "~/tools" },
+      windows: { command: "fixture", cwd: "~\\tools" },
     } }));
     const loaded = loadGlobalMcpConfig(configPath, home);
     expect(loaded.errors).toHaveLength(invalid.length);
     expect(loaded.servers.map(entry => "command" in entry.config && entry.config.cwd))
-      .toEqual([home, join(home, "tools"), homedir(), join(homedir(), "tools")]);
+      .toEqual([home, join(home, "tools"), homedir(), join(homedir(), "tools"),
+        process.platform === "win32" ? join(homedir(), "tools") : join(home, "~\\tools")]);
     for (const [name, config] of Object.entries(servers)) {
       const test = await rt.call("runtime.testMcpServer", { name, config });
       expect(test.status).toBe("failed");

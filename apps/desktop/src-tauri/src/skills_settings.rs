@@ -35,18 +35,19 @@ fn resolve(path: &str, base: &Path, home: Option<&Path>) -> PathBuf {
     }
 }
 
-pub(crate) struct Header {
+pub(crate) struct Header<'a> {
+    body: &'a str,
     pub name: String,
     pub description: String,
     pub disable_model_invocation: bool,
 }
-impl Header {
-    pub(crate) fn parse(path: &Path, content: &str) -> Result<Self> {
+impl<'a> Header<'a> {
+    pub(crate) fn parse(path: &Path, content: &'a str) -> Result<Self> {
         ensure!(
             content.len() as u64 <= MAX_BYTES && !content.contains('\0'),
             "技能文件必须是 256 KiB 以内的文本"
         );
-        let (header, _) = skill_frontmatter(content).context("缺少 YAML frontmatter")?;
+        let (header, body) = skill_frontmatter(content).context("缺少 YAML frontmatter")?;
         let yaml: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(header)?;
         let field = |key: &str| {
             yaml.get(key)
@@ -70,6 +71,7 @@ impl Header {
                 .context("无效的技能路径")?
         };
         Ok(Self {
+            body: body.trim(),
             name: name.to_owned(),
             description,
             disable_model_invocation: yaml
@@ -164,7 +166,12 @@ fn entries(dir: &Dir, path: &Path) -> Vec<PathBuf> {
         .flatten()
         .flatten()
         .map(|entry| entry.file_name())
-        .filter(|name| !name.to_string_lossy().starts_with('.') && name != "node_modules")
+        .filter(|name| {
+            let name = name.to_string_lossy();
+            !name.starts_with('.')
+                && !name.eq_ignore_ascii_case("node_modules")
+                && !name.eq_ignore_ascii_case("SKILL.md")
+        })
         .map(|name| path.join(name))
         .collect();
     children.sort();
@@ -211,8 +218,8 @@ fn eligible_support_path(path: &Path) -> bool {
         path.split(std::path::is_separator).all(|part| {
             !part.is_empty()
                 && !part.starts_with('.')
-                && part != "node_modules"
-                && part != "SKILL.md"
+                && !part.eq_ignore_ascii_case("node_modules")
+                && !part.eq_ignore_ascii_case("SKILL.md")
         })
     })
 }
@@ -376,7 +383,7 @@ impl SkillsSettings {
         let _lock = self.lock(false)?;
         let stored = self.load()?;
         let mut skills = Vec::new();
-        self.scan(&stored, false, |item, _| {
+        self.scan(&stored, false, |item, source_root, body| {
             let base = Path::new(&item.id)
                 .parent()
                 .expect("canonical skill file has a parent");
@@ -385,6 +392,8 @@ impl SkillsSettings {
                 description: item.description.clone(),
                 file_path: item.id.clone(),
                 base_dir: string(base),
+                source_root: string(source_root),
+                body: body.to_owned(),
                 disable_model_invocation: item.disable_model_invocation,
             });
         });
@@ -415,14 +424,14 @@ impl SkillsSettings {
         None
     }
     fn overview(&self, stored: &Stored, list_supporting: bool) -> SkillsOverview {
-        self.scan(stored, list_supporting, |_, _| {})
+        self.scan(stored, list_supporting, |_, _, _| {})
     }
 
     fn scan(
         &self,
         stored: &Stored,
         list_supporting: bool,
-        mut on_enabled: impl FnMut(&ManagedSkillItem, &str),
+        mut on_enabled: impl FnMut(&ManagedSkillItem, &Path, &str),
     ) -> SkillsOverview {
         let (sources, extra_paths) = self.user_skill_sources(stored);
         let mut overview = SkillsOverview {
@@ -435,17 +444,23 @@ impl SkillsSettings {
         let mut ids = HashSet::new();
         let mut winners = HashMap::<String, String>::new();
         for (source, path) in sources {
-            let (dir, base, files) = if path.is_file() {
+            let (dir, base, source_root, files) = if path.is_file() {
                 if path.extension().is_none_or(|s| s != "md") {
                     continue;
                 }
                 let Some(parent) = path.parent() else {
                     continue;
                 };
-                let Ok(dir) = open_dir(parent) else { continue };
+                let Ok(root) = parent.canonicalize() else {
+                    continue;
+                };
+                let Ok(dir) = open_canonical_dir(&root) else {
+                    continue;
+                };
                 (
                     dir,
                     parent.to_owned(),
+                    root,
                     vec![PathBuf::from(path.file_name().unwrap())],
                 )
             } else {
@@ -455,23 +470,22 @@ impl SkillsSettings {
                 let Some(name) = path.file_name() else {
                     continue;
                 };
-                let Ok(dir) = open_dir(parent).and_then(|p| {
-                    Ok(Dir::from_std_file(cap_primitives::fs::open_dir_nofollow(
-                        &p.into_std_file(),
-                        Path::new(name),
-                    )?))
-                }) else {
+                let Ok(parent) = parent.canonicalize() else {
+                    continue;
+                };
+                let root = parent.join(name);
+                let Ok(dir) = open_canonical_dir(&root) else {
                     continue;
                 };
                 let files = discover_files(&dir);
-                (dir, path, files)
+                (dir, path, root, files)
             };
             for rel in files {
                 let file = base.join(&rel);
                 let result = (|| -> Result<_> {
                     let text = read_text(&dir, &rel)?;
                     let header = Header::parse(&file, &text)?;
-                    let canonical = base.canonicalize()?.join(dir.canonicalize(&rel)?);
+                    let canonical = source_root.join(dir.canonicalize(&rel)?);
                     let id = string(&canonical);
                     if !ids.insert(id.clone()) {
                         return Ok(None);
@@ -484,7 +498,7 @@ impl SkillsSettings {
                     let parent = file.parent().context("缺少父目录")?;
                     let editable = dir.symlink_metadata(&rel)?.is_file()
                         && !fs::symlink_metadata(&base)?.is_symlink()
-                        && canonical == base.canonicalize()?.join(&rel);
+                        && canonical == source_root.join(&rel);
                     let supporting_files = if list_supporting && file.ends_with("SKILL.md") {
                         supporting(
                             &dir.open_dir(
@@ -511,7 +525,7 @@ impl SkillsSettings {
                         shadowed_by,
                     };
                     if item.enabled && item.shadowed_by.is_none() {
-                        on_enabled(&item, &text);
+                        on_enabled(&item, &source_root, header.body);
                     }
                     Ok(Some(item))
                 })();
@@ -535,10 +549,8 @@ impl SkillsSettings {
     pub(crate) fn enabled_skill_files(&self) -> Result<Vec<(ManagedSkillItem, String)>> {
         let _lock = self.lock(false)?;
         let mut result = Vec::new();
-        self.scan(&self.load()?, false, |item, text| {
-            if let Some((_, body)) = skill_frontmatter(text) {
-                result.push((item.clone(), body.trim().to_owned()));
-            }
+        self.scan(&self.load()?, false, |item, _, body| {
+            result.push((item.clone(), body.to_owned()));
         });
         Ok(result)
     }
@@ -836,6 +848,12 @@ mod tests {
             assert!(settings.create_skill(create_input(name)).is_err());
         }
         let item = settings.create_skill(create_input("my-skill"))?;
+        let snapshot = settings.session_skills_config()?.skills.remove(0);
+        assert_eq!(
+            snapshot.source_root,
+            string(&tmp.path().join("skills").canonicalize()?)
+        );
+        assert_eq!(snapshot.body, "Instructions");
         assert_eq!(item.description, create_input("my-skill").description);
         assert!(item.editable && item.deletable && item.disable_model_invocation);
         assert!(settings.create_skill(create_input("my-skill")).is_err());
@@ -845,6 +863,9 @@ mod tests {
             (".env", "secret"),
             ("notes/.token", "secret"),
             ("notes/SKILL.md", "skip"),
+            ("lower/skill.md", "skip"),
+            ("mixed/Skill.MD", "skip"),
+            ("NODE_MODULES/a.js", "skip"),
             ("node_modules/dep", "skip"),
             ("binary", "\0"),
         ] {
@@ -873,6 +894,11 @@ mod tests {
             "node_modules/dep",
             "SKILL.md",
             "notes/SKILL.md",
+            "lower/skill.md",
+            "mixed/Skill.MD",
+            "skill.md",
+            "Skill.MD",
+            "NODE_MODULES/a.js",
         ] {
             assert!(settings.read_skill_content(&item.id, Some(p)).is_err());
         }

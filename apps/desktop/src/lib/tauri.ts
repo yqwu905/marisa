@@ -311,6 +311,22 @@ const mockState: {
         "checklist.md": "# Checklist\n\n- Verify tests pass\n- Keep commit message concise\n",
       },
     },
+    {
+      id: "~/.claude/skills/readonly-guide/SKILL.md",
+      name: "readonly-guide",
+      description: "Read-only external skill example.",
+      source: "claude",
+      filePath: "~/.claude/skills/readonly-guide/SKILL.md",
+      baseDir: "~/.claude/skills/readonly-guide",
+      enabled: true,
+      disableModelInvocation: false,
+      editable: false,
+      deletable: false,
+      supportingFiles: [],
+      content:
+        "---\nname: readonly-guide\ndescription: Read-only external skill example.\n---\n\nRead-only guide.\n",
+      supportingContents: {},
+    },
   ],
   skillExtraPaths: [],
   mcpServers: [
@@ -817,6 +833,12 @@ function validateMockMcpFormInput(
     throw new Error("超时必须在 1 至 3600 秒之间");
   }
   if (input.transport === "stdio") {
+    if (
+      (input.url && input.url.trim().length > 0) ||
+      (input.headers && Object.keys(input.headers).length > 0)
+    ) {
+      throw new Error("stdio 配置不能包含 HTTP 字段");
+    }
     const command = input.command?.trim() ?? "";
     if (!command || command.includes("\0")) {
       throw new Error("无效的 command");
@@ -836,6 +858,14 @@ function validateMockMcpFormInput(
       url: null,
       headers: {},
     };
+  }
+  if (
+    (input.command && input.command.trim().length > 0) ||
+    (input.args && input.args.length > 0) ||
+    (input.cwd && input.cwd.trim().length > 0) ||
+    (input.env && Object.keys(input.env).length > 0)
+  ) {
+    throw new Error("HTTP 配置不能包含 stdio 字段");
   }
   const url = input.url?.trim() ?? "";
   if (!url) throw new Error("缺少 url");
@@ -2315,14 +2345,14 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
           relPath.startsWith("/") ||
           relPath.includes("\\") ||
           relPath.includes("\0") ||
-          relPath === "SKILL.md" ||
+          relPath.toLowerCase() === "skill.md" ||
           parts.some(
             (part) =>
               !part ||
               part === "." ||
               part === ".." ||
               part.startsWith(".") ||
-              part === "node_modules"
+              part.toLowerCase() === "node_modules"
           )
         ) {
           throw new Error("无效的附属文件路径");
@@ -2393,22 +2423,36 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const input = a.input as UpdateSkillInput;
       const found = mockState.managedSkills.find((s) => s.id === input.id);
       if (!found) throw new Error("未找到用户技能");
-      found.content = input.content;
-      const descMatch = /^description:\s*(.+)$/m.exec(input.content);
-      if (descMatch) {
-        found.description = descMatch[1].trim().replace(/^["']|["']$/g, "");
+      if (!found.editable) throw new Error("该技能不可编辑");
+      if (input.content.length > 256 * 1024 || input.content.includes("\0")) {
+        throw new Error("技能文件必须是 256 KiB 以内的文本");
       }
+      const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(input.content);
+      if (!fmMatch) {
+        throw new Error("缺少 YAML frontmatter");
+      }
+      const descMatch = /^description:\s*(.+)$/m.exec(fmMatch[1]);
+      const parsedDesc = descMatch
+        ? descMatch[1].trim().replace(/^["']|["']$/g, "").trim()
+        : "";
+      if (!parsedDesc) {
+        throw new Error("缺少有效的 description");
+      }
+      found.content = input.content;
+      found.description = parsedDesc;
       found.disableModelInvocation = /^disable-model-invocation:\s*true\s*$/m.test(
-        input.content
+        fmMatch[1]
       );
       const { content: _c, supportingContents: _sc, ...item } = found;
       return item as TauriCommandMap[K]["result"];
     }
     case "delete_skill": {
       const id = String(a.id);
-      const prevLen = mockState.managedSkills.length;
+      const found = mockState.managedSkills.find((s) => s.id === id);
+      if (!found) throw new Error("未找到用户技能");
+      if (!found.deletable) throw new Error("仅可删除 Marisa 管理的技能");
       mockState.managedSkills = mockState.managedSkills.filter((s) => s.id !== id);
-      return (mockState.managedSkills.length < prevLen) as TauriCommandMap[K]["result"];
+      return true as TauriCommandMap[K]["result"];
     }
     case "set_skill_enabled": {
       const input = a.input as SetSkillEnabledInput;
@@ -2453,12 +2497,13 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     case "import_mcp_json": {
       const input = a.input as ImportMcpJsonInput;
       const currentOverview = buildMockMcpOverview();
-      if (
-        input.mode === "replace" &&
-        input.expectedRevision &&
-        input.expectedRevision !== currentOverview.revision
-      ) {
-        throw new Error("MCP 配置已被其他客户端更新，请刷新后再替换");
+      if (input.mode === "replace") {
+        if (!input.expectedRevision) {
+          throw new Error("覆盖配置需要携带当前修订版本");
+        }
+        if (input.expectedRevision !== currentOverview.revision) {
+          throw new Error("MCP 配置已被其他客户端更新，请刷新后再替换");
+        }
       }
       const parsed = JSON.parse(input.json.replace(/^\uFEFF/, "")) as unknown;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -2470,10 +2515,36 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) {
         throw new Error("mcpServers 必须是对象");
       }
+      const previousByName = new Map(mockState.mcpServers.map((s) => [s.name, s]));
       const nextServers: McpServerEntryConfig[] =
         input.mode === "replace" ? [] : [...mockState.mcpServers];
       for (const [name, raw] of Object.entries(rawMap as Record<string, unknown>)) {
         const entry = parseMockMcpJsonEntry(name, raw);
+        const prev = previousByName.get(name);
+        if (
+          prev &&
+          prev.transport === "http" &&
+          prev.url &&
+          entry.transport === "http" &&
+          entry.url &&
+          !input.allowCrossOriginHeaders
+        ) {
+          const prevOrigin = mockHttpOrigin(prev.url);
+          const nextOrigin = mockHttpOrigin(entry.url);
+          const prevEntries = Object.entries(prev.headers ?? {});
+          if (prevOrigin !== nextOrigin && prevEntries.length > 0) {
+            const carries = Object.entries(entry.headers ?? {}).some(([k, v]) =>
+              prevEntries.some(
+                ([pk, pv]) => pk.toLowerCase() === k.toLowerCase() && pv === v
+              )
+            );
+            if (carries) {
+              throw new Error(
+                "目标地址源已变更，不能自动发送原请求头，请清除请求头或明确确认沿用"
+              );
+            }
+          }
+        }
         const existingIdx = nextServers.findIndex((s) => s.name === name);
         if (existingIdx >= 0) nextServers.splice(existingIdx, 1);
         nextServers.push(entry);

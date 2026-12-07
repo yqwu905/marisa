@@ -1119,6 +1119,7 @@ export interface ImportMcpJsonInput {
   json: string;
   mode: "merge" | "replace";
   expectedRevision?: string | null;
+  allowCrossOriginHeaders?: boolean;
 }
 
 export interface McpToolSummary {

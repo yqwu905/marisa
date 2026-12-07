@@ -1691,6 +1691,8 @@ pub struct SetMcpServerEnabledInput {
 #[serde(rename_all = "camelCase")]
 pub struct ImportMcpJsonInput {
     #[serde(default)]
+    pub allow_cross_origin_headers: bool,
+    #[serde(default)]
     pub expected_revision: Option<String>,
     pub json: String,
     pub mode: McpImportMode,
@@ -1734,6 +1736,8 @@ pub struct TestMcpServerInput {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSkillEntry {
+    pub source_root: String,
+    pub body: String,
     pub name: String,
     pub description: String,
     pub file_path: String,

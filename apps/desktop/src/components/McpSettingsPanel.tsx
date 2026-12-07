@@ -35,6 +35,7 @@ import {
   filterMcpServers,
   formatMcpEndpoint,
   hasInheritedHeadersAcrossOrigin,
+  hasJsonCrossOriginInheritedHeaders,
   mcpExposureLabel,
   mcpServerToDraft,
   nextDraftRowId,
@@ -136,6 +137,8 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   const [jsonDirty, setJsonDirty] = useState(
     () => initialState?.jsonDirty ?? false
   );
+  const [allowJsonCrossOriginHeaders, setAllowJsonCrossOriginHeaders] =
+    useState(false);
   const [importingJson, setImportingJson] = useState(false);
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [jsonSavedNotice, setJsonSavedNotice] = useState(false);
@@ -273,6 +276,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     jsonVersionRef.current += 1;
     jsonDirtyRef.current = false;
     setJsonDirty(false);
+    setAllowJsonCrossOriginHeaders(false);
     setPanelMode({ kind: "json" });
     setJsonMode("replace");
     setJsonText(overview?.rawJson ?? '{\n  "mcpServers": {}\n}\n');
@@ -287,6 +291,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     jsonVersionRef.current += 1;
     jsonDirtyRef.current = false;
     setJsonDirty(false);
+    setAllowJsonCrossOriginHeaders(false);
     setJsonText(overview.rawJson);
     setJsonBaseRevision(overview.revision);
     setJsonError(null);
@@ -470,6 +475,14 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     const originMode = jsonMode;
     const submittedExpectedRevision =
       originMode === "replace" ? jsonBaseRevision : undefined;
+    if (originMode === "replace" && !submittedExpectedRevision) {
+      setJsonError("配置尚未加载完成，请先刷新");
+      return;
+    }
+    if (hasJsonCrossOriginHeaders && !allowJsonCrossOriginHeaders) {
+      setJsonError("地址源已变更，请先确认沿用原请求头");
+      return;
+    }
     setImportingJson(true);
     setJsonError(null);
     setJsonSavedNotice(false);
@@ -480,16 +493,16 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
         ...(submittedExpectedRevision
           ? { expectedRevision: submittedExpectedRevision }
           : {}),
+        ...(allowJsonCrossOriginHeaders ? { allowCrossOriginHeaders: true } : {}),
       });
       setOverview(next);
-      if (
-        reconcileMcpJsonApplyCompletion({
-          originSelectionSeq,
-          currentSelectionSeq: selectionSeqRef.current,
-          originJsonVersion,
-          currentJsonVersion: jsonVersionRef.current,
-        })
-      ) {
+      const outcome = reconcileMcpJsonApplyCompletion({
+        originSelectionSeq,
+        currentSelectionSeq: selectionSeqRef.current,
+        originJsonVersion,
+        currentJsonVersion: jsonVersionRef.current,
+      });
+      if (outcome === "reset_to_saved") {
         if (originMode === "replace") {
           jsonVersionRef.current += 1;
           setJsonText(next.rawJson);
@@ -501,7 +514,10 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
         }
         jsonDirtyRef.current = false;
         setJsonDirty(false);
+        setAllowJsonCrossOriginHeaders(false);
         setJsonSavedNotice(true);
+      } else if (outcome === "advance_base_revision") {
+        setJsonBaseRevision(next.revision);
       }
     } catch (err) {
       if (selectionSeqRef.current === originSelectionSeq) {
@@ -524,6 +540,9 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   };
 
   const hasCrossOriginHeaders = hasInheritedHeadersAcrossOrigin(draft);
+  const hasJsonCrossOriginHeaders =
+    panelMode.kind === "json" &&
+    hasJsonCrossOriginInheritedHeaders(jsonText, servers);
   const hasExternalJsonConflict =
     panelMode.kind === "json" &&
     jsonMode === "replace" &&
@@ -822,6 +841,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                           jsonVersionRef.current += 1;
                           jsonDirtyRef.current = false;
                           setJsonDirty(false);
+                          setAllowJsonCrossOriginHeaders(false);
                           setJsonMode(mode);
                           setJsonError(null);
                           setJsonSavedNotice(false);
@@ -868,6 +888,26 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                     </button>
                   </div>
                 )}
+                {hasJsonCrossOriginHeaders && (
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--warning)]/30 bg-[var(--warning-bg)] px-3 py-2 text-[12px] text-[var(--warning-text)]">
+                    <span className="flex items-center gap-1.5 font-medium">
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                      地址源已变更
+                    </span>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--fg)]">
+                      <input
+                        type="checkbox"
+                        checked={allowJsonCrossOriginHeaders}
+                        onChange={(e) => {
+                          setAllowJsonCrossOriginHeaders(e.target.checked);
+                          setJsonError(null);
+                        }}
+                        className="h-3.5 w-3.5 accent-[var(--accent)]"
+                      />
+                      沿用原请求头
+                    </label>
+                  </div>
+                )}
                 <textarea
                   aria-label="MCP JSON"
                   value={jsonText}
@@ -875,6 +915,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                     jsonVersionRef.current += 1;
                     jsonDirtyRef.current = true;
                     setJsonDirty(true);
+                    setAllowJsonCrossOriginHeaders(false);
                     setJsonText(e.target.value);
                     setJsonError(null);
                     setJsonSavedNotice(false);
@@ -911,7 +952,13 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={importingJson || !jsonText.trim() || hasExternalJsonConflict}
+                  disabled={
+                    importingJson ||
+                    !jsonText.trim() ||
+                    hasExternalJsonConflict ||
+                    (jsonMode === "replace" && !jsonBaseRevision) ||
+                    (hasJsonCrossOriginHeaders && !allowJsonCrossOriginHeaders)
+                  }
                   className="orca-btn-primary h-8 px-4 text-[12.5px]"
                 >
                   {importingJson ? "应用中…" : "应用"}

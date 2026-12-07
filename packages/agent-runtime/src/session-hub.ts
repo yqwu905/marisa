@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { realpathSync, statSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, relative, toNamespacedPath } from "node:path";
 import { stat } from "node:fs/promises";
 import {
   createAgentSession, createBashToolDefinition, createEditToolDefinition, createFindToolDefinition,
@@ -12,7 +12,7 @@ import {
 // Pi 1.8 does not re-export the resolver that its SDK uses for new sessions.
 import { findInitialModel } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/model-resolver.js";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { MessageTokenUsage, RuntimeRpcMethods, SessionEventPayload } from "@marisa/shared";
+import type { MessageTokenUsage, RuntimeRpcMethods, SessionEventPayload, SessionSkillEntry } from "@marisa/shared";
 import { ApprovalPolicy, guardedTools, modelClassifier } from "./approval.js";
 import { HostClient } from "./host-client.js";
 import { isExtensionTool, mcpExtensions, mcpToolPatterns, testMcpConnection } from "./mcp.js";
@@ -30,7 +30,7 @@ import { todoTool } from "./tools/todo.js";
 import { replayFromBranch } from "./tools/todo-state.js";
 import { marisaTools, registerTools } from "./tools/index.js";
 import {
-  WORKSPACE_SKILL_SOURCES, discoverWorkspaceSkills, expandWorkspaceSkillPrompt, isLexicallyWithin,
+  WORKSPACE_SKILL_SOURCES, discoverWorkspaceSkills, expandSkillPrompt, isLexicallyWithin,
   openWorkspaceSkillHandle, type WorkspaceSkillHandle, type WorkspaceSkillRef,
 } from "./workspace-skills.js";
 import pkg from "../package.json" with { type: "json" };
@@ -73,6 +73,7 @@ interface Live {
   activeTurn(): number | undefined;
   workspaceHandle?: WorkspaceSkillHandle;
   workspaceSkills: Map<string, WorkspaceSkillRef>;
+  userSkills: Map<string, SessionSkillEntry>;
   params: Open;
   approval: ApprovalPolicy;
   questions: Questions;
@@ -343,6 +344,7 @@ export class SessionHub {
         ? base + "\n\nMain conversation transcript (reference only)\n" + params.mainSessionContext
         : base;
       const workspaceSkills = new Map<string, WorkspaceSkillRef>();
+      const userSkills = new Map<string, SessionSkillEntry>();
       const mcp = !remote && !readOnly;
       const skillsConfig = !remote ? params.skillsConfig : undefined;
       const loader = new DefaultResourceLoader({
@@ -350,6 +352,7 @@ export class SessionHub {
         additionalSkillPaths: [],
         skillsOverride: ({ skills, diagnostics }) => {
           workspaceSkills.clear();
+          userSkills.clear();
           const merged = new Map<string, Skill>();
           if (workspaceHandle) {
             for (const { skill, ref } of discoverWorkspaceSkills(workspaceHandle)) {
@@ -360,12 +363,20 @@ export class SessionHub {
           }
           if (skillsConfig) {
             for (const entry of skillsConfig.skills) {
-              if (merged.has(entry.name) || !isAbsolute(entry.filePath) || !isAbsolute(entry.baseDir)) continue;
+              if (merged.has(entry.name) || typeof entry.body !== "string" || typeof entry.sourceRoot !== "string"
+                || !isAbsolute(entry.sourceRoot) || !isAbsolute(entry.baseDir) || !isAbsolute(entry.filePath)
+                || !isLexicallyWithin(entry.sourceRoot, entry.baseDir) || !isLexicallyWithin(entry.baseDir, entry.filePath)) continue;
               try {
+                const sourceRoot = realpathSync(entry.sourceRoot);
                 const baseDir = realpathSync(entry.baseDir);
                 const filePath = realpathSync(entry.filePath);
-                if (!isLexicallyWithin(baseDir, filePath) || !statSync(filePath).isFile()) continue;
-                merged.set(entry.name, { ...entry, filePath, baseDir,
+                // Rust supplies a canonical source root. A new alias here means the root itself moved.
+                if (relative(toNamespacedPath(sourceRoot), toNamespacedPath(entry.sourceRoot)) !== ""
+                  || !isLexicallyWithin(sourceRoot, baseDir) || !isLexicallyWithin(baseDir, filePath)
+                  || !statSync(filePath).isFile()) continue;
+                userSkills.set(entry.name, { ...entry, filePath, baseDir });
+                merged.set(entry.name, { name: entry.name, description: entry.description,
+                  disableModelInvocation: entry.disableModelInvocation, filePath, baseDir,
                   sourceInfo: { path: filePath, source: "local", scope: "user", origin: "top-level", baseDir } });
               } catch { /* Removed or inaccessible since the settings snapshot. */ }
             }
@@ -456,7 +467,7 @@ export class SessionHub {
         promptFinished = finish;
         return finish;
       };
-      const live = { pi, params, approval, questions, flush, emit, beginPrompt, reportPromptError, acceptingQueue: false, activeTurn: () => turnId, workspaceHandle, workspaceSkills };
+      const live = { pi, params, approval, questions, flush, emit, beginPrompt, reportPromptError, acceptingQueue: false, activeTurn: () => turnId, workspaceHandle, workspaceSkills, userSkills };
       pi.subscribe(event => {
         // Pi drains its queues before agent_end and may run post-turn handlers
         // before isIdle changes. Input arriving in that interval needs a resume.
@@ -491,13 +502,15 @@ export class SessionHub {
     }
   }
 
-  private queue({ pi, acceptingQueue, activeTurn }: Live, text: string, behavior: "steer" | "followUp", turnId?: number) {
+  private queue(live: Live, text: string, behavior: "steer" | "followUp", turnId?: number) {
     if (typeof text !== "string" || !text.trim()) throw new RpcError(-32602, "Expected steering text");
+    const { pi, acceptingQueue, activeTurn } = live;
     // AgentSession.steer awaits input handlers before inserting. Use the public
     // synchronous Pi agent queue so settlement cannot interleave with insertion.
     if ((turnId !== undefined && turnId !== activeTurn()) || !acceptingQueue || pi.isIdle || !pi.agent.state.isStreaming) {
       return { accepted: false };
     }
+    text = expandSkillPrompt(text, live.workspaceHandle, live.workspaceSkills, live.userSkills);
     pi.agent[behavior]({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
     return { accepted: true };
   }
@@ -547,7 +560,7 @@ export class SessionHub {
       await this.applyTurnSettings(live, p);
     }
     if (p.mainSessionContext !== undefined) live.params.mainSessionContext = p.mainSessionContext;
-    const promptText = expandWorkspaceSkillPrompt(p.text, live.workspaceHandle, live.workspaceSkills);
+    const promptText = expandSkillPrompt(p.text, live.workspaceHandle, live.workspaceSkills, live.userSkills);
     return new Promise<{ accepted: boolean }>((resolve, reject) => {
       let accepted = false;
       const accept = () => { accepted = true; resolve({ accepted: true }); };

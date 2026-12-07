@@ -236,7 +236,45 @@ fn set_optional<T: Serialize>(raw: &mut Object, key: &str, value: Option<T>) {
     }
 }
 
+fn check_header_origin(previous: &Value, incoming: &Value) -> Result<()> {
+    let (Some(old_url), Some(new_url)) = (previous["url"].as_str(), incoming["url"].as_str())
+    else {
+        return Ok(());
+    };
+    let (Some(old_headers), Some(new_headers)) = (
+        previous["headers"].as_object(),
+        incoming["headers"].as_object(),
+    ) else {
+        return Ok(());
+    };
+    let next = http_url(new_url)?.origin();
+    if http_url(old_url).is_ok_and(|url| url.origin() == next) {
+        return Ok(());
+    }
+    let carried = new_headers.iter().any(|(name, value)| {
+        old_headers
+            .iter()
+            .any(|(old_name, old_value)| name.eq_ignore_ascii_case(old_name) && value == old_value)
+    });
+    ensure!(
+        !carried,
+        "HTTP 来源已改变，请清除或更换原请求头，或明确允许跨来源发送"
+    );
+    Ok(())
+}
+
 fn form_config(input: &SaveMcpServerInput, servers: &Object) -> Result<Value> {
+    let nonempty = |s: &Option<String>| s.as_deref().is_some_and(|v| !v.trim().is_empty());
+    let mixed = match input.transport {
+        McpTransportType::Stdio => nonempty(&input.url) || !input.headers.is_empty(),
+        McpTransportType::Http => {
+            nonempty(&input.command)
+                || !input.args.is_empty()
+                || nonempty(&input.cwd)
+                || !input.env.is_empty()
+        }
+    };
+    ensure!(!mixed, "不可混用 stdio 和 HTTP 传输字段");
     let original = input.original_name.as_deref();
     let previous = original
         .map(|name| servers.get(name).context("原服务器不存在"))
@@ -260,29 +298,6 @@ fn form_config(input: &SaveMcpServerInput, servers: &Object) -> Result<Value> {
     } else {
         None
     };
-    if let Some(new) = &new_url {
-        if raw.contains_key("url")
-            && !input.allow_cross_origin_headers
-            && old_url
-                .as_ref()
-                .is_none_or(|old| old.origin() != new.origin())
-        {
-            let carried = raw
-                .get("headers")
-                .and_then(Value::as_object)
-                .is_some_and(|headers| {
-                    input.headers.iter().any(|(name, value)| {
-                        headers.iter().any(|(old_name, old_value)| {
-                            name.eq_ignore_ascii_case(old_name) && old_value.as_str() == Some(value)
-                        })
-                    })
-                });
-            ensure!(
-                !carried,
-                "HTTP 来源已改变，请清除或更换原请求头，或明确允许跨来源发送"
-            );
-        }
-    }
     let same_endpoint = old_url == new_url && raw.contains_key("url") == new_url.is_some();
     if !same_endpoint {
         for key in ["auth", "oauth", "toolExposure"] {
@@ -340,6 +355,9 @@ fn form_config(input: &SaveMcpServerInput, servers: &Object) -> Result<Value> {
     }
     let value = Value::Object(raw);
     parse_entry(&input.name, &value)?;
+    if let Some(previous) = previous.filter(|_| !input.allow_cross_origin_headers) {
+        check_header_origin(previous, &value)?;
+    }
     Ok(value)
 }
 
@@ -352,15 +370,13 @@ fn revision(raw: &str) -> String {
 struct AuthLock(PathBuf);
 
 impl AuthLock {
-    fn acquire(auth: &Path) -> Result<Self> {
-        let mut lock = auth.as_os_str().to_owned();
+    fn try_acquire(target: &Path, stale: Duration) -> Result<Option<Self>> {
+        let mut lock = target.as_os_str().to_owned();
         lock.push(".lock");
         let lock = PathBuf::from(lock);
-        let stale = Duration::from_secs(30);
-        let deadline = Instant::now() + stale + Duration::from_secs(1);
         loop {
             match fs::create_dir(&lock) {
-                Ok(()) => return Ok(Self(lock)),
+                Ok(()) => return Ok(Some(Self(lock))),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     match fs::symlink_metadata(&lock) {
                         Ok(m)
@@ -375,13 +391,37 @@ impl AuthLock {
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                         Err(e) => return Err(e.into()),
-                        _ => (),
+                        _ => return Ok(None),
                     }
-                    ensure!(Instant::now() < deadline, "等待 MCP 凭据锁超时");
-                    std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) => return Err(e.into()),
             }
+        }
+    }
+
+    fn for_rename(agent_dir: &Path, old: &str, new: &str, auth: PathBuf) -> Result<Vec<Self>> {
+        let refresh_path =
+            |key: &str| agent_dir.join(format!("mcp-auth-refresh-{}", &revision(key)[..16]));
+        let mut refresh = [refresh_path(old), refresh_path(new)];
+        refresh.sort();
+        let [first, second] = refresh;
+        let targets = [(first, 20), (second, 20), (auth, 30)];
+        let deadline = Instant::now() + Duration::from_secs(31);
+        loop {
+            let mut held = Vec::new();
+            for (path, seconds) in &targets {
+                let Some(lock) = Self::try_acquire(path, Duration::from_secs(*seconds))? else {
+                    break;
+                };
+                held.push(lock);
+            }
+            if held.len() == targets.len() {
+                return Ok(held);
+            }
+            // Return all partial locks before waiting so none age out while a refresh runs.
+            drop(held);
+            ensure!(Instant::now() < deadline, "等待 MCP 凭据锁超时");
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -490,7 +530,12 @@ impl McpSettings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => path,
             Err(e) => return Err(e.into()),
         };
-        let _auth_lock = AuthLock::acquire(&path)?;
+        let _locks = AuthLock::for_rename(
+            self.path.parent().context("缺少 MCP 配置目录")?,
+            &old,
+            &new,
+            path.clone(),
+        )?;
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.write(doc),
@@ -556,24 +601,37 @@ impl McpSettings {
         );
         let _lock = self.lock(true)?;
         let (_, raw) = self.read()?;
-        let mut doc = if input.mode == McpImportMode::Replace {
-            ensure!(
-                input
-                    .expected_revision
-                    .is_none_or(|expected| expected == revision(&raw)),
-                "MCP 配置版本冲突，请刷新后重试"
-            );
-            // Recover other top-level fields whenever the old object is still readable.
-            let mut extra: Object =
-                serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_default();
-            extra.remove("mcpServers");
-            ConfigFile {
-                extra,
-                ..Default::default()
+        let replace = input.mode == McpImportMode::Replace;
+        if replace {
+            let expected = input
+                .expected_revision
+                .context("替换 MCP 配置需要当前版本，请刷新后重试")?;
+            ensure!(expected == revision(&raw), "MCP 配置版本冲突，请刷新后重试");
+        }
+        let mut doc = match document(&raw) {
+            Ok(doc) => doc,
+            Err(_) if replace => {
+                // Recover readable top-level fields when repairing a damaged server map.
+                let mut extra: Object =
+                    serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_default();
+                extra.remove("mcpServers");
+                ConfigFile {
+                    extra,
+                    ..Default::default()
+                }
             }
-        } else {
-            document(&raw)?
+            Err(error) => return Err(error),
         };
+        if !input.allow_cross_origin_headers {
+            for (name, server) in &incoming {
+                if let Some(previous) = doc.mcp_servers.get(name) {
+                    check_header_origin(previous, server)?;
+                }
+            }
+        }
+        if replace {
+            doc.mcp_servers.clear();
+        }
         doc.extra.extend(top);
         doc.mcp_servers.extend(incoming);
         let (_, errors) = validate_all(&doc.mcp_servers);
@@ -606,7 +664,11 @@ mod tests {
     ) -> Result<McpSettingsOverview> {
         settings.import_mcp_json(ImportMcpJsonInput {
             json: data.to_string(),
-            expected_revision: None,
+            expected_revision: (mode == McpImportMode::Replace)
+                .then(|| settings.get_mcp_settings())
+                .transpose()?
+                .map(|s| s.revision),
+            allow_cross_origin_headers: false,
             mode,
         })
     }
@@ -645,6 +707,108 @@ mod tests {
     }
 
     #[test]
+    fn json_import_checks_header_origins_for_merge_and_replace() -> Result<()> {
+        for mode in [McpImportMode::Merge, McpImportMode::Replace] {
+            for (url, headers, allow, ok) in [
+                (
+                    "https://other.example/mcp",
+                    json!({"X-KEY":"test", "Other":"new"}),
+                    false,
+                    false,
+                ),
+                (
+                    "https://old.example:444/mcp",
+                    json!({"x-key":"test"}),
+                    false,
+                    false,
+                ),
+                (
+                    "https://other.example/mcp",
+                    json!({"X-KEY":"test"}),
+                    true,
+                    true,
+                ),
+                (
+                    "https://other.example/mcp",
+                    json!({"X-KEY":"new"}),
+                    false,
+                    true,
+                ),
+                ("https://other.example/mcp", json!({}), false, true),
+                (
+                    "https://OLD.example:443/other",
+                    json!({"X-KEY":"test"}),
+                    false,
+                    true,
+                ),
+            ] {
+                let dir = tempfile::tempdir()?;
+                let settings = McpSettings::from_path(dir.path().join("mcp.json"));
+                let before = import(
+                    &settings,
+                    json!({"server":{"url":"https://old.example/mcp",
+                    "headers":{"x-key":"test"}}}),
+                    McpImportMode::Merge,
+                )?;
+                let result = settings.import_mcp_json(ImportMcpJsonInput {
+                    json: json!({"new":{"command":"cat"}, "server":{"url":url,"headers":headers}})
+                        .to_string(),
+                    mode,
+                    expected_revision: Some(before.revision),
+                    allow_cross_origin_headers: allow,
+                });
+                if ok {
+                    assert_eq!(result?.servers.len(), 2);
+                } else {
+                    assert!(result.unwrap_err().to_string().contains("HTTP 来源已改变"));
+                    assert_eq!(fs::read_to_string(&settings.path)?, before.raw_json);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn typed_save_and_test_reject_each_incompatible_transport_field() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings = McpSettings::from_path(dir.path().join("mcp.json"));
+        for (transport, key, value) in [
+            ("stdio", "url", json!("https://example.org")),
+            ("stdio", "headers", json!({"X-Key":"value"})),
+            ("http", "command", json!("cat")),
+            ("http", "args", json!(["a"])),
+            ("http", "cwd", json!(".")),
+            ("http", "env", json!({"X":"value"})),
+        ] {
+            let mut raw =
+                json!({"name":"server","transport":transport,"enabled":true,"exposure":"direct"});
+            if transport == "stdio" {
+                raw["command"] = json!("cat");
+            } else {
+                raw["url"] = json!("https://example.org");
+            }
+            raw[key] = value;
+            let form: SaveMcpServerInput = serde_json::from_value(raw)?;
+            let draft = TestMcpServerInput {
+                name: form.name.clone(),
+                server: Some(form.clone()),
+            };
+            assert!(settings
+                .resolve_test_config(&draft)
+                .unwrap_err()
+                .to_string()
+                .contains("不可混用"));
+            assert!(settings
+                .save_mcp_server(form)
+                .unwrap_err()
+                .to_string()
+                .contains("不可混用"));
+            assert!(!settings.path.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replace_matches_current_revision_under_lock() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let settings = McpSettings::from_path(dir.path().join("mcp.json"));
@@ -658,12 +822,54 @@ mod tests {
             settings.import_mcp_json(ImportMcpJsonInput {
                 json: "{}".into(),
                 mode: McpImportMode::Replace,
-                expected_revision: Some(revision),
+                expected_revision: revision,
+                allow_cross_origin_headers: false,
             })
         };
-        assert!(replace(stale).unwrap_err().to_string().contains("冲突"));
+        assert!(replace(None)
+            .unwrap_err()
+            .to_string()
+            .contains("需要当前版本"));
+        assert!(replace(Some(stale))
+            .unwrap_err()
+            .to_string()
+            .contains("冲突"));
         assert_eq!(fs::read_to_string(&settings.path)?, latest.raw_json);
-        assert!(replace(latest.revision)?.servers.is_empty());
+        assert!(replace(Some(latest.revision))?.servers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rename_waits_for_pi_refresh_locks_on_both_keys() -> Result<()> {
+        use std::sync::mpsc;
+        for locked in ["old", "new"] {
+            let dir = tempfile::tempdir()?;
+            let settings = McpSettings::from_path(dir.path().join("mcp.json"));
+            let old = "mcp__old|https://example.org/";
+            let new = "mcp__new|https://example.org/";
+            let key = if locked == "old" { old } else { new };
+            let lock = dir
+                .path()
+                .join(format!("mcp-auth-refresh-{}.lock", &revision(key)[..16]));
+            let auth = dir.path().join("mcp-auth.json");
+            fs::create_dir(&lock)?;
+            let (tx, rx) = mpsc::channel();
+            let task = std::thread::spawn(move || {
+                tx.send(()).unwrap();
+                settings.write_renamed(&ConfigFile::default(), old.into(), new.into())
+            });
+            rx.recv()?;
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(!task.is_finished());
+            assert!(!dir.path().join("mcp.json").exists());
+            fs::write(&auth, json!({(old):{"token":"refreshed"}}).to_string())?;
+            fs::remove_dir(&lock)?;
+            task.join().unwrap()?;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(auth)?)?,
+                json!({(new):{"token":"refreshed"}})
+            );
+        }
         Ok(())
     }
 

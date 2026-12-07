@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { parseFrontmatter, stripFrontmatter, type Skill } from "@earendil-works/pi-coding-agent";
+import type { SessionSkillEntry } from "@marisa/shared";
 import { RpcError } from "./rpc-transport.js";
 
 export const WORKSPACE_SKILL_SOURCES = [".pi", ".agents", ".claude"] as const;
@@ -884,9 +885,8 @@ function parseWorkspaceSkill(cwd: string, relPath: string, raw: string): Discove
   }
   const description = typeof frontmatter.description === "string" ? frontmatter.description.trim() : "";
   if (!description) return null;
-  const frontmatterName = typeof frontmatter.name === "string" && frontmatter.name.trim()
-    ? frontmatter.name.trim()
-    : undefined;
+  const frontmatterName = typeof frontmatter.name === "string" ? frontmatter.name.trim() : undefined;
+  if (Object.hasOwn(frontmatter, "name") && !frontmatterName) return null;
   const fallbackName = basename(filePath) === "SKILL.md" ? basename(baseDir) : basename(filePath, ".md");
   const name = frontmatterName || fallbackName;
   const skill: Skill = {
@@ -984,19 +984,20 @@ function escapeXmlAttr(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-export function expandWorkspaceSkillPrompt(
+export function expandSkillPrompt(
   text: string,
   handle: WorkspaceSkillHandle | undefined,
   workspaceSkills: ReadonlyMap<string, WorkspaceSkillRef>,
+  userSkills: ReadonlyMap<string, SessionSkillEntry>,
 ): string {
-  if (!handle || !text.startsWith("/skill:")) return text;
+  if (!text.startsWith("/skill:")) return text;
   const spaceIndex = text.indexOf(" ");
   const skillName = spaceIndex === -1 ? text.slice(7) : text.slice(7, spaceIndex);
   const args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1).trim();
-  const skill = workspaceSkills.get(skillName);
+  const skill = workspaceSkills.get(skillName) ?? userSkills.get(skillName);
   if (!skill) return text;
-  const raw = readContainedWorkspaceSkill(handle, skill.relPath);
-  const body = stripFrontmatter(raw).trim().replaceAll("</skill>", "<\\/skill>");
+  const content = "body" in skill ? skill.body : stripFrontmatter(readContainedWorkspaceSkill(handle!, skill.relPath));
+  const body = content.trim().replaceAll("</skill>", "<\\/skill>");
   const baseDir = skill.baseDir.replaceAll("</skill>", "<\\/skill>");
   const skillBlock = `<skill name="${escapeXmlAttr(skill.name)}" location="${escapeXmlAttr(skill.filePath)}">\nReferences are relative to ${baseDir}.\n\n${body}\n</skill>`;
   return args ? `${skillBlock}\n\n${args}` : skillBlock;

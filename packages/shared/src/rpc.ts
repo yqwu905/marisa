@@ -86,8 +86,10 @@ export interface CustomModelGateway {
 export interface SessionSkillEntry {
   name: string;
   description: string;
+  sourceRoot: string;
   filePath: string;
   baseDir: string;
+  body: string;
   disableModelInvocation: boolean;
 }
 

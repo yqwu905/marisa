@@ -252,25 +252,18 @@ describe("resolveAssistantMessageActions", () => {
     expect(actions.get("live-uuid-99")?.assistantOrdinal).toBe(1);
   });
 
-  it("skips empty failed messages even with zeroed usage, skips toolUse/error/aborted messages, and does not shadow earlier completed output", () => {
-    const toolOnly: ChatMessageView[] = [
-      makeMessage("u-1", "user", "创建文件"),
+  it("skips empty failed messages even with zeroed usage, skips tool-calling/error/aborted messages (even across steers on older runtimes), and does not shadow earlier completed output", () => {
+    const thinkingOnly: ChatMessageView[] = [
+      makeMessage("u-1", "user", "推理一下"),
       makeMessage("a-1", "assistant", "   ", {
-        toolCalls: [
-          {
-            toolCallId: "tc-1",
-            toolName: "write",
-            args: { path: "a.txt" },
-            status: "done",
-            output: "ok",
-          },
-        ],
+        thinking: "已完成思考",
+        stopReason: "stop",
       }),
     ];
-    const toolOnlyActions = resolveAssistantMessageActions(toolOnly, {
+    const thinkingOnlyActions = resolveAssistantMessageActions(thinkingOnly, {
       isRunning: false,
     });
-    expect(toolOnlyActions.get("a-1")).toEqual({
+    expect(thinkingOnlyActions.get("a-1")).toEqual({
       canCopy: false,
       copyText: "   ",
       canFork: true,
@@ -279,6 +272,57 @@ describe("resolveAssistantMessageActions", () => {
       sameContentOccurrence: 0,
       showBar: true,
     });
+
+    const legacyToolThenSteerRunning: ChatMessageView[] = [
+      makeMessage("u-1", "user", "查看文件"),
+      makeMessage("a-tool-legacy", "assistant", "我先读取一下", {
+        toolCalls: [
+          {
+            toolCallId: "tc-steer-1",
+            toolName: "read",
+            args: { path: "README.md" },
+            status: "done",
+            output: "ok",
+          },
+        ],
+      }),
+      makeMessage("u-2", "user", "改一下要求"),
+      makeMessage("a-steer-streaming", "assistant", "好的，正在处理", {
+        entryId: null,
+      }),
+    ];
+    expect(
+      resolveAssistantMessageActions(legacyToolThenSteerRunning, {
+        isRunning: true,
+        activeStreamingMessageId: "a-steer-streaming",
+      }).size
+    ).toBe(0);
+
+    const legacyToolThenSteerFailed: ChatMessageView[] = [
+      makeMessage("u-1", "user", "查看文件"),
+      makeMessage("a-tool-legacy", "assistant", "我先读取一下", {
+        toolCalls: [
+          {
+            toolCallId: "tc-steer-2",
+            toolName: "read",
+            args: { path: "README.md" },
+            status: "done",
+            output: "ok",
+          },
+        ],
+      }),
+      makeMessage("u-2", "user", "改一下要求"),
+      makeMessage("a-steer-err", "assistant", "", {
+        stopReason: "error",
+        usage: makeZeroUsage(),
+      }),
+      makeMessage("err-steer", "system", "错误：请求失败"),
+    ];
+    expect(
+      resolveAssistantMessageActions(legacyToolThenSteerFailed, {
+        isRunning: false,
+      }).size
+    ).toBe(0);
 
     const toolUseThenFailed: ChatMessageView[] = [
       makeMessage("u-1", "user", "查看文件并总结"),

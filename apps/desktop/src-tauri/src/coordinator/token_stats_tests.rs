@@ -68,7 +68,7 @@ fn session(
             notification_turn: None,
             deferred_abort_notification: None,
             last_side_context: None,
-            pending_side_contexts: VecDeque::new(),
+            known_side_contexts: HashSet::new(),
         },
     );
     Ok(s)

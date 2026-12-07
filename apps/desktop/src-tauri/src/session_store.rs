@@ -259,7 +259,15 @@ impl SessionStore {
         }))
     }
     pub fn messages(&self, id: &str) -> Result<Vec<ChatMessageView>> {
-        parse(&self.lines(id)?)
+        parse_until(&self.lines(id)?, None)
+    }
+
+    pub fn messages_until(
+        &self,
+        id: &str,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<ChatMessageView>> {
+        parse_until(&self.lines(id)?, Some(cutoff))
     }
 
     pub fn entry_timestamp(&self, id: &str, message_id: &str) -> Result<Option<String>> {
@@ -438,13 +446,33 @@ fn content(v: &Value, kind: &str) -> String {
         .collect::<Vec<_>>()
         .join("")
 }
-fn parse(lines: &[String]) -> Result<Vec<ChatMessageView>> {
+fn entry_utc(e: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    e["timestamp"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .or_else(|| {
+            e["message"]["timestamp"]
+                .as_i64()
+                .and_then(chrono::DateTime::from_timestamp_millis)
+        })
+}
+
+fn parse_until(
+    lines: &[String],
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Vec<ChatMessageView>> {
     let mut out: Vec<ChatMessageView> = Vec::new();
     let mut calls = HashMap::<String, (usize, usize)>::new();
     for (idx, line) in lines.iter().enumerate() {
         let e: Value = serde_json::from_str(line)?;
         if e["type"] != "message" {
             continue;
+        }
+        if let Some(limit) = cutoff {
+            if !entry_utc(&e).is_some_and(|ts| ts <= limit) {
+                continue;
+            }
         }
         let m = &e["message"];
         let body = &m["content"];

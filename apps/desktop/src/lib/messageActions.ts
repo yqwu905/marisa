@@ -47,14 +47,14 @@ export function isIncompleteAssistantMessage(msg: ChatMessageView): boolean {
     msg.role === "assistant" &&
     (msg.stopReason === "error" ||
       msg.stopReason === "aborted" ||
-      msg.stopReason === "toolUse")
+      msg.stopReason === "toolUse" ||
+      Boolean(msg.toolCalls && msg.toolCalls.length > 0))
   );
 }
 
 export function hasMeaningfulAssistantOutput(msg: ChatMessageView): boolean {
   if (msg.content.trim().length > 0) return true;
   if (msg.thinking && msg.thinking.trim().length > 0) return true;
-  if (msg.toolCalls && msg.toolCalls.length > 0) return true;
   return false;
 }
 

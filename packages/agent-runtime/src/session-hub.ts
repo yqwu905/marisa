@@ -298,10 +298,14 @@ export class SessionHub {
       : WORKSPACE_SKILL_SOURCES.map(source => join(cwd, source, "skills"));
     let pi: AgentSession | undefined;
     try {
+      const readOnly = params.readOnly === true;
+      let sidePromptBase: string | undefined;
+      let lastProjectedSideContext: string | undefined;
       const manager = SessionManager.inMemory(cwd, { id: session.id }, entries.length ? entries : undefined);
       const assistantEntryIds = new WeakMap<object, string>();
       const pendingMessageIds = new WeakMap<object, string>();
       const pendingTimings = new WeakMap<object, { messageId: string; usage: MessageTokenUsage }>();
+      const pendingSideContexts = new WeakMap<object, string>();
       let cursor = manager.getEntryCount();
       let needsHeader = entries.length === 0;
       const flush = () => {
@@ -309,6 +313,7 @@ export class SessionHub {
         const added = manager.getEntries().slice(cursor);
         const entryTimings = [];
         const entryMessageIds = [];
+        const entrySideContexts = [];
         for (const entry of added) {
           if (entry.type !== "message" || entry.message.role !== "assistant" || !entry.id) continue;
           assistantEntryIds.set(entry.message, entry.id);
@@ -322,9 +327,19 @@ export class SessionHub {
             entryTimings.push({ entryId: entry.id, ...timing });
             pendingTimings.delete(entry.message);
           }
+          const sideContext = pendingSideContexts.get(entry.message);
+          if (sideContext !== undefined) {
+            entrySideContexts.push({ entryId: entry.id, mainContext: sideContext });
+            pendingSideContexts.delete(entry.message);
+          } else if (readOnly && lastProjectedSideContext !== undefined) {
+            entrySideContexts.push({ entryId: entry.id, mainContext: lastProjectedSideContext });
+          }
         }
         const lines = (needsHeader ? [manager.getHeader(), ...added] : added).map(e => JSON.stringify(e));
-        this.host.emit("event.jsonlAppend", { sessionId: session.id, lines, batchId: randomUUID(), entryTimings, entryMessageIds });
+        this.host.emit("event.jsonlAppend", {
+          sessionId: session.id, lines, batchId: randomUUID(), entryTimings, entryMessageIds,
+          ...(entrySideContexts.length > 0 ? { entrySideContexts } : {}),
+        });
         cursor += added.length;
         needsHeader = false;
       };
@@ -342,7 +357,6 @@ export class SessionHub {
         modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn, session.approvalMode,
         name => pi?.getToolDefinition(name)?.annotations);
       const guarded = guardedTools(approval);
-      const readOnly = params.readOnly === true;
       const nativeTools = coordinator ? [] : [
         defineTool(createReadToolDefinition(cwd, { autoResizeImages: settings.getImageAutoResize() })),
         ...(readOnly ? [] : [
@@ -363,7 +377,6 @@ export class SessionHub {
       if (!readOnly) tools.push(questions.tool(this.host, {
         sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
       }, currentTurn));
-      let sidePromptBase: string | undefined;
       const sideSystemPrompt = (base: string) => {
         const mainCtx = params.mainSessionContext || inheritedMainContext;
         return mainCtx
@@ -437,6 +450,7 @@ export class SessionHub {
             const base = orientation(session, context, readOnly) + "\n\n" + e.systemPrompt;
             if (!readOnly) return { systemPrompt: sideSystemPrompt(base) };
             sidePromptBase = base;
+            lastProjectedSideContext = params.mainSessionContext ?? "";
             return { systemPrompt: sideSystemPrompt(base) };
           });
           extension.on("tool_call", (call, ctx) => approval.check(call, ctx.signal));
@@ -464,6 +478,7 @@ export class SessionHub {
           const projected = projectContext ? await projectContext(messages, signal) : messages;
           const head = projected[0];
           if (head?.role !== "system" || sidePromptBase === undefined) return projected;
+          lastProjectedSideContext = params.mainSessionContext ?? "";
           return [{ ...head, content: sideSystemPrompt(sidePromptBase) }, ...projected.slice(1)];
         };
       }
@@ -471,7 +486,12 @@ export class SessionHub {
       if (names.some(name => !active.has(name)) || [...active].some(name => !names.includes(name) && !(mcp && isExtensionTool(name)))) throw new Error("Pi tool registration mismatch");
       const translate = eventTranslator(emit, message => assistantEntryIds.get(message),
         (message, messageId, usage) => pendingTimings.set(message, { messageId, usage }),
-        (message, messageId) => pendingMessageIds.set(message, messageId));
+        (message, messageId) => {
+          pendingMessageIds.set(message, messageId);
+          if (readOnly && lastProjectedSideContext !== undefined) {
+            pendingSideContexts.set(message, lastProjectedSideContext);
+          }
+        });
       let promptFinished: ((error?: string) => void) | undefined;
       let pendingSettlement: Extract<AgentSessionEvent, { type: "agent_settled" }> | undefined;
       const settle = (event: NonNullable<typeof pendingSettlement>) => {

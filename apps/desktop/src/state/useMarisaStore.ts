@@ -73,6 +73,7 @@ import { createSerializedSettingsUpdater } from "../lib/settingsDraft";
 import { estimateTokensFromText } from "../lib/tokenFormat";
 import {
   bindMessageEntryId,
+  isOptimisticUserMessage,
   resolvePersistedForkTarget,
   type ForkFallbackHint,
 } from "../lib/messageActions";
@@ -1603,6 +1604,15 @@ export function useMarisaStore(): MarisaStore {
             }
             setStreamingMessageId(sessionId, null);
             clearLiveSpeed(sessionId);
+            if (
+              payload.status !== "closed" &&
+              !historyLoadedBySessionRef.current.has(sessionId) &&
+              (sessionId === activeSessionRef.current ||
+                messagesBySessionRef.current[sessionId] !== undefined ||
+                turnAssistantIds.size > 0)
+            ) {
+              void loadSessionMessages(sessionId).catch(() => {});
+            }
           }
           break;
         }
@@ -2257,7 +2267,7 @@ export function useMarisaStore(): MarisaStore {
         fn?.();
       }
     };
-  }, [applyUpdateState, loadSessionTokenStats]);
+  }, [applyUpdateState, loadSessionMessages, loadSessionTokenStats]);
 
   // Debounced multi-client state synchronization (Desktop <-> Web clients)
   const queueStateSyncRef = useRef<
@@ -3159,9 +3169,21 @@ export function useMarisaStore(): MarisaStore {
         if (!resolvedMessageId) {
           // Live-streamed reply without a persistence mapping (e.g. older remote runtime):
           // recover the authoritative persisted JSONL entry ID before calling fork_session.
-          const persisted = await invokeCmd("get_session_messages", {
-            sessionId: request.sourceSessionId,
-          });
+          const guard = streamEpochGuardRef.current;
+          const startEpoch = guard.begin(request.sourceSessionId);
+          let persisted: ChatMessageView[];
+          let snapshotStillFresh = false;
+          try {
+            persisted = await invokeCmd("get_session_messages", {
+              sessionId: request.sourceSessionId,
+            });
+            snapshotStillFresh = guard.isCurrent(
+              request.sourceSessionId,
+              startEpoch
+            );
+          } finally {
+            guard.end(request.sourceSessionId);
+          }
           const uiMessageId = request.fallback?.uiMessageId ?? null;
           const currentMessages =
             messagesBySessionRef.current[request.sourceSessionId] ?? [];
@@ -3180,19 +3202,67 @@ export function useMarisaStore(): MarisaStore {
                 claimedEntryIds.add(m.id.trim());
               }
             }
+            const historyComplete = historyLoadedBySessionRef.current.has(
+              request.sourceSessionId
+            );
             const recovered = resolvePersistedForkTarget(
               persisted,
               request.fallback
                 ? {
                     ...request.fallback,
-                    historyComplete: historyLoadedBySessionRef.current.has(
-                      request.sourceSessionId
-                    ),
+                    historyComplete,
                   }
                 : null,
               claimedEntryIds
             );
             if (!recovered || claimedEntryIds.has(recovered)) {
+              if (
+                !historyComplete &&
+                snapshotStillFresh &&
+                !streamingMessageIdBySessionRef.current[request.sourceSessionId]
+              ) {
+                const liveConversational = currentMessages.filter(
+                  (m) =>
+                    (m.role === "user" && !isOptimisticUserMessage(m)) ||
+                    m.role === "assistant"
+                );
+                const persistedConversational = persisted.filter(
+                  (m) => m.role === "user" || m.role === "assistant"
+                );
+                const lastLiveUser = [...liveConversational]
+                  .reverse()
+                  .find((m) => m.role === "user");
+                const lastPersistedUser = [...persistedConversational]
+                  .reverse()
+                  .find((m) => m.role === "user");
+                const lastLiveAssistant = [...liveConversational]
+                  .reverse()
+                  .find((m) => m.role === "assistant");
+                const lastPersistedAssistant = [...persistedConversational]
+                  .reverse()
+                  .find((m) => m.role === "assistant");
+                if (
+                  persistedConversational.length >= liveConversational.length &&
+                  (!lastLiveUser ||
+                    lastPersistedUser?.content === lastLiveUser.content) &&
+                  (!lastLiveAssistant ||
+                    lastPersistedAssistant?.content ===
+                      lastLiveAssistant.content)
+                ) {
+                  const normalized = persisted.map((m) =>
+                    m.entryId === undefined ? { ...m, entryId: m.id } : m
+                  );
+                  messagesBySessionRef.current = {
+                    ...messagesBySessionRef.current,
+                    [request.sourceSessionId]: normalized,
+                  };
+                  historyLoadedBySessionRef.current.add(request.sourceSessionId);
+                  setMessagesBySession((prev) => ({
+                    ...prev,
+                    [request.sourceSessionId]: normalized,
+                  }));
+                }
+              }
               throw new Error("当前回复尚未持久化，请稍后重试");
             }
             if (uiMessageId && currentMessages.length > 0) {

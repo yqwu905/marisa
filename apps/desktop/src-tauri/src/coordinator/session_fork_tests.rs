@@ -324,12 +324,13 @@ async fn side_chat_and_subagent_forks_become_independent_folder_sessions() -> Re
         &core,
         parent_id,
         &[
-            json!({"type":"message","id":"main-q","parentId":null,"message":{"role":"user","content":"MAIN-CTX-TOKEN"}}),
+            json!({"type":"message","id":"main-q","parentId":null,"timestamp":"2026-12-07T01:00:00Z","message":{"role":"user","content":"MAIN-CTX-TOKEN"}}),
         ],
     )?;
     for id in [side_id, sub_id] {
         let mut reply = msg("reply", "assistant");
         reply["parentId"] = Value::Null;
+        reply["timestamp"] = json!("2026-12-07T01:01:00Z");
         append(
             &core,
             id,
@@ -455,58 +456,133 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
     )?;
     let side_id = field(&side, "id")?;
 
-    // Main session turn 1 before Side Chat reply 1.
+    // Main session turn 1 (with a toolCall whose toolResult arrives AFTER legacy-r1)
+    // and turn 2 (arriving AFTER Side Chat reply 1).
     append(
         &core,
         parent_id,
         &[
             json!({"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-07T01:00:00Z","message":{"role":"user","content":"MAIN-TURN-1"}}),
+            json!({"type":"message","id":"m1-call","parentId":"m1","timestamp":"2026-12-07T01:00:10Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"tc-late","name":"read","arguments":{"path":"secret.txt"}}]}}),
         ],
     )?;
-    let snap1 = core.parent_transcript(&side)?;
-    core.db
-        .record_side_chat_reply_context(side_id, "r1", &snap1)?;
-    append(
-        &core,
-        side_id,
-        &[
-            json!({"type":"session","version":3,"id":side_id}),
-            json!({"type":"message","id":"r1","parentId":null,"timestamp":"2026-12-07T01:01:00Z","message":{"role":"assistant","content":"side-1"}}),
-        ],
-    )?;
+    let snap_a = core.parent_transcript(&side)?;
 
-    // Main session turn 2 arrives AFTER Side Chat reply 1.
     append(
         &core,
         parent_id,
         &[
-            json!({"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-07T02:00:00Z","message":{"role":"user","content":"MAIN-TURN-2-FUTURE"}}),
+            json!({"type":"message","id":"m1-res","parentId":"m1-call","timestamp":"2026-12-07T01:45:00Z","message":{"role":"toolResult","toolCallId":"tc-late","toolName":"read","content":[{"type":"text","text":"LATE-TOOL-RESULT-SECRET"}],"isError":false}}),
         ],
     )?;
-    let snap2 = core.parent_transcript(&side)?;
-    core.db
-        .record_side_chat_reply_context(side_id, "r2", &snap2)?;
+    let snap_b = core.parent_transcript(&side)?;
+
     append(
         &core,
-        side_id,
+        parent_id,
         &[
-            json!({"type":"message","id":"r2","parentId":"r1","timestamp":"2026-12-07T02:01:00Z","message":{"role":"assistant","content":"side-2"}}),
+            json!({"type":"message","id":"m2","parentId":"m1-res","timestamp":"2026-12-07T02:00:00Z","message":{"role":"user","content":"MAIN-TURN-2-FUTURE"}}),
         ],
     )?;
+    let snap_c = core.parent_transcript(&side)?;
 
-    // Fork at reply 1 must include MAIN-TURN-1 and exclude MAIN-TURN-2-FUTURE.
+    // Register a live Side Chat binding that observed snapshots A, B, and C (e.g., two steers B & C
+    // queued while reply 1 ran so reply 2 actually saw C rather than FIFO B).
+    let mut known_side_contexts = HashSet::new();
+    known_side_contexts.insert(snap_a.clone());
+    known_side_contexts.insert(snap_b.clone());
+    known_side_contexts.insert(snap_c.clone());
+    core.bindings.lock().insert(
+        side_id.into(),
+        Binding {
+            owner: Weak::new(),
+            runtime_skills_gen: Some(1),
+            runtime_mcp_gen: Some(1),
+            live_messages: LiveMessages::default(),
+            history_digest: HistoryDigest::new(""),
+            retiring: false,
+            retire_error: false,
+            read_only: true,
+            generation: "peer".into(),
+            project: field(&parent, "projectId")?.into(),
+            active_turn: None,
+            latest_turn: 0,
+            policy_unconfirmed: false,
+            smart_approval_model_gen: 1,
+            busy: false,
+            turn_lock: None,
+            prompt_admission: Weak::new(),
+            closing: false,
+            notification_turn: None,
+            deferred_abort_notification: None,
+            last_side_context: Some(snap_c.clone()),
+            known_side_contexts,
+        },
+    );
+
+    // Live runtime reports exact projected contexts via event.jsonlAppend:
+    // - r1 saw snap_a
+    // - r2 (for steer B, overwritten by queued steer C) actually saw snap_c
+    // - r3 attempts to report an unverified/forged context (must be ignored)
+    core.incoming(
+        "peer",
+        "event.jsonlAppend",
+        json!({
+            "sessionId": side_id,
+            "lines": [
+                json!({"type":"session","version":3,"id":side_id}).to_string(),
+                json!({"type":"message","id":"r1","parentId":null,"timestamp":"2026-12-07T01:01:00Z","message":{"role":"assistant","content":"side-1"}}).to_string(),
+            ],
+            "entrySideContexts": [{"entryId":"r1","mainContext":snap_a}],
+        }),
+    )?;
+    core.incoming(
+        "peer",
+        "event.jsonlAppend",
+        json!({
+            "sessionId": side_id,
+            "lines": [
+                json!({"type":"message","id":"r2","parentId":"r1","timestamp":"2026-12-07T02:01:00Z","message":{"role":"assistant","content":"side-2"}}).to_string(),
+            ],
+            "entrySideContexts": [{"entryId":"r2","mainContext":snap_c}],
+        }),
+    )?;
+    core.incoming(
+        "peer",
+        "event.jsonlAppend",
+        json!({
+            "sessionId": side_id,
+            "lines": [
+                json!({"type":"message","id":"r3","parentId":"r2","message":{"role":"assistant","content":"side-3"}}).to_string(),
+            ],
+            "entrySideContexts": [{"entryId":"r3","mainContext":"FORGED-UNVERIFIED-CONTEXT"}],
+        }),
+    )?;
+
+    // Fork at reply 1 must include MAIN-TURN-1 and exclude later tool result and MAIN-TURN-2-FUTURE.
     let fork1 = core.fork_session(&input(side_id, "r1")).await?;
     let fork1_text = core.history.lines(&fork1.id)?.join("\n");
     assert!(fork1_text.contains("MAIN-TURN-1"));
+    assert!(!fork1_text.contains("LATE-TOOL-RESULT-SECRET"));
     assert!(!fork1_text.contains("MAIN-TURN-2-FUTURE"));
 
-    // Fork at reply 2 includes both turns.
+    // Fork at reply 2 must record snap_c (what the model actually saw, not FIFO snap_b).
     let fork2 = core.fork_session(&input(side_id, "r2")).await?;
     let fork2_text = core.history.lines(&fork2.id)?.join("\n");
     assert!(fork2_text.contains("MAIN-TURN-1"));
+    assert!(fork2_text.contains("LATE-TOOL-RESULT-SECRET"));
     assert!(fork2_text.contains("MAIN-TURN-2-FUTURE"));
 
-    // Legacy fallback (no recorded DB snapshot) uses the target reply's timestamp cutoff.
+    // Reply 3's forged context was rejected and its missing timestamp prevents unbounded parent leak.
+    assert_eq!(core.db.side_chat_reply_context(side_id, "r3")?, None);
+    let fork3 = core.fork_session(&input(side_id, "r3")).await?;
+    let fork3_text = core.history.lines(&fork3.id)?.join("\n");
+    assert!(!fork3_text.contains("FORGED-UNVERIFIED-CONTEXT"));
+    assert!(!fork3_text.contains("marisa-fork-context"));
+    assert!(!fork3_text.contains("MAIN-TURN-2-FUTURE"));
+
+    // Legacy fallback (no recorded DB snapshot) uses the target reply's timestamp cutoff BEFORE
+    // attaching tool results so neither late toolResults nor late user turns leak.
     let legacy_side = core.db.session(
         &json!({"projectId":parent["projectId"],"scope":"project","sessionKind":"side_chat"}),
         Some(parent_id),
@@ -518,12 +594,20 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
         &[
             json!({"type":"session","version":3,"id":legacy_id}),
             json!({"type":"message","id":"legacy-r1","parentId":null,"timestamp":"2026-12-07T01:30:00Z","message":{"role":"assistant","content":"legacy-reply"}}),
+            json!({"type":"message","id":"legacy-no-ts","parentId":"legacy-r1","message":{"role":"assistant","content":"legacy-missing-ts"}}),
         ],
     )?;
     let legacy_fork = core.fork_session(&input(legacy_id, "legacy-r1")).await?;
     let legacy_text = core.history.lines(&legacy_fork.id)?.join("\n");
     assert!(legacy_text.contains("MAIN-TURN-1"));
+    assert!(!legacy_text.contains("LATE-TOOL-RESULT-SECRET"));
     assert!(!legacy_text.contains("MAIN-TURN-2-FUTURE"));
+
+    // Legacy reply with missing/unparseable timestamp must omit main context instead of leaking full parent.
+    let no_ts_fork = core.fork_session(&input(legacy_id, "legacy-no-ts")).await?;
+    let no_ts_text = core.history.lines(&no_ts_fork.id)?.join("\n");
+    assert!(!no_ts_text.contains("marisa-fork-context"));
+    assert!(!no_ts_text.contains("MAIN-TURN-2-FUTURE"));
     Ok(())
 }
 

@@ -32,7 +32,7 @@ use futures_util::FutureExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -129,7 +129,7 @@ struct Binding {
     notification_turn: Option<NotificationTurn>,
     deferred_abort_notification: Option<DeferredAbortNotification>,
     last_side_context: Option<String>,
-    pending_side_contexts: VecDeque<String>,
+    known_side_contexts: HashSet<String>,
 }
 #[derive(Default)]
 struct LiveMessages {
@@ -2209,8 +2209,8 @@ impl Core {
                 closing: false,
                 notification_turn: None,
                 deferred_abort_notification: None,
+                known_side_contexts: initial_side_context.iter().cloned().collect(),
                 last_side_context: initial_side_context,
-                pending_side_contexts: VecDeque::new(),
             },
         );
         let (smart_model, model_gen) = self.approval_model_snapshot();
@@ -2485,26 +2485,18 @@ impl Core {
             p["streamingBehavior"] = json!(v)
         }
         let mut prev_side_context: Option<Option<String>> = None;
-        let mut queued_side_context = false;
         if let Some(context) = main_context {
             p["mainSessionContext"] = json!(&context);
             if let Some(binding) = self.bindings.lock().get_mut(id) {
-                if already_running {
-                    binding.pending_side_contexts.push_back(context);
-                    queued_side_context = true;
-                } else {
-                    binding.pending_side_contexts.clear();
-                    prev_side_context = Some(binding.last_side_context.replace(context));
-                }
+                binding.known_side_contexts.insert(context.clone());
+                prev_side_context = Some(binding.last_side_context.replace(context));
             }
         }
         let r = n.peer.request("session.prompt", p).await;
         let accepted = r.as_ref().is_ok_and(|r| r["accepted"] == true);
         if !accepted {
-            if let Some(binding) = self.bindings.lock().get_mut(id) {
-                if queued_side_context {
-                    binding.pending_side_contexts.pop_back();
-                } else if let Some(prev) = prev_side_context {
+            if let Some(prev) = prev_side_context {
+                if let Some(binding) = self.bindings.lock().get_mut(id) {
                     binding.last_side_context = prev;
                 }
             }
@@ -3778,18 +3770,50 @@ impl Core {
                 b.live_messages
                     .record_persisted_entries(&entries.assistant_ids);
             }
-            let side_context =
-                if s["sessionKind"] == "side_chat" && !entries.assistant_ids.is_empty() {
-                    self.bindings
-                        .lock()
+            if s["sessionKind"] == "side_chat" && !entries.assistant_ids.is_empty() {
+                let reported: HashMap<&str, &str> = p["entrySideContexts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| {
+                        Some((item["entryId"].as_str()?, item["mainContext"].as_str()?))
+                    })
+                    .collect();
+                let has_reported = p.get("entrySideContexts").is_some();
+                let verified: Vec<(String, String)> = {
+                    let bindings = self.bindings.lock();
+                    bindings
                         .get(id)
-                        .and_then(|b| b.last_side_context.clone())
-                } else {
-                    None
+                        .map(|binding| {
+                            entries
+                                .assistant_ids
+                                .iter()
+                                .filter_map(|entry_id| {
+                                    if let Some(&ctx) = reported.get(entry_id.as_str()) {
+                                        if binding.known_side_contexts.contains(ctx) {
+                                            Some((entry_id.clone(), ctx.to_owned()))
+                                        } else {
+                                            log::warn!(
+                                                "Ignoring unverified Side Chat context for {id}/{entry_id}"
+                                            );
+                                            None
+                                        }
+                                    } else if !has_reported {
+                                        binding
+                                            .last_side_context
+                                            .as_ref()
+                                            .map(|ctx| (entry_id.clone(), ctx.clone()))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
                 };
-            if let Some(ctx) = side_context {
-                for entry_id in &entries.assistant_ids {
-                    if let Err(error) = self.db.record_side_chat_reply_context(id, entry_id, &ctx) {
+                for (entry_id, ctx) in verified {
+                    if let Err(error) = self.db.record_side_chat_reply_context(id, &entry_id, &ctx)
+                    {
                         log::warn!(
                             "Could not record Side Chat reply context for {id}/{entry_id}: {error:#}"
                         );
@@ -3856,17 +3880,6 @@ impl Core {
             self.usage_index_result(id, &s, result);
         }
         if let Some(binding) = self.bindings.lock().get_mut(id) {
-            if matches!(
-                event.payload,
-                SessionEventPayload::MessageStart {
-                    role: SessionEventPayloadRole::User,
-                    ..
-                }
-            ) {
-                if let Some(next_ctx) = binding.pending_side_contexts.pop_front() {
-                    binding.last_side_context = Some(next_ctx);
-                }
-            }
             binding.live_messages.observe(&mut event.payload);
         }
         let payload = serde_json::to_value(&event.payload)?;

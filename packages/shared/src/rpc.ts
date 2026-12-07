@@ -395,5 +395,10 @@ export interface RuntimeToHostNotifications {
       entryId: string;
       messageId: string;
     }>;
+    /** Optional exact mainSessionContext actually projected for each newly appended Side Chat assistant entry. */
+    entrySideContexts?: Array<{
+      entryId: string;
+      mainContext: string;
+    }>;
   };
 }

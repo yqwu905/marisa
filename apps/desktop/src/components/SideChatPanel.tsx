@@ -246,10 +246,8 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
 
   useEffect(() => {
     if (!activeSideChat) return;
-    if (messagesBySession[activeSideChat.id] === undefined) {
-      void onLoadSessionMessages(activeSideChat.id);
-    }
-  }, [activeSideChat?.id, messagesBySession, onLoadSessionMessages]);
+    void onLoadSessionMessages(activeSideChat.id).catch(() => {});
+  }, [activeSideChat?.id, onLoadSessionMessages]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });

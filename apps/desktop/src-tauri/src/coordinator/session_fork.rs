@@ -23,12 +23,15 @@ impl Core {
                 .side_chat_reply_context(&input.source_session_id, message_id)?
             {
                 Some(recorded) => recorded,
-                None => {
-                    let cutoff = self
-                        .history
-                        .entry_timestamp(&input.source_session_id, message_id)?;
-                    self.parent_transcript_until(&source, cutoff.as_deref())?
-                }
+                None => match self
+                    .history
+                    .entry_timestamp(&input.source_session_id, message_id)?
+                    .and_then(|ts| chrono::DateTime::parse_from_rfc3339(&ts).ok())
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                {
+                    Some(cutoff) => self.parent_transcript_until(&source, Some(cutoff))?,
+                    None => String::new(),
+                },
             };
             (!transcript.trim().is_empty()).then_some(transcript)
         } else {

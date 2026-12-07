@@ -1339,6 +1339,11 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
       if (turn === 2) expect(system).not.toContain("parent snapshot one");
       expect(rt.lines.join("\n")).not.toContain("parent snapshot");
     }
+    const sideContexts = rt.batches.flatMap(batch => batch.entrySideContexts ?? []);
+    expect(sideContexts.map(item => item.mainContext)).toEqual([
+      "parent snapshot one",
+      "parent snapshot two",
+    ]);
     await rt.call("session.close", { sessionId: "s" });
     await rt.call("session.open", { ...p, readOnly: false, initialJsonlLines: [...rt.lines], mainSessionContext: null,
       session: { ...p.session, sessionKind: "standard", parentSessionId: null } });
@@ -1367,6 +1372,68 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     expect(requests[3].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "todo", "memory_edit"]));
     expect(JSON.stringify(requests[3].system)).toContain("User: inherited main secret");
   } finally {
+    await rt.end();
+    gateway.closeAllConnections();
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("reports exact projected Side Chat mainSessionContext per assistant entry when multiple steers queue in one turn", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-side-chat-steers-"));
+  const requests: any[] = [];
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const gateway = createServer(async (req, res) => {
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    requests.push(JSON.parse(data));
+    if (requests.length === 1) await firstGate;
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end(anthropicStream(undefined, `reply-${requests.length}`));
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const url = "http://127.0.0.1:" + (gateway.address() as AddressInfo).port;
+  const dir = join(home, ".pi", "agent");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
+  await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl: url } } }));
+  const rt = start("local-sidecar", home, { PI_OFFLINE: "1" });
+  try {
+    const p = openParams("project");
+    p.session.model = "anthropic/" + model;
+    p.session.sessionKind = "side_chat";
+    p.session.parentSessionId = "main";
+    p.readOnly = true;
+    p.mainSessionContext = "snap-A";
+    await rt.call("session.open", p);
+
+    // Turn 1 starts with snap-A and waits at the gateway.
+    await rt.call("session.prompt", { sessionId: "s", text: "first", mainSessionContext: "snap-A" });
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+
+    // Queue two steers (B with snap-B, then C with snap-C) while request 1 is still in flight.
+    // C overwrites live params.mainSessionContext before Pi consumes B.
+    await rt.call("session.prompt", { sessionId: "s", text: "steer-B", streamingBehavior: "steer", mainSessionContext: "snap-B" });
+    await rt.call("session.prompt", { sessionId: "s", text: "steer-C", streamingBehavior: "steer", mainSessionContext: "snap-C" });
+    releaseFirst();
+
+    await vi.waitFor(() => expect(rt.events.some(e =>
+      e.payload.kind === "status_changed" && e.payload.status === "idle" && e.payload.turnId)).toBe(true));
+
+    const sideContexts = rt.batches.flatMap(batch => batch.entrySideContexts ?? []);
+    expect(sideContexts).toHaveLength(requests.length);
+    expect(requests.length).toBeGreaterThanOrEqual(2);
+    // Every reported entrySideContexts item must match the exact snapshot projected into that request's system prompt.
+    for (let i = 0; i < requests.length; i++) {
+      const system = JSON.stringify(requests[i].system);
+      expect(system).toContain(sideContexts[i].mainContext);
+    }
+    expect(sideContexts[0].mainContext).toBe("snap-A");
+    expect(sideContexts[1].mainContext).toBe("snap-C");
+  } finally {
+    releaseFirst();
     await rt.end();
     gateway.closeAllConnections();
     await new Promise<void>(resolve => gateway.close(() => resolve()));

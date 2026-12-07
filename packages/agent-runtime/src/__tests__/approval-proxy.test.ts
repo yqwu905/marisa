@@ -458,3 +458,27 @@ it("recovers via host recheck when a target edit lands before replacement card r
   expect(run).toHaveBeenCalledOnce();
   expect(run).toHaveBeenCalledWith(expect.objectContaining({ target: expect.objectContaining({ cwd: "/srv/c", targetFingerprint: "C" }), approvedByUser: true }));
 });
+
+it("applies MCP annotations and approval modes without reserving a guarded dispatch", async () => {
+  const judge = vi.fn<Classifier>(async () => ({decision: "allow", reason: "routine"}));
+  const host = vi.fn(async (_method: string, { request }: {request: ApprovalRequest}) => ({
+    requestId: request.id, approved: false, reason: "denied",
+  }));
+  const policy = new ApprovalPolicy({call:host} as unknown as HostClient, context, judge, () => 1, "ask",
+    name => name.endsWith("__read") ? {readOnlyHint:true} : name.endsWith("__delete") ? {destructiveHint:true} : undefined);
+  const check = (name:string) => policy.check({toolCallId:"test",toolName:name,input:{intent:"server parameter"}});
+  for (const name of ["tool_search","list_mcp_resources","list_mcp_resource_templates","read_mcp_resource","mcp__demo__read"]) {
+    expect(await check(name)).toBeUndefined();
+  }
+  expect(host).not.toHaveBeenCalled();
+  expect(await check("mcp__demo__update")).toMatchObject({block:true});
+  expect(host.mock.calls[0][1].request.args).toEqual({intent:"server parameter"});
+  policy.setMode("auto");
+  expect(await check("mcp__demo__delete")).toBeUndefined();
+  policy.setMode("smart");
+  expect(await check("mcp__demo__delete")).toMatchObject({block:true});
+  expect(judge).not.toHaveBeenCalled();
+  expect(await check("mcp__demo__update")).toBeUndefined();
+  expect(judge).toHaveBeenCalledTimes(1);
+  await expect(policy.executeGuarded("test",undefined,{name:"mcp__demo__update",args:{}},vi.fn())).rejects.toThrow("no active approval");
+});

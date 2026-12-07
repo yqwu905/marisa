@@ -9,6 +9,7 @@ use crate::{
     composer::{ExpandedPrompt, PathCache},
     credentials::{self, Vault},
     db::{self, field, Db, ExpectedRole, Table::*, TurnLock},
+    mcp_settings::McpSettings,
     memory::Memory,
     model_settings::{ModelSettings, CUSTOM_PREFIX},
     models::*,
@@ -16,6 +17,7 @@ use crate::{
     rpc_peer::{Handler, Peer, RpcResponseError, RpcUnsentError},
     session_store::SessionStore,
     sidecar,
+    skills_settings::SkillsSettings,
     ssh::{self, Remote, SftpBrowser},
     ssh_config,
     terminal::Terminals,
@@ -103,6 +105,7 @@ enum NodeStop {
 }
 
 struct Binding {
+    extensions_gen: u64,
     history_digest: HistoryDigest,
     retiring: bool,
     retire_error: bool,
@@ -171,6 +174,9 @@ pub struct Core {
     smart_approval_model_gen: AtomicU64,
     policy_trees: Mutex<HashMap<String, Weak<RwLock<()>>>>,
     pub model_settings: Arc<ModelSettings>,
+    pub skills_settings: Arc<SkillsSettings>,
+    pub mcp_settings: Arc<McpSettings>,
+    runtime_extensions_gen: AtomicU64,
     pub updater: crate::updater::Updater,
     work_admission: Arc<RwLock<()>>,
     prompt_expansion_stop: Mutex<CancellationToken>,
@@ -365,7 +371,13 @@ impl Core {
         if let Err(e) = db.backfill_usage(&history) {
             log::warn!("Could not backfill token usage: {e:#}");
         }
+        let skills_settings = Arc::new(SkillsSettings::new(&root));
         Ok(Arc::new(Self {
+            mcp_settings: Arc::new(McpSettings::from_path(
+                skills_settings.agent_dir.join("mcp.json"),
+            )),
+            skills_settings,
+            runtime_extensions_gen: AtomicU64::new(1),
             db,
             vault: Vault::new(&root)?,
             memory: Memory::new(&root)?,
@@ -441,6 +453,9 @@ impl Core {
     }
 
     pub fn emit_state_changed(&self, scope: StateChangeScope, project_id: Option<String>) {
+        if matches!(scope, StateChangeScope::Skills | StateChangeScope::Mcp) {
+            self.runtime_extensions_gen.fetch_add(1, Ordering::AcqRel);
+        }
         let _ = self.emit(
             "marisa://state-changed",
             json!(StateChangedEvent { scope, project_id }),
@@ -1550,6 +1565,32 @@ impl Core {
         Ok(result)
     }
 
+    pub async fn test_mcp_server(
+        self: &Arc<Self>,
+        input: TestMcpServerInput,
+    ) -> Result<McpConnectionTestResult> {
+        let config = self.mcp_settings.resolve_test_config(&input)?;
+        let node = self.node("local", false).await?;
+        let response = node
+            .peer
+            .request(
+                "runtime.testMcpServer",
+                json!({
+                    "name": input.name, "config": config, "configPath": self.mcp_settings.path,
+                }),
+            )
+            .await
+            .map_err(|error| {
+                let message = error.to_string().to_lowercase();
+                if message.contains("method not found") || message.contains("unknown method") {
+                    anyhow::anyhow!("本地运行时不支持 MCP 连接测试，请更新 marisa-agent")
+                } else {
+                    error
+                }
+            })?;
+        Ok(serde_json::from_value(response)?)
+    }
+
     pub async fn models(self: &Arc<Self>) -> Result<Vec<ModelCatalogItem>> {
         let r = self
             .node("local", false)
@@ -1803,6 +1844,7 @@ impl Core {
         let host = field(&s, "nodeHost")?.to_owned();
         let read_only = s["sessionKind"] == "side_chat";
         let lifecycle = self.lock(format!("node/{host}"));
+        let extensions_gen = self.runtime_extensions_gen.load(Ordering::Acquire);
         let mut refresh_turn = turn.cloned();
         let (node, _connected, contents) = loop {
             let node = self
@@ -1832,7 +1874,9 @@ impl Core {
                 };
                 ensure!(!b.retiring, "Runtime retirement unconfirmed");
                 ensure!(!b.closing, "Session closing");
-                if b.history_digest.matches(&contents) {
+                let stale =
+                    host == "local" && !read_only && b.extensions_gen != extensions_gen && !b.busy;
+                if !stale && b.history_digest.matches(&contents) {
                     (contents, Some(b.policy_unconfirmed))
                 } else {
                     let Some(lock) = &refresh_turn else {
@@ -1932,6 +1976,14 @@ impl Core {
             "customModelGateway": custom_gateway,
             "effectiveModel": model, "effectiveThinkingLevel": thinking,
         });
+        if host == "local" {
+            params["skillsConfig"] = json!(self.skills_settings.session_skills_config()?);
+            if !read_only {
+                params["mcpConfig"] = json!(SessionMcpConfig {
+                    config_path: Some(self.mcp_settings.path.to_string_lossy().into_owned())
+                });
+            }
+        }
         if read_only {
             // Older agents accept the folder/project scope but expose native write tools.
             let capabilities = node.peer.request("runtime.ping", json!({})).await?;
@@ -1946,6 +1998,7 @@ impl Core {
         self.bindings.lock().insert(
             id.into(),
             Binding {
+                extensions_gen,
                 history_digest: HistoryDigest::new(&contents),
                 retiring: false,
                 retire_error: false,
@@ -4614,6 +4667,75 @@ pub(super) mod tests {
             .project(None, &json!({"name":"p"}), &ApprovalMode::Auto)?;
         core.db
             .session(&json!({"scope":"project","projectId":project["id"]}), None)
+    }
+
+    #[tokio::test]
+    async fn extension_changes_reopen_idle_local_session_on_next_use() -> Result<()> {
+        use crate::commands::{self, App};
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let session = project_session(&core)?;
+        let id = field(&session, "id")?;
+        let (_peer, mut calls) = attach(&core, "local");
+        core.open(id).await?;
+        let (method, open) = calls.try_recv()?;
+        assert_eq!(method, "session.open");
+        assert_eq!(open["skillsConfig"]["disabledPaths"], json!([]));
+        assert_eq!(
+            open["mcpConfig"]["configPath"],
+            json!(root.path().join("pi-agent/mcp.json"))
+        );
+        let item = commands::create_skill(
+            App(&core),
+            serde_json::from_value(json!({"name":"fixture","description":"test","body":"body"}))?,
+        )
+        .await
+        .map_err(|e| e.0)?;
+        commands::set_skill_enabled(
+            App(&core),
+            SetSkillEnabledInput {
+                id: item.id.clone(),
+                enabled: false,
+            },
+        )
+        .await
+        .map_err(|e| e.0)?;
+        core.open(id).await?;
+        assert_eq!(calls.try_recv()?.0, "session.close");
+        let (method, open) = calls.try_recv()?;
+        assert_eq!(method, "session.open");
+        assert_eq!(open["skillsConfig"]["disabledPaths"], json!([item.id]));
+        core.bindings.lock().get_mut(id).unwrap().busy = true;
+        commands::save_mcp_server(App(&core),serde_json::from_value(json!({"name":"test","transport":"stdio","command":"cat","exposure":"direct","enabled":true}))?).await.map_err(|e| e.0)?;
+        core.open(id).await?;
+        assert!(calls.try_recv().is_err());
+        core.bindings.lock().get_mut(id).unwrap().busy = false;
+        core.open(id).await?;
+        assert_eq!(calls.try_recv()?.0, "session.close");
+        assert_eq!(calls.try_recv()?.0, "session.open");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connection_test_forwards_validated_draft_to_local_runtime() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let _peer = attach_with(
+            &core,
+            "local",
+            Arc::new(|method, params| {
+                async move {
+            assert_eq!(method,"runtime.testMcpServer");
+            assert_eq!(params["config"]["command"],"cat");
+            assert!(params["configPath"].as_str().unwrap().ends_with("mcp.json"));
+            Ok(json!({"name":params["name"],"status":"needs_auth","tools":[],"hasResources":false,"durationMs":8}))
+        }.boxed()
+            }),
+        );
+        let result = core.test_mcp_server(serde_json::from_value(json!({"name":"test","server":{"name":"test","transport":"stdio","enabled":true,"command":"cat","exposure":"deferred"}}))?).await?;
+        assert_eq!(result.status, McpConnectionTestStatus::NeedsAuth);
+        assert!(!core.mcp_settings.path.exists());
+        Ok(())
     }
 
     #[cfg(unix)]

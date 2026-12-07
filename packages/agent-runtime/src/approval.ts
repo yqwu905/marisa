@@ -4,7 +4,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { basename, dirname, posix, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { defineTool, type ToolDefinition, type ModelRuntime, type ToolCallEventResult } from "@earendil-works/pi-coding-agent";
+import { defineTool, type ToolAnnotations, type ToolDefinition, type ModelRuntime, type ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ApprovalDecision, ApprovalMode, ApprovalRequest, ServerBashTargetInfo } from "@marisa/shared";
@@ -213,7 +213,8 @@ export class ApprovalPolicy {
 
   private classifiers = new Set<AbortController>();
 
-  constructor(private host: HostClient, private context: Context, private classify: Classifier, private currentTurn: () => number, private mode: ApprovalMode) {}
+  constructor(private host: HostClient, private context: Context, private classify: Classifier, private currentTurn: () => number, private mode: ApprovalMode,
+    private getToolAnnotations?: (name: string) => ToolAnnotations | undefined) {}
 
   setMode(mode: ApprovalMode) {
     if (this.mode === mode) return;
@@ -284,12 +285,15 @@ export class ApprovalPolicy {
   }
 
   async check(call: ToolCall, signal?: AbortSignal): Promise<ToolCallEventResult | undefined> {
-    if (!["bash", "write", "edit", "server_bash"].includes(call.toolName)) return;
+    const mcp = call.toolName.startsWith("mcp__");
+    if (!mcp && !["bash", "write", "edit", "server_bash"].includes(call.toolName)) return;
     try {
+      const hints = mcp ? this.getToolAnnotations?.(call.toolName) : undefined;
+      if (hints?.readOnlyHint === true) return;
       this.prepared.delete(call.toolCallId);
       call = structuredClone(call);
       const turnId = this.currentTurn();
-      const { args, intent } = splitToolArguments(call.input);
+      const { args, intent } = mcp ? { args: call.input, intent: undefined } : splitToolArguments(call.input);
       const action = { ...call, input: args };
       while (true) {
         signal?.throwIfAborted();
@@ -309,12 +313,12 @@ export class ApprovalPolicy {
         const cwd = target?.cwd ?? this.context.cwd;
         const nodeHost = target?.nodeHost ?? this.context.nodeHost;
         const prepare = (approvedByUser = false): undefined => {
-          this.prepared.set(call.toolCallId, { call, target, turnId, version, mode, approvedByUser });
+          if (!mcp) this.prepared.set(call.toolCallId, { call, target, turnId, version, mode, approvedByUser });
         };
         if (mode === "auto") return prepare();
         let riskSummary: string | null = null;
         if (mode === "smart") {
-          riskSummary = obviousRisk(action, cwd, !!target && (target.nodeHost !== "local" || this.context.nodeHost !== "local")) ?? null;
+          riskSummary = mcp ? (hints?.destructiveHint ? "MCP tool declares a destructive action." : null) : obviousRisk(action, cwd, !!target && (target.nodeHost !== "local" || this.context.nodeHost !== "local")) ?? null;
           if (!riskSummary) {
             const change = new AbortController();
             this.classifiers.add(change);

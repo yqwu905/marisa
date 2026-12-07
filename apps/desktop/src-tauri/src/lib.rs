@@ -8,6 +8,7 @@ mod credentials;
 mod db;
 mod files;
 mod git;
+mod mcp_settings;
 mod memory;
 mod model_settings;
 mod models;
@@ -16,6 +17,7 @@ mod proxy;
 mod rpc_peer;
 mod session_store;
 mod sidecar;
+mod skills_settings;
 mod ssh;
 mod ssh_config;
 mod terminal;
@@ -83,6 +85,19 @@ pub fn run() {
             commands::cancel_update_download,
             commands::install_update,
             commands::open_update_release_page,
+            commands::get_skills_overview,
+            commands::read_skill_content,
+            commands::create_skill,
+            commands::update_skill,
+            commands::delete_skill,
+            commands::set_skill_enabled,
+            commands::save_skill_extra_paths,
+            commands::get_mcp_settings,
+            commands::save_mcp_server,
+            commands::delete_mcp_server,
+            commands::set_mcp_server_enabled,
+            commands::import_mcp_json,
+            commands::test_mcp_server,
             commands::list_models,
             commands::codex_login,
             commands::open_subscription_terminal,

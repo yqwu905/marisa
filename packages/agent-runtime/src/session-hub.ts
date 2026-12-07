@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { isAbsolute, join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import { stat } from "node:fs/promises";
 import {
   createAgentSession, createBashToolDefinition, createEditToolDefinition, createFindToolDefinition,
   createGrepToolDefinition, createLsToolDefinition, createReadToolDefinition, createWriteToolDefinition,
-  DefaultResourceLoader, defineTool, getAgentDir, ModelRuntime,
+  DefaultResourceLoader, defineTool, getAgentDir, loadSkills, ModelRuntime,
   SessionManager, SettingsManager, type AgentSession, type AgentSessionEvent, type FileEntry, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 // Pi 1.8 does not re-export the resolver that its SDK uses for new sessions.
@@ -14,6 +16,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { MessageTokenUsage, RuntimeRpcMethods, SessionEventPayload } from "@marisa/shared";
 import { ApprovalPolicy, guardedTools, modelClassifier } from "./approval.js";
 import { HostClient } from "./host-client.js";
+import { isExtensionTool, mcpExtensions, mcpToolPatterns, testMcpConnection } from "./mcp.js";
 import { CodexLogin } from "./codex-login.js";
 import { orientation } from "./prompt.js";
 import {
@@ -89,6 +92,8 @@ export class SessionHub {
   private localModels?: Promise<ModelRuntime>;
   private codexLogin = new CodexLogin(() => this.runtime());
   private stopped = false;
+  private mcpShutdown = new AbortController();
+  private mcpTests = new Set<Promise<unknown>>();
   private invocations = 0;
   private lastTurnId = 0;
   private host: HostClient;
@@ -102,7 +107,13 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, serverBash: true, sideChat: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, serverBash: true, sideChat: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar" }),
+      "runtime.testMcpServer": p => {
+        if (mode !== "local-sidecar") throw new RpcError(-32601, "MCP connection tests require a local sidecar");
+        const test = testMcpConnection(p, this.agentDir, () => this.runtime(), this.mcpShutdown.signal);
+        this.mcpTests.add(test);
+        return test.finally(() => this.mcpTests.delete(test));
+      },
       "runtime.codexLogin": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "Sign-in is available on the desktop only");
         return this.codexLogin.handle(p);
@@ -241,7 +252,7 @@ export class SessionHub {
     try {
       const live = await this.create(p, entries);
       if (this.closing.has(id)) {
-        this.dispose(id, live.pi, live.workspaceHandle);
+        await this.dispose(id, live.pi, live.workspaceHandle);
         return undefined;
       }
       this.sessions.set(id, live);
@@ -305,7 +316,8 @@ export class SessionHub {
       });
       const coordinator = session.scope === "project";
       const approval = new ApprovalPolicy(this.host, { projectId: session.projectId, sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
-        modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn, session.approvalMode);
+        modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn, session.approvalMode,
+        name => pi?.getToolDefinition(name)?.annotations);
       const guarded = guardedTools(approval);
       const readOnly = params.readOnly === true;
       const nativeTools = coordinator ? [] : [
@@ -332,22 +344,46 @@ export class SessionHub {
         ? base + "\n\nMain conversation transcript (reference only)\n" + params.mainSessionContext
         : base;
       const workspaceSkills = new Map<string, WorkspaceSkillRef>();
+      const mcp = !remote && !readOnly;
+      const skillsConfig = !remote ? params.skillsConfig : undefined;
+      const extraPaths = skillsConfig?.extraPaths.filter(path => existsSync(path)) ?? [];
+      const canonical = (path: string) => {
+        try { return realpathSync(path); } catch { return resolve(path); }
+      };
+      const disabled = new Set(skillsConfig?.disabledPaths.map(canonical));
       const loader = new DefaultResourceLoader({
         cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
-        additionalSkillPaths: [],
+        additionalSkillPaths: extraPaths,
         skillsOverride: ({ skills, diagnostics }) => {
           workspaceSkills.clear();
-          if (!workspaceHandle) return { skills, diagnostics };
-          const userSkills = skills.filter(skill => {
-            const fromWorkspace = remote
-              || skill.sourceInfo?.scope === "project"
-              || workspaceSkillRoots.some(dir => isLexicallyWithin(dir, skill.filePath))
-              || isLexicallyWithin(cwd, skill.filePath)
-              || isLexicallyWithin(workspaceHandle.realCwd, skill.filePath);
-            return !fromWorkspace;
+          const fromWorkspace = (path: string) => !!workspaceHandle && (remote
+            || workspaceSkillRoots.some(dir => isLexicallyWithin(dir, path))
+            || isLexicallyWithin(cwd, path) || isLexicallyWithin(workspaceHandle.realCwd, path));
+          const candidates = skills.filter(skill => !(workspaceHandle && skill.sourceInfo?.scope === "project")
+            && !fromWorkspace(skill.filePath) && !disabled.has(canonical(skill.filePath)));
+          // Pi de-duplicates before skillsOverride. Restore candidates hidden behind a
+          // disabled winner, then apply the user-source precedence for duplicate names.
+          if (skillsConfig) {
+            for (const { collision } of diagnostics) {
+              const path = collision?.loserPath;
+              if (collision?.resourceType !== "skill" || !path || fromWorkspace(path) || disabled.has(canonical(path))) continue;
+              candidates.push(...loadSkills({ cwd, agentDir: this.agentDir, includeDefaults: false, skillPaths: [path] }).skills);
+            }
+            const priority = [join(homedir(), ".marisa/skills"), join(this.agentDir, "skills"),
+              join(homedir(), ".agents/skills"), join(homedir(), ".claude/skills")];
+            const rank = (path: string) => {
+              const index = priority.findIndex(dir => isLexicallyWithin(dir, path));
+              return index < 0 ? priority.length : index;
+            };
+            candidates.sort((a, b) => rank(a.filePath) - rank(b.filePath));
+          }
+          const seenNames = new Set<string>();
+          const merged = candidates.filter(skill => {
+            if (seenNames.has(skill.name)) return false;
+            seenNames.add(skill.name);
+            return true;
           });
-          const seenNames = new Set(userSkills.map(skill => skill.name));
-          const merged = [...userSkills];
+          if (!workspaceHandle) return { skills: merged, diagnostics };
           for (const discovered of discoverWorkspaceSkills(workspaceHandle)) {
             if (seenNames.has(discovered.skill.name)) continue;
             seenNames.add(discovered.skill.name);
@@ -357,7 +393,7 @@ export class SessionHub {
           return { skills: merged, diagnostics };
         },
         noExtensions: true, noThemes: true, noSkills: remote, noPromptTemplates: remote,
-        extensionFactories: [extension => {
+        extensionFactories: [...(mcp ? mcpExtensions(this.agentDir, params.mcpConfig?.configPath) : []), extension => {
           const todos = todoTool(initialTodos, details => {
             extension.appendEntry("rpiv-todo-state", details);
             flush();
@@ -385,13 +421,15 @@ export class SessionHub {
       const names = [...tools.map(t => t.name), ...(readOnly ? [] : ["todo"])];
       ({ session: pi } = await createAgentSession({
         cwd, agentDir: this.agentDir, settingsManager: settings, modelRuntime: runtime, sessionManager: manager,
-        resourceLoader: loader, noTools: coordinator || readOnly ? "builtin" : undefined, tools: names,
+        resourceLoader: loader, noTools: coordinator || readOnly ? "builtin" : undefined, tools: mcp ? [...names, ...mcpToolPatterns] : names,
         model, thinkingLevel: thinkingLevel(params.effectiveThinkingLevel !== undefined ? params.effectiveThinkingLevel : session.thinkingLevel) ?? customThinkingLevel(runtime, model),
       }));
       await pi.bindExtensions({ mode: "rpc", onError: error => console.error(error.error) });
       // Pi restores the tool selection from JSONL. A promoted chat starts with
       // the full selection even when its last recorded turn was read-only.
-      if (session.sessionKind === "standard") pi.setActiveToolsByName(names);
+      if (session.sessionKind === "standard") {
+        pi.setActiveToolsByName([...names, ...(mcp ? ["tool_search", ...pi.getActiveToolNames().filter(isExtensionTool)] : [])]);
+      }
       if (readOnly) {
         // Pi runs before_agent_start once per run. A queued steer or follow-up
         // can share that run, so append the latest snapshot to the projected
@@ -405,7 +443,7 @@ export class SessionHub {
         };
       }
       const active = new Set(pi.getActiveToolNames());
-      if (names.some(name => !active.has(name)) || active.size !== names.length) throw new Error("Pi tool registration mismatch");
+      if (names.some(name => !active.has(name)) || [...active].some(name => !names.includes(name) && !(mcp && isExtensionTool(name)))) throw new Error("Pi tool registration mismatch");
       const translate = eventTranslator(emit, message => assistantEntryIds.get(message),
         (message, messageId, usage) => pendingTimings.set(message, { messageId, usage }));
       let promptFinished: ((error?: string) => void) | undefined;
@@ -460,7 +498,7 @@ export class SessionHub {
       }
       return live;
     } catch (error) {
-      if (pi) this.dispose(session.id, pi, workspaceHandle);
+      if (pi) await this.dispose(session.id, pi, workspaceHandle);
       else workspaceHandle?.close();
       throw error;
     }
@@ -574,8 +612,13 @@ export class SessionHub {
     return { ok: true };
   }
 
-  private dispose(id: string, pi: AgentSession, workspaceHandle?: WorkspaceSkillHandle) {
-    try { pi.dispose(); }
+  private async dispose(id: string, pi: AgentSession, workspaceHandle?: WorkspaceSkillHandle) {
+    try {
+      // Pi's synchronous dispose invalidates the runner but does not fire shutdown.
+      // MCP handlers need that event to close their transports and reap stdio children.
+      try { await pi.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
+      finally { pi.dispose(); }
+    }
     catch (error) {
       // Later cleanup RPCs must also fail until the coordinator retires this peer.
       this.disposalErrors.set(id, error);
@@ -602,7 +645,7 @@ export class SessionHub {
             catch (error) { console.error("Failed to abort session " + id + " during close", error); }
             flush();
             emit({ kind: "status_changed", status: "closed" });
-          } finally { this.dispose(id, pi, workspaceHandle); }
+          } finally { await this.dispose(id, pi, workspaceHandle); }
           return { closed: true };
         });
     const closing = dispose.finally(() => { this.sessions.delete(id); this.closing.delete(id); });
@@ -612,7 +655,8 @@ export class SessionHub {
 
   async shutdown() {
     this.stopped = true;
-    await this.codexLogin.shutdown();
+    this.mcpShutdown.abort();
+    await Promise.allSettled([this.codexLogin.shutdown(), ...this.mcpTests]);
     await Promise.allSettled([...this.sessions.keys(), ...this.opening.keys()].map(id => this.close(id)));
     await (await this.localModels)?.settleCredentialWrites();
   }

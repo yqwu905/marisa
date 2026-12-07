@@ -603,7 +603,7 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
     )?;
     let session = core
         .create_session(&serde_json::from_value(json!({
-            "projectId": project["id"], "scope": "folder", "folderId": folder["id"]
+            "projectId": project["id"], "scope": "folder", "folderId": folder["id"], "title": "Provider streaming fixture"
         }))?)
         .await?;
     assert_eq!(session.model.as_deref(), Some(model.as_str()));
@@ -679,6 +679,20 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
         if text != "Warmup" {
             continue;
         }
+        // Reopen the sidecar session with new settings and verify the subsequent
+        // model requests still see the full conversation and the updated model limits.
+        crate::commands::save_skill_extra_paths(
+            crate::commands::App(&core),
+            crate::models::SaveSkillPathsInput {
+                extra_paths: vec![root
+                    .path()
+                    .join("new-skills")
+                    .to_string_lossy()
+                    .into_owned()],
+            },
+        )
+        .await
+        .map_err(|e| e.0)?;
         input["customProviders"][0]
             .as_object_mut()
             .unwrap()

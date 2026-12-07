@@ -517,23 +517,15 @@ struct SkillFile {
 
 impl SkillFile {
     fn parse(path: &Path, canonical: &Path, markdown: &str) -> Option<Self> {
-        let (header, body) = skill_frontmatter(markdown)?;
-        let description = yaml_string_field(header, "description")?;
+        let (_, body) = skill_frontmatter(markdown)?;
+        let header = crate::skills_settings::Header::parse(path, markdown).ok()?;
         let parent = path.parent()?;
-        let name = yaml_string_field(header, "name").or_else(|| {
-            let fallback = if path.file_name()? == "SKILL.md" {
-                parent.file_name()
-            } else {
-                path.file_stem()
-            }?;
-            Some(fallback.to_str()?.to_owned())
-        })?;
         Some(Self {
             path: path.to_str()?.to_owned(),
             base_dir: parent.to_str()?.to_owned(),
             canonical_path: canonical.to_str()?.to_owned(),
-            name,
-            description,
+            name: header.name,
+            description: header.description,
             body: body.trim().to_owned(),
         })
     }
@@ -602,104 +594,26 @@ impl Core {
             }
         }
         if node_host == "local" {
-            let root = self.root.clone();
-            for file in
-                tokio::task::spawn_blocking(move || local_skills(user_skill_sources(&root))).await?
-            {
-                catalog.add(file, SkillScope::User, None);
+            let settings = self.skills_settings.clone();
+            let files =
+                tokio::task::spawn_blocking(move || settings.enabled_skill_files()).await??;
+            for (item, body) in files {
+                catalog.add(
+                    SkillFile {
+                        path: item.file_path,
+                        canonical_path: item.id,
+                        base_dir: item.base_dir,
+                        name: item.name,
+                        description: item.description,
+                        body,
+                    },
+                    SkillScope::User,
+                    None,
+                );
             }
         }
         Ok(catalog.skills)
     }
-}
-
-fn user_skill_sources(root: &Path) -> Vec<PathBuf> {
-    let home = dirs::home_dir();
-    let agent_dir = std::env::var_os("PI_CODING_AGENT_DIR")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .map(|path| expand_home(path, home.as_deref()))
-        .or_else(|| home.as_ref().map(|dir| dir.join(".pi/agent")));
-    let mut sources = vec![root.join("skills")];
-    if let Some(dir) = &agent_dir {
-        sources.push(dir.join("skills"));
-    }
-    if let Some(dir) = &home {
-        sources.extend([dir.join(".agents/skills"), dir.join(".claude/skills")]);
-    }
-    if let Some(dir) = &agent_dir {
-        let configured = fs::read(dir.join("settings.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
-        if let Some(paths) = configured.as_ref().and_then(|v| v["skills"].as_array()) {
-            sources.extend(
-                paths
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|path| !path.is_empty())
-                    .map(|path| dir.join(expand_home(PathBuf::from(path), home.as_deref()))),
-            );
-        }
-    }
-    sources
-}
-
-fn expand_home(path: PathBuf, home: Option<&Path>) -> PathBuf {
-    if let (Some(home), Ok(relative)) = (home, path.strip_prefix("~")) {
-        return home.join(relative);
-    }
-    path
-}
-
-fn local_skills(sources: impl IntoIterator<Item = PathBuf>) -> Vec<SkillFile> {
-    let mut skills = Vec::new();
-    let mut visited = HashSet::new();
-    for source in sources {
-        if source.is_file() {
-            if source.extension().is_some_and(|ext| ext == "md") {
-                skills.extend(local_skill_file(&source));
-            }
-            continue;
-        }
-        let mut pending = vec![(source, true)];
-        while let Some((dir, source_root)) = pending.pop() {
-            let Ok(canonical) = dir.canonicalize() else {
-                continue;
-            };
-            if !visited.insert((canonical, source_root)) {
-                continue;
-            }
-            let declared = dir.join("SKILL.md");
-            if declared.is_file() {
-                skills.extend(local_skill_file(&declared));
-                continue;
-            }
-            let mut children: Vec<_> = fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|entry| {
-                    let name = entry.file_name();
-                    !name.to_string_lossy().starts_with('.') && name != "node_modules"
-                })
-                .map(|entry| entry.path())
-                .collect();
-            children.sort_unstable();
-            for child in children.iter().filter(|child| {
-                source_root && child.extension().is_some_and(|ext| ext == "md") && child.is_file()
-            }) {
-                skills.extend(local_skill_file(child));
-            }
-            pending.extend(
-                children
-                    .into_iter()
-                    .rev()
-                    .filter(|child| child.is_dir())
-                    .map(|dir| (dir, false)),
-            );
-        }
-    }
-    skills
 }
 
 fn workspace_skills(path: &Path) -> Vec<SkillFile> {
@@ -760,19 +674,6 @@ fn workspace_skills(path: &Path) -> Vec<SkillFile> {
         }
     }
     skills
-}
-
-fn local_skill_file(path: &Path) -> Option<SkillFile> {
-    let canonical = path.canonicalize().ok()?;
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(&canonical).ok()?;
-    parse_local_skill(file, path, &canonical)
 }
 
 fn parse_local_skill(file: fs::File, path: &Path, canonical: &Path) -> Option<SkillFile> {
@@ -851,7 +752,7 @@ async fn remote_skill_file(
     SkillFile::parse(Path::new(&path), Path::new(&path), &content.content)
 }
 
-fn skill_frontmatter(markdown: &str) -> Option<(&str, &str)> {
+pub(crate) fn skill_frontmatter(markdown: &str) -> Option<(&str, &str)> {
     let markdown = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
     let (opening, remaining) = markdown.split_once('\n')?;
     if opening.trim_end() != "---" {
@@ -863,140 +764,6 @@ fn skill_frontmatter(markdown: &str) -> Option<(&str, &str)> {
             return Some((&remaining[..offset], &remaining[offset + line.len()..]));
         }
         offset += line.len();
-    }
-    None
-}
-
-fn yaml_string_field(header: &str, field: &str) -> Option<String> {
-    let mut lines = header.lines();
-    let value = lines.find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        (key.trim_end() == field).then_some(value.trim_start())
-    })?;
-    let plain = || {
-        let comment = value
-            .match_indices('#')
-            .map(|(index, _)| index)
-            .find(|&index| index == 0 || value[..index].ends_with(char::is_whitespace));
-        let value = comment.map_or(value, |index| &value[..index]).trim_end();
-        if matches!(value, "null" | "Null" | "NULL" | "~" | "true" | "false") {
-            return None;
-        }
-        if value.starts_with(['[', '{', '&', '*', '!']) {
-            return None;
-        }
-        Some(value.to_owned())
-    };
-    let value = match value.as_bytes().first()? {
-        b'|' | b'>' => yaml_block(value, lines),
-        b'\'' | b'"' => yaml_quoted(value),
-        _ => plain(),
-    }?;
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_owned())
-}
-
-fn yaml_block<'a>(value: &str, lines: impl Iterator<Item = &'a str>) -> Option<String> {
-    let folded = value.starts_with('>');
-    let indent = value[1..]
-        .split(|c: char| c.is_whitespace() || c == '#')
-        .next()
-        .unwrap_or("")
-        .chars()
-        .find_map(|c| c.to_digit(10))
-        .map(|n| n as usize);
-    let mut lines = lines.take_while(|line| line.trim().is_empty() || line.starts_with(' '));
-    let mut leading_blanks = 0;
-    let first = lines.by_ref().find(|line| {
-        if line.trim().is_empty() {
-            leading_blanks += 1;
-            false
-        } else {
-            true
-        }
-    })?;
-    let indent = indent.unwrap_or(first.len() - first.trim_start_matches(' ').len());
-    let mut out = "\n".repeat(leading_blanks);
-    let mut previous_more_indented = false;
-    let mut blanks = 0;
-    for line in std::iter::once(first).chain(lines) {
-        if line.trim().is_empty() {
-            blanks += 1;
-            continue;
-        }
-        if line.len() - line.trim_start_matches(' ').len() < indent {
-            break;
-        }
-        let text = &line[indent..];
-        let more_indented = text.starts_with(' ');
-        if !out.is_empty() {
-            if folded && !previous_more_indented && !more_indented {
-                if blanks == 0 {
-                    out.push(' ');
-                } else {
-                    out.extend(std::iter::repeat_n('\n', blanks));
-                }
-            } else {
-                out.extend(std::iter::repeat_n('\n', blanks + 1));
-            }
-        }
-        blanks = 0;
-        previous_more_indented = more_indented;
-        out.push_str(text);
-    }
-    Some(out)
-}
-
-fn yaml_quoted(value: &str) -> Option<String> {
-    let mut chars = value.chars();
-    let quote = chars.next()?;
-    let mut chars = chars.peekable();
-    let mut out = String::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if quote == '"' => {
-                let escaped = match chars.next()? {
-                    '0' => '\0',
-                    'a' => '\u{7}',
-                    'b' => '\u{8}',
-                    't' => '\t',
-                    'n' => '\n',
-                    'v' => '\u{b}',
-                    'f' => '\u{c}',
-                    'r' => '\r',
-                    'e' => '\u{1b}',
-                    c @ (' ' | '"' | '/' | '\\') => c,
-                    '_' => '\u{a0}',
-                    'N' => '\u{85}',
-                    'L' => '\u{2028}',
-                    'P' => '\u{2029}',
-                    n @ ('x' | 'u' | 'U') => {
-                        let digits = match n {
-                            'x' => 2,
-                            'u' => 4,
-                            _ => 8,
-                        };
-                        let mut code = 0;
-                        for _ in 0..digits {
-                            code = code * 16 + chars.next()?.to_digit(16)?;
-                        }
-                        char::from_u32(code)?
-                    }
-                    _ => return None,
-                };
-                out.push(escaped);
-            }
-            '\'' if quote == '\'' && chars.peek() == Some(&'\'') => {
-                chars.next();
-                out.push('\'');
-            }
-            c if c == quote => {
-                let rest: String = chars.collect();
-                return (rest.trim().is_empty() || rest.trim_start().starts_with('#'))
-                    .then_some(out);
-            }
-            _ => out.push(c),
-        }
     }
     None
 }
@@ -2011,6 +1778,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_user_skill_is_removed_from_catalog_and_prompt_expansion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = test_core(dir.path())?;
+        let project = project(&core, "managed skills")?;
+        let session = core
+            .db
+            .session(&json!({"projectId":project,"scope":"project"}), None)?;
+        let extra = dir.path().join("custom");
+        write(
+            &extra,
+            "extra.md",
+            "---\ndescription: Custom skill\n---\nSpecial instructions",
+        )?;
+        core.skills_settings
+            .save_skill_extra_paths(SaveSkillPathsInput {
+                extra_paths: vec![extra.to_string_lossy().into_owned()],
+            })?;
+        let invocation = PromptSkillInvocation {
+            name: "extra".into(),
+            id: None,
+        };
+        assert!(core
+            .expand_prompt(&session, "", &[], Some(&invocation))
+            .await?
+            .text
+            .contains("Special instructions"));
+        let item = core.skills_settings.get_skills_overview()?.skills.remove(0);
+        core.skills_settings
+            .set_skill_enabled(SetSkillEnabledInput {
+                id: item.id,
+                enabled: false,
+            })?;
+        assert!(core.list_skills(Some(&project), None).await?.is_empty());
+        assert!(core
+            .expand_prompt(&session, "", &[], Some(&invocation))
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn remote_skill_catalog_excludes_local_workspace_and_global_skills() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let core = test_core(dir.path())?;
@@ -2203,22 +2011,21 @@ mod tests {
 
     #[test]
     fn yaml_strings_support_literals_quotes_and_inline_comments() {
-        let header = "name: 'it''s quoted' # note\ndescription: | #123\n  line one\n  line two\n";
+        let parse = |header: &str| {
+            let path = Path::new("fixture.md");
+            SkillFile::parse(path, path, &format!("---\n{header}\n---\nbody")).unwrap()
+        };
+        let skill =
+            parse("name: 'it''s quoted' # note\ndescription: | #123\n  line one\n  line two");
+        assert_eq!(skill.name, "it's quoted");
+        assert_eq!(skill.description, "line one\nline two");
         assert_eq!(
-            yaml_string_field(header, "name").as_deref(),
-            Some("it's quoted")
+            parse("description: \"colons: \\x23\"").description,
+            "colons: #"
         );
         assert_eq!(
-            yaml_string_field(header, "description").as_deref(),
-            Some("line one\nline two")
-        );
-        assert_eq!(
-            yaml_string_field("description: \"colons: \\x23\"\n", "description").as_deref(),
-            Some("colons: #")
-        );
-        assert_eq!(
-            yaml_string_field("description: tag#detail # note", "description").as_deref(),
-            Some("tag#detail")
+            parse("description: tag#detail # note").description,
+            "tag#detail"
         );
     }
 }

@@ -1172,3 +1172,85 @@ async fn remove_folder_emits_sessions_change_and_unknown_ws_terminal_write_retur
     f.host.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn skills_and_mcp_settings_are_available_over_web_ipc() -> Result<()> {
+    let f = Fixture::new(None).await?;
+    async fn invoke(f: &Fixture, command: &str, args: Value) -> Result<Value> {
+        let response = parse(f.invoke(command, args).send().await?).await?;
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        Ok(response["data"].clone())
+    }
+    let skill = invoke(
+        &f,
+        "create_skill",
+        json!({"input":{"name":"sample","description":"fixture","body":"example"}}),
+    )
+    .await?;
+    let id = &skill["id"];
+    assert_eq!(
+        invoke(&f, "get_skills_overview", json!({})).await?["skills"][0]["name"],
+        "sample"
+    );
+    assert_eq!(
+        invoke(&f, "read_skill_content", json!({"id":id})).await?["editable"],
+        true
+    );
+    let updated = invoke(
+        &f,
+        "update_skill",
+        json!({"input":{"id":id,"content":"---\ndescription: modified\n---\ntext"}}),
+    )
+    .await?;
+    assert_eq!(updated["description"], "modified");
+    assert_eq!(
+        invoke(
+            &f,
+            "set_skill_enabled",
+            json!({"input":{"id":id,"enabled":false}})
+        )
+        .await?["skills"][0]["enabled"],
+        false
+    );
+    invoke(
+        &f,
+        "save_skill_extra_paths",
+        json!({"input":{"extraPaths":["missing"]}}),
+    )
+    .await?;
+    assert_eq!(invoke(&f, "delete_skill", json!({"id":id})).await?, true);
+    assert_eq!(
+        invoke(&f, "get_mcp_settings", json!({})).await?["exists"],
+        false
+    );
+    invoke(&f,"save_mcp_server",json!({"input":{"name":"sample","transport":"stdio","command":"cat","enabled":true,"exposure":"direct"}})).await?;
+    assert_eq!(
+        invoke(
+            &f,
+            "set_mcp_server_enabled",
+            json!({"input":{"name":"sample","enabled":false}})
+        )
+        .await?["servers"][0]["enabled"],
+        false
+    );
+    invoke(
+        &f,
+        "import_mcp_json",
+        json!({"input":{"mode":"merge","json":"{}"}}),
+    )
+    .await?;
+    let response = parse(
+        f.invoke("test_mcp_server", json!({"input":{"name":"missing"}}))
+            .send()
+            .await?,
+    )
+    .await?;
+    assert_eq!(response["ok"], false);
+    assert!(response["error"].as_str().unwrap().contains("服务器不存在"));
+    assert_eq!(
+        invoke(&f, "delete_mcp_server", json!({"name":"sample"})).await?["servers"],
+        json!([])
+    );
+    f.host.shutdown().await;
+    Ok(())
+}

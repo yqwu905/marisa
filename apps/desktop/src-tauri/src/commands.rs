@@ -667,3 +667,140 @@ pub async fn save_web_host_config(
 ) -> Reply<WebHostStatus> {
     Ok(host.configure(input).await?)
 }
+
+#[tauri::command]
+pub async fn get_skills_overview(c: App<'_>) -> Reply<SkillsOverview> {
+    let settings = c.skills_settings.clone();
+    let result = tokio::task::spawn_blocking(move || settings.get_skills_overview())
+        .await
+        .context("Settings task failed")??;
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn read_skill_content(
+    c: App<'_>,
+    id: String,
+    relative_path: Option<String>,
+) -> Reply<SkillFileContent> {
+    let settings = c.skills_settings.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        settings.read_skill_content(&id, relative_path.as_deref())
+    })
+    .await
+    .context("Settings task failed")??;
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn create_skill(c: App<'_>, input: CreateSkillInput) -> Reply<ManagedSkillItem> {
+    let settings = c.skills_settings.clone();
+    let result = tokio::task::spawn_blocking(move || settings.create_skill(input))
+        .await
+        .context("Settings task failed")??;
+    c.emit_state_changed(StateChangeScope::Skills, None);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn update_skill(c: App<'_>, input: UpdateSkillInput) -> Reply<ManagedSkillItem> {
+    let settings = c.skills_settings.clone();
+    let result = tokio::task::spawn_blocking(move || settings.update_skill(input))
+        .await
+        .context("Settings task failed")??;
+    c.emit_state_changed(StateChangeScope::Skills, None);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn delete_skill(c: App<'_>, id: String) -> Reply<bool> {
+    let settings = c.skills_settings.clone();
+    let result = tokio::task::spawn_blocking(move || settings.delete_skill(&id))
+        .await
+        .context("Settings task failed")??;
+    c.emit_state_changed(StateChangeScope::Skills, None);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn set_skill_enabled(c: App<'_>, input: SetSkillEnabledInput) -> Reply<SkillsOverview> {
+    let settings = c.skills_settings.clone();
+    let result = tokio::task::spawn_blocking(move || settings.set_skill_enabled(input))
+        .await
+        .context("Settings task failed")??;
+    c.emit_state_changed(StateChangeScope::Skills, None);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn save_skill_extra_paths(
+    c: App<'_>,
+    input: SaveSkillPathsInput,
+) -> Reply<SkillsOverview> {
+    let settings = c.skills_settings.clone();
+    let result = tokio::task::spawn_blocking(move || settings.save_skill_extra_paths(input))
+        .await
+        .context("Settings task failed")??;
+    c.emit_state_changed(StateChangeScope::Skills, None);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn get_mcp_settings(c: App<'_>) -> Reply<McpSettingsOverview> {
+    let settings = c.mcp_settings.clone();
+    let result = tokio::task::spawn_blocking(move || settings.get_mcp_settings())
+        .await
+        .context("Settings task failed")??;
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn save_mcp_server(c: App<'_>, input: SaveMcpServerInput) -> Reply<McpSettingsOverview> {
+    let settings = c.mcp_settings.clone();
+    let result = tokio::task::spawn_blocking(move || settings.save_mcp_server(input))
+        .await
+        .context("Settings task failed")??;
+    c.emit_state_changed(StateChangeScope::Mcp, None);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn delete_mcp_server(c: App<'_>, name: String) -> Reply<McpSettingsOverview> {
+    let settings = c.mcp_settings.clone();
+    let result = tokio::task::spawn_blocking(move || settings.delete_mcp_server(&name))
+        .await
+        .context("Settings task failed")??;
+    c.emit_state_changed(StateChangeScope::Mcp, None);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn set_mcp_server_enabled(
+    c: App<'_>,
+    input: SetMcpServerEnabledInput,
+) -> Reply<McpSettingsOverview> {
+    let settings = c.mcp_settings.clone();
+    let result = tokio::task::spawn_blocking(move || settings.set_mcp_server_enabled(input))
+        .await
+        .context("Settings task failed")??;
+    c.emit_state_changed(StateChangeScope::Mcp, None);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn import_mcp_json(c: App<'_>, input: ImportMcpJsonInput) -> Reply<McpSettingsOverview> {
+    let settings = c.mcp_settings.clone();
+    let result = tokio::task::spawn_blocking(move || settings.import_mcp_json(input))
+        .await
+        .context("Settings task failed")??;
+    c.emit_state_changed(StateChangeScope::Mcp, None);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn test_mcp_server(
+    c: App<'_>,
+    input: TestMcpServerInput,
+) -> Reply<McpConnectionTestResult> {
+    Ok(c.test_mcp_server(input).await?)
+}

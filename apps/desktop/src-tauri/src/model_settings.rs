@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -158,18 +158,7 @@ impl ModelSettings {
 
     // The metadata and its credential references are shared by all app instances.
     fn lock(&self, writable: bool) -> Result<File> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.lock_path)?;
-        if writable {
-            file.lock()?;
-        } else {
-            file.lock_shared()?;
-        }
-        Ok(file)
+        credentials::settings_lock(&self.lock_path, writable)
     }
 
     fn load(&self) -> Result<StoredSettings> {

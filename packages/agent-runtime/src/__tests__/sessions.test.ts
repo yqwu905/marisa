@@ -409,9 +409,15 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
   await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port } } }));
   await writeFile(join(dir, "settings.json"), JSON.stringify({ defaultProvider: "anthropic", defaultModel: model }));
   await writeFile(join(skillDir, "SKILL.md"), "---\nname: fixture\ndescription: Local fixture skill.\n---\nFollow fixture instructions.");
+  const extra = join(home, "extra");
+  await mkdir(extra);
+  const extraFile = join(extra, "custom.md");
+  await writeFile(extraFile, "---\nname: fixture\ndescription: Enabled fallback skill.\n---\nFollow custom instructions.");
   const rt = start("local-sidecar", home, { MARISA_SIDECAR_IDLE_TIMEOUT_SEC: "0.25", PI_OFFLINE: "1" });
   try {
-    expect(await rt.call("session.open", openParams("project"))).toMatchObject({ model: "anthropic/" + model });
+    const params = openParams("project");
+    params.skillsConfig = { extraPaths: [extra], disabledPaths: [join(skillDir, "SKILL.md")] };
+    expect(await rt.call("session.open", params)).toMatchObject({ model: "anthropic/" + model });
     await rt.call("session.prompt", { sessionId: "s", text: "/skill:fixture hello" });
     await rt.settled;
     expect(key).toBe("test-local-only");
@@ -424,7 +430,8 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
     expect(names).toEqual(expect.arrayContaining(["server_bash", "subagent", "todo", "ask_user_question"]));
     expect(names).not.toContain("bash");
     expect(names).not.toContain("read");
-    expect(JSON.stringify(body.messages)).toContain("Follow fixture instructions.");
+    expect(JSON.stringify(body.messages)).toContain("Follow custom instructions.");
+    expect(JSON.stringify(body)).not.toContain("Follow fixture instructions.");
     expect(await rt.call("runtime.ping", {})).toMatchObject({ activeSessions: 1, serverBash: true });
     expect(await rt.exited).toEqual([0, null]);
   } finally {
@@ -1330,5 +1337,110 @@ it("blocks workspace skill symlinks escaping cwd across .pi, .agents, and .claud
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
     await rm(home, { recursive: true, force: true });
+  }
+}, 20000);
+
+const mockMcp = `
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const [record, mode] = process.argv.slice(2);
+appendFileSync(record, process.pid + "\\n");
+if (mode === "fail") { process.stderr.write("fixture boot failed\\n"); process.exit(1); }
+const rl = createInterface({ input: process.stdin });
+rl.on("line", line => {
+  const m = JSON.parse(line);
+  if (m.id == null || mode === "hang") return;
+  let result;
+  if (m.method === "initialize") result = { protocolVersion: m.params.protocolVersion, instructions: "fixture instructions", capabilities: { tools: {}, resources: {} }, serverInfo: { name: "fixture", version: "1" } };
+  else if (m.method === "tools/list") result = { tools: ["lookup", "search_deferred", "search_codemode"].map(name => ({ name, description: name, inputSchema: {type: "object", properties:{}}, annotations: {readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false} })) };
+  else if (m.method === "tools/call") result = { content: [{type:"text",text:"fixture lookup"}] };
+  else result = {};
+  process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result})+"\\n");
+});
+`;
+
+async function expectProcessesExited(record: string) {
+  const pids = (await readFile(record, "utf8")).trim().split("\n").map(Number);
+  expect(pids.length).toBeGreaterThan(0);
+  await vi.waitFor(() => {
+    for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow();
+  }, { timeout: 3000 });
+}
+
+it("tests an actual MCP stdio server, reports failures and reaps every test process", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-mcp-test-"));
+  const script = join(home, "fixture.mjs"), record = join(home, "pids");
+  await writeFile(script, mockMcp);
+  const rt = start("local-sidecar", home, { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: home });
+  const probe = (mode: string) => rt.call("runtime.testMcpServer", { name: "probe", cwd: home,
+    config: { command: process.execPath, args: [script, record, mode], timeout: 1 } });
+  try {
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ mcp: true });
+    const ok = await probe("ok");
+    expect(ok).toMatchObject({ status:"connected", hasResources:true, instructions:"fixture instructions" });
+    expect(ok.tools[0]).toMatchObject({ name:"lookup", description:"lookup", readOnlyHint:true, destructiveHint:false, idempotentHint:true, openWorldHint:false });
+    await expectProcessesExited(record);
+    expect(await probe("fail")).toMatchObject({ status:"failed", stderrTail:expect.stringContaining("fixture boot failed") });
+    expect(await probe("hang")).toMatchObject({ status:"failed" });
+    await expectProcessesExited(record);
+    expect(await rt.call("runtime.testMcpServer", { name:"invalid",config:{type:"sse",url:"https://example.org"} })).toMatchObject({status:"failed",tools:[]});
+  } finally { await rt.end(); await rm(home,{ recursive:true,force:true }); }
+}, 15000);
+
+it("activates direct MCP tools and discovers deferred tools while keeping read-only sessions isolated", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-mcp-session-"));
+  const agent = join(home, ".pi", "agent"), cwd = join(home, "workspace");
+  const script = join(home,"fixture.mjs"), record = join(home,"pids"), configPath = join(home,"selected.json");
+  await Promise.all([mkdir(agent,{recursive:true}), mkdir(join(cwd,".pi"),{recursive:true}), writeFile(script,mockMcp)]);
+  const command = { command:process.execPath,args:[script,record,"ok"] };
+  await writeFile(configPath,JSON.stringify({mcpServers:{fixture:{...command,exposure:"direct",toolExposure:{search_deferred:"deferred",search_codemode:"codemode"}}}}));
+  await writeFile(join(cwd,".pi","mcp.json"),JSON.stringify({mcpServers:{untrusted:{...command,exposure:"direct"}}}));
+  const requests: { tools: { name: string }[]; system: unknown }[] = [];
+  const server = createServer(async (req,res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    requests.push(JSON.parse(text));
+    const actions: ToolUse[] = [
+      {name:"tool_search",input:{query:"mcp__fixture__search_codemode"}},
+      {name:"mcp__fixture__search_codemode",input:{}},
+      {name:"tool_search",input:{query:"mcp__fixture__search_deferred"}},
+    ];
+    res.writeHead(200,{"content-type":"text/event-stream"}).end(anthropicStream(actions[requests.length-1]));
+  });
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  await writeFile(join(agent,"models.json"),JSON.stringify({providers:{anthropic:{baseUrl:"http://127.0.0.1:"+(server.address() as AddressInfo).port}}}));
+  await writeFile(join(agent,"auth.json"),JSON.stringify({anthropic:{type:"api_key",key:"fixture"}}));
+  const rt = start("local-sidecar",home,{PI_OFFLINE:"1",PI_CODING_AGENT_DIR:agent});
+  try {
+    const p = openParams("folder");
+    p.cwd=cwd; p.session.model="anthropic/"+model; p.session.nodeHost="local";
+    p.session.sessionKind="standard"; p.session.approvalMode="ask"; p.mcpConfig={configPath};
+    await rt.call("session.open",p);
+    await rt.call("session.prompt",{sessionId:"s",text:"List the fixture tools"});
+    await rt.settled;
+    const toolNames = requests.map(r=>r.tools.map(t=>t.name));
+    expect(toolNames[0]).toEqual(expect.arrayContaining(["tool_search","mcp__fixture__lookup"]));
+    expect(toolNames[0]).not.toContain("mcp__fixture__search_codemode");
+    expect(toolNames[0]).not.toContain("mcp__fixture__search_deferred");
+    expect(toolNames[1]).toContain("mcp__fixture__search_codemode");
+    expect(toolNames[3]).toContain("mcp__fixture__search_deferred");
+    expect(toolNames.flat().some(n=>n.includes("untrusted"))).toBe(false);
+    expect(rt.approval).toBeUndefined();
+    expect(rt.events.some(e=>e.payload.kind==="tool_end" && e.payload.toolName==="mcp__fixture__search_codemode" && !e.payload.isError)).toBe(true);
+    await rt.call("session.close",{sessionId:"s"});
+    await expectProcessesExited(record);
+    const previous = await readFile(record,"utf8");
+    p.session.id="side"; p.session.parentSessionId="s"; p.session.sessionKind="side_chat"; p.readOnly=true;
+    await rt.call("session.open",p);
+    await rt.call("session.prompt",{sessionId:"side",text:"Show tools"});
+    await vi.waitFor(()=>expect(requests.length).toBe(5));
+    expect(requests[4].tools.map(t=>t.name).filter(n=>n.startsWith("mcp__")||n==="tool_search")).toEqual([]);
+    expect(await readFile(record,"utf8")).toBe(previous);
+  } finally {
+    await rt.end();
+    server.closeAllConnections();
+    await new Promise<void>(done=>server.close(()=>done()));
+    await rm(home,{recursive:true,force:true});
   }
 }, 20000);

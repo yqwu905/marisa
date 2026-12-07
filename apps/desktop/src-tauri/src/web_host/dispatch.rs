@@ -30,6 +30,19 @@ pub async fn invoke(
     }
 
     let data = match command {
+        "get_skills_overview" => call!(get_skills_overview),
+        "read_skill_content" => call!(read_skill_content, "id", "relativePath"),
+        "create_skill" => call!(create_skill, "input"),
+        "update_skill" => call!(update_skill, "input"),
+        "delete_skill" => call!(delete_skill, "id"),
+        "set_skill_enabled" => call!(set_skill_enabled, "input"),
+        "save_skill_extra_paths" => call!(save_skill_extra_paths, "input"),
+        "get_mcp_settings" => call!(get_mcp_settings),
+        "save_mcp_server" => call!(save_mcp_server, "input"),
+        "delete_mcp_server" => call!(delete_mcp_server, "name"),
+        "set_mcp_server_enabled" => call!(set_mcp_server_enabled, "input"),
+        "import_mcp_json" => call!(import_mcp_json, "input"),
+        "test_mcp_server" => call!(test_mcp_server, "input"),
         "get_settings" => call!(get_settings),
         "update_settings" => call!(update_settings, "settings"),
         "list_models" => call!(list_models),

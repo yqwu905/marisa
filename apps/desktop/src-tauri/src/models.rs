@@ -1467,6 +1467,8 @@ pub enum StateChangeScope {
     Tasks,
     Settings,
     Models,
+    Skills,
+    Mcp,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1474,4 +1476,265 @@ pub enum StateChangeScope {
 pub struct StateChangedEvent {
     pub scope: StateChangeScope,
     pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillSourceKind {
+    Marisa,
+    Pi,
+    Agents,
+    Claude,
+    PiSettings,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillPathSource {
+    Marisa,
+    PiSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransportType {
+    Stdio,
+    Http,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpExposure {
+    Direct,
+    Deferred,
+    Codemode,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpProtocolVersion {
+    Auto,
+    #[serde(rename = "2026-07-28")]
+    V20260728,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpImportMode {
+    Merge,
+    Replace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpConnectionTestStatus {
+    Connected,
+    NeedsAuth,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedSkillItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub source: SkillSourceKind,
+    pub file_path: String,
+    pub base_dir: String,
+    pub enabled: bool,
+    pub disable_model_invocation: bool,
+    pub editable: bool,
+    pub deletable: bool,
+    pub supporting_files: Vec<String>,
+    pub shadowed_by: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDiagnostic {
+    pub file_path: String,
+    pub source: SkillSourceKind,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillCustomPathEntry {
+    pub path: String,
+    pub resolved_path: String,
+    pub exists: bool,
+    pub source: SkillPathSource,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillsOverview {
+    pub marisa_skills_dir: String,
+    pub pi_skills_dir: Option<String>,
+    pub skills: Vec<ManagedSkillItem>,
+    pub extra_paths: Vec<SkillCustomPathEntry>,
+    pub diagnostics: Vec<SkillDiagnostic>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileContent {
+    pub id: String,
+    pub file_path: String,
+    pub content: String,
+    pub editable: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSkillInput {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    #[serde(default)]
+    pub disable_model_invocation: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSkillInput {
+    pub id: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSkillEnabledInput {
+    pub id: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSkillPathsInput {
+    pub extra_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerEntryConfig {
+    pub name: String,
+    pub transport: McpTransportType,
+    pub enabled: bool,
+    pub exposure: McpExposure,
+    pub description: Option<String>,
+    pub timeout: Option<f64>,
+    pub protocol: Option<McpProtocolVersion>,
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    #[serde(rename = "hasOAuth")]
+    pub has_oauth: bool,
+    pub auth_provider: Option<String>,
+    #[serde(default)]
+    pub tool_exposure_count: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSettingsOverview {
+    pub config_path: String,
+    pub exists: bool,
+    pub servers: Vec<McpServerEntryConfig>,
+    pub errors: Vec<String>,
+    pub raw_json: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveMcpServerInput {
+    pub original_name: Option<String>,
+    pub name: String,
+    pub transport: McpTransportType,
+    pub enabled: bool,
+    pub exposure: McpExposure,
+    pub description: Option<String>,
+    pub timeout: Option<f64>,
+    pub protocol: Option<McpProtocolVersion>,
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetMcpServerEnabledInput {
+    pub name: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportMcpJsonInput {
+    pub json: String,
+    pub mode: McpImportMode,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolSummary {
+    pub name: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConnectionTestResult {
+    pub name: String,
+    pub status: McpConnectionTestStatus,
+    pub tools: Vec<McpToolSummary>,
+    pub has_resources: bool,
+    pub instructions: Option<String>,
+    pub error: Option<String>,
+    pub stderr_tail: Option<String>,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestMcpServerInput {
+    pub name: String,
+    pub server: Option<SaveMcpServerInput>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSkillsConfig {
+    pub extra_paths: Vec<String>,
+    pub disabled_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMcpConfig {
+    pub config_path: Option<String>,
 }

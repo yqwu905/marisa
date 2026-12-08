@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Archive,
+  ArchiveRestore,
   ArrowUpCircle,
   BarChart3,
+  ChevronDown,
+  ChevronRight,
   Columns3,
   Edit3,
   Eye,
@@ -35,6 +39,13 @@ import type {
   UpdateState,
 } from "@marisa/shared";
 import { isStandardSession } from "../lib/rightPanel";
+import {
+  canArchiveSession,
+  collectBusyRootSessionIds,
+  collectSidebarArchivedSessions,
+  isArchivedSession,
+  type SidebarArchivedSessionItem,
+} from "../lib/sessionArchive";
 import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 import { SIDEBAR_WIDTH_BOUNDS } from "../lib/sidebarLayout";
@@ -73,6 +84,7 @@ interface SidebarProps {
   onCreateProjectSession: (projectId: string) => void;
   onCreateFolderSession: (projectId: string, folder: ProjectFolder) => void;
   onRenameSession: (sessionId: string, title: string) => Promise<void> | void;
+  onSetSessionArchived: (sessionId: string, archived: boolean) => Promise<unknown> | void;
   onDeleteSession: (sessionId: string) => void;
   onOpenFilePreview: (folder: ProjectFolder) => void;
   onOpenTerminal: (folder: ProjectFolder) => void;
@@ -132,11 +144,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCreateProjectSession,
   onCreateFolderSession,
   onRenameSession,
+  onSetSessionArchived,
   onDeleteSession,
   onOpenFilePreview,
   onOpenTerminal,
 }) => {
   const [query, setQuery] = useState("");
+  const [archivedExpanded, setArchivedExpanded] = useState(false);
+  const [searchArchivedOverride, setSearchArchivedOverride] = useState<boolean | null>(null);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const renameInputRef = useRef<HTMLInputElement | null>(null);
@@ -216,13 +231,111 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return foldersByProject[projectId] ?? (projectId === activeProjectId ? folders : []);
   };
 
-  const getProjectSessions = (projectId: string): AgentSessionRecord[] => {
-    const list =
-      projectId === activeProjectId && sessions.length > 0
-        ? sessions
-        : sessionsByProject[projectId] ?? (projectId === activeProjectId ? sessions : []);
-    return list.filter((s) => isStandardSession(s));
-  };
+  const getRawProjectSessions = (projectId: string): AgentSessionRecord[] =>
+    projectId === activeProjectId && sessions.length > 0
+      ? sessions
+      : sessionsByProject[projectId] ?? (projectId === activeProjectId ? sessions : []);
+
+  const getProjectSessions = (projectId: string): AgentSessionRecord[] =>
+    getRawProjectSessions(projectId).filter(
+      (s) => isStandardSession(s) && !isArchivedSession(s)
+    );
+
+  const allArchivedItems = useMemo(
+    () =>
+      collectSidebarArchivedSessions({
+        projects,
+        activeProjectId,
+        sidebarProjectMode,
+        folders,
+        foldersByProject,
+        sessions,
+        sessionsByProject,
+      }),
+    [
+      projects,
+      activeProjectId,
+      sidebarProjectMode,
+      folders,
+      foldersByProject,
+      sessions,
+      sessionsByProject,
+    ]
+  );
+
+  const filteredArchivedItems = useMemo(
+    () =>
+      normalizedQuery
+        ? collectSidebarArchivedSessions({
+            projects,
+            activeProjectId,
+            sidebarProjectMode,
+            folders,
+            foldersByProject,
+            sessions,
+            sessionsByProject,
+            query: normalizedQuery,
+          })
+        : allArchivedItems,
+    [
+      normalizedQuery,
+      allArchivedItems,
+      projects,
+      activeProjectId,
+      sidebarProjectMode,
+      folders,
+      foldersByProject,
+      sessions,
+      sessionsByProject,
+    ]
+  );
+
+  const isActiveSessionArchived = useMemo(
+    () =>
+      Boolean(
+        activeSessionId &&
+          allArchivedItems.some((item) => item.session.id === activeSessionId)
+      ),
+    [activeSessionId, allArchivedItems]
+  );
+
+  useEffect(() => {
+    if (isActiveSessionArchived) {
+      setArchivedExpanded(true);
+      setSearchArchivedOverride(null);
+    }
+  }, [activeSessionId, isActiveSessionArchived]);
+
+  const busyRootsByProject = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const project of projects) {
+      const raw =
+        project.id === activeProjectId && sessions.length > 0
+          ? sessions
+          : sessionsByProject[project.id] ??
+            (project.id === activeProjectId ? sessions : []);
+      map.set(
+        project.id,
+        collectBusyRootSessionIds(raw, pendingApprovals, pendingQuestions)
+      );
+    }
+    return map;
+  }, [
+    projects,
+    activeProjectId,
+    sessions,
+    sessionsByProject,
+    pendingApprovals,
+    pendingQuestions,
+  ]);
+
+  useEffect(() => {
+    setSearchArchivedOverride(null);
+  }, [normalizedQuery]);
+
+  const showArchivedList = normalizedQuery
+    ? searchArchivedOverride ?? true
+    : archivedExpanded;
 
   const matchesText = (text: string) =>
     !normalizedQuery || text.toLowerCase().includes(normalizedQuery);
@@ -235,6 +348,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const recapping = Boolean(recappingTitleBySession?.[s.id]);
     const editing = editingSessionId === s.id;
     const modelTag = shortModelLabel(s.model);
+    const canArchive = canArchiveSession(
+      s,
+      getRawProjectSessions(projectId),
+      pendingApprovals,
+      pendingQuestions,
+      busyRootsByProject.get(projectId)
+    );
 
     return (
       <div
@@ -245,6 +365,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
           offerContextMenu(event, [
             { label: "打开会话", run: () => onSelectSession(projectId, s.id) },
             { label: "重命名会话", run: () => startRename(s) },
+            {
+              label: "归档会话",
+              disabled: !canArchive,
+              run: () => {
+                void Promise.resolve(onSetSessionArchived(s.id, true)).catch(
+                  () => {}
+                );
+              },
+            },
             copyMenuItem("复制会话标题", s.title),
             { label: "删除会话", danger: true, run: () => onDeleteSession(s.id) },
           ]);
@@ -336,6 +465,153 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 {modelTag}
               </span>
             )}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                startRename(s);
+              }}
+              title="重命名"
+              aria-label="重命名会话"
+              className="hidden rounded p-0.5 text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] group-hover:inline-flex"
+            >
+              <Pencil className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              disabled={!canArchive}
+              onClick={(e) => {
+                e.stopPropagation();
+                void Promise.resolve(onSetSessionArchived(s.id, true)).catch(
+                  () => {}
+                );
+              }}
+              title="归档会话"
+              aria-label="归档会话"
+              className="hidden rounded p-0.5 text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] disabled:cursor-not-allowed disabled:opacity-40 group-hover:inline-flex"
+            >
+              <Archive className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeleteSession(s.id);
+              }}
+              title="删除会话"
+              aria-label="删除会话"
+              className="hidden rounded p-0.5 text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--danger)] group-hover:inline-flex"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderArchivedSessionRow = ({
+    project,
+    session: s,
+    folder,
+  }: SidebarArchivedSessionItem) => {
+    const active = s.id === activeSessionId;
+    const editing = editingSessionId === s.id;
+    const contextTag =
+      sidebarProjectMode === "all" && projects.length > 1
+        ? folder
+          ? `${project.name} · ${folder.alias}`
+          : project.name
+        : folder?.alias ?? "协调";
+
+    return (
+      <div
+        key={s.id}
+        tabIndex={editing ? undefined : 0}
+        onContextMenu={(event) => {
+          if (editing) return;
+          offerContextMenu(event, [
+            { label: "打开会话", run: () => onSelectSession(project.id, s.id) },
+            {
+              label: "取消归档",
+              run: () => {
+                void Promise.resolve(onSetSessionArchived(s.id, false)).catch(
+                  () => {}
+                );
+              },
+            },
+            { label: "重命名会话", run: () => startRename(s) },
+            copyMenuItem("复制会话标题", s.title),
+            { label: "删除会话", danger: true, run: () => onDeleteSession(s.id) },
+          ]);
+        }}
+        onClick={() => {
+          if (!editing) onSelectSession(project.id, s.id);
+        }}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          startRename(s);
+        }}
+        className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded-[6px] px-2 py-1.5 text-[12.5px] transition ${
+          active
+            ? "bg-[var(--sidebar-active)] font-medium text-[var(--fg)]"
+            : "text-[var(--fg-3)] hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
+        }`}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <Archive className="h-3.5 w-3.5 shrink-0 text-[var(--fg-4)]" />
+          {editing ? (
+            <input
+              ref={renameInputRef}
+              type="text"
+              value={editingTitle}
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              onChange={(e) => setEditingTitle(e.target.value)}
+              onBlur={() => commitRename(s)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  commitRename(s);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cancelRename();
+                }
+              }}
+              aria-label="重命名会话"
+              className="w-full min-w-0 rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg)] px-1.5 py-0 text-[12.5px] font-medium text-[var(--fg)] outline-none focus:border-[var(--fg-3)]"
+            />
+          ) : (
+            <span className="truncate" title={s.title}>
+              {s.title}
+            </span>
+          )}
+        </div>
+
+        {!editing && (
+          <div className="flex shrink-0 items-center gap-1">
+            {contextTag && (
+              <span className="font-mono-code max-w-[84px] truncate text-[10.5px] text-[var(--fg-4)] group-hover:hidden">
+                {contextTag}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void Promise.resolve(onSetSessionArchived(s.id, false)).catch(
+                  () => {}
+                );
+              }}
+              title="取消归档"
+              aria-label="取消归档"
+              className="hidden rounded p-0.5 text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] group-hover:inline-flex"
+            >
+              <ArchiveRestore className="h-3.5 w-3.5" />
+            </button>
             <button
               type="button"
               onClick={(e) => {
@@ -780,6 +1056,44 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
       </div>
+
+      {/* Collapsible Archived Sessions Section */}
+      {filteredArchivedItems.length > 0 && (
+        <div className="shrink-0 border-t border-[var(--border)]">
+          <button
+            type="button"
+            onClick={() => {
+              if (normalizedQuery) {
+                setSearchArchivedOverride(!showArchivedList);
+              } else {
+                setArchivedExpanded((v) => !v);
+              }
+            }}
+            aria-expanded={showArchivedList}
+            className="flex h-8 w-full items-center justify-between px-3 text-[11.5px] font-medium text-[var(--fg-3)] transition hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg-2)]"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              {showArchivedList ? (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <Archive className="h-3.5 w-3.5 shrink-0" />
+              <span>已归档</span>
+            </span>
+            <span className="font-mono-code text-[11px] text-[var(--fg-3)]">
+              {filteredArchivedItems.length}
+            </span>
+          </button>
+          {showArchivedList && (
+            <div className="max-h-[240px] space-y-0.5 overflow-y-auto px-2.5 pb-2">
+              {filteredArchivedItems.map((item) =>
+                renderArchivedSessionRow(item)
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Sidebar Footer */}
       <div className="flex h-10 shrink-0 items-center justify-between border-t border-[var(--border)] px-2.5">

@@ -56,6 +56,8 @@ async fn forks_first_and_final_replies_with_independent_lifetimes_and_titles() -
     let early = core.fork_session(&input(id, "a1")).await?;
     let last = core.fork_session(&input(id, "a2")).await?;
     assert!(early.archived_at.is_none() && last.archived_at.is_none());
+    assert_eq!(archived.archive_revision, Some(1));
+    assert!(early.archive_revision.is_none() && last.archive_revision.is_none());
     assert_eq!(
         core.db.get(Sessions, id)?["archivedAt"],
         json!(archived.archived_at)

@@ -82,6 +82,7 @@ import {
   type TrackedPromptReference,
 } from "./lib/composer";
 import { useSidebarWidths } from "./lib/sidebarLayout";
+import { canArchiveSession, isArchivedSession } from "./lib/sessionArchive";
 import { collectDescendantSubagents } from "./lib/subagents";
 import { readStoredThemeMode, useResolvedTheme } from "./lib/theme";
 import { copyMenuItem, offerContextMenu } from "./lib/contextMenu";
@@ -714,8 +715,8 @@ export const App: React.FC = () => {
 
   const recentSessions = useMemo(() => {
     const all = Object.values(store.sessionsByProject).flat();
-    const list = (all.length > 0 ? all : store.sessions).filter((s) =>
-      isStandardSession(s)
+    const list = (all.length > 0 ? all : store.sessions).filter(
+      (s) => isStandardSession(s) && !isArchivedSession(s)
     );
     return [...list].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }, [store.sessions, store.sessionsByProject]);
@@ -1325,6 +1326,9 @@ export const App: React.FC = () => {
           onRenameSession={async (id, title) => {
             await store.renameSession(id, title);
           }}
+          onSetSessionArchived={async (id, archived) => {
+            await store.setSessionArchived(id, archived);
+          }}
           onDeleteSession={(id) => void store.deleteSession(id)}
           onOpenFilePreview={openFilePreview}
           onOpenTerminal={openTerminal}
@@ -1392,7 +1396,32 @@ export const App: React.FC = () => {
                 onClick={() => setActiveTabId("chat")}
                 onContextMenu={(event) => offerContextMenu(event, [
                   { label: "打开主界面", run: () => setActiveTabId("chat") },
-                  ...(activeSession ? [copyMenuItem("复制会话标题", activeSession.title)] : []),
+                  ...(activeSession
+                    ? [
+                        isArchivedSession(activeSession)
+                          ? {
+                              label: "取消归档",
+                              run: () =>
+                                void store
+                                  .setSessionArchived(activeSession.id, false)
+                                  .catch(() => {}),
+                            }
+                          : {
+                              label: "归档会话",
+                              disabled: !canArchiveSession(
+                                activeSession,
+                                activeProjectSessions,
+                                store.pendingApprovals,
+                                store.pendingQuestions
+                              ),
+                              run: () =>
+                                void store
+                                  .setSessionArchived(activeSession.id, true)
+                                  .catch(() => {}),
+                            },
+                        copyMenuItem("复制会话标题", activeSession.title),
+                      ]
+                    : []),
                 ])}
                 className={`relative inline-flex max-w-[200px] items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
                   showChat
@@ -1630,6 +1659,7 @@ export const App: React.FC = () => {
                   onSendBtw={handleSendBtwFromMainChat}
                   onRenameSession={store.renameSession}
                   onRecapTitle={store.recapSessionTitle}
+                  onSetSessionArchived={store.setSessionArchived}
                   onForkSession={handleForkSession}
                   onSearchPaths={store.searchProjectPaths}
                   onListSkills={store.listSkills}

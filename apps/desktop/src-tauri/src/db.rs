@@ -7,6 +7,7 @@ use std::{
     collections::HashSet,
     fs::{File, TryLockError},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::models::*;
@@ -235,35 +236,46 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         Ok(Some(row))
     }
 
-    // Restore the owning main session in the same write transaction that starts work.
-    // Side Chats have an independent operational lineage but still belong to their parent.
-    fn restore_active_owner(c: &Connection, session: &mut Value) -> Result<bool> {
-        if !session_is_active(session) {
+    // Called inside an immediate transaction so all writers advance the same revision.
+    fn write_archive_state(c: &Connection, row: &mut Value, archived: bool) -> Result<bool> {
+        if archived == row["archivedAt"].is_string() {
             return Ok(false);
         }
-        let id = field(session, "id")?;
-        let owner = if session["sessionKind"] == "side_chat" {
-            field(session, "parentSessionId")?.to_owned()
-        } else if session["scope"] == "subagent" {
-            Self::lineage_in(c, id)?
-                .pop()
-                .context("missing session owner")?
-        } else if session["archivedAt"].is_null() {
-            return Ok(false);
+        let revision: Option<u64> = serde_json::from_value(row["archiveRevision"].clone())?;
+        let stamp = now();
+        if archived {
+            row["archivedAt"] = json!(stamp);
         } else {
-            id.to_owned()
-        };
-        let restored = c.execute(
-            "UPDATE sessions SET doc=json_set(json_remove(doc,'$.archivedAt'),'$.updatedAt',?2)
-             WHERE id=?1 AND doc->>'archivedAt' IS NOT NULL",
-            params![owner, field(session, "updatedAt")?],
-        )? != 0;
-        if restored && owner == id {
-            session
-                .as_object_mut()
+            row.as_object_mut()
                 .context("invalid session")?
                 .remove("archivedAt");
         }
+        row["updatedAt"] = json!(stamp);
+        row["archiveRevision"] = json!(revision.unwrap_or_default().saturating_add(1));
+        Self::save(c, Sessions, field(row, "id")?, row)?;
+        Ok(true)
+    }
+
+    fn restore_session_owner(c: &Connection, session: &mut Value) -> Result<bool> {
+        let owner_id = if session["sessionKind"] == "side_chat" {
+            field(session, "parentSessionId")?.to_owned()
+        } else if session["scope"] == "subagent" {
+            Self::lineage_in(c, field(session, "id")?)?
+                .pop()
+                .context("missing session owner")?
+        } else {
+            return Self::write_archive_state(c, session, false);
+        };
+        let mut owner = Self::read(c, Sessions, &owner_id)?;
+        Self::write_archive_state(c, &mut owner, false)
+    }
+
+    pub fn confirm_session_prompt(&self, id: &str) -> Result<bool> {
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut session = Self::read(&tx, Sessions, id)?;
+        let restored = Self::restore_session_owner(&tx, &mut session)?;
+        tx.commit()?;
         Ok(restored)
     }
 
@@ -272,16 +284,15 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         id: &str,
         status: &str,
         expected: &ExpectedRole,
-    ) -> Result<(Value, bool)> {
+    ) -> Result<Value> {
         let mut connection = self.0.lock();
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut session = Self::read(&tx, Sessions, id)?;
         expected.check(&session)?;
         session["status"] = json!(status);
-        let mut saved = save_checked::<AgentSessionRecord>(&tx, Sessions, session)?;
-        let restored = Self::restore_active_owner(&tx, &mut saved)?;
+        let saved = save_checked::<AgentSessionRecord>(&tx, Sessions, session)?;
         tx.commit()?;
-        Ok((saved, restored))
+        Ok(saved)
     }
 
     pub fn runtime_status(
@@ -302,7 +313,8 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         ).optional()?;
         let result = if let Some(doc) = doc {
             let mut session = serde_json::from_str(&doc)?;
-            let restored = Self::restore_active_owner(&tx, &mut session)?;
+            let restored =
+                session_is_active(&session) && Self::restore_session_owner(&tx, &mut session)?;
             Some((session, restored))
         } else {
             None
@@ -495,9 +507,9 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
                 chat[key] = parent[key].clone();
             }
         }
-        chat.as_object_mut()
-            .context("invalid session")?
-            .remove("archivedAt");
+        let fields = chat.as_object_mut().context("invalid session")?;
+        fields.remove("archivedAt");
+        fields.remove("archiveRevision");
         chat["sessionKind"] = json!("standard");
         chat["parentSessionId"] = Value::Null;
         chat["status"] = json!("idle");
@@ -1000,7 +1012,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         id: &str,
         archived: bool,
         locally_busy: &HashSet<String>,
-    ) -> Result<(AgentSessionRecord, Vec<TurnLock>)> {
+    ) -> Result<(AgentSessionRecord, Vec<Arc<TurnLock>>)> {
         let mut connection = self.0.lock();
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut row = Self::read(&tx, Sessions, id)?;
@@ -1018,19 +1030,10 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
                         && !session_is_active(&Self::read(&tx, Sessions, &sid)?),
                     ARCHIVE_BUSY
                 );
-                locks.push(self.lock_file(&sid)?.context(ARCHIVE_BUSY)?);
+                locks.push(Arc::new(self.lock_file(&sid)?.context(ARCHIVE_BUSY)?));
             }
         }
-        if archived != row["archivedAt"].is_string() {
-            if archived {
-                row["archivedAt"] = json!(now());
-            } else {
-                row.as_object_mut()
-                    .context("invalid session")?
-                    .remove("archivedAt");
-            }
-            row = save_checked::<AgentSessionRecord>(&tx, Sessions, row)?;
-        }
+        Self::write_archive_state(&tx, &mut row, archived)?;
         let record = serde_json::from_value(row)?;
         tx.commit()?;
         Ok((record, locks))
@@ -1221,6 +1224,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         session.session_kind = Some(SessionKind::Standard);
         session.parent_session_id = None;
         session.archived_at = None;
+        session.archive_revision = None;
         session.status = SessionStatus::Idle;
         session.created_at = now();
         session.updated_at = session.created_at.clone();

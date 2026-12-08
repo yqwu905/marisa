@@ -339,9 +339,7 @@ pub async fn set_session_archived(
     session_id: String,
     archived: bool,
 ) -> Reply<AgentSessionRecord> {
-    let result = c.set_session_archived(&session_id, archived).await?;
-    c.emit_state_changed(StateChangeScope::Sessions, Some(result.project_id.clone()));
-    Ok(result)
+    Ok(c.set_session_archived(&session_id, archived).await?)
 }
 #[tauri::command]
 pub async fn create_session(c: App<'_>, input: CreateSessionInput) -> Reply<AgentSessionRecord> {

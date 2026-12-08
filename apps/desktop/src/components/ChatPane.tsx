@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  Archive,
+  ArchiveRestore,
   ArrowUp,
   AtSign,
   BarChart3,
@@ -68,6 +70,7 @@ import { ApprovalModePicker, OptionPicker } from "./OptionPicker";
 import type { ModelOption } from "../lib/modelOptions";
 import { effortLabel, resolveSelectedThinkingLevel } from "../lib/picker";
 import { parseBtwCommand } from "../lib/rightPanel";
+import { canArchiveSession, isArchivedSession } from "../lib/sessionArchive";
 import {
   EMPTY_COMPOSER_DRAFT,
   isComposerDraftEmpty,
@@ -138,6 +141,10 @@ interface ChatPaneProps {
   ) => Promise<boolean | void>;
   onRenameSession?: (sessionId: string, title: string) => Promise<unknown>;
   onRecapTitle?: (sessionId: string, hint?: string) => Promise<unknown>;
+  onSetSessionArchived?: (
+    sessionId: string,
+    archived: boolean
+  ) => Promise<unknown> | void;
   onForkSession?: (request: ForkSessionRequest) => Promise<unknown>;
   onSearchPaths?: (args: {
     projectId: string;
@@ -204,6 +211,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onSendBtw,
   onRenameSession,
   onRecapTitle,
+  onSetSessionArchived,
   onForkSession,
   onSearchPaths,
   onListSkills,
@@ -650,6 +658,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const linkedTask = session.linkedTaskId
     ? tasks.find((t) => t.id === session.linkedTaskId)
     : undefined;
+  const isArchived = isArchivedSession(session);
+  const canArchive = Boolean(
+    onSetSessionArchived &&
+      canArchiveSession(session, projectSessions, pendingApprovals, pendingQuestions)
+  );
 
   const sessionQuestions = pendingQuestions.filter(
     (q) => q.sessionId === session.id || q.rootSessionId === session.id
@@ -818,6 +831,30 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   onDoubleClick={startHeaderRename}
                   onContextMenu={(event) => offerContextMenu(event, [
                     ...(onRenameSession ? [{ label: "重命名会话", run: startHeaderRename }] : []),
+                    ...(onSetSessionArchived
+                      ? isArchived
+                        ? [
+                            {
+                              label: "取消归档",
+                              run: () => {
+                                void Promise.resolve(
+                                  onSetSessionArchived(session.id, false)
+                                ).catch(() => {});
+                              },
+                            },
+                          ]
+                        : [
+                            {
+                              label: "归档会话",
+                              disabled: !canArchive,
+                              run: () => {
+                                void Promise.resolve(
+                                  onSetSessionArchived(session.id, true)
+                                ).catch(() => {});
+                              },
+                            },
+                          ]
+                      : []),
                     copyMenuItem("复制会话标题", session.title),
                   ])}
                   title={session.title}
@@ -867,6 +904,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 {linkedTask.key}
               </button>
             )}
+
+            {isArchived && (
+              <span className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--fg-3)]">
+                <Archive className="h-3 w-3" />
+                已归档
+              </span>
+            )}
           </div>
 
           {/* Compact Token Telemetry Controls */}
@@ -911,6 +955,39 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 )}
               </button>
             ) : null}
+
+            {onSetSessionArchived &&
+              (isArchived ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void Promise.resolve(
+                      onSetSessionArchived(session.id, false)
+                    ).catch(() => {});
+                  }}
+                  title="取消归档"
+                  aria-label="取消归档"
+                  className="orca-btn-ghost h-6 px-2 text-[11.5px]"
+                >
+                  <ArchiveRestore className="h-3.5 w-3.5" />
+                  <span>取消归档</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!canArchive}
+                  onClick={() => {
+                    void Promise.resolve(
+                      onSetSessionArchived(session.id, true)
+                    ).catch(() => {});
+                  }}
+                  title="归档会话"
+                  aria-label="归档会话"
+                  className="orca-icon-btn h-6 w-6 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Archive className="h-3.5 w-3.5" />
+                </button>
+              ))}
 
             <button
               type="button"

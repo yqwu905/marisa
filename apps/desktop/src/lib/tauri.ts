@@ -69,6 +69,12 @@ import {
 } from "@marisa/shared";
 import { EMPTY_MODEL_SETTINGS } from "./modelOptions";
 import { sanitizeLinkHref } from "./markdownPipeline";
+import { isStandardSession } from "./rightPanel";
+import {
+  findOwningStandardSessionId,
+  hasActiveWorkInSessionTree,
+  isArchivedSession,
+} from "./sessionArchive";
 import { computeZonedTimeBucket, parseStrictRfc3339Ms } from "./tokenFormat";
 import { webInvoke, webListenEvent } from "./webClient";
 
@@ -1932,6 +1938,8 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         createdAt: now,
         updatedAt: now,
       };
+      delete rec.archivedAt;
+      delete rec.archiveRevision;
       const truncatedMessages = sourceMessages
         .slice(0, targetIdx + 1)
         .map((m) => ({
@@ -1988,9 +1996,50 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       }
       s.sessionKind = "standard";
       s.parentSessionId = null;
+      delete s.archivedAt;
+      delete s.archiveRevision;
       if (typeof a.title === "string" && a.title.trim()) {
         s.title = a.title.trim();
       }
+      s.updatedAt = nowIso();
+      return { ...s } as TauriCommandMap[K]["result"];
+    }
+    case "set_session_archived": {
+      const sessionId = String(a.sessionId);
+      const archived = Boolean(a.archived);
+      const s = mockState.sessions.find((x) => x.id === sessionId);
+      if (!s) throw new Error("Session not found");
+      if (!isStandardSession(s)) {
+        throw new Error("仅支持归档普通会话");
+      }
+      if (archived) {
+        const projectSessions = mockState.sessions.filter(
+          (x) => x.projectId === s.projectId
+        );
+        if (
+          hasActiveWorkInSessionTree(
+            s.id,
+            projectSessions,
+            mockState.approvals,
+            mockState.questions
+          )
+        ) {
+          throw new Error("会话正在运行，请先停止后再归档");
+        }
+        if (isArchivedSession(s)) {
+          return { ...s } as TauriCommandMap[K]["result"];
+        }
+        const ts = nowIso();
+        s.archivedAt = ts;
+        s.archiveRevision = (s.archiveRevision ?? 0) + 1;
+        s.updatedAt = ts;
+        return { ...s } as TauriCommandMap[K]["result"];
+      }
+      if (!isArchivedSession(s)) {
+        return { ...s } as TauriCommandMap[K]["result"];
+      }
+      delete s.archivedAt;
+      s.archiveRevision = (s.archiveRevision ?? 0) + 1;
       s.updatedAt = nowIso();
       return { ...s } as TauriCommandMap[K]["result"];
     }
@@ -2024,6 +2073,15 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     case "send_session_prompt": {
       const sessionId = String(a.sessionId);
       const text = String(a.text);
+      const behavior = a.streamingBehavior;
+      if (
+        behavior !== undefined &&
+        behavior !== null &&
+        behavior !== "steer" &&
+        behavior !== "followUp"
+      ) {
+        throw new Error("invalid streaming behavior");
+      }
       const session = mockState.sessions.find((s) => s.id === sessionId);
       if (session) {
         const effectiveKind = session.sessionKind ?? "standard";
@@ -2040,13 +2098,6 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
           throw new Error("Session parent changed; reload before sending");
         }
       }
-      const project = session
-        ? mockState.projects.find((p) => p.id === session.projectId)
-        : null;
-      const folder = session?.folderId
-        ? mockState.folders.find((f) => f.id === session.folderId)
-        : null;
-      const list = mockState.messages[sessionId] ?? [];
       const mockRefs = Array.isArray(a.references)
         ? (a.references as PromptReference[])
         : [];
@@ -2074,6 +2125,30 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       if (remainingText.trim()) {
         parts.push(remainingText.trim());
       }
+      if (parts.length === 0) {
+        throw new Error("prompt is empty");
+      }
+      if (session) {
+        const ownerId = findOwningStandardSessionId(
+          session.id,
+          mockState.sessions
+        );
+        const owner = ownerId
+          ? mockState.sessions.find((x) => x.id === ownerId)
+          : null;
+        if (owner && isArchivedSession(owner)) {
+          delete owner.archivedAt;
+          owner.archiveRevision = (owner.archiveRevision ?? 0) + 1;
+          owner.updatedAt = nowIso();
+        }
+      }
+      const project = session
+        ? mockState.projects.find((p) => p.id === session.projectId)
+        : null;
+      const folder = session?.folderId
+        ? mockState.folders.find((f) => f.id === session.folderId)
+        : null;
+      const list = mockState.messages[sessionId] ?? [];
       list.push({
         id: `msg-${Date.now()}-${list.length}-u`,
         role: "user",
@@ -2327,6 +2402,9 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const sessionId = String(a.sessionId);
       const s = mockState.sessions.find((x) => x.id === sessionId);
       if (!s) throw new Error("Session not found");
+      if (s.scope !== "subagent" && isArchivedSession(s)) {
+        throw new Error("session is not a subagent");
+      }
       s.status = "paused";
       s.updatedAt = nowIso();
       return { ...s } as TauriCommandMap[K]["result"];
@@ -2335,6 +2413,26 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const sessionId = String(a.sessionId);
       const s = mockState.sessions.find((x) => x.id === sessionId);
       if (!s) throw new Error("Session not found");
+      if (s.scope !== "subagent" && (isArchivedSession(s) || s.status !== "paused")) {
+        throw new Error("session is not a subagent");
+      }
+      if (a.prompt !== undefined && a.prompt !== null && !String(a.prompt).trim()) {
+        throw new Error("prompt is empty");
+      }
+      if (s.status !== "paused" && s.status !== "idle" && s.status !== "error") {
+        throw new Error("subagent already working or closed");
+      }
+      if (s.scope === "subagent") {
+        const ownerId = findOwningStandardSessionId(s.id, mockState.sessions);
+        const owner = ownerId
+          ? mockState.sessions.find((x) => x.id === ownerId)
+          : null;
+        if (owner && isArchivedSession(owner)) {
+          delete owner.archivedAt;
+          owner.archiveRevision = (owner.archiveRevision ?? 0) + 1;
+          owner.updatedAt = nowIso();
+        }
+      }
       if (a.model !== undefined) s.model = a.model as string | null;
       if (a.thinkingLevel !== undefined) s.thinkingLevel = a.thinkingLevel as string | null;
       s.status = "running";

@@ -382,6 +382,8 @@ pub struct AgentSessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_kind: Option<SessionKind>,
     pub id: String,
     pub project_id: String,

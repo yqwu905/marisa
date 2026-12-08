@@ -367,6 +367,11 @@ export function reconcilePendingSnapshot<T extends PendingItemLike>(
   return result;
 }
 
+export interface TrackedArchiveState {
+  archivedAt: string | null;
+  archiveRevision: number;
+}
+
 export interface SessionStatusTracker {
   seq: number;
   nextToken: number;
@@ -374,6 +379,8 @@ export interface SessionStatusTracker {
   lastStatusSeqBySession: Map<string, number>;
   lastConfigSeqBySession: Map<string, number>;
   lastTitleSeqBySession: Map<string, number>;
+  lastArchiveSeqBySession: Map<string, number>;
+  latestArchiveBySession: Map<string, TrackedArchiveState>;
   deletedSeqBySession: Map<string, number>;
   deletedSeqByFolder: Map<string, number>;
   deletedSeqByProject: Map<string, number>;
@@ -387,6 +394,8 @@ export function createSessionStatusTracker(): SessionStatusTracker {
     lastStatusSeqBySession: new Map(),
     lastConfigSeqBySession: new Map(),
     lastTitleSeqBySession: new Map(),
+    lastArchiveSeqBySession: new Map(),
+    latestArchiveBySession: new Map(),
     deletedSeqBySession: new Map(),
     deletedSeqByFolder: new Map(),
     deletedSeqByProject: new Map(),
@@ -417,6 +426,7 @@ export function endSessionSnapshot(
   pruneSeqMap(tracker.lastStatusSeqBySession, tracker.activeSnapshots, tracker.seq);
   pruneSeqMap(tracker.lastConfigSeqBySession, tracker.activeSnapshots, tracker.seq);
   pruneSeqMap(tracker.lastTitleSeqBySession, tracker.activeSnapshots, tracker.seq);
+  pruneSeqMap(tracker.lastArchiveSeqBySession, tracker.activeSnapshots, tracker.seq);
 }
 
 export function isSessionDeleted(
@@ -476,6 +486,119 @@ export function recordSessionTitleEvent(
   return next;
 }
 
+export function sessionArchiveRevision(
+  session: Pick<AgentSessionRecord, "archiveRevision"> | null | undefined
+): number {
+  const rev = session?.archiveRevision;
+  return typeof rev === "number" && Number.isFinite(rev) && rev >= 0 ? rev : 0;
+}
+
+export function observeSessionArchiveRevisions(
+  tracker: SessionStatusTracker,
+  sessions: readonly Pick<
+    AgentSessionRecord,
+    "id" | "archivedAt" | "archiveRevision"
+  >[]
+): void {
+  for (const s of sessions) {
+    const rev = sessionArchiveRevision(s);
+    const prev = tracker.latestArchiveBySession.get(s.id);
+    if (!prev) {
+      if (rev > 0 || s.archivedAt) {
+        tracker.latestArchiveBySession.set(s.id, {
+          archivedAt: s.archivedAt ?? null,
+          archiveRevision: rev,
+        });
+      }
+      continue;
+    }
+    if (rev > prev.archiveRevision) {
+      tracker.latestArchiveBySession.set(s.id, {
+        archivedAt: s.archivedAt ?? null,
+        archiveRevision: rev,
+      });
+    }
+  }
+  trimMap(tracker.latestArchiveBySession, HARD_MAX_TRACKER_ENTRIES);
+}
+
+export function recordSessionArchiveEvent(
+  tracker: SessionStatusTracker,
+  sessionId: string,
+  archiveRevision?: number | null,
+  archivedAt?: string | null
+): number {
+  const next = ++tracker.seq;
+  tracker.lastArchiveSeqBySession.set(sessionId, next);
+  const rev =
+    typeof archiveRevision === "number" &&
+    Number.isFinite(archiveRevision) &&
+    archiveRevision >= 0
+      ? archiveRevision
+      : 0;
+  const prev = tracker.latestArchiveBySession.get(sessionId);
+  if (archivedAt !== undefined && (!prev || rev >= prev.archiveRevision)) {
+    tracker.latestArchiveBySession.set(sessionId, {
+      archivedAt: archivedAt ?? null,
+      archiveRevision: rev,
+    });
+    trimMap(tracker.latestArchiveBySession, HARD_MAX_TRACKER_ENTRIES);
+  }
+  pruneSeqMap(tracker.lastArchiveSeqBySession, tracker.activeSnapshots, next);
+  return next;
+}
+
+export function shouldApplySessionArchiveResult(
+  tracker: SessionStatusTracker,
+  incoming: Pick<
+    AgentSessionRecord,
+    "id" | "folderId" | "projectId" | "parentSessionId" | "archiveRevision"
+  >,
+  live?: Pick<AgentSessionRecord, "archiveRevision"> | null
+): boolean {
+  if (isSessionRecordDeleted(tracker, incoming)) {
+    return false;
+  }
+  const incomingRev = sessionArchiveRevision(incoming);
+  const knownRev = Math.max(
+    tracker.latestArchiveBySession.get(incoming.id)?.archiveRevision ?? 0,
+    sessionArchiveRevision(live)
+  );
+  return incomingRev >= knownRev;
+}
+
+export function preserveNewerArchiveState(
+  tracker: SessionStatusTracker,
+  incoming: AgentSessionRecord,
+  current?: Pick<AgentSessionRecord, "archivedAt" | "archiveRevision"> | null
+): AgentSessionRecord {
+  const incomingRev = sessionArchiveRevision(incoming);
+  const currentRev = sessionArchiveRevision(current);
+  const tracked = tracker.latestArchiveBySession.get(incoming.id);
+  const trackedRev = tracked?.archiveRevision ?? 0;
+
+  let bestRev = incomingRev;
+  let bestArchivedAt: string | null | undefined = incoming.archivedAt;
+  let override = false;
+
+  if (current && currentRev > bestRev) {
+    bestRev = currentRev;
+    bestArchivedAt = current.archivedAt ?? null;
+    override = true;
+  }
+  if (tracked && trackedRev > bestRev) {
+    bestRev = trackedRev;
+    bestArchivedAt = tracked.archivedAt;
+    override = true;
+  }
+  if (!override) return incoming;
+  return {
+    ...incoming,
+    archivedAt: bestArchivedAt ?? null,
+    archiveRevision: bestRev,
+  };
+}
+
 export function recordSessionsDeleted(
   tracker: SessionStatusTracker,
   sessionIds: Iterable<string>,
@@ -487,6 +610,8 @@ export function recordSessionsDeleted(
     tracker.lastStatusSeqBySession.set(sid, next);
     tracker.lastConfigSeqBySession.set(sid, next);
     tracker.lastTitleSeqBySession.set(sid, next);
+    tracker.lastArchiveSeqBySession.set(sid, next);
+    tracker.latestArchiveBySession.delete(sid);
     tracker.deletedSeqBySession.set(sid, next);
   }
   if (options?.folderId) {
@@ -501,6 +626,7 @@ export function recordSessionsDeleted(
   pruneSeqMap(tracker.lastStatusSeqBySession, tracker.activeSnapshots, next);
   pruneSeqMap(tracker.lastConfigSeqBySession, tracker.activeSnapshots, next);
   pruneSeqMap(tracker.lastTitleSeqBySession, tracker.activeSnapshots, next);
+  pruneSeqMap(tracker.lastArchiveSeqBySession, tracker.activeSnapshots, next);
   return next;
 }
 
@@ -550,16 +676,28 @@ function mergeSessionRecordWithLive(
   live: AgentSessionRecord | undefined,
   startSeq: number
 ): AgentSessionRecord {
-  if (!live) return snap;
+  const archiveMergedSnap = preserveNewerArchiveState(tracker, snap, live);
+  if (!live) return archiveMergedSnap;
   const keepLiveStatus =
     (tracker.lastStatusSeqBySession.get(snap.id) ?? 0) > startSeq;
   const keepLiveConfig =
     (tracker.lastConfigSeqBySession.get(snap.id) ?? 0) > startSeq;
   const keepLiveTitle =
     (tracker.lastTitleSeqBySession.get(snap.id) ?? 0) > startSeq;
-  if (!keepLiveStatus && !keepLiveConfig && !keepLiveTitle) return snap;
+  const keepLegacyLiveArchive =
+    sessionArchiveRevision(archiveMergedSnap) === 0 &&
+    sessionArchiveRevision(live) === 0 &&
+    (tracker.lastArchiveSeqBySession.get(snap.id) ?? 0) > startSeq;
+  if (
+    !keepLiveStatus &&
+    !keepLiveConfig &&
+    !keepLiveTitle &&
+    !keepLegacyLiveArchive
+  ) {
+    return archiveMergedSnap;
+  }
   return {
-    ...snap,
+    ...archiveMergedSnap,
     ...(keepLiveStatus
       ? {
           status: live.status,
@@ -573,6 +711,11 @@ function mergeSessionRecordWithLive(
       ? {
           title: live.title,
           titleSource: live.titleSource,
+        }
+      : {}),
+    ...(keepLegacyLiveArchive
+      ? {
+          archivedAt: live.archivedAt ?? null,
         }
       : {}),
     ...(keepLiveConfig
@@ -1003,6 +1146,7 @@ export function applyProjectSessionsSnapshot(params: {
     params.projectId,
     params.startSeq
   );
+  observeSessionArchiveRevisions(params.tracker, reconciled);
   const clearActiveSession =
     params.activeProjectId === params.projectId &&
     params.activeSessionId !== null &&

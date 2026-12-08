@@ -23,19 +23,8 @@ impl Core {
             }), Some(&input.parent_session_id))?
         };
         let id = field(&chat, "id")?;
-        if let Err(error) = self
-            .open_admitted(
-                id,
-                &ExpectedRole::default(),
-                &CancellationToken::new(),
-                None,
-            )
+        self.open_created_session(id, &input.parent_session_id)
             .await
-        {
-            self.delete_session(id).await?;
-            return Err(error);
-        }
-        Ok(serde_json::from_value(self.get_session(id)?)?)
     }
 
     pub async fn promote_side_chat(

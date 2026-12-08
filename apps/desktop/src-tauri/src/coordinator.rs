@@ -112,6 +112,13 @@ enum NodeStop {
     Disconnected,
 }
 
+#[derive(Clone)]
+struct UnconfirmedExit {
+    host: String,
+    node: Arc<Node>,
+    reason: NodeStop,
+}
+
 struct Binding {
     owner: Weak<Core>,
     runtime_skills_gen: Option<u64>,
@@ -434,6 +441,7 @@ pub struct Core {
     events: Events,
     notify: Option<Notify>,
     nodes: Mutex<HashMap<(String, bool), Arc<Node>>>,
+    unconfirmed_exits: Mutex<HashMap<String, UnconfirmedExit>>,
     sftp_browsers: Mutex<SftpBrowserCache>,
     transport_admission: RwLock<()>,
     local_sidecar_exits: Mutex<Vec<watch::Receiver<bool>>>,
@@ -647,6 +655,7 @@ impl Core {
             events,
             notify,
             nodes: Default::default(),
+            unconfirmed_exits: Default::default(),
             sftp_browsers: Default::default(),
             composer_paths: Default::default(),
             transport_admission: Default::default(),
@@ -1033,16 +1042,28 @@ impl Core {
             closed.cancelled().await;
             if let Some(c) = weak.upgrade() {
                 let lock = c.lock(format!("node/{h}"));
-                let _g = lock.lock().await;
+                let guard = lock.lock().await;
                 let current = c
                     .nodes
                     .lock()
                     .get(&key)
-                    .is_some_and(|n| n.generation == gen);
-                if current {
-                    let _ = c
-                        .stop_peer_and_dependents(&h, read_only, NodeStop::Disconnected)
-                        .await;
+                    .filter(|n| n.generation == gen)
+                    .cloned();
+                if let Some(node) = current {
+                    if node.exited.is_some() {
+                        // A local process has an independent exit signal. Waiting
+                        // for it does not require exclusive access to both roles.
+                        let exit = c.begin_node_exit(&h, node, NodeStop::Disconnected);
+                        drop(guard);
+                        if c.wait_node_exit(&exit.node).await.is_ok() {
+                            let _host = lock.lock().await;
+                            c.finish_node_exit(&exit);
+                        }
+                    } else {
+                        let _ = c
+                            .stop_peer_and_dependents(&h, read_only, NodeStop::Disconnected)
+                            .await;
+                    }
                 }
             }
         })
@@ -1248,31 +1269,81 @@ impl Core {
         let key = (host.to_owned(), read_only);
         let n = self.nodes.lock().get(&key).cloned();
         if let Some(n) = n {
-            {
-                let _events = self.notification_gate.lock();
-                let _input = self.input_gate.lock();
-                for binding in self
-                    .bindings
-                    .lock()
-                    .values_mut()
-                    .filter(|b| b.generation == n.generation)
-                {
-                    binding.retiring = true;
-                }
-            }
-            self.wait_node_exit(&n).await?;
-            self.nodes.lock().remove(&key);
-            let detail = match reason {
-                NodeStop::Requested => None,
-                NodeStop::Disconnected if host == "local" => Some("本地 Agent 进程意外退出"),
-                NodeStop::Disconnected => Some("SSH 连接已断开"),
-            };
-            for notification in self.release_node_bindings(&n.generation, detail) {
-                if !self.exiting.load(Ordering::SeqCst) {
-                    self.notify(Some(notification));
-                }
+            let _attempt = self
+                .lock(format!("node-exit/{}", n.generation))
+                .lock_owned()
+                .await;
+            let exit = self.begin_node_exit(host, n, reason);
+            self.wait_node_exit(&exit.node).await?;
+            self.finish_node_exit(&exit);
+        }
+        Ok(())
+    }
+
+    fn begin_node_exit(&self, host: &str, node: Arc<Node>, reason: NodeStop) -> UnconfirmedExit {
+        let _events = self.notification_gate.lock();
+        let _input = self.input_gate.lock();
+        for binding in self
+            .bindings
+            .lock()
+            .values_mut()
+            .filter(|b| b.generation == node.generation)
+        {
+            binding.retiring = true;
+        }
+        let exit = UnconfirmedExit {
+            host: host.into(),
+            node,
+            reason,
+        };
+        self.unconfirmed_exits
+            .lock()
+            .insert(exit.node.generation.clone(), exit.clone());
+        exit
+    }
+
+    // Called under the host lifecycle lock, after this particular process exited.
+    fn finish_node_exit(&self, exit: &UnconfirmedExit) {
+        let n = &exit.node;
+        self.nodes
+            .lock()
+            .retain(|_, current| current.generation != n.generation);
+        let detail = match exit.reason {
+            NodeStop::Requested => None,
+            NodeStop::Disconnected if exit.host == "local" => Some("本地 Agent 进程意外退出"),
+            NodeStop::Disconnected => Some("SSH 连接已断开"),
+        };
+        for notification in self.release_node_bindings(&n.generation, detail) {
+            if !self.exiting.load(Ordering::SeqCst) {
+                self.notify(Some(notification));
             }
         }
+        self.unconfirmed_exits.lock().remove(&n.generation);
+    }
+
+    async fn retry_unconfirmed_exit(&self, exit: UnconfirmedExit) -> Result<()> {
+        let n = &exit.node;
+        if let Some(exited) = &n.exited {
+            ensure!(*exited.borrow(), "Local sidecar exit unconfirmed");
+        } else {
+            let _attempt = self
+                .lock(format!("node-exit/{}", n.generation))
+                .lock_owned()
+                .await;
+            if !self.unconfirmed_exits.lock().contains_key(&n.generation) {
+                return Ok(());
+            }
+            if let Some(channel) = &n.remote_channel {
+                // Retrying a Side Chat must never tear down its shared SSH transport.
+                channel.close().await?;
+            } else {
+                self.wait_node_exit(n).await?;
+            }
+        }
+        // Acquire the host lock only for the final registry update. Another
+        // generation on this host can keep serving while confirmation is pending.
+        let _host = self.lock(format!("node/{}", exit.host)).lock_owned().await;
+        self.finish_node_exit(&exit);
         Ok(())
     }
 
@@ -1315,7 +1386,9 @@ impl Core {
             let _input = self.input_gate.lock();
             if let Some(b) = self.bindings.lock().get_mut(id) {
                 b.retiring = true;
-                b.turn_lock = turn.cloned();
+                if let Some(turn) = turn {
+                    b.turn_lock = Some(turn.clone());
+                }
             }
         }
         Box::pin(self.stop_peer_and_dependents(host, n.read_only, NodeStop::Requested)).await?;
@@ -2063,17 +2136,35 @@ impl Core {
         let session = self.reserve_session(&json!(input), None)?;
         let id = field(&session, "id")?;
         let _tree = self.policy_tree(id)?.read_owned().await;
-        if let Err(error) = self
-            .open_admitted(
-                id,
-                &ExpectedRole::default(),
-                &CancellationToken::new(),
-                None,
-            )
-            .await
-        {
-            self.delete_session(id).await?;
-            return Err(error);
+        self.open_created_session(id, id).await
+    }
+
+    // Initial opens hold the cross-process TurnLock and serialize with the owner's
+    // archive snapshot, covering both same-instance and cross-instance races.
+    async fn open_created_session(
+        self: &Arc<Self>,
+        id: &str,
+        owner: &str,
+    ) -> Result<AgentSessionRecord> {
+        let archive = self.lock(format!("archive/{owner}")).lock_owned().await;
+        if let Some(turn_lock) = self.db.try_turn_lock(id)? {
+            let turn_lock = Arc::new(turn_lock);
+            if self.db.get(Sessions, owner)?["archivedAt"].is_null() {
+                let opened = self
+                    .open_admitted(
+                        id,
+                        &ExpectedRole::default(),
+                        &CancellationToken::new(),
+                        Some(&turn_lock),
+                    )
+                    .await;
+                drop(turn_lock);
+                drop(archive);
+                if let Err(error) = opened {
+                    self.delete_session(id).await?;
+                    return Err(error);
+                }
+            }
         }
         Ok(serde_json::from_value(self.get_session(id)?)?)
     }
@@ -2187,6 +2278,7 @@ impl Core {
             (host == "local" && !read_only).then(|| self.runtime_mcp_gen.load(Ordering::Acquire));
         let mut refresh_turn = turn.cloned();
         let (node, _connected, contents) = loop {
+            self.close_archived_binding(id).await?;
             let node = self
                 .node_unless_cancelled(&host, read_only, false, stop)
                 .await?;
@@ -2411,7 +2503,21 @@ impl Core {
                 return Ok(node);
             }
         }
-        self.release(id);
+        {
+            let _events = self.notification_gate.lock();
+            let _input = self.input_gate.lock();
+            // Archive may have claimed an idle binding while session.open was in flight.
+            // Its cleanup task now owns the close and the interprocess lock.
+            ensure!(
+                !self
+                    .bindings
+                    .lock()
+                    .get(id)
+                    .is_some_and(|b| b.closing_for_archive),
+                "Session closing"
+            );
+            self.release_locked(id);
+        }
         // Even a malformed reply cannot establish whether the runtime published the session.
         let peer = node.peer.clone();
         let session_id = id.to_owned();
@@ -2449,16 +2555,14 @@ impl Core {
         expected: &ExpectedRole,
     ) -> Result<()> {
         ensure!(
-            !self.bindings.lock().get(id).is_some_and(|b| b.retiring),
+            !self
+                .bindings
+                .lock()
+                .get(id)
+                .is_some_and(|b| b.retiring || b.closing_for_archive),
             "Runtime retirement unconfirmed"
         );
-        let (s, restored) = self.db.set_session_status(id, status, expected)?;
-        if restored {
-            self.emit_state_changed(
-                StateChangeScope::Sessions,
-                Some(field(&s, "projectId")?.into()),
-            );
-        }
+        let s = self.db.set_session_status(id, status, expected)?;
         if let Some(b) = self.bindings.lock().get_mut(id) {
             match status {
                 "waiting_input" | "waiting_approval" | "running" => b.busy = true,
@@ -2697,6 +2801,12 @@ impl Core {
         }
         if accepted {
             self.confirm_model(id, &n, model_gen);
+            if self.db.confirm_session_prompt(id)? {
+                self.emit_state_changed(
+                    StateChangeScope::Sessions,
+                    Some(field(&session, "projectId")?.into()),
+                );
+            }
         }
         // An ambiguous admission must finish closing before releasing its interprocess lock.
         if !accepted
@@ -3482,7 +3592,9 @@ impl Core {
             binding.closing = true;
             binding.retiring = true;
             binding.retire_error = true;
-            binding.turn_lock = turn.cloned();
+            if let Some(turn) = turn {
+                binding.turn_lock = Some(turn.clone());
+            }
             drop(bindings);
             self.cancel_pending_locked(id, "Approval policy could not be confirmed");
         }
@@ -3665,13 +3777,15 @@ impl Core {
     }
 
     pub async fn set_session_archived(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         archived: bool,
     ) -> Result<AgentSessionRecord> {
-        let _permit = self.admit_work().await?;
-        let _deletion = self.deletion_lock.lock().await;
-        let (record, turns) = {
+        let permit = self.admit_work().await?;
+        let (record, pending) = {
+            let _archive = self.lock(format!("archive/{id}")).lock_owned().await;
+            let _deletion = self.deletion_lock.lock().await;
+            let _events = self.notification_gate.lock();
             let _input = self.input_gate.lock();
             let mut busy = HashSet::new();
             if archived {
@@ -3696,38 +3810,90 @@ impl Core {
                         .map(|p| p.request.session_id.clone()),
                 );
             }
-            self.db.set_session_archived(id, archived, &busy)?
-        };
-        if turns.is_empty() {
-            return Ok(record);
-        }
-        // Admission takes the interprocess turn lock before opening a runtime. Keeping
-        // the locks from the SQLite snapshot also excludes prompts from other instances.
-        for turn in &turns {
-            let sid = turn.session_id();
-            let _prompt = self.lock(format!("prompt/{sid}")).lock_owned().await;
-            let _session = self.lock(format!("session/{sid}")).lock_owned().await;
-            let _cleanup = self.lock(format!("open-cleanup/{sid}")).lock_owned().await;
-            let _release = ArchiveBindingGuard {
-                core: self,
-                id: sid,
-            };
-            if let Some(node) = self.live_node(sid) {
-                if let Some(binding) = self.bindings.lock().get_mut(sid) {
+            let mut bindings = self.bindings.lock();
+            let (record, turns) = self.db.set_session_archived(id, archived, &busy)?;
+            let mut pending = Vec::new();
+            for turn in turns {
+                let sid = turn.session_id();
+                if let Some(binding) = bindings.get_mut(sid) {
+                    pending.push(sid.to_owned());
+                    binding.closing = true;
                     binding.closing_for_archive = true;
-                }
-                // Other sessions can be working on this peer. Only close this binding.
-                if let Err(error) = node
-                    .peer
-                    .request("session.close", json!({"sessionId":sid}))
-                    .await
-                {
-                    log::warn!("Failed to close idle archived session {sid}: {error:#}");
+                    binding.turn_lock = Some(turn);
                 }
             }
+            drop(bindings);
+            self.emit_state_changed(StateChangeScope::Sessions, Some(record.project_id.clone()));
+            (record, pending)
+        };
+        if pending.is_empty() {
+            return Ok(record);
         }
-        // A newly reserved child in a different instance can resume the family during cleanup.
-        Ok(serde_json::from_value(self.db.get(Sessions, id)?)?)
+
+        // Quarantined bindings own their TurnLocks. Finish each close even if
+        // the caller disconnects, without holding up unrelated family changes.
+        let core = self.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            for sid in pending {
+                let _prompt = core.lock(format!("prompt/{sid}")).lock_owned().await;
+                let _session = core.lock(format!("session/{sid}")).lock_owned().await;
+                let _cleanup = core.lock(format!("open-cleanup/{sid}")).lock_owned().await;
+                if let Err(error) = core.close_archived_binding(&sid).await {
+                    log::warn!("Archived session {sid} is awaiting runtime cleanup: {error:#}");
+                }
+            }
+            // Another instance can resume the family while a runtime is closing.
+            Ok(serde_json::from_value(core.db.get(Sessions, &record.id)?)?)
+        })
+        .await?
+    }
+
+    // The caller holds the session lock. Node exit may independently reclaim this
+    // generation; transport loss alone does not confirm the runtime has stopped.
+    async fn close_archived_binding(&self, id: &str) -> Result<()> {
+        let generation = {
+            let bindings = self.bindings.lock();
+            let Some(binding) = bindings.get(id).filter(|b| b.closing_for_archive) else {
+                return Ok(());
+            };
+            binding.generation.clone()
+        };
+        let node = self.bound_node(id).filter(|n| n.generation == generation);
+        let unconfirmed = self.unconfirmed_exits.lock().get(&generation).cloned();
+        let result = match (unconfirmed, node) {
+            (Some(exit), _) => self.retry_unconfirmed_exit(exit).await,
+            (None, Some(node)) if node.peer.alive() => node
+                .peer
+                .request("session.close", json!({"sessionId":id}))
+                .await
+                .and_then(|reply| {
+                    ensure!(reply["closed"].is_boolean(), "Invalid session.close reply");
+                    Ok(())
+                }),
+            // The exit notification can arrive before the disconnect watcher runs.
+            (None, Some(node)) if node.exited.as_ref().is_some_and(|rx| *rx.borrow()) => {
+                self.retry_unconfirmed_exit(UnconfirmedExit {
+                    host: "local".into(),
+                    node,
+                    reason: NodeStop::Disconnected,
+                })
+                .await
+            }
+            _ => Err(anyhow::anyhow!("bound runtime exit unconfirmed")),
+        };
+        let _events = self.notification_gate.lock();
+        let _input = self.input_gate.lock();
+        if self
+            .bindings
+            .lock()
+            .get(id)
+            .is_some_and(|b| b.generation == generation && b.closing_for_archive)
+        {
+            result.context("Archived session cleanup unconfirmed")?;
+            self.release_locked(id);
+        }
+        Ok(())
     }
 
     pub async fn delete_session(&self, id: &str) -> Result<DeleteCascadeResult> {
@@ -6589,16 +6755,6 @@ impl Drop for ContainerTeardown<'_> {
     }
 }
 
-struct ArchiveBindingGuard<'a> {
-    core: &'a Core,
-    id: &'a str,
-}
-impl Drop for ArchiveBindingGuard<'_> {
-    fn drop(&mut self) {
-        self.core.release(self.id);
-    }
-}
-
 struct AbortGuard<'a> {
     core: &'a Core,
     id: &'a str,
@@ -6749,7 +6905,7 @@ pub(super) mod tests {
     ) -> Peer {
         attach_role_with_timeout(core, host, false, handler, timeout)
     }
-    fn attach_role_with_timeout(
+    pub(super) fn attach_role_with_timeout(
         core: &Arc<Core>,
         host: &str,
         read_only: bool,

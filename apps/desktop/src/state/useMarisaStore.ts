@@ -69,6 +69,10 @@ import {
 import { subscribeWebResync } from "../lib/webClient";
 import { buildModelOptions, EMPTY_MODEL_SETTINGS, type ModelOption } from "../lib/modelOptions";
 import { deriveSideChatTitle, isSideChatSession } from "../lib/rightPanel";
+import {
+  findOwningStandardSessionId,
+  isArchivedSession,
+} from "../lib/sessionArchive";
 import { stripMessageDecorationsForTitle } from "../lib/composer";
 import { createSerializedSettingsUpdater } from "../lib/settingsDraft";
 import { pickNewerContextUsage } from "../lib/contextStatus";
@@ -103,6 +107,8 @@ import {
   endSessionSnapshot,
   isSessionDeleted,
   isSessionRecordDeleted,
+  observeSessionArchiveRevisions,
+  preserveNewerArchiveState,
   pruneSessionList,
   resolveDeletedSessionIds,
   pruneSubagentsByParent,
@@ -114,10 +120,13 @@ import {
   recordPendingArrived,
   recordPendingResolved,
   recordPendingSessionsEvicted,
+  recordSessionArchiveEvent,
   recordSessionConfigEvent,
   recordSessionsDeleted,
   recordSessionStatusEvent,
   recordSessionTitleEvent,
+  sessionArchiveRevision,
+  shouldApplySessionArchiveResult,
   shouldApplySessionCommandResult,
   shouldApplySessionConfigResult,
 } from "./storeReconcile";
@@ -337,6 +346,10 @@ export interface MarisaStore {
     sessionId: string,
     hint?: string | null
   ) => Promise<AgentSessionRecord>;
+  setSessionArchived: (
+    sessionId: string,
+    archived: boolean
+  ) => Promise<AgentSessionRecord>;
   updateSessionConfig: (
     sessionId: string,
     patch: {
@@ -499,6 +512,7 @@ export function useMarisaStore(): MarisaStore {
   const sessionSnapshotEpochRef = useRef(createInFlightEpochGuard());
   const folderSnapshotEpochRef = useRef(createInFlightEpochGuard());
   const configQueueRef = useRef(createKeyedSerialQueue());
+  const archiveQueueRef = useRef(createKeyedSerialQueue());
   const settingsSyncTrackerRef = useRef(createSettingsSyncTracker());
   const refreshAllSeqRef = useRef(0);
   const questionTrackerRef = useRef(createPendingReconcileTracker());
@@ -914,6 +928,10 @@ export function useMarisaStore(): MarisaStore {
               e.sessions.sessions,
               e.projectId,
               statusSnap.startSeq
+            );
+            observeSessionArchiveRevisions(
+              statusTrackerRef.current,
+              reconciled
             );
             latestConfirmedSessionsByProjectRef.current[e.projectId] = {
               sessions: reconciled,
@@ -4024,18 +4042,38 @@ export function useMarisaStore(): MarisaStore {
         });
         if (!isSessionRecordDeleted(statusTrackerRef.current, updated)) {
           recordSessionStatusEvent(statusTrackerRef.current, updated.id, true);
+          const mergedForInsert = preserveNewerArchiveState(
+            statusTrackerRef.current,
+            updated
+          );
           setSessions((prev) =>
             prev.some((s) => s.id === updated.id)
-              ? prev.map((s) => (s.id === updated.id ? updated : s))
-              : [updated, ...prev]
+              ? prev.map((s) =>
+                  s.id === updated.id
+                    ? preserveNewerArchiveState(
+                        statusTrackerRef.current,
+                        updated,
+                        s
+                      )
+                    : s
+                )
+              : [mergedForInsert, ...prev]
           );
           setSessionsByProject((prev) => {
             const list = prev[updated.projectId] ?? [];
             return {
               ...prev,
               [updated.projectId]: list.some((s) => s.id === updated.id)
-                ? list.map((s) => (s.id === updated.id ? updated : s))
-                : [updated, ...list],
+                ? list.map((s) =>
+                    s.id === updated.id
+                      ? preserveNewerArchiveState(
+                          statusTrackerRef.current,
+                          updated,
+                          s
+                        )
+                      : s
+                  )
+                : [mergedForInsert, ...list],
             };
           });
           if (activeProjectRef.current === updated.projectId) {
@@ -4101,6 +4139,118 @@ export function useMarisaStore(): MarisaStore {
     [evictSessionsCascade, refreshProjectData, wrapErr]
   );
 
+  const applyUpdatedSessionArchive = useCallback(
+    (
+      updated: AgentSessionRecord,
+      options?: { clearIfActive?: boolean }
+    ) => {
+      const currentLive =
+        sessionsRef.current.find((s) => s.id === updated.id) ??
+        sessionsByProjectRef.current[updated.projectId]?.find(
+          (s) => s.id === updated.id
+        ) ??
+        null;
+      if (
+        !shouldApplySessionArchiveResult(
+          statusTrackerRef.current,
+          updated,
+          currentLive
+        )
+      ) {
+        return;
+      }
+      const incomingRev = sessionArchiveRevision(updated);
+      const nextArchivedAt = updated.archivedAt ?? null;
+      recordSessionArchiveEvent(
+        statusTrackerRef.current,
+        updated.id,
+        updated.archiveRevision,
+        nextArchivedAt
+      );
+      const patch = (s: AgentSessionRecord): AgentSessionRecord => {
+        if (s.id !== updated.id) return s;
+        if (incomingRev < sessionArchiveRevision(s)) return s;
+        return {
+          ...s,
+          archivedAt: nextArchivedAt,
+          ...(updated.archiveRevision !== undefined
+            ? { archiveRevision: updated.archiveRevision }
+            : {}),
+          updatedAt: updated.updatedAt,
+        };
+      };
+      if (sessionsRef.current.some((s) => s.id === updated.id)) {
+        sessionsRef.current = sessionsRef.current.map(patch);
+      }
+      const projList = sessionsByProjectRef.current[updated.projectId];
+      if (projList && projList.some((s) => s.id === updated.id)) {
+        sessionsByProjectRef.current = {
+          ...sessionsByProjectRef.current,
+          [updated.projectId]: projList.map(patch),
+        };
+      }
+      setSessions((prev) =>
+        prev.some((s) => s.id === updated.id) ? prev.map(patch) : prev
+      );
+      setSessionsByProject((prev) => {
+        const list = prev[updated.projectId];
+        if (!list || !list.some((s) => s.id === updated.id)) return prev;
+        return {
+          ...prev,
+          [updated.projectId]: list.map(patch),
+        };
+      });
+      if (
+        options?.clearIfActive &&
+        isArchivedSession(updated) &&
+        activeSessionRef.current === updated.id
+      ) {
+        setActiveSessionId(null);
+      }
+    },
+    [setActiveSessionId]
+  );
+
+  const refreshArchivedOwnerIfNeeded = useCallback(
+    (sessionId: string) => {
+      const allKnown: AgentSessionRecord[] = [
+        ...sessionsRef.current,
+        ...Object.values(sessionsByProjectRef.current).flat(),
+      ];
+      const byId = new Map<string, AgentSessionRecord>();
+      for (const s of allKnown) {
+        if (!byId.has(s.id)) byId.set(s.id, s);
+      }
+      const ownerId = findOwningStandardSessionId(
+        sessionId,
+        Array.from(byId.values())
+      );
+      if (!ownerId) return;
+      const owner = byId.get(ownerId);
+      if (!owner || !isArchivedSession(owner)) return;
+      if (statusTrackerRef.current.deletedSeqByProject.has(owner.projectId)) {
+        return;
+      }
+      void fetchProjectSessions(owner.projectId).catch(() => {});
+    },
+    [fetchProjectSessions]
+  );
+
+  const setSessionArchived = useCallback(
+    (sessionId: string, archived: boolean) =>
+      wrapErr(() =>
+        archiveQueueRef.current.enqueue(sessionId, async () => {
+          const updated = await invokeCmd("set_session_archived", {
+            sessionId,
+            archived,
+          });
+          applyUpdatedSessionArchive(updated, { clearIfActive: archived });
+          return updated;
+        })
+      ),
+    [applyUpdatedSessionArchive, wrapErr]
+  );
+
   const sendPrompt = useCallback(
     (
       sessionId: string,
@@ -4158,6 +4308,7 @@ export function useMarisaStore(): MarisaStore {
           }
           throw err;
         }
+        refreshArchivedOwnerIfNeeded(sessionId);
         const targetSession =
           sessionsRef.current.find((s) => s.id === sessionId) ??
           Object.values(sessionsByProjectRef.current)
@@ -4192,7 +4343,7 @@ export function useMarisaStore(): MarisaStore {
           setTokenUsageRevision((r) => r + 1);
         }
       }),
-    [loadSessionMessages, loadSessionTokenStats, wrapErr]
+    [loadSessionMessages, loadSessionTokenStats, refreshArchivedOwnerIfNeeded, wrapErr]
   );
 
   const searchProjectPaths = useCallback(
@@ -4245,11 +4396,15 @@ export function useMarisaStore(): MarisaStore {
         updatedAt: updated.updatedAt,
       });
 
+      const insertedRecord = insertIfMissing
+        ? preserveNewerArchiveState(statusTrackerRef.current, updated)
+        : updated;
+
       setSessions((prev) => {
         if (prev.some((s) => s.id === updated.id)) {
           return prev.map((s) => (s.id === updated.id ? mergeRecord(s) : s));
         }
-        return insertIfMissing ? [updated, ...prev] : prev;
+        return insertIfMissing ? [insertedRecord, ...prev] : prev;
       });
       setSessionsByProject((prev) => {
         const list = prev[updated.projectId] ?? [];
@@ -4264,7 +4419,7 @@ export function useMarisaStore(): MarisaStore {
         if (!insertIfMissing) return prev;
         return {
           ...prev,
-          [updated.projectId]: [updated, ...list],
+          [updated.projectId]: [insertedRecord, ...list],
         };
       });
       if (updated.scope === "subagent" && updated.parentSessionId) {
@@ -4523,9 +4678,10 @@ export function useMarisaStore(): MarisaStore {
           applyConfig,
           insertIfMissing: applyStatus,
         });
+        refreshArchivedOwnerIfNeeded(updated.id);
         return updated;
       }),
-    [syncSessionProjection, wrapErr]
+    [syncSessionProjection, refreshArchivedOwnerIfNeeded, wrapErr]
   );
 
   const steerSubagent = useCallback(
@@ -4642,6 +4798,7 @@ export function useMarisaStore(): MarisaStore {
     abortSession,
     renameSession,
     recapSessionTitle,
+    setSessionArchived,
     updateSessionConfig,
     respondQuestion,
     respondApproval,

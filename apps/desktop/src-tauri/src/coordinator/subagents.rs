@@ -93,6 +93,13 @@ impl Core {
         Ok(self.start_child(&parent, Some(id), options).await?["subSession"].clone())
     }
 
+    async fn lock_resuming_child(&self, id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        // Keep archive and open from replacing the binding before turn reservation.
+        let session_lock = self.lock(format!("session/{id}")).lock_owned().await;
+        self.close_archived_binding(id).await?;
+        Ok(session_lock)
+    }
+
     async fn start_child(
         self: &Arc<Self>,
         parent: &Value,
@@ -117,6 +124,10 @@ impl Core {
         }
         let permit = self.admit_work().await?;
         let (child, alias, turn_lock, stop, ready, rx, cleanup) = {
+            let _session = match existing {
+                Some(id) => Some(self.lock_resuming_child(id).await?),
+                None => None,
+            };
             let aborting = self.aborting.lock();
             Self::check_container(
                 &self.deleting_container.lock(),

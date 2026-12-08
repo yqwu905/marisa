@@ -124,6 +124,7 @@ struct Binding {
     owner: Weak<Core>,
     runtime_skills_gen: Option<u64>,
     runtime_mcp_gen: Option<u64>,
+    runtime_web_search_gen: Option<u64>,
     live_messages: LiveMessages,
     history_digest: HistoryDigest,
     retiring: bool,
@@ -425,6 +426,7 @@ pub struct Core {
     pub mcp_settings: Arc<McpSettings>,
     runtime_skills_gen: AtomicU64,
     runtime_mcp_gen: AtomicU64,
+    runtime_web_search_gen: AtomicU64,
     pub updater: crate::updater::Updater,
     work_admission: Arc<RwLock<()>>,
     prompt_expansion_stop: Mutex<CancellationToken>,
@@ -463,6 +465,7 @@ pub struct Core {
 }
 pub fn defaults() -> AppSettings {
     AppSettings {
+        web_search_provider: None,
         web_host_enabled: false,
         web_host_listen_addr: default_web_host_listen_addr(),
         web_host_port: default_web_host_port(),
@@ -630,6 +633,7 @@ impl Core {
             skills_settings,
             runtime_skills_gen: AtomicU64::new(1),
             runtime_mcp_gen: AtomicU64::new(1),
+            runtime_web_search_gen: AtomicU64::new(1),
             db,
             vault: Vault::new(&root)?,
             memory: Memory::new(&root)?,
@@ -714,6 +718,9 @@ impl Core {
             || binding
                 .runtime_mcp_gen
                 .is_some_and(|gen| gen != self.runtime_mcp_gen.load(Ordering::Acquire))
+            || binding
+                .runtime_web_search_gen
+                .is_some_and(|gen| gen != self.runtime_web_search_gen.load(Ordering::Acquire))
     }
 
     fn retire_if_idle(&self, id: &str, binding: &Binding) {
@@ -736,7 +743,9 @@ impl Core {
         // prompt, so check the binding again after the entire admission finishes.
         let _prompt = self.lock(format!("prompt/{id}")).lock_owned().await;
         let _session = self.lock(format!("session/{id}")).lock_owned().await;
-        let _node = self.lock("node/local".into()).lock_owned().await;
+        let session = self.db.get(Sessions, id)?;
+        let host = field(&session, "nodeHost")?;
+        let _node = self.lock(format!("node/{host}")).lock_owned().await;
         let Some(node) = self.bound_node(id) else {
             return Ok(());
         };
@@ -757,10 +766,7 @@ impl Core {
             }
             b.retiring = true;
         }
-        if self
-            .close_session_or_retire("local", &node, id, None)
-            .await?
-        {
+        if self.close_session_or_retire(host, &node, id, None).await? {
             self.bindings.lock().remove(id);
         }
         Ok(())
@@ -774,14 +780,18 @@ impl Core {
         };
         if let Some(generation) = generation {
             generation.fetch_add(1, Ordering::AcqRel);
-            for (id, binding) in self.bindings.lock().iter() {
-                self.retire_if_idle(id, binding);
-            }
+            self.retire_stale_extensions();
         }
         let _ = self.emit(
             "marisa://state-changed",
             json!(StateChangedEvent { scope, project_id }),
         );
+    }
+
+    fn retire_stale_extensions(&self) {
+        for (id, binding) in self.bindings.lock().iter() {
+            self.retire_if_idle(id, binding);
+        }
     }
 
     pub fn save_settings(&self, patch: &Value) -> Result<(AppSettings, bool)> {
@@ -801,6 +811,7 @@ impl Core {
                 "sidebarProjectMode",
                 "notifyOnApproval",
                 "notifyOnCompletion",
+                "webSearchProvider",
             ],
         )?;
         let next: AppSettings = serde_json::from_value(v)?;
@@ -819,8 +830,16 @@ impl Core {
             self.smart_approval_model_gen
                 .fetch_add(1, Ordering::Relaxed);
         }
-        *s = next;
-        Ok((s.clone(), model_changed))
+        let search_changed = s.web_search_provider != next.web_search_provider;
+        if search_changed {
+            self.runtime_web_search_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        *s = next.clone();
+        drop(s);
+        if search_changed {
+            self.retire_stale_extensions();
+        }
+        Ok((next, model_changed))
     }
     fn approval_model_snapshot(&self) -> (Option<String>, u64) {
         let settings = self.settings.lock();
@@ -2432,6 +2451,13 @@ impl Core {
                 });
             }
         }
+        let runtime_web_search_gen = (!read_only).then(|| {
+            let settings = self.settings.lock();
+            if let Some(provider) = settings.web_search_provider {
+                params["webSearchProvider"] = json!(provider);
+            }
+            self.runtime_web_search_gen.load(Ordering::Acquire)
+        });
         let initial_side_context = if read_only {
             // Older agents accept the folder/project scope but expose native write tools.
             let capabilities = node.peer.request("runtime.ping", json!({})).await?;
@@ -2452,6 +2478,7 @@ impl Core {
             Binding {
                 owner: Arc::downgrade(self),
                 runtime_mcp_gen,
+                runtime_web_search_gen,
                 runtime_skills_gen,
                 live_messages: LiveMessages::default(),
                 history_digest: HistoryDigest::new(&contents),
@@ -7340,6 +7367,85 @@ pub(super) mod tests {
         );
         core.open(active_id).await?;
         assert_eq!(calls.try_recv()?.0, "session.open");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_search_settings_refresh_local_and_ssh_sessions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let local = remote_child_fixture(&core)?;
+        let project = &local["projectId"];
+        let folder = core.db.list(Folders, project.as_str())?.remove(0);
+        let remote = core.db.session(
+            &json!({"scope":"folder","projectId":project,"folderId":folder["id"]}),
+            None,
+        )?;
+        let local_id = field(&local, "id")?;
+        let remote_id = field(&remote, "id")?;
+        let (_local, mut local_calls) = attach(&core, "local");
+        let (_remote, mut remote_calls) = attach(&core, "remote");
+        core.open(local_id).await?;
+        let node = core.open(remote_id).await?;
+        assert!(local_calls.try_recv()?.1.get("webSearchProvider").is_none());
+        assert!(remote_calls
+            .try_recv()?
+            .1
+            .get("webSearchProvider")
+            .is_none());
+        let status = |status: &str| {
+            core.incoming(&node.generation, "event.session",
+                json!({"sessionId":remote_id,"rootSessionId":remote_id,"timestamp":"now","payload":{"kind":"status_changed","status":status,"turnId":1}}))
+        };
+        status("running")?;
+        let select = |provider: Value| core.update_settings(&json!({"webSearchProvider":provider}));
+        assert_eq!(
+            select(json!("you"))?.web_search_provider,
+            Some(WebSearchProvider::You)
+        );
+        let (method, params) = tokio::time::timeout(Duration::from_secs(2), local_calls.recv())
+            .await?
+            .context("local runtime ended")?;
+        assert_eq!(
+            (method, params),
+            ("session.close".into(), json!({"sessionId":local_id}))
+        );
+        core.open(local_id).await?;
+        assert_eq!(local_calls.try_recv()?.1["webSearchProvider"], "you");
+        assert!(remote_calls.try_recv().is_err());
+
+        assert_eq!(
+            select(json!("parallel"))?.web_search_provider,
+            Some(WebSearchProvider::Parallel)
+        );
+        status("idle")?;
+        let (method, params) = tokio::time::timeout(Duration::from_secs(2), remote_calls.recv())
+            .await?
+            .context("remote runtime ended")?;
+        assert_eq!(
+            (method, params),
+            ("session.close".into(), json!({"sessionId":remote_id}))
+        );
+        core.open(remote_id).await?;
+        assert_eq!(remote_calls.try_recv()?.1["webSearchProvider"], "parallel");
+        assert!(select(json!("unknown")).is_err());
+        assert_eq!(select(Value::Null)?.web_search_provider, None);
+        core.open(remote_id).await?;
+        let (_, open) = std::iter::from_fn(|| remote_calls.try_recv().ok())
+            .find(|(method, _)| method == "session.open")
+            .context("runtime did not reopen")?;
+        assert!(open.get("webSearchProvider").is_none());
+        let mut persisted: Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("settings.json"))?)?;
+        assert_eq!(persisted.get("webSearchProvider"), Some(&Value::Null));
+        persisted
+            .as_object_mut()
+            .unwrap()
+            .remove("webSearchProvider");
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(persisted)?.web_search_provider,
+            None
+        );
         Ok(())
     }
 

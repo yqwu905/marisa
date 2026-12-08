@@ -18,6 +18,7 @@ import type {
   SshServerPublicInfo, ServerBashResult, ServerBashTargetInfo,
   TaskStatus,
   UpdateTaskInput,
+  WebSearchProvider,
 } from "./models.js";
 
 export interface AgentTeamMessage {
@@ -174,6 +175,7 @@ export interface RuntimeRpcMethods {
       smartApprovalModel?: string | null;
       skillsConfig?: SessionSkillsConfig | null;
       mcpConfig?: SessionMcpConfig | null;
+      webSearchProvider?: WebSearchProvider;
     };
     result: { sessionId: string; model: string | null };
   };

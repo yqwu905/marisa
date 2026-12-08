@@ -851,7 +851,10 @@ export type ThemeMode = "dark" | "light" | "system";
 
 export type SidebarProjectMode = "single" | "all";
 
+export type WebSearchProvider = "you" | "exa" | "parallel";
+
 export interface AppSettings {
+  webSearchProvider: WebSearchProvider | null;
   defaultUpstreamProxyMode: ProxyMode;
   defaultUpstreamProxyUrl: string | null;
   defaultApprovalMode: ApprovalMode;

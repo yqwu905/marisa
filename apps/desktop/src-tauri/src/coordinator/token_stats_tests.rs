@@ -50,6 +50,7 @@ fn session(
             owner: Weak::new(),
             runtime_skills_gen: Some(1),
             runtime_mcp_gen: Some(1),
+            runtime_web_search_gen: None,
             live_messages: LiveMessages::default(),
             history_digest: HistoryDigest::new(""),
             retiring: false,

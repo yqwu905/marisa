@@ -48,6 +48,7 @@ const sampleSettings: AppSettings = {
   sidebarProjectMode: "all",
   notifyOnApproval: true,
   notifyOnCompletion: true,
+  webSearchProvider: null,
 };
 
 const baseWebHostStatus: WebHostStatus = {

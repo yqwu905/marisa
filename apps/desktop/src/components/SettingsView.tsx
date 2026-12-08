@@ -44,6 +44,7 @@ import type {
   UpdateState,
   UpdateWebHostConfigInput,
   WebHostStatus,
+  WebSearchProvider,
 } from "@marisa/shared";
 import { invokeCmd, isWebHostRuntime } from "../lib/tauri";
 import { copyText } from "../lib/browserCompat";
@@ -212,6 +213,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const hasUnsavedUpdateConfig = hasUnsavedUpdateDraft(form, settings);
   const hasUnsavedAny = hasUnsavedGeneral || hasUnsavedWebHost;
 
+  const webSearchProvider = resolveInstantValue(settings, pendingInstant, "webSearchProvider", null);
   const effectiveThemeMode = resolveInstantValue(
     settings,
     pendingInstant,
@@ -784,6 +786,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           className="h-8 w-full text-[12.5px]"
                         />
                       </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-4 px-4 py-3">
+                      <label htmlFor="web-search-provider" className="text-[13px] font-medium text-[var(--fg)]">
+                        网页搜索
+                      </label>
+                      <select
+                        id="web-search-provider"
+                        value={webSearchProvider ?? ""}
+                        onChange={(e) => void handleInstantPatch({
+                          webSearchProvider: (e.target.value || null) as WebSearchProvider | null,
+                        })}
+                        className="orca-input h-8 w-52 pl-2.5 pr-7 text-[12.5px]"
+                      >
+                        <option value="">关闭</option>
+                        <option value="you">You.com</option>
+                        <option value="exa">Exa</option>
+                        <option value="parallel">Parallel</option>
+                      </select>
                     </div>
 
                     <div className="flex items-center justify-between gap-4 px-4 py-3">

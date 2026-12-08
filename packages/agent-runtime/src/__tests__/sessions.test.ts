@@ -1860,11 +1860,12 @@ it("activates direct MCP tools and discovers deferred tools while keeping read-o
     const p = openParams("folder");
     p.cwd=cwd; p.session.model="anthropic/"+model; p.session.nodeHost="local";
     p.session.sessionKind="standard"; p.session.approvalMode="ask"; p.mcpConfig={configPath};
+    p.webSearchProvider = "exa";
     await rt.call("session.open",p);
     await rt.call("session.prompt",{sessionId:"s",text:"List the fixture tools"});
     await rt.settled;
     const toolNames = requests.map(r=>r.tools.map(t=>t.name));
-    expect(toolNames[0]).toEqual(expect.arrayContaining(["tool_search","mcp__fixture__lookup"]));
+    expect(toolNames[0]).toEqual(expect.arrayContaining(["tool_search","mcp__fixture__lookup","web_search"]));
     expect(toolNames[0]).not.toContain("mcp__fixture__search_codemode");
     expect(toolNames[0]).not.toContain("mcp__fixture__search_deferred");
     expect(toolNames[1]).toContain("mcp__fixture__search_codemode");
@@ -1880,6 +1881,7 @@ it("activates direct MCP tools and discovers deferred tools while keeping read-o
     await rt.call("session.prompt",{sessionId:"side",text:"Show tools"});
     await vi.waitFor(()=>expect(requests.length).toBe(5));
     expect(requests[4].tools.map(t=>t.name).filter(n=>n.startsWith("mcp__")||n==="tool_search")).toEqual([]);
+    expect(requests[4].tools.map(t => t.name)).not.toContain("web_search");
     expect(await readFile(record,"utf8")).toBe(previous);
   } finally {
     await rt.end();

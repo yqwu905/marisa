@@ -44,7 +44,7 @@ function globalServerConfig(name: string, raw: unknown, agentDir: string) {
   return config;
 }
 
-function redirectSafeFetch(): McpFetch {
+export function redirectSafeFetch(): McpFetch {
   return async (input, init = {}) => {
     let url = new URL(input);
     const initialOrigin = url.origin;

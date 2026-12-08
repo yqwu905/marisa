@@ -36,6 +36,7 @@ const sampleSettings: AppSettings = {
   sidebarProjectMode: "all",
   notifyOnApproval: true,
   notifyOnCompletion: false,
+  webSearchProvider: null,
 };
 
 const sampleProject: Project = {

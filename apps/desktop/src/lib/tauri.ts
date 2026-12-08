@@ -390,6 +390,7 @@ const mockState: {
     sidebarProjectMode: "all",
     notifyOnApproval: true,
     notifyOnCompletion: true,
+    webSearchProvider: null,
     webHostEnabled: false,
     webHostListenAddr: "127.0.0.1",
     webHostPort: 14200,

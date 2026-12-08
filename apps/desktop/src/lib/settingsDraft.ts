@@ -143,7 +143,8 @@ export type InstantSettingsKey =
   | "themeMode"
   | "sidebarProjectMode"
   | "notifyOnApproval"
-  | "notifyOnCompletion";
+  | "notifyOnCompletion"
+  | "webSearchProvider";
 
 export type InstantSettingsPatch = Partial<Pick<AppSettings, InstantSettingsKey>>;
 
@@ -261,6 +262,9 @@ export function beginPendingInstantPatch(
   }
   if (patch.notifyOnCompletion !== undefined) {
     next.notifyOnCompletion = { value: patch.notifyOnCompletion, seq };
+  }
+  if (patch.webSearchProvider !== undefined) {
+    next.webSearchProvider = { value: patch.webSearchProvider, seq };
   }
   return next;
 }

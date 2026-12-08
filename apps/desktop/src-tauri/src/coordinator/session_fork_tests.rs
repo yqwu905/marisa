@@ -506,6 +506,7 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
             owner: Weak::new(),
             runtime_skills_gen: Some(1),
             runtime_mcp_gen: Some(1),
+            runtime_web_search_gen: None,
             live_messages: LiveMessages::default(),
             history_digest: HistoryDigest::new(""),
             retiring: false,

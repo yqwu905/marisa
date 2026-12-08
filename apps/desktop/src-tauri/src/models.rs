@@ -1105,9 +1105,19 @@ pub fn default_sidebar_project_mode() -> SidebarProjectMode {
     SidebarProjectMode::All
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchProvider {
+    You,
+    Exa,
+    Parallel,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub web_search_provider: Option<WebSearchProvider>,
     #[serde(default)]
     pub web_host_enabled: bool,
     #[serde(default = "default_web_host_listen_addr")]

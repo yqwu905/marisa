@@ -30,6 +30,7 @@ import { Questions } from "./tools/ask-user-question.js";
 import { todoTool } from "./tools/todo.js";
 import { replayFromBranch } from "./tools/todo-state.js";
 import { marisaTools, registerTools } from "./tools/index.js";
+import { webSearchTool } from "./tools/web-search.js";
 import {
   WORKSPACE_SKILL_SOURCES, discoverWorkspaceSkills, expandSkillPrompt, isLexicallyWithin,
   openWorkspaceSkillHandle, type WorkspaceSkillHandle, type WorkspaceSkillRef,
@@ -394,6 +395,7 @@ export class SessionHub {
       const initialTodos = replayFromBranch(entries);
       const inheritedMainContext = replayForkMainContext(manager.getBranch());
       const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn, guarded, readOnly)];
+      if (!readOnly && params.webSearchProvider) tools.push(webSearchTool(params.webSearchProvider, guarded));
       if (!readOnly) tools.push(questions.tool(this.host, {
         sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
       }, currentTurn));

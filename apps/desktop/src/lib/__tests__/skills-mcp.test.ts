@@ -828,6 +828,7 @@ describe("skillsAndMcp helpers", () => {
       sidebarProjectMode: "all",
       notifyOnApproval: true,
       notifyOnCompletion: true,
+      webSearchProvider: null,
     };
     const settingsHtml = renderToStaticMarkup(
       React.createElement(SettingsView, {

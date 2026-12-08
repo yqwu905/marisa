@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   Loader2,
   Plug,
   RefreshCw,
@@ -48,6 +49,7 @@ import type {
 } from "@marisa/shared";
 import { invokeCmd, isWebHostRuntime } from "../lib/tauri";
 import { copyText } from "../lib/browserCompat";
+import { GlobalAgentsPanel } from "./GlobalAgentsPanel";
 import { McpSettingsPanel } from "./McpSettingsPanel";
 import { ModelPicker } from "./ModelPicker";
 import { ApprovalModePicker } from "./OptionPicker";
@@ -75,7 +77,7 @@ import {
   type WebHostDraft,
 } from "../lib/settingsDraft";
 
-export type SettingsTabId = "general" | "models" | "skills" | "mcp" | "ssh";
+export type SettingsTabId = "general" | "models" | "agents" | "skills" | "mcp" | "ssh";
 
 interface SettingsViewProps {
   activeTab: SettingsTabId;
@@ -381,6 +383,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }> = [
     { id: "general", label: "通用", icon: <Settings className="h-4 w-4" /> },
     { id: "models", label: "模型配置", icon: <Sparkles className="h-4 w-4" /> },
+    { id: "agents", label: "AGENTS.md", icon: <FileText className="h-4 w-4" /> },
     { id: "skills", label: "Skills", icon: <BookOpen className="h-4 w-4" /> },
     { id: "mcp", label: "MCP", icon: <Plug className="h-4 w-4" /> },
     { id: "ssh", label: "SSH 服务器", icon: <Server className="h-4 w-4" /> },
@@ -1020,6 +1023,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onRefreshModels={onRefreshModels}
           />
         )}
+
+        <GlobalAgentsPanel active={activeTab === "agents"} />
 
         {activeTab === "skills" && (
           <SkillsPanel

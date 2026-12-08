@@ -10,6 +10,7 @@ import type {
   CreateTaskInput,
   FileContentPreview,
   FileEntry,
+  GlobalAgentsFile,
   GlobalTokenStatsQuery,
   GlobalTokenStatsResponse,
   ImportMcpJsonInput,
@@ -280,6 +281,9 @@ export interface TauriCommandMap {
     };
     result: SkillCatalogItem[];
   };
+
+  read_global_agents: { args: Record<string, never>; result: GlobalAgentsFile };
+  save_global_agents: { args: { content: string; expectedContent: string }; result: null };
 
   // Skills Management
   get_skills_overview: { args: Record<string, never>; result: SkillsOverview };

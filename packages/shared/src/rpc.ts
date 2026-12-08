@@ -175,6 +175,7 @@ export interface RuntimeRpcMethods {
       smartApprovalModel?: string | null;
       skillsConfig?: SessionSkillsConfig | null;
       mcpConfig?: SessionMcpConfig | null;
+      globalAgentsContent?: string;
       webSearchProvider?: WebSearchProvider;
     };
     result: { sessionId: string; model: string | null };

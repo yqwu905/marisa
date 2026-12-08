@@ -30,6 +30,8 @@ pub async fn invoke(
     }
 
     let data = match command {
+        "read_global_agents" => call!(read_global_agents),
+        "save_global_agents" => call!(save_global_agents, "content", "expectedContent"),
         "get_skills_overview" => call!(get_skills_overview),
         "read_skill_content" => call!(read_skill_content, "id", "relativePath"),
         "create_skill" => call!(create_skill, "input"),

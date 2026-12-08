@@ -15,6 +15,7 @@ use crate::{
     composer::{ExpandedPrompt, PathCache},
     credentials::{self, Vault},
     db::{self, field, Db, ExpectedRole, Table::*, TurnLock},
+    global_agents,
     mcp_settings::McpSettings,
     memory::Memory,
     model_settings::{ModelSettings, CUSTOM_PREFIX},
@@ -122,6 +123,7 @@ struct UnconfirmedExit {
 
 struct Binding {
     owner: Weak<Core>,
+    runtime_global_agents_gen: u64,
     runtime_skills_gen: Option<u64>,
     runtime_mcp_gen: Option<u64>,
     runtime_web_search_gen: Option<u64>,
@@ -424,6 +426,7 @@ pub struct Core {
     pub model_settings: Arc<ModelSettings>,
     pub skills_settings: Arc<SkillsSettings>,
     pub mcp_settings: Arc<McpSettings>,
+    runtime_global_agents_gen: AtomicU64,
     runtime_skills_gen: AtomicU64,
     runtime_mcp_gen: AtomicU64,
     runtime_web_search_gen: AtomicU64,
@@ -631,6 +634,7 @@ impl Core {
                 skills_settings.agent_dir.join("mcp.json"),
             )),
             skills_settings,
+            runtime_global_agents_gen: AtomicU64::new(1),
             runtime_skills_gen: AtomicU64::new(1),
             runtime_mcp_gen: AtomicU64::new(1),
             runtime_web_search_gen: AtomicU64::new(1),
@@ -711,10 +715,37 @@ impl Core {
         Ok(next)
     }
 
+    pub(crate) fn global_agents_path(&self) -> PathBuf {
+        self.skills_settings.agent_dir.join("AGENTS.md")
+    }
+
+    pub async fn save_global_agents(
+        self: &Arc<Self>,
+        content: String,
+        expected_content: String,
+    ) -> Result<()> {
+        let core = self.clone();
+        tokio::task::spawn_blocking(move || {
+            global_agents::save(
+                &core.root,
+                &core.global_agents_path(),
+                &content,
+                &expected_content,
+            )?;
+            core.runtime_global_agents_gen
+                .fetch_add(1, Ordering::AcqRel);
+            core.retire_stale_extensions();
+            Ok(())
+        })
+        .await
+        .context("Settings task failed")?
+    }
+
     fn extensions_stale(&self, binding: &Binding) -> bool {
-        binding
-            .runtime_skills_gen
-            .is_some_and(|gen| gen != self.runtime_skills_gen.load(Ordering::Acquire))
+        binding.runtime_global_agents_gen != self.runtime_global_agents_gen.load(Ordering::Acquire)
+            || binding
+                .runtime_skills_gen
+                .is_some_and(|gen| gen != self.runtime_skills_gen.load(Ordering::Acquire))
             || binding
                 .runtime_mcp_gen
                 .is_some_and(|gen| gen != self.runtime_mcp_gen.load(Ordering::Acquire))
@@ -2295,6 +2326,7 @@ impl Core {
         let host = field(&s, "nodeHost")?.to_owned();
         let read_only = s["sessionKind"] == "side_chat";
         let lifecycle = self.lock(format!("node/{host}"));
+        let runtime_global_agents_gen = self.runtime_global_agents_gen.load(Ordering::Acquire);
         let runtime_skills_gen =
             (host == "local").then(|| self.runtime_skills_gen.load(Ordering::Acquire));
         let runtime_mcp_gen =
@@ -2450,6 +2482,15 @@ impl Core {
                     config_path: Some(self.mcp_settings.path.to_string_lossy().into_owned())
                 });
             }
+        } else {
+            // The SSH agent cannot read the desktop's Pi profile.
+            match global_agents::read(&self.global_agents_path()) {
+                Ok(content) if !content.trim().is_empty() => {
+                    params["globalAgentsContent"] = json!(content);
+                }
+                Err(error) => log::warn!("Could not load global AGENTS.md: {error:#}"),
+                _ => {}
+            }
         }
         let runtime_web_search_gen = (!read_only).then(|| {
             let settings = self.settings.lock();
@@ -2477,6 +2518,7 @@ impl Core {
             id.into(),
             Binding {
                 owner: Arc::downgrade(self),
+                runtime_global_agents_gen,
                 runtime_mcp_gen,
                 runtime_web_search_gen,
                 runtime_skills_gen,
@@ -7367,6 +7409,60 @@ pub(super) mod tests {
         );
         core.open(active_id).await?;
         assert_eq!(calls.try_recv()?.0, "session.open");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn global_agents_save_refreshes_local_and_ssh_sessions_after_busy_turns() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let local = remote_child_fixture(&core)?;
+        let project = &local["projectId"];
+        let folder = core.db.list(Folders, project.as_str())?.remove(0);
+        let remote = core.db.session(
+            &json!({"scope":"folder","projectId":project,"folderId":folder["id"]}),
+            None,
+        )?;
+        let local_id = field(&local, "id")?;
+        let remote_id = field(&remote, "id")?;
+        let (_local, mut local_calls) = attach(&core, "local");
+        let (_remote, mut remote_calls) = attach(&core, "remote");
+        core.open(local_id).await?;
+        let node = core.open(remote_id).await?;
+        assert!(local_calls
+            .try_recv()?
+            .1
+            .get("globalAgentsContent")
+            .is_none());
+        assert!(remote_calls
+            .try_recv()?
+            .1
+            .get("globalAgentsContent")
+            .is_none());
+        let status = |status: &str| {
+            core.incoming(&node.generation, "event.session",
+                json!({"sessionId":remote_id,"rootSessionId":remote_id,"timestamp":"now","payload":{"kind":"status_changed","status":status,"turnId":1}}))
+        };
+        status("running")?;
+        let content = "# Global instructions\n";
+        core.save_global_agents(content.into(), String::new())
+            .await?;
+        let close = tokio::time::timeout(Duration::from_secs(2), local_calls.recv()).await?;
+        assert_eq!(
+            close,
+            Some(("session.close".into(), json!({"sessionId":local_id})))
+        );
+        assert!(remote_calls.try_recv().is_err());
+        status("idle")?;
+        let close = tokio::time::timeout(Duration::from_secs(2), remote_calls.recv()).await?;
+        assert_eq!(
+            close,
+            Some(("session.close".into(), json!({"sessionId":remote_id})))
+        );
+        core.open(remote_id).await?;
+        let (method, open) = remote_calls.try_recv()?;
+        assert_eq!(method, "session.open");
+        assert_eq!(open["globalAgentsContent"], content);
         Ok(())
     }
 

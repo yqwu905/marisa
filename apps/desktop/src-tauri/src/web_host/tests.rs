@@ -1393,6 +1393,35 @@ async fn remove_folder_emits_sessions_change_and_unknown_ws_terminal_write_retur
 }
 
 #[tokio::test]
+async fn global_agents_settings_create_update_and_clear_the_pi_file() -> Result<()> {
+    let f = Fixture::new(None).await?;
+    let read = || f.invoke("read_global_agents", json!({})).send();
+    let save = |content: &str, expected: &str| {
+        f.invoke(
+            "save_global_agents",
+            json!({"content":content,"expectedContent":expected}),
+        )
+        .send()
+    };
+    let path = f.dir.path().join("app").join("pi-agent").join("AGENTS.md");
+    assert_eq!(
+        parse(read().await?).await?["data"],
+        json!({"path":path,"content":""})
+    );
+    assert!(!path.exists());
+    let content = "# 全局指令\n\n  Markdown 保留空白。\n";
+    assert_eq!(parse(save(content, "").await?).await?["ok"], true);
+    assert_eq!(std::fs::read_to_string(&path)?, content);
+    assert_eq!(parse(read().await?).await?["data"]["content"], content);
+    assert_eq!(parse(save("stale", "").await?).await?["ok"], false);
+    assert_eq!(std::fs::read_to_string(&path)?, content);
+    assert_eq!(parse(save("", content).await?).await?["ok"], true);
+    assert_eq!(std::fs::read_to_string(&path)?, "");
+    f.host.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn skills_and_mcp_settings_are_available_over_web_ipc() -> Result<()> {
     let f = Fixture::new(None).await?;
     async fn invoke(f: &Fixture, command: &str, args: Value) -> Result<Value> {

@@ -1074,6 +1074,11 @@ export interface SkillCustomPathEntry {
   source: "marisa" | "pi_settings";
 }
 
+export interface GlobalAgentsFile {
+  path: string;
+  content: string;
+}
+
 export interface SkillsOverview {
   marisaSkillsDir: string;
   piSkillsDir: string | null;

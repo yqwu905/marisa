@@ -410,9 +410,13 @@ export class SessionHub {
       const userSkills = new Map<string, SessionSkillEntry>();
       const mcp = !remote && !readOnly;
       const skillsConfig = !remote ? params.skillsConfig : undefined;
+      const globalAgents = remote ? params.globalAgentsContent?.replace(/^\uFEFF/, "") : undefined;
       const loader = new DefaultResourceLoader({
         cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
         additionalSkillPaths: [],
+        agentsFilesOverride: globalAgents ? ({ agentsFiles }) => ({
+          agentsFiles: [{ path: "Marisa global AGENTS.md", content: globalAgents }, ...agentsFiles],
+        }) : undefined,
         skillsOverride: ({ skills, diagnostics }) => {
           workspaceSkills.clear();
           userSkills.clear();

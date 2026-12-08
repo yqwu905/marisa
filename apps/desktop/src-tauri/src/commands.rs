@@ -683,6 +683,28 @@ pub async fn save_web_host_config(
 }
 
 #[tauri::command]
+pub async fn read_global_agents(c: App<'_>) -> Reply<GlobalAgentsFile> {
+    let path = c.global_agents_path();
+    Ok(tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        Ok(GlobalAgentsFile {
+            content: crate::global_agents::read(&path)?,
+            path: path.to_string_lossy().into_owned(),
+        })
+    })
+    .await
+    .context("Settings task failed")??)
+}
+
+#[tauri::command]
+pub async fn save_global_agents(
+    c: App<'_>,
+    content: String,
+    expected_content: String,
+) -> Reply<()> {
+    Ok(c.save_global_agents(content, expected_content).await?)
+}
+
+#[tauri::command]
 pub async fn get_skills_overview(c: App<'_>) -> Reply<SkillsOverview> {
     let settings = c.skills_settings.clone();
     let result = tokio::task::spawn_blocking(move || settings.get_skills_overview())

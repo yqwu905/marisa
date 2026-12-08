@@ -504,6 +504,7 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
         side_id.into(),
         Binding {
             owner: Weak::new(),
+            runtime_global_agents_gen: 1,
             runtime_skills_gen: Some(1),
             runtime_mcp_gen: Some(1),
             runtime_web_search_gen: None,

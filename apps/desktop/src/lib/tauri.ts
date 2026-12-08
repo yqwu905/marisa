@@ -322,6 +322,7 @@ const mockState: {
       supportingContents?: Record<string, string>;
     }
   >;
+  globalAgentsContent: string;
   skillExtraPaths: string[];
   mcpServers: McpServerEntryConfig[];
 } = {
@@ -361,6 +362,7 @@ const mockState: {
       supportingContents: {},
     },
   ],
+  globalAgentsContent: "",
   skillExtraPaths: [],
   mcpServers: [
     {
@@ -2585,6 +2587,17 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       ];
       return skills as TauriCommandMap[K]["result"];
     }
+    case "read_global_agents":
+      return {
+        path: "~/.pi/agent/AGENTS.md",
+        content: mockState.globalAgentsContent,
+      } as TauriCommandMap[K]["result"];
+    case "save_global_agents":
+      if (a.expectedContent !== mockState.globalAgentsContent) {
+        throw new Error("AGENTS.md 已被修改，请重新加载文件后再保存");
+      }
+      mockState.globalAgentsContent = String(a.content);
+      return null as TauriCommandMap[K]["result"];
     case "get_skills_overview": {
       const overview: SkillsOverview = {
         marisaSkillsDir: "~/.marisa/skills",

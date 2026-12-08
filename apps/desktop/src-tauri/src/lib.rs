@@ -8,6 +8,7 @@ mod credentials;
 mod db;
 mod files;
 mod git;
+mod global_agents;
 mod mcp_settings;
 mod memory;
 mod model_settings;
@@ -88,6 +89,8 @@ pub fn run() {
             commands::cancel_update_download,
             commands::install_update,
             commands::open_update_release_page,
+            commands::read_global_agents,
+            commands::save_global_agents,
             commands::get_skills_overview,
             commands::read_skill_content,
             commands::create_skill,

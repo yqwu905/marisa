@@ -1648,6 +1648,12 @@ pub struct SkillsOverview {
     pub diagnostics: Vec<SkillDiagnostic>,
 }
 
+#[derive(Serialize)]
+pub struct GlobalAgentsFile {
+    pub path: String,
+    pub content: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillFileContent {

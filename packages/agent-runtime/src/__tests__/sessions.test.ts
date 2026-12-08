@@ -373,6 +373,7 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     const cwd = join(home, "folder");
     await mkdir(cwd);
     await writeFile(join(cwd, "sample.txt"), "before\n");
+    await writeFile(join(cwd, "AGENTS.md"), "SSH workspace instructions.");
     for (const source of ["pi", "agents", "claude"]) {
       const skills = join(cwd, "." + source, "skills");
       await mkdir(skills, { recursive: true });
@@ -380,6 +381,7 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     }
     const p = openParams("subagent");
     p.cwd = cwd;
+    p.globalAgentsContent = "Marisa global instructions.";
     p.session.model = "anthropic/" + model;
     p.session.approvalMode = "ask";
     p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (gateway.address() as AddressInfo).port,
@@ -402,6 +404,9 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     ]));
     expect(JSON.stringify(requests[0].body.system)).toContain("Folder Subagent [source]");
     const system = JSON.stringify(requests[0].body.system);
+    expect(system).toContain("Marisa global instructions.");
+    expect(system).toContain("SSH workspace instructions.");
+    expect(system.indexOf("Marisa global instructions.")).toBeLessThan(system.indexOf("SSH workspace instructions."));
     expect(system).toContain("Include intent in every tool call");
     expect(system).toContain("<available_skills>");
     for (const source of ["pi", "agents", "claude"]) {
@@ -1174,6 +1179,7 @@ it.each([".pi", ".agents", ".claude"])("loads %s workspace skills and ignores pr
       shellCommandPrefix: "echo fixture-prefix" }));
     await writeFile(join(skillDir, "SKILL.md"), "---\nname: folder-fixture\ndescription: Folder skill\n---\nFolder skill fixture body.");
     await writeFile(join(cwd, "AGENTS.md"), "Folder context fixture body.");
+    await writeFile(join(agentDir, "AGENTS.md"), "Global context fixture body.");
     await writeFile(join(agentDir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
     await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { anthropic: {
       baseUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
@@ -1210,6 +1216,7 @@ it.each([".pi", ".agents", ".claude"])("loads %s workspace skills and ignores pr
     await rt.call("session.prompt", { sessionId: "s", text: "/skill:folder-fixture hello" });
     await rt.settled;
     expect(body).toContain("Folder context fixture body.");
+    expect(body).toContain("Global context fixture body.");
     expect(body).toContain("Folder skill fixture body.");
     expect(body).not.toContain("User skill folder-fixture");
     if (p.skillsConfig) {

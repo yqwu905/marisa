@@ -299,6 +299,7 @@ export type SessionStatus =
 export type SessionTitleSource = "default" | "auto" | "user";
 
 export interface AgentSessionRecord {
+  archivedAt?: string | null;
   sessionKind?: SessionKind;
   id: string;
   projectId: string;

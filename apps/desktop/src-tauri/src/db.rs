@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     fs::{File, TryLockError},
     path::{Path, PathBuf},
 };
@@ -38,6 +39,7 @@ pub fn session_is_active(session: &Value) -> bool {
         Some("starting" | "running" | "waiting_approval" | "waiting_input")
     )
 }
+pub const ARCHIVE_BUSY: &str = "会话正在运行，请先停止后再归档";
 pub const MAX_MANUAL_TITLE_CHARS: usize = 120;
 pub const MAX_SUBAGENT_DEPTH: usize = 3;
 #[derive(Default)]
@@ -233,21 +235,80 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         Ok(Some(row))
     }
 
+    // Restore the owning main session in the same write transaction that starts work.
+    // Side Chats have an independent operational lineage but still belong to their parent.
+    fn restore_active_owner(c: &Connection, session: &mut Value) -> Result<bool> {
+        if !session_is_active(session) {
+            return Ok(false);
+        }
+        let id = field(session, "id")?;
+        let owner = if session["sessionKind"] == "side_chat" {
+            field(session, "parentSessionId")?.to_owned()
+        } else if session["scope"] == "subagent" {
+            Self::lineage_in(c, id)?
+                .pop()
+                .context("missing session owner")?
+        } else if session["archivedAt"].is_null() {
+            return Ok(false);
+        } else {
+            id.to_owned()
+        };
+        let restored = c.execute(
+            "UPDATE sessions SET doc=json_set(json_remove(doc,'$.archivedAt'),'$.updatedAt',?2)
+             WHERE id=?1 AND doc->>'archivedAt' IS NOT NULL",
+            params![owner, field(session, "updatedAt")?],
+        )? != 0;
+        if restored && owner == id {
+            session
+                .as_object_mut()
+                .context("invalid session")?
+                .remove("archivedAt");
+        }
+        Ok(restored)
+    }
+
+    pub fn set_session_status(
+        &self,
+        id: &str,
+        status: &str,
+        expected: &ExpectedRole,
+    ) -> Result<(Value, bool)> {
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut session = Self::read(&tx, Sessions, id)?;
+        expected.check(&session)?;
+        session["status"] = json!(status);
+        let mut saved = save_checked::<AgentSessionRecord>(&tx, Sessions, session)?;
+        let restored = Self::restore_active_owner(&tx, &mut saved)?;
+        tx.commit()?;
+        Ok((saved, restored))
+    }
+
     pub fn runtime_status(
         &self,
         id: &str,
         status: &SessionStatus,
         read_only: bool,
         opening_idle: bool,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<(Value, bool)>> {
         let status = serde_json::to_value(status)?;
-        let doc: Option<String> = self.0.lock().query_row(
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let doc: Option<String> = tx.query_row(
             "UPDATE sessions SET doc=json_set(doc,'$.status',?2,'$.updatedAt',?3)
              WHERE id=?1 AND (COALESCE(doc->>'sessionKind','standard')='side_chat')=?4
              AND (NOT ?5 OR doc->>'status' NOT IN ('starting','running','waiting_approval','waiting_input')) RETURNING doc",
             params![id, status.as_str(), now(), read_only, opening_idle], |r| r.get(0),
         ).optional()?;
-        Ok(doc.map(|s| serde_json::from_str(&s)).transpose()?)
+        let result = if let Some(doc) = doc {
+            let mut session = serde_json::from_str(&doc)?;
+            let restored = Self::restore_active_owner(&tx, &mut session)?;
+            Some((session, restored))
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(result)
     }
     fn save<T: Serialize>(c: &Connection, t: Table, id: &str, doc: &T) -> Result<()> {
         c.execute(&format!("INSERT INTO {}(id,doc) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET doc=excluded.doc",t.name()),params![id,serde_json::to_string(doc)?])?;
@@ -434,6 +495,9 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
                 chat[key] = parent[key].clone();
             }
         }
+        chat.as_object_mut()
+            .context("invalid session")?
+            .remove("archivedAt");
         chat["sessionKind"] = json!("standard");
         chat["parentSessionId"] = Value::Null;
         chat["status"] = json!("idle");
@@ -910,15 +974,14 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
     // Operational subtree for abort and subagent operations. The path guard
     // also terminates traversal if an older database contains a parent cycle.
     pub fn subtree(&self, id: &str) -> Result<Vec<String>> {
-        self.descendants(id, false)
+        Self::descendants(&self.0.lock(), id, false)
     }
 
     pub fn policy_subtree(&self, id: &str) -> Result<Vec<String>> {
-        self.descendants(id, true)
+        Self::descendants(&self.0.lock(), id, true)
     }
 
-    fn descendants(&self, id: &str, include_side_chats: bool) -> Result<Vec<String>> {
-        let c = self.0.lock();
+    fn descendants(c: &Connection, id: &str, include_side_chats: bool) -> Result<Vec<String>> {
         let mut stmt = c.prepare(
             "WITH RECURSIVE children(id,depth,path) AS (
             SELECT id,0,'/'||id||'/' FROM sessions WHERE id=?1 UNION ALL
@@ -930,6 +993,47 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
             .query_map(params![id, include_side_chats], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(ids)
+    }
+
+    pub fn set_session_archived(
+        &self,
+        id: &str,
+        archived: bool,
+        locally_busy: &HashSet<String>,
+    ) -> Result<(AgentSessionRecord, Vec<TurnLock>)> {
+        let mut connection = self.0.lock();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut row = Self::read(&tx, Sessions, id)?;
+        ensure!(
+            row["scope"] != "subagent" && row["sessionKind"] != "side_chat",
+            "仅支持归档普通会话"
+        );
+        let mut locks = Vec::new();
+        if archived {
+            // No other instance can reserve a new child between this snapshot and commit.
+            // Keep every turn lock through local runtime cleanup.
+            for sid in Self::descendants(&tx, id, true)? {
+                ensure!(
+                    !locally_busy.contains(&sid)
+                        && !session_is_active(&Self::read(&tx, Sessions, &sid)?),
+                    ARCHIVE_BUSY
+                );
+                locks.push(self.lock_file(&sid)?.context(ARCHIVE_BUSY)?);
+            }
+        }
+        if archived != row["archivedAt"].is_string() {
+            if archived {
+                row["archivedAt"] = json!(now());
+            } else {
+                row.as_object_mut()
+                    .context("invalid session")?
+                    .remove("archivedAt");
+            }
+            row = save_checked::<AgentSessionRecord>(&tx, Sessions, row)?;
+        }
+        let record = serde_json::from_value(row)?;
+        tx.commit()?;
+        Ok((record, locks))
     }
 
     pub fn session(&self, input: &Value, parent: Option<&str>) -> Result<Value> {
@@ -1116,6 +1220,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         session.title_source = Some(title_source);
         session.session_kind = Some(SessionKind::Standard);
         session.parent_session_id = None;
+        session.archived_at = None;
         session.status = SessionStatus::Idle;
         session.created_at = now();
         session.updated_at = session.created_at.clone();

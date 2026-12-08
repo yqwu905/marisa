@@ -265,6 +265,7 @@ export interface HostCallbackRpcMethods {
       scope?: SessionScope;
       includeSubagents?: boolean;
       includeSideChats?: boolean;
+      includeArchived?: boolean;
       query?: string;
       limit?: number;
     };

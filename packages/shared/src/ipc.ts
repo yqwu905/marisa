@@ -205,6 +205,7 @@ export interface TauriCommandMap {
   // Sessions & Approvals
   create_side_chat: { args: { input: CreateSideChatInput }; result: AgentSessionRecord };
   promote_side_chat: { args: { sessionId: string; title?: string }; result: AgentSessionRecord };
+  set_session_archived: { args: { sessionId: string; archived: boolean }; result: AgentSessionRecord };
   list_sessions: { args: { projectId: string }; result: AgentSessionRecord[] };
   create_session: { args: { input: CreateSessionInput }; result: AgentSessionRecord };
   fork_session: { args: { input: ForkSessionInput }; result: AgentSessionRecord };

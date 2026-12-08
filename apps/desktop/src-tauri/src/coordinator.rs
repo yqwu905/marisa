@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod notification_tests;
 mod server_bash;
+#[cfg(test)]
+mod session_archive_tests;
 mod session_context;
 mod session_fork;
 #[cfg(test)]
@@ -133,6 +135,7 @@ struct Binding {
     live_context_frame_seq: u64,
     latest_live_context: Option<LiveContextRecord>,
     closing: bool,
+    closing_for_archive: bool,
     notification_turn: Option<NotificationTurn>,
     deferred_abort_notification: Option<DeferredAbortNotification>,
     unambiguous_side_context: Option<String>,
@@ -2373,6 +2376,7 @@ impl Core {
                 live_context_frame_seq: 0,
                 latest_live_context: None,
                 closing: false,
+                closing_for_archive: false,
                 notification_turn: None,
                 deferred_abort_notification: None,
                 known_side_contexts: initial_side_context.iter().cloned().collect(),
@@ -2448,13 +2452,13 @@ impl Core {
             !self.bindings.lock().get(id).is_some_and(|b| b.retiring),
             "Runtime retirement unconfirmed"
         );
-        let s = self.db.update_if::<AgentSessionRecord>(
-            Sessions,
-            id,
-            json!({"status":status}),
-            &["status"],
-            |s| expected.check(s),
-        )?;
+        let (s, restored) = self.db.set_session_status(id, status, expected)?;
+        if restored {
+            self.emit_state_changed(
+                StateChangeScope::Sessions,
+                Some(field(&s, "projectId")?.into()),
+            );
+        }
         if let Some(b) = self.bindings.lock().get_mut(id) {
             match status {
                 "waiting_input" | "waiting_approval" | "running" => b.busy = true,
@@ -2520,6 +2524,7 @@ impl Core {
         let expanded = self
             .expand_prompt(&session, text, references, skill)
             .await?;
+        ensure!(!expanded.text.trim().is_empty(), "prompt is empty");
         if subagent {
             // Kind and parent are immutable for a subagent. Its turn manager handles admission.
             return if let Some(mode) = behavior {
@@ -3657,6 +3662,72 @@ impl Core {
     pub async fn remove_folder(&self, id: &str) -> Result<DeleteCascadeResult> {
         self.delete_cascade(Folders, id, &ExpectedRole::default())
             .await
+    }
+
+    pub async fn set_session_archived(
+        &self,
+        id: &str,
+        archived: bool,
+    ) -> Result<AgentSessionRecord> {
+        let _permit = self.admit_work().await?;
+        let _deletion = self.deletion_lock.lock().await;
+        let (record, turns) = {
+            let _input = self.input_gate.lock();
+            let mut busy = HashSet::new();
+            if archived {
+                busy.extend(
+                    self.bindings
+                        .lock()
+                        .iter()
+                        .filter(|(_, b)| b.busy)
+                        .map(|(sid, _)| sid.clone()),
+                );
+                busy.extend(self.turns.lock().keys().cloned());
+                busy.extend(
+                    self.approvals
+                        .lock()
+                        .values()
+                        .map(|p| p.request.session_id.clone()),
+                );
+                busy.extend(
+                    self.questions
+                        .lock()
+                        .values()
+                        .map(|p| p.request.session_id.clone()),
+                );
+            }
+            self.db.set_session_archived(id, archived, &busy)?
+        };
+        if turns.is_empty() {
+            return Ok(record);
+        }
+        // Admission takes the interprocess turn lock before opening a runtime. Keeping
+        // the locks from the SQLite snapshot also excludes prompts from other instances.
+        for turn in &turns {
+            let sid = turn.session_id();
+            let _prompt = self.lock(format!("prompt/{sid}")).lock_owned().await;
+            let _session = self.lock(format!("session/{sid}")).lock_owned().await;
+            let _cleanup = self.lock(format!("open-cleanup/{sid}")).lock_owned().await;
+            let _release = ArchiveBindingGuard {
+                core: self,
+                id: sid,
+            };
+            if let Some(node) = self.live_node(sid) {
+                if let Some(binding) = self.bindings.lock().get_mut(sid) {
+                    binding.closing_for_archive = true;
+                }
+                // Other sessions can be working on this peer. Only close this binding.
+                if let Err(error) = node
+                    .peer
+                    .request("session.close", json!({"sessionId":sid}))
+                    .await
+                {
+                    log::warn!("Failed to close idle archived session {sid}: {error:#}");
+                }
+            }
+        }
+        // A newly reserved child in a different instance can resume the family during cleanup.
+        Ok(serde_json::from_value(self.db.get(Sessions, id)?)?)
     }
 
     pub async fn delete_session(&self, id: &str) -> Result<DeleteCascadeResult> {
@@ -5920,6 +5991,16 @@ impl Core {
             bail!("host-owned event")
         }
         if let SessionEventPayload::StatusChanged { .. } = &event.payload {
+            // Keep the last persisted idle/paused status, while allowing session.close
+            // to flush final JSONL, timing and context frames before the binding is released.
+            if self
+                .bindings
+                .lock()
+                .get(id)
+                .is_some_and(|b| b.closing_for_archive)
+            {
+                return Ok(Value::Null);
+            }
             let mut pausing = self.pausing.lock();
             // Opening reports idle before the first prompt is accepted.
             if payload["status"] == "idle"
@@ -6037,9 +6118,9 @@ impl Core {
         }
         let opening_idle =
             *status == SessionStatus::Idle && turn_id.is_none() && b.turn_lock.is_none();
-        let Some(session) = self
-            .db
-            .runtime_status(id, status, b.read_only, opening_idle)?
+        let Some((session, restored)) =
+            self.db
+                .runtime_status(id, status, b.read_only, opening_idle)?
         else {
             // The stale peer must stop if it started a turn under its old role.
             ensure!(*status != SessionStatus::Running, "Session role changed");
@@ -6067,6 +6148,12 @@ impl Core {
             self.retire_if_idle(id, b);
         }
         drop(bindings);
+        if restored {
+            self.emit_state_changed(
+                StateChangeScope::Sessions,
+                Some(field(&session, "projectId")?.into()),
+            );
+        }
         if *status == SessionStatus::Closed {
             self.pending_timings.lock().remove(id);
         }
@@ -6499,6 +6586,16 @@ struct ContainerTeardown<'a>(&'a Core);
 impl Drop for ContainerTeardown<'_> {
     fn drop(&mut self) {
         self.0.deleting_container.lock().take();
+    }
+}
+
+struct ArchiveBindingGuard<'a> {
+    core: &'a Core,
+    id: &'a str,
+}
+impl Drop for ArchiveBindingGuard<'_> {
+    fn drop(&mut self) {
+        self.core.release(self.id);
     }
 }
 

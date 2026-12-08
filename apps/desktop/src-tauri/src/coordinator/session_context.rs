@@ -225,6 +225,11 @@ impl Core {
             None | Some(Value::Null) => false,
             Some(v) => v.as_bool().context("includeSideChats must be a boolean")?,
         };
+        let include_archived = p
+            .get("includeArchived")
+            .map(|v| v.as_bool().context("includeArchived must be a boolean"))
+            .transpose()?
+            .unwrap_or(false);
         let query = match p.get("query") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -273,10 +278,35 @@ impl Core {
             None
         };
 
-        let mut rows: Vec<Value> = self
-            .list_sessions(Some(project))?
+        let sessions = self.list_sessions(Some(project))?;
+        let mut hidden = HashSet::new();
+        if !include_archived && sessions.iter().any(|row| row["archivedAt"].is_string()) {
+            let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+            let mut pending = Vec::new();
+            for row in &sessions {
+                let id = field(row, "id")?;
+                if row["archivedAt"].is_string() {
+                    pending.push(id);
+                }
+                if let Some(parent) = row["parentSessionId"].as_str() {
+                    children.entry(parent).or_default().push(id);
+                }
+            }
+            while let Some(id) = pending.pop() {
+                if hidden.insert(id.to_owned()) {
+                    pending.extend(children.remove(id).unwrap_or_default());
+                }
+            }
+        }
+        let mut rows: Vec<Value> = sessions
             .into_iter()
             .filter(|s| {
+                if s["id"]
+                    .as_str()
+                    .is_some_and(|id| id != caller_id && hidden.contains(id))
+                {
+                    return false;
+                }
                 if !include_side_chats && s["sessionKind"] == "side_chat" {
                     return false;
                 }
@@ -1070,6 +1100,51 @@ mod tests {
             .await?;
         assert_eq!(ro_read["session"]["id"], backend_s1_id);
         assert_eq!(ro_read["totalMessages"], 4);
+
+        // Archive two different families; query from a third one to check inherited visibility.
+        core.set_session_archived(&proj_sid, true).await?;
+        core.set_session_archived(&backend_s1_id, true).await?;
+        let filters = json!({"projectId":pid, "sessionId":backend_s2_id,"includeSideChats":true,"includeSubagents":true});
+        let listed = peer.request("host.session.list", filters.clone()).await?;
+        assert_eq!(listed["total"], 2);
+        for item in listed["sessions"].as_array().unwrap() {
+            assert!(
+                item["session"]["id"] == backend_s2_id || item["session"]["id"] == frontend_s1_id
+            );
+        }
+        let mut include = filters.clone();
+        include["includeArchived"] = json!(true);
+        assert_eq!(
+            peer.request("host.session.list", include.clone()).await?["total"],
+            6
+        );
+        for invalid in [Value::Null, json!("true"), json!(1)] {
+            include["includeArchived"] = invalid;
+            assert!(peer
+                .request("host.session.list", include.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("includeArchived must be a boolean"));
+        }
+        let read = peer
+            .request(
+                "host.session.read",
+                json!({"projectId":pid,"callerSessionId":backend_s2_id,"sessionId":backend_s1_id}),
+            )
+            .await?;
+        assert!(read["session"]["archivedAt"].is_string());
+        assert_eq!(read["totalMessages"], 4);
+        core.open(&side_chat_sid).await?;
+        let mut from_side = filters;
+        from_side["sessionId"] = json!(side_chat_sid);
+        let mine = ro_peer.request("host.session.list", from_side).await?;
+        assert_eq!(mine["total"], 3);
+        assert!(mine["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["session"]["id"] == side_chat_sid && item["isCurrent"] == true));
 
         Ok(())
     }

@@ -15,11 +15,12 @@ export function sessionTools(host: HostClient, session: AgentSessionRecord) {
         currentFolderOnly: Type.Optional(Type.Boolean({ description: "When true, list only sessions in the current session's folder." })),
         scope: Type.Optional(Type.Enum(["project", "folder", "subagent"] as const, { description: "Filter by session scope." })),
         includeSubagents: Type.Optional(Type.Boolean({ description: "Include subagent sessions (defaults to false, or true when scope is 'subagent')." })),
+        includeArchived: Type.Optional(Type.Boolean({ description: "Include archived sessions and their children (defaults to false)." })),
         includeSideChats: Type.Optional(Type.Boolean({ description: "Include read-only side chat sessions (defaults to false)." })),
         query: Type.Optional(nonEmpty("Case-insensitive substring filter matching session title or folder alias.")),
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "Maximum number of sessions to return (default 50, max 200)." })),
       }, { additionalProperties: false }),
-      ({ folderIdOrAlias, currentFolderOnly, scope, includeSubagents, includeSideChats, query, limit }, s) => {
+      ({ folderIdOrAlias, currentFolderOnly, scope, includeSubagents, includeSideChats, includeArchived = false, query, limit }, s) => {
         if (folderIdOrAlias && currentFolderOnly) {
           throw new Error("cannot combine folderIdOrAlias and currentFolderOnly");
         }
@@ -34,6 +35,7 @@ export function sessionTools(host: HostClient, session: AgentSessionRecord) {
           scope,
           includeSubagents,
           includeSideChats,
+          includeArchived,
           query,
           limit,
         }, s);

@@ -69,6 +69,7 @@ fn session(
             turn_lock: None,
             prompt_admission: Weak::new(),
             closing: false,
+            closing_for_archive: false,
             notification_turn: None,
             deferred_abort_notification: None,
             unambiguous_side_context: None,

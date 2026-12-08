@@ -52,8 +52,14 @@ async fn forks_first_and_final_replies_with_independent_lifetimes_and_titles() -
             msg("a2", "assistant"),
         ],
     )?;
+    let archived = core.set_session_archived(id, true).await?;
     let early = core.fork_session(&input(id, "a1")).await?;
     let last = core.fork_session(&input(id, "a2")).await?;
+    assert!(early.archived_at.is_none() && last.archived_at.is_none());
+    assert_eq!(
+        core.db.get(Sessions, id)?["archivedAt"],
+        json!(archived.archived_at)
+    );
     let nested = core.fork_session(&input(&last.id, "a1")).await?;
     let mut named = input(&nested.id, "a1");
     named.title = Some("   my\n fork  ".into());
@@ -517,6 +523,7 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
             turn_lock: None,
             prompt_admission: Weak::new(),
             closing: false,
+            closing_for_archive: false,
             notification_turn: None,
             deferred_abort_notification: None,
             unambiguous_side_context: Some(snap_c.clone()),
@@ -650,13 +657,20 @@ async fn real_pi_opens_forked_jsonl() -> Result<()> {
     let mut answer = msg("a", "assistant");
     answer["parentId"] = json!("q");
     append(&core, id, &[question, answer, msg("later", "assistant")])?;
+    core.set_session_archived(id, true).await?;
     let fork = core.fork_session(&input(id, "a")).await?;
+    assert!(fork.archived_at.is_none());
     let node = core.open(&fork.id).await?;
     assert_eq!(
         node.peer.request("runtime.ping", json!({})).await?["activeSessions"],
         1
     );
     assert_eq!(core.history.messages(&fork.id)?.len(), 2);
+    core.set_session_archived(&fork.id, true).await?;
+    assert_eq!(
+        node.peer.request("runtime.ping", json!({})).await?["activeSessions"],
+        0
+    );
     core.shutdown().await;
     Ok(())
 }

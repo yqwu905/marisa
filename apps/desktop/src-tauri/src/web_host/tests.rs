@@ -442,6 +442,38 @@ async fn fork_session_dispatch_returns_created_session_and_emits_project_change(
 }
 
 #[tokio::test]
+async fn archive_dispatch_returns_session_and_broadcasts_each_change() -> Result<()> {
+    let f = Fixture::new(None).await?;
+    let db = &f.host.core.db;
+    let project = db.project(
+        None,
+        &json!({"name":"Test"}),
+        &crate::models::ApprovalMode::Ask,
+    )?;
+    let session = db.session(&json!({"projectId":project["id"],"scope":"project"}), None)?;
+    let (mut ws, _) = f.socket(None).await?;
+    for archived in [true, false] {
+        let result = parse(
+            f.invoke(
+                "set_session_archived",
+                json!({"sessionId":session["id"],"archived":archived}),
+            )
+            .send()
+            .await?,
+        )
+        .await?;
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["data"]["id"], session["id"]);
+        assert_eq!(result["data"]["archivedAt"].is_string(), archived);
+        assert_eq!(
+            next_frame(&mut ws).await?,
+            json!({"type":"event","event":"marisa://state-changed","payload":{"scope":"sessions","projectId":project["id"]}})
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn mutations_and_terminal_lifetime_follow_the_socket() -> Result<()> {
     let f = Fixture::new(Some("test")).await?;
     let cookie = f.login("test").await?;

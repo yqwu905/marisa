@@ -334,6 +334,16 @@ pub async fn list_sessions(c: App<'_>, project_id: String) -> Reply<Vec<AgentSes
     take(json!(c.list_sessions(Some(&project_id))?))
 }
 #[tauri::command]
+pub async fn set_session_archived(
+    c: App<'_>,
+    session_id: String,
+    archived: bool,
+) -> Reply<AgentSessionRecord> {
+    let result = c.set_session_archived(&session_id, archived).await?;
+    c.emit_state_changed(StateChangeScope::Sessions, Some(result.project_id.clone()));
+    Ok(result)
+}
+#[tauri::command]
 pub async fn create_session(c: App<'_>, input: CreateSessionInput) -> Reply<AgentSessionRecord> {
     let result: AgentSessionRecord = c.create_session(&input).await?;
     c.emit_state_changed(StateChangeScope::Sessions, Some(result.project_id.clone()));

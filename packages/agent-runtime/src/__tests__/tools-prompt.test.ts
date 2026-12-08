@@ -22,7 +22,7 @@ it("routes every tool through its typed host callback and supplies session-owned
     ["server_list", {}, "server.list", project], ["server_get", { serverIdOrName: "server" }, "server.get", project],
     ["project_get", {}, "project.get", project], ["folder_list", {}, "folder.list", project],
     ["folder_get", { folderIdOrAlias: "source" }, "folder.get", project],
-    ["session_list", { folderIdOrAlias: "source", scope: "folder", limit: 20 }, "session.list", owner],
+    ["session_list", { folderIdOrAlias: "source", scope: "folder", limit: 20 }, "session.list", { ...owner, includeArchived: false }],
     ["session_read", { sessionId: "target-s", maxMessages: 10, includeToolCalls: false }, "session.read",
       { ...project, callerSessionId: "s", sessionId: "target-s", maxMessages: 10, includeToolCalls: false }],
     ["task_list", { status: "blocked", parentTaskId: null }, "task.list", project],
@@ -46,6 +46,8 @@ it("routes every tool through its typed host callback and supplies session-owned
     expect(call).toHaveBeenLastCalledWith("host." + method, name === "task_update" || name === "session_read" ? expected : { ...args, ...expected }, undefined);
   }
   const sessionListTool = tools.find(t => t.name === "session_list")!;
+  await sessionListTool.execute("tc", { includeArchived: true }, undefined, undefined, {} as never);
+  expect(call).toHaveBeenLastCalledWith("host.session.list", expect.objectContaining({ includeArchived: true }), undefined);
   const sessionReadTool = tools.find(t => t.name === "session_read")!;
   await expect(sessionListTool.execute("tc", { folderIdOrAlias: "source", currentFolderOnly: true }, undefined, undefined, {} as never)).rejects.toThrow("cannot combine");
   await expect(sessionListTool.execute("tc", { currentFolderOnly: true }, undefined, undefined, {} as never)).rejects.toThrow("does not belong to a folder");

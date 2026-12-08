@@ -380,6 +380,8 @@ pub enum SessionTitleSource {
 #[serde(rename_all = "camelCase")]
 pub struct AgentSessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_kind: Option<SessionKind>,
     pub id: String,
     pub project_id: String,

@@ -6,6 +6,7 @@ export interface ModelOption extends ModelCatalogItem {
 }
 
 export const EMPTY_MODEL_SETTINGS: ModelSettings = {
+  proxy: { mode: null, url: null },
   builtinProviders: {},
   customProviders: [],
 };

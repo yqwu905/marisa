@@ -416,7 +416,7 @@ pub struct Core {
     pub history: SessionStore,
     pub vault: Vault,
     terminals: Terminals,
-    pub settings: Mutex<AppSettings>,
+    pub settings: Arc<Mutex<AppSettings>>,
     smart_approval_model_gen: AtomicU64,
     policy_trees: Mutex<HashMap<String, Weak<RwLock<()>>>>,
     pub model_settings: Arc<ModelSettings>,
@@ -635,7 +635,7 @@ impl Core {
             history,
             pending_timings: Default::default(),
             terminals: Default::default(),
-            settings: Mutex::new(settings),
+            settings: Arc::new(Mutex::new(settings)),
             smart_approval_model_gen: AtomicU64::new(1),
             policy_trees: Default::default(),
             model_settings: Arc::new(ModelSettings::new(&root)?),
@@ -2010,11 +2010,12 @@ impl Core {
             .await?;
         Ok(serde_json::from_value(r["models"].clone())?)
     }
-    async fn custom_model_gateway(&self, node: &Node, model: &Value) -> Result<Value> {
+    async fn model_gateway(&self, node: &Node, model: &Value) -> Result<Value> {
         let uses_custom = model
             .as_str()
             .is_some_and(|model| model.starts_with(CUSTOM_PREFIX));
-        let providers = self.model_settings.providers()?;
+        let (providers, proxy_override) = self.model_settings.gateway_config()?;
+        let proxy_builtin = node.remote.is_none() && proxy_override;
         let (url, token) = if let Some(remote) = &node.remote {
             let gateway = remote.proxy.as_ref().and_then(|proxy| {
                 Some((
@@ -2035,21 +2036,20 @@ impl Core {
             };
             (url, token)
         } else {
-            if providers.is_empty() {
+            if providers.is_empty() && !proxy_builtin {
                 return Ok(Value::Null);
             }
             let gateway = node
                 .local_model_gateway
                 .get_or_try_init(|| async {
-                    let settings = self.settings.lock().clone();
-                    let mode = &settings.default_upstream_proxy_mode;
-                    let upstream = settings.default_upstream_proxy_url.as_deref();
                     let closed = node.peer.closed();
                     let home = dirs::home_dir().context("missing home")?;
-                    let proxy = Arc::new(
-                        crate::proxy::Proxy::new(mode, upstream, &home, closed.clone())?
-                            .with_custom_models(self.model_settings.clone(), mode, upstream)?,
-                    );
+                    let proxy = Arc::new(crate::proxy::Proxy::for_local_models(
+                        self.model_settings.clone(),
+                        self.settings.clone(),
+                        &home,
+                        closed.clone(),
+                    )?);
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
                     let url = format!("http://{}", listener.local_addr()?);
                     let token = proxy.token().into();
@@ -2070,11 +2070,14 @@ impl Core {
                 .await;
             match gateway {
                 Ok((url, token)) => (url, token),
-                Err(error) if uses_custom => return Err(error),
+                Err(error) if uses_custom || proxy_builtin => return Err(error),
                 Err(_) => return Ok(Value::Null),
             }
         };
-        Ok(json!({"llmGatewayUrl":url, "llmGatewayToken":token, "providers":providers}))
+        Ok(json!({
+            "llmGatewayUrl": url, "llmGatewayToken": token, "providers": providers,
+            "proxyBuiltin": proxy_builtin,
+        }))
     }
 
     fn check_container(
@@ -2406,7 +2409,7 @@ impl Core {
         let project_record = self.db.get(Projects, project)?;
         let (model, thinking) = self.effective_settings(&s, &project_record)?;
         let custom_gateway = stop
-            .run_until_cancelled(self.custom_model_gateway(&node, &model))
+            .run_until_cancelled(self.model_gateway(&node, &model))
             .await
             .context("Delegation aborted")??;
         let mut params = json!({
@@ -2713,7 +2716,7 @@ impl Core {
         expected.check(&session)?;
         let project = self.db.get(Projects, field(&session, "projectId")?)?;
         let (model, thinking) = self.effective_settings(&session, &project)?;
-        let custom_gateway = self.custom_model_gateway(&n, &model).await?;
+        let custom_gateway = self.model_gateway(&n, &model).await?;
         let (smart_model, model_gen) = self.approval_model_snapshot();
         let side_chat = session["sessionKind"] == "side_chat";
         let main_context = side_chat
@@ -3287,7 +3290,7 @@ impl Core {
         if p.get("thinkingLevel").is_some() || p.get("model").is_some() {
             rpc["thinkingLevel"] = level;
         }
-        rpc["customModelGateway"] = self.custom_model_gateway(n, &model).await?;
+        rpc["customModelGateway"] = self.model_gateway(n, &model).await?;
         Ok(rpc)
     }
 

@@ -273,9 +273,9 @@ describe("SettingsView Web Host section & WebLoginCard", () => {
     models: [],
     modelCatalog: new Map(),
     builtinModels: [],
-    modelSettings: { builtinProviders: {}, customProviders: [] },
+    modelSettings: { proxy: { mode: null, url: null }, builtinProviders: {}, customProviders: [] },
     onRefreshModels: async () => {},
-    onSaveModels: async () => ({ builtinProviders: {}, customProviders: [] }),
+    onSaveModels: async () => ({ proxy: { mode: null, url: null }, builtinProviders: {}, customProviders: [] }),
     skillsRevision: 0,
     onGetSkillsOverview: async () => ({
       marisaSkillsDir: "",

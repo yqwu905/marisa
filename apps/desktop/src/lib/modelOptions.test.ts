@@ -26,6 +26,7 @@ describe("model visibility", () => {
 
   it("requires both switches, keeps slashes in IDs, and honors an explicit empty selection", () => {
     const settings: ModelSettings = {
+      ...EMPTY_MODEL_SETTINGS,
       builtinProviders: {
         openai: { enabled: false, modelIds: ["gpt"] },
         openrouter: { enabled: true, modelIds: [] },

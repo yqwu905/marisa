@@ -78,6 +78,7 @@ export interface RemoteProxyConfig {
 }
 
 export interface CustomModelGateway {
+  proxyBuiltin?: boolean;
   providers: CustomProvider[];
   llmGatewayUrl: string;
   llmGatewayToken: string;
@@ -118,7 +119,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {

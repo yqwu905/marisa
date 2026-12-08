@@ -822,17 +822,25 @@ export interface RequestHeaderInput {
   value?: string;
 }
 
+export interface ModelProxySettings {
+  mode: ProxyMode | null;
+  url: string | null;
+}
+
 export interface ModelSettings {
+  proxy: ModelProxySettings;
   builtinProviders: Record<string, BuiltinModelSelection>;
   customProviders: CustomProviderSettings[];
 }
 
 export interface SaveModelSettingsInput {
+  proxy?: ModelProxySettings;
   builtinProviders: ModelSettings["builtinProviders"];
   customProviders: (CustomProvider & { apiKey?: string; requestHeaders?: RequestHeaderInput[] })[];
 }
 
 export interface DiscoverModelsInput {
+  proxy?: ModelProxySettings;
   id: string;
   baseUrl: string;
   apiKey?: string;

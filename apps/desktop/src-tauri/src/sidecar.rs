@@ -97,7 +97,7 @@ async fn spawn_candidates(
         }
     }
     anyhow::bail!(
-        "Install an updated local marisa-agent with agentTools, turnIds, approvalRecheck, codexLogin, serverBash, mcp and skillsConfig support. Attempts: {}",
+        "Install an updated local marisa-agent with agentTools, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig and modelProxy support. Attempts: {}",
         failures.join(", ")
     )
 }
@@ -165,6 +165,7 @@ async fn start(
                 && r["mcp"] == true
                 && r["skillsConfig"] == true
                 && r["serverBash"] == true
+                && r["modelProxy"] == true
             {
                 let capabilities = SidecarCapabilities {
                     session_title: r["sessionTitle"] == true,
@@ -172,7 +173,7 @@ async fn start(
                 };
                 return Ok((guard.0.take().unwrap(), exited, capabilities));
             }
-            "Update the local marisa-agent binary to a version with agentTools, turnIds, approvalRecheck, codexLogin, serverBash, mcp and skillsConfig support and reconnect"
+            "Update the local marisa-agent binary to a version with agentTools, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig and modelProxy support and reconnect"
         }
         _ => "local sidecar failed runtime.ping",
     };
@@ -211,6 +212,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap())?;
             let mut reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"turnIds":true,"codexLogin":codex_login,"serverBash":server_bash,"approvalRecheck":recheck}});
             if path != &cached {
+                reply["result"]["modelProxy"] = json!(true);
                 reply["result"]["mcp"] = json!(true);
             }
             if path != &missing_skills {

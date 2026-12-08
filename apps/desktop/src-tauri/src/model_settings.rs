@@ -1,12 +1,13 @@
 //! Model preferences and credentials owned by the desktop.
 use crate::{
     credentials::{self, Vault},
-    models::AppSettings,
-    proxy::upstream_client,
+    models::{AppSettings, ProxyMode},
+    proxy::{http_proxy_url, provider_client, upstream_client},
 };
 use anyhow::{bail, ensure, Context, Result};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
-use reqwest::Url;
+use parking_lot::Mutex;
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -88,6 +89,7 @@ pub struct DiscoverModelsInput {
     base_url: String,
     api_key: Option<String>,
     request_headers: Option<Vec<RequestHeaderInput>>,
+    proxy: Option<ModelProxySettings>,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +106,7 @@ struct ProviderInput {
 pub struct SaveModelSettingsInput {
     builtin_providers: BTreeMap<String, BuiltinModelSelection>,
     custom_providers: Vec<ProviderInput>,
+    proxy: Option<ModelProxySettings>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -139,12 +142,44 @@ struct PublicProvider<'a> {
 struct StoredSettings {
     builtin_providers: BTreeMap<String, BuiltinModelSelection>,
     custom_providers: Vec<StoredProvider>,
+    #[serde(default)]
+    proxy: ModelProxySettings,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+struct ModelProxySettings {
+    mode: Option<ProxyMode>,
+    url: Option<String>,
+}
+
+impl ModelProxySettings {
+    fn validated(mut self) -> Result<Self> {
+        self.url = if self.mode == Some(ProxyMode::Custom) {
+            let url = self
+                .url
+                .as_deref()
+                .map(str::trim)
+                .context("请输入有效的 HTTP 代理 URL")?;
+            http_proxy_url(Some(url)).context("请输入有效的 HTTP 代理 URL")?;
+            Some(url.to_owned())
+        } else {
+            None
+        };
+        Ok(self)
+    }
+}
+
+struct ProxyClients {
+    settings: ModelProxySettings,
+    general: Client,
+    restricted: Client,
 }
 
 pub struct ModelSettings {
     vault: Vault,
     path: PathBuf,
     lock_path: PathBuf,
+    proxy_clients: Mutex<Option<ProxyClients>>,
 }
 
 impl ModelSettings {
@@ -153,6 +188,7 @@ impl ModelSettings {
             vault: Vault::new(root)?,
             path: root.join("model-settings.json"),
             lock_path: root.join("model-settings.lock"),
+            proxy_clients: Mutex::new(None),
         })
     }
 
@@ -190,16 +226,64 @@ impl ModelSettings {
     }
 
     pub fn providers(&self) -> Result<Vec<CustomProvider>> {
+        Ok(self.gateway_config()?.0)
+    }
+
+    pub fn gateway_config(&self) -> Result<(Vec<CustomProvider>, bool)> {
         let _lock = self.lock(false)?;
-        Ok(self
-            .load()?
-            .custom_providers
-            .into_iter()
-            .map(|item| item.provider)
-            .collect())
+        let state = self.load()?;
+        Ok((
+            state
+                .custom_providers
+                .into_iter()
+                .map(|item| item.provider)
+                .collect(),
+            state.proxy.mode.is_some(),
+        ))
+    }
+
+    pub fn proxy_client(
+        &self,
+        restricted: bool,
+        fallback: Option<&AppSettings>,
+    ) -> Result<Option<Client>> {
+        let _lock = self.lock(false)?;
+        let mut proxy = self.load()?.proxy;
+        let mut cache = self.proxy_clients.lock();
+        if proxy.mode.is_none() {
+            let Some(fallback) = fallback else {
+                *cache = None;
+                return Ok(None);
+            };
+            proxy = ModelProxySettings {
+                mode: Some(fallback.default_upstream_proxy_mode.clone()),
+                url: fallback.default_upstream_proxy_url.clone(),
+            };
+        }
+        if cache
+            .as_ref()
+            .is_none_or(|clients| clients.settings != proxy)
+        {
+            let mode = proxy.mode.as_ref().context("missing model proxy mode")?;
+            let url = proxy.url.as_deref();
+            *cache = Some(ProxyClients {
+                general: upstream_client(mode, url)?.build()?,
+                restricted: provider_client(mode, url)?.build()?,
+                settings: proxy,
+            });
+        }
+        Ok(cache.as_ref().map(|clients| {
+            if restricted {
+                &clients.restricted
+            } else {
+                &clients.general
+            }
+            .clone()
+        }))
     }
 
     pub fn save(&self, mut input: SaveModelSettingsInput) -> Result<Value> {
+        let proxy = input.proxy.map(ModelProxySettings::validated).transpose()?;
         let mut ids = HashSet::new();
         for item in &mut input.custom_providers {
             validate_provider(&mut item.provider)?;
@@ -218,6 +302,7 @@ impl ModelSettings {
         let mut next = StoredSettings {
             builtin_providers: input.builtin_providers,
             custom_providers: Vec::new(),
+            proxy: proxy.unwrap_or_else(|| state.proxy.clone()),
         };
         let mut new_keys = Vec::new();
         let persist = (|| -> Result<()> {
@@ -306,25 +391,35 @@ impl ModelSettings {
         settings: AppSettings,
     ) -> Result<Vec<CustomModel>> {
         let base = base_url(&input.base_url)?;
-        let headers = {
+        let (headers, proxy) = {
             let _lock = self.lock(false)?;
             let state = self.load()?;
             let saved = state
                 .custom_providers
                 .iter()
                 .find(|item| item.provider.id == input.id && item.provider.base_url == base);
-            self.upstream_headers(
+            let headers = self.upstream_headers(
                 saved,
                 input.api_key.as_deref(),
                 input.request_headers.as_deref(),
-            )?
+            )?;
+            let proxy = input
+                .proxy
+                .map(ModelProxySettings::validated)
+                .transpose()?
+                .unwrap_or(state.proxy);
+            (headers, proxy)
         };
-        let client = upstream_client(
-            &settings.default_upstream_proxy_mode,
-            settings.default_upstream_proxy_url.as_deref(),
-        )?
-        .timeout(Duration::from_secs(30))
-        .build()?;
+        let (mode, url) = match &proxy.mode {
+            Some(mode) => (mode, proxy.url.as_deref()),
+            None => (
+                &settings.default_upstream_proxy_mode,
+                settings.default_upstream_proxy_url.as_deref(),
+            ),
+        };
+        let client = upstream_client(mode, url)?
+            .timeout(Duration::from_secs(30))
+            .build()?;
         let mut response = client
             .get(endpoint(&base, "models")?)
             .headers(headers)
@@ -389,6 +484,7 @@ impl ModelSettings {
 
 fn public_settings(state: &StoredSettings) -> Value {
     serde_json::json!({
+        "proxy": state.proxy,
         "builtinProviders": state.builtin_providers,
         "customProviders": state.custom_providers.iter().map(|item| PublicProvider {
             provider: &item.provider,
@@ -599,6 +695,58 @@ fn parse_discovery(response: &Value) -> Result<Vec<CustomModel>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn discovery_uses_draft_proxy_then_falls_back_to_saved_proxy() -> Result<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        let root = tempfile::tempdir()?;
+        let settings = ModelSettings::new(root.path())?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = json!({"mode":"custom", "url":format!("http://{}", listener.local_addr()?)});
+        let probe = json!({"id":"unsaved-provider", "baseUrl":"http://127.0.0.1:1/v1"});
+        for use_draft in [true, false] {
+            let mut input = probe.clone();
+            if use_draft {
+                input["proxy"] = proxy.clone();
+            } else {
+                settings.save(serde_json::from_value(json!({
+                    "proxy": proxy, "builtinProviders": {}, "customProviders": [],
+                }))?)?;
+            }
+            let mut defaults = crate::coordinator::defaults();
+            defaults.default_upstream_proxy_mode = ProxyMode::Direct;
+            let discover = settings.discover(serde_json::from_value(input)?, defaults);
+            let capture = async {
+                let (socket, _) = listener.accept().await?;
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await?;
+                assert_eq!(line, "GET http://127.0.0.1:1/v1/models HTTP/1.1\r\n");
+                loop {
+                    line.clear();
+                    if socket.read_line(&mut line).await? == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = r#"{"data":[{"id":"detected-model"}]}"#;
+                socket.get_mut().write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()
+                ).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (models, captured) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(discover, capture)
+            })
+            .await?;
+            captured?;
+            assert_eq!(models?[0].id, "detected-model");
+        }
+        Ok(())
+    }
 
     #[test]
     fn credentials_are_shared_only_with_the_saved_inference_endpoint() -> Result<()> {

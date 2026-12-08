@@ -164,7 +164,7 @@ impl Core {
         messages: Vec<Value>,
     ) -> Result<String> {
         let (model, _) = self.effective_settings(session, project)?;
-        let custom_gateway = self.custom_model_gateway(local_node, &model).await?;
+        let custom_gateway = self.model_gateway(local_node, &model).await?;
         let folder_alias = session["folderId"]
             .as_str()
             .and_then(|fid| self.db.get(Folders, fid).ok())

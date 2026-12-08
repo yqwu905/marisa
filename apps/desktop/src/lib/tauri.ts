@@ -1125,7 +1125,13 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     case "save_model_settings": {
       const input = a.input as SaveModelSettingsInput;
       const old = new Map(mockState.modelSettings.customProviders.map(provider => [provider.id, provider]));
+      const proxy = input.proxy ?? mockState.modelSettings.proxy;
+      const url = proxy.mode === "custom" ? (proxy.url ?? "").trim() : null;
+      if (proxy.mode === "custom" && (!url || !URL.canParse(url) || new URL(url).protocol !== "http:")) {
+        throw new Error("请输入有效的 HTTP 代理 URL");
+      }
       mockState.modelSettings = {
+        proxy: { mode: proxy.mode, url },
         builtinProviders: input.builtinProviders,
         customProviders: input.customProviders.map(({ apiKey, requestHeaders, ...provider }) => {
           const baseUrl = new URL(provider.baseUrl.trim()).href.replace(/\/+$/, "");

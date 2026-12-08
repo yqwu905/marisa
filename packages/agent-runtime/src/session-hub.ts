@@ -126,7 +126,7 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, agentTools: true, serverBash: true, sideChat: true, contextUsage: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, modelProxy: mode === "local-sidecar", agentTools: true, serverBash: true, sideChat: true, contextUsage: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar" }),
       "runtime.testMcpServer": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "MCP connection tests require a local sidecar");
         const test = testMcpConnection(p, this.agentDir, () => this.runtime(), this.mcpShutdown.signal);

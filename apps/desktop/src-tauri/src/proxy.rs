@@ -1,7 +1,7 @@
 //! Serve HTTP directly on forwarded SSH channels. The gateway never follows redirects.
 use crate::{
     model_settings::{ModelSettings, CUSTOM_PREFIX},
-    models::{ModelCatalogItem, ProxyMode},
+    models::{AppSettings, ModelCatalogItem, ProxyMode},
 };
 use anyhow::{ensure, Context, Result};
 use base64::Engine;
@@ -17,6 +17,7 @@ use hyper::{
     Method, Request, Response, StatusCode, Uri,
 };
 use hyper_util::{client::proxy::matcher::Matcher, rt::TokioIo};
+use parking_lot::Mutex;
 use rand::RngCore;
 use reqwest::Url;
 use serde_json::Value;
@@ -48,7 +49,7 @@ fn plain(code: StatusCode, msg: &'static str) -> Response<Body> {
 pub struct Proxy {
     route: Route,
     client: reqwest::Client,
-    custom: Option<(Arc<ModelSettings>, reqwest::Client)>,
+    models: Option<ModelGateway>,
     closed: tokio_util::sync::CancellationToken,
     token: String,
     forward_password: String,
@@ -57,6 +58,18 @@ pub struct Proxy {
     #[cfg(test)]
     test_loopback_origin: Option<Url>,
 }
+#[derive(Clone)]
+enum ModelGateway {
+    Local {
+        settings: Arc<ModelSettings>,
+        defaults: Arc<Mutex<AppSettings>>,
+    },
+    Remote {
+        settings: Arc<ModelSettings>,
+        custom_client: reqwest::Client,
+    },
+}
+
 #[derive(Clone)]
 enum Route {
     Direct,
@@ -70,14 +83,31 @@ pub fn upstream_client(mode: &ProxyMode, upstream: Option<&str>) -> Result<reqwe
     Ok(match mode {
         ProxyMode::Direct => client.no_proxy(),
         ProxyMode::System => client,
-        ProxyMode::Custom => {
-            let url = Url::parse(upstream.context("custom proxy URL required")?)?;
-            ensure!(
-                url.scheme() == "http" && url.host_str().is_some(),
-                "expected HTTP upstream proxy"
-            );
-            client.no_proxy().proxy(reqwest::Proxy::all(url.as_str())?)
-        }
+        ProxyMode::Custom => client
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(http_proxy_url(upstream)?.as_str())?),
+    })
+}
+
+pub(crate) fn http_proxy_url(upstream: Option<&str>) -> Result<Url> {
+    let url = Url::parse(upstream.context("custom proxy URL required")?)?;
+    ensure!(
+        url.scheme() == "http" && url.host_str().is_some(),
+        "expected HTTP upstream proxy"
+    );
+    Ok(url)
+}
+
+pub(crate) fn provider_client(
+    mode: &ProxyMode,
+    upstream: Option<&str>,
+) -> Result<reqwest::ClientBuilder> {
+    let client = upstream_client(mode, upstream)?;
+    Ok(match mode {
+        ProxyMode::Custom => client,
+        ProxyMode::System | ProxyMode::Direct => client.dns_resolver(Arc::new(GatewayResolver {
+            system_proxy: *mode == ProxyMode::System,
+        })),
     })
 }
 
@@ -88,19 +118,11 @@ impl Proxy {
         home: &std::path::Path,
         closed: tokio_util::sync::CancellationToken,
     ) -> Result<Self> {
-        let mut b = upstream_client(mode, upstream)?;
         let route = match mode {
             ProxyMode::Direct => Route::Direct,
             ProxyMode::System => Route::System(Arc::new(Matcher::from_system())),
-            ProxyMode::Custom => {
-                Route::Custom(Url::parse(upstream.context("custom proxy URL required")?)?)
-            }
+            ProxyMode::Custom => Route::Custom(http_proxy_url(upstream)?),
         };
-        if !matches!(route, Route::Custom(_)) {
-            b = b.dns_resolver(Arc::new(GatewayResolver {
-                system_proxy: matches!(route, Route::System(_)),
-            }));
-        }
         let forward_password = random_token();
         let encoded =
             base64::engine::general_purpose::STANDARD.encode(format!("marisa:{forward_password}"));
@@ -108,8 +130,8 @@ impl Proxy {
         Ok(Self {
             route,
             closed,
-            client: b.build()?,
-            custom: None,
+            client: provider_client(mode, upstream)?.build()?,
+            models: None,
             token: random_token(),
             forward_password,
             forward_auth_digest,
@@ -124,8 +146,22 @@ impl Proxy {
         mode: &ProxyMode,
         upstream: Option<&str>,
     ) -> Result<Self> {
-        self.custom = Some((settings, upstream_client(mode, upstream)?.build()?));
+        self.models = Some(ModelGateway::Remote {
+            settings,
+            custom_client: upstream_client(mode, upstream)?.build()?,
+        });
         Ok(self)
+    }
+
+    pub fn for_local_models(
+        settings: Arc<ModelSettings>,
+        defaults: Arc<Mutex<AppSettings>>,
+        home: &std::path::Path,
+        closed: tokio_util::sync::CancellationToken,
+    ) -> Result<Self> {
+        let mut proxy = Self::new(&ProxyMode::Direct, None, home, closed)?;
+        proxy.models = Some(ModelGateway::Local { settings, defaults });
+        Ok(proxy)
     }
 
     pub fn forward_url(&self, port: u32) -> String {
@@ -348,17 +384,38 @@ impl Proxy {
             Ok(u) => u,
             Err(_) => return Ok(plain(StatusCode::BAD_REQUEST, "Invalid target URL")),
         };
-        if req.method() != Method::POST {
-            return Ok(plain(StatusCode::METHOD_NOT_ALLOWED, "Expected POST"));
+        let local = matches!(self.models, Some(ModelGateway::Local { .. }));
+        if req.method() != Method::POST && !(local && req.method() == Method::GET) {
+            return Ok(plain(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Unsupported model request method",
+            ));
         }
         let custom = provider.starts_with(CUSTOM_PREFIX);
-        let (auth, client) = if custom {
-            let Some((settings, client)) = &self.custom else {
+        let local_builtin = local && !custom;
+        let auth = if custom {
+            let Some(settings) = (match &self.models {
+                Some(
+                    ModelGateway::Local { settings, .. } | ModelGateway::Remote { settings, .. },
+                ) => Some(settings),
+                None => None,
+            }) else {
                 return Ok(plain(StatusCode::FORBIDDEN, "Custom providers unavailable"));
             };
-            (settings.auth_for(provider, &url)?, client)
+            settings.auth_for(provider, &url)?
+        } else if local_builtin {
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Ok(plain(StatusCode::BAD_REQUEST, "Invalid model URL"));
+            }
+            // Only the desktop loopback listener accepts the local SDK's headers.
+            // SSH gateways always replace caller credentials with desktop credentials.
+            Some(HeaderMap::new())
         } else {
-            (self.auth_for(provider, &url).await?, &self.client)
+            self.auth_for(provider, &url).await?
         };
         let Some(auth) = auth else {
             return Ok(plain(
@@ -381,23 +438,32 @@ impl Proxy {
         strip(&mut headers);
         for k in [
             "host",
-            "authorization",
-            "x-api-key",
-            "api-key",
-            "x-goog-api-key",
-            "chatgpt-account-id",
             "x-marisa-gateway-token",
-            "cookie",
             "forwarded",
             "x-forwarded-for",
             "accept-encoding",
         ] {
             headers.remove(k);
         }
+        // Keep the transport uncompressed so the runtime can stream the body directly.
+        headers.insert("accept-encoding", HeaderValue::from_static("identity"));
+        if !local_builtin {
+            for k in [
+                "authorization",
+                "x-api-key",
+                "api-key",
+                "x-goog-api-key",
+                "chatgpt-account-id",
+                "cookie",
+            ] {
+                headers.remove(k);
+            }
+        }
         let mut url = url;
-        if url
-            .query_pairs()
-            .any(|(name, _)| matches!(name.as_ref(), "key" | "api_key" | "access_token"))
+        if !local_builtin
+            && url
+                .query_pairs()
+                .any(|(name, _)| matches!(name.as_ref(), "key" | "api_key" | "access_token"))
         {
             let query: Vec<_> = url
                 .query_pairs()
@@ -411,6 +477,21 @@ impl Proxy {
         }
         #[cfg(test)]
         let url = self.test_loopback_origin.clone().unwrap_or(url);
+        let client = match &self.models {
+            Some(ModelGateway::Local { settings, defaults }) => {
+                let defaults = defaults.lock().clone();
+                settings
+                    .proxy_client(false, Some(&defaults))?
+                    .context("missing local model client")?
+            }
+            Some(ModelGateway::Remote {
+                settings,
+                custom_client,
+            }) => settings
+                .proxy_client(!custom, None)?
+                .unwrap_or_else(|| if custom { custom_client } else { &self.client }.clone()),
+            None => self.client.clone(),
+        };
         let r = client
             .request(parts.method, url)
             .headers(headers)
@@ -742,6 +823,99 @@ mod tests {
         );
         Ok(())
     }
+    #[tokio::test]
+    async fn model_proxy_overrides_local_and_ssh_model_requests() -> Result<()> {
+        let root = tempdir()?;
+        let settings = Arc::new(ModelSettings::new(root.path())?);
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_url = format!("http://{}", upstream.local_addr()?);
+        let save_proxy = |proxy| {
+            settings.save(serde_json::from_value(serde_json::json!({
+                "builtinProviders": {}, "customProviders": [], "proxy": proxy,
+            }))?)
+        };
+        assert_eq!(settings.public()?["proxy"]["mode"], serde_json::Value::Null);
+        assert!(
+            save_proxy(serde_json::json!({"mode":"custom","url":"socks5://localhost:8000"}))
+                .is_err()
+        );
+        save_proxy(serde_json::json!({"mode":"custom", "url":upstream_url}))?;
+        // Clients that predate the override can still save model selections.
+        settings.save(serde_json::from_value(serde_json::json!({
+            "builtinProviders": {}, "customProviders": [],
+        }))?)?;
+        assert_eq!(settings.public()?["proxy"]["url"], upstream_url);
+
+        let defaults = Arc::new(Mutex::new(crate::coordinator::defaults()));
+        // A valid override wins even if the fallback proxy is incomplete.
+        defaults.lock().default_upstream_proxy_mode = ProxyMode::Custom;
+        let desktop =
+            Proxy::for_local_models(settings.clone(), defaults, root.path(), Default::default())?;
+        let mut ssh = Proxy::new(&ProxyMode::Direct, None, root.path(), Default::default())?
+            .with_custom_models(settings.clone(), &ProxyMode::Direct, None)?;
+        // Keep SSH host and credential checks intact but make the authorized upstream observable.
+        std::fs::create_dir_all(root.path().join(".pi/agent"))?;
+        std::fs::write(
+            &ssh.auth_path,
+            r#"{"openai":{"type":"api_key","key":"desktop-key"}}"#,
+        )?;
+        ssh.test_loopback_origin = Some("http://unused.test/v1/responses".parse()?);
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        let cases = [
+            (
+                desktop,
+                "http://unused.test/v1/responses?key=sdk-query",
+                "Bearer sdk-key",
+            ),
+            (
+                ssh,
+                "https://api.openai.com/v1/responses",
+                "Bearer desktop-key",
+            ),
+        ];
+        for (proxy, target, auth) in cases {
+            let token = proxy.token().to_owned();
+            let addr = serve(proxy, true).await?;
+            let target =
+                percent_encoding::utf8_percent_encode(target, percent_encoding::NON_ALPHANUMERIC);
+            let request = client
+                .post(format!("http://{addr}/llm/openai/{target}"))
+                .header("X-Marisa-Gateway-Token", &token)
+                .header("Authorization", "Bearer sdk-key")
+                .header("Proxy-Authorization", "Basic hidden")
+                .send();
+            let observed = async {
+                let (socket, _) = upstream.accept().await?;
+                let mut socket = BufReader::new(socket);
+                let request = headers(&mut socket).await?;
+                socket
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await?;
+                Ok::<_, anyhow::Error>(request)
+            };
+            let (response, request) = tokio::join!(
+                request,
+                tokio::time::timeout(Duration::from_secs(5), observed)
+            );
+            assert_eq!(response?.text().await?, "ok");
+            let request = request??;
+            assert!(request.starts_with("POST http://unused.test/v1/responses"));
+            assert!(request.contains(&format!("authorization: {auth}")));
+            assert_eq!(request.contains("key=sdk-query"), auth == "Bearer sdk-key");
+            assert!(!request.contains(&token) && !request.contains("Basic hidden"));
+        }
+        save_proxy(serde_json::json!({"mode":null}))?;
+        assert!(settings.proxy_client(false, None)?.is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn direct_gateway_resolver_rejects_local_and_mixed_answers() -> Result<()> {
         use reqwest::dns::Resolve;

@@ -63,15 +63,26 @@ function customOptions(runtime: ModelRuntime, model: { provider: string; id: str
   return { apiKey: gatewayKey, fetch: gatewayFetch(model.provider, config), transport: "sse" as const };
 }
 
+function localOptions(runtime: ModelRuntime, model: { provider: string; id: string; api: string }) {
+  const custom = customOptions(runtime, model);
+  if (custom) return custom;
+  const config = customGateway.get(runtime);
+  if (!config?.proxyBuiltin) return undefined;
+  // Virtual models resolve to another model through streamSimple before sending a request.
+  if (model.api === "pi-virtual") return undefined;
+  if (!httpApis.has(model.api)) throw new Error("Model proxy is unavailable for " + model.provider + "/" + model.id);
+  return { fetch: gatewayFetch(model.provider, config, true), transport: "sse" as const };
+}
+
 export function installLocalModelGateway(runtime: ModelRuntime) {
   const available = runtime.getAvailable.bind(runtime);
   const snapshot = runtime.getAvailableSnapshot.bind(runtime);
   runtime.getAvailable = async (provider, options) => (await available(provider, options)).filter(model => customModelListed(runtime, model));
   runtime.getAvailableSnapshot = () => snapshot().filter(model => customModelListed(runtime, model));
   const simple = runtime.streamSimple.bind(runtime);
-  runtime.streamSimple = (model, context, options) => simple(model, context, { ...options, ...customOptions(runtime, model) });
+  runtime.streamSimple = (model, context, options) => simple(model, context, { ...options, ...localOptions(runtime, model) });
   const stream = runtime.stream.bind(runtime);
-  runtime.stream = (model, context, options) => stream(model, context, Object.assign({}, options, customOptions(runtime, model)));
+  runtime.stream = (model, context, options) => stream(model, context, Object.assign({}, options, localOptions(runtime, model)));
   return runtime;
 }
 
@@ -98,7 +109,11 @@ function bypassLoopbackInBun() {
   process.env.no_proxy = process.env.NO_PROXY = value;
 }
 
-export function gatewayFetch(provider: string, config: Pick<RemoteProxyConfig, "llmGatewayUrl" | "llmGatewayToken">): typeof fetch {
+export function gatewayFetch(
+  provider: string,
+  config: Pick<RemoteProxyConfig, "llmGatewayUrl" | "llmGatewayToken">,
+  preserveAuth = false,
+): typeof fetch {
   if (!config.llmGatewayUrl || !config.llmGatewayToken) throw new Error("Missing remote LLM gateway credentials");
   const base = new URL(config.llmGatewayUrl);
   if (!["http:", "https:"].includes(base.protocol) || !["localhost", "127.0.0.1", "[::1]"].includes(base.hostname) ||
@@ -109,7 +124,11 @@ export function gatewayFetch(provider: string, config: Pick<RemoteProxyConfig, "
     const request = new Request(input, init);
     request.signal.throwIfAborted();
     const headers = new Headers(request.headers);
-    for (const key of ["authorization", "x-api-key", "api-key", "x-goog-api-key", "chatgpt-account-id", "host", "proxy-authorization"]) headers.delete(key);
+    headers.delete("host");
+    headers.delete("proxy-authorization");
+    if (!preserveAuth) {
+      for (const key of ["authorization", "x-api-key", "api-key", "x-goog-api-key", "chatgpt-account-id"]) headers.delete(key);
+    }
     headers.set("X-Marisa-Gateway-Token", token);
     headers.set("accept-encoding", "identity");
     bypassLoopbackInBun();

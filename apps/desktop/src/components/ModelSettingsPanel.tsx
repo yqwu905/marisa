@@ -6,6 +6,7 @@ import {
   type CustomModel,
   type CustomProviderSettings,
   type ModelCatalogItem,
+  type ModelProxySettings,
   type ModelSettings,
   type RequestHeaderInput,
   type SaveModelSettingsInput,
@@ -86,6 +87,7 @@ export function ModelSettingsPanel({
   onSave,
   onRefreshModels,
 }: ModelSettingsPanelProps) {
+  const [proxy, setProxy] = useState(settings.proxy);
   const [builtinProviders, setBuiltins] = useState(settings.builtinProviders);
   const [customProviders, setCustom] = useState<ProviderDraft[]>(() =>
     toProviderDrafts(settings.customProviders)
@@ -146,6 +148,7 @@ export function ModelSettingsPanel({
     setError("");
     try {
       const saved = await onSave({
+        proxy,
         builtinProviders,
         customProviders: customProviders.map(
           ({ hasApiKey, requestHeaderNames, requestHeaders, ...provider }) => ({
@@ -154,6 +157,7 @@ export function ModelSettingsPanel({
           })
         ),
       });
+      setProxy(saved.proxy);
       setBuiltins(saved.builtinProviders);
       setCustom(toProviderDrafts(saved.customProviders));
       setSavedNotice(true);
@@ -170,6 +174,41 @@ export function ModelSettingsPanel({
       className="flex min-h-0 flex-1 flex-col text-[12.5px]"
     >
       <div className="flex-1 space-y-3 overflow-y-auto p-5">
+        <section className="space-y-2 rounded-md border border-[var(--border)] p-3">
+          <label className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium">模型代理</span>
+            <select
+              className={selectField + " max-w-52"}
+              disabled={saving}
+              value={proxy.mode ?? ""}
+              onChange={(event) => {
+                const mode = (event.currentTarget.value || null) as ModelProxySettings["mode"];
+                setProxy((draft) => ({ ...draft, mode }));
+                setSavedNotice(false);
+              }}
+            >
+              <option value="">继承默认配置</option>
+              <option value="direct">直连</option>
+              <option value="system">系统代理</option>
+              <option value="custom">自定义代理</option>
+            </select>
+          </label>
+          {proxy.mode === "custom" && (
+            <label className="flex flex-wrap items-center justify-between gap-2">
+              <span>代理 URL</span>
+              <input
+                className={field + " max-w-52"}
+                disabled={saving}
+                value={proxy.url ?? ""}
+                placeholder="http://127.0.0.1:7890"
+                onChange={(event) => {
+                  setProxy({ ...proxy, url: event.currentTarget.value });
+                  setSavedNotice(false);
+                }}
+              />
+            </label>
+          )}
+        </section>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="relative max-w-xs flex-1">
             <Search
@@ -226,6 +265,7 @@ export function ModelSettingsPanel({
             >
               <CustomProviderEditor
                 provider={provider}
+                proxy={proxy}
                 originalBase={
                   settings.customProviders.find((item) => item.id === provider.id)
                     ?.baseUrl
@@ -459,11 +499,13 @@ function BuiltinModels({
 
 function CustomProviderEditor({
   provider,
+  proxy,
   originalBase,
   onChange,
   onRemove,
 }: {
   provider: ProviderDraft;
+  proxy: ModelProxySettings;
   originalBase?: string;
   onChange: (patch: Partial<ProviderDraft>) => void;
   onRemove: () => void;
@@ -497,6 +539,7 @@ function CustomProviderEditor({
       const results = await invokeCmd("discover_provider_models", {
         input: {
           id: provider.id,
+          proxy,
           baseUrl: provider.baseUrl,
           apiKey: provider.apiKey,
           requestHeaders: requestHeaderInputs(provider.requestHeaders),

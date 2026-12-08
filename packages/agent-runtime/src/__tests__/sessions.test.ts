@@ -282,6 +282,65 @@ function anthropicStream(tool?: ToolUse | ToolUse[], text = "done", inputTokens 
   return events.map(([type, data]) => "event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n").join("");
 }
 
+it("applies a model proxy override to a running local Codex session", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-codex-proxy-"));
+  const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "proxy-account" } };
+  const access = `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.fixture`;
+  await writeFile(join(home, "auth.json"), JSON.stringify({
+    "openai-codex": { type: "oauth", access, refresh: "fixture", expires: Date.now() + 3600_000 },
+  }));
+  const requests: { target: string; headers: IncomingHttpHeaders }[] = [];
+  const gateway = createServer(async (req, res) => {
+    for await (const _ of req) { /* drain request body */ }
+    requests.push({ target: decodeURIComponent(req.url!), headers: req.headers });
+    const text = { type: "output_text", text: "Proxied reply", annotations: [] };
+    const item = { id: "msg_fixture", type: "message", role: "assistant", content: [text] };
+    const events = [
+      { type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } },
+      { type: "response.output_text.delta", output_index: 0, delta: text.text },
+      { type: "response.output_item.done", output_index: 0, item },
+      { type: "response.completed", response: { id: "resp_fixture", status: "completed" } },
+    ];
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const rt = start("local-sidecar", home, { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: home });
+  try {
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ modelProxy: true });
+    const { models } = await rt.call("runtime.listModels", {});
+    const model = models.find(item => item.provider === "openai-codex" && item.hasAuth);
+    expect(model).toBeDefined();
+    const p = openParams("project");
+    p.session.model = model!.fullId;
+    await rt.call("session.open", p);
+    await rt.call("session.prompt", {
+      sessionId: "s", text: "Use the proxy",
+      customModelGateway: {
+        llmGatewayUrl: "http://127.0.0.1:" + (gateway.address() as AddressInfo).port,
+        llmGatewayToken: "local-gateway",
+        providers: [],
+        proxyBuiltin: true,
+      },
+    });
+    await rt.settled;
+    expect(requests).toEqual([{
+      target: "/llm/openai-codex/https://chatgpt.com/backend-api/codex/responses",
+      headers: expect.objectContaining({
+        authorization: "Bearer " + access,
+        "chatgpt-account-id": "proxy-account",
+        "x-marisa-gateway-token": "local-gateway",
+      }),
+    }]);
+    expect(rt.lines.join("\n")).toContain("Proxied reply");
+  } finally {
+    await rt.end();
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 10000);
+
 it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL resume and EOF", async () => {
   const home = await mkdtemp(join(tmpdir(), "marisa-test-"));
   const requests: { url: string; token: string | string[] | undefined; body: any }[] = [];

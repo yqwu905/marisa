@@ -35,7 +35,7 @@ it("routes every tool through its typed host callback and supplies session-owned
   ];
   const registerTool = vi.fn();
   registerTools({ registerTool } as never, tools);
-  expect(registerTool.mock.calls.map(([tool]) => tool.name).sort()).toEqual([...cases.map(c => c[0]), "server_bash", "subagent"].sort());
+  expect(registerTool.mock.calls.map(([tool]) => tool.name).sort()).toEqual([...cases.map(c => c[0]), "server_bash", "subagent", "schedule_task"].sort());
   for (const [name, args, method, expected] of cases) {
     const tool = tools.find(t => t.name === name)!;
     expect(tool.parameters.additionalProperties).toBe(false);
@@ -56,10 +56,11 @@ it("routes every tool through its typed host callback and supplies session-owned
   for (const scope of ["folder", "subagent"] as const) {
     const { session } = openParams(scope);
     const names = (nodeHost: string) => marisaTools({} as HostClient, { ...session, nodeHost }, turn, guard).map(t => t.name);
-    expect(names("local")).toEqual([...cases.map(c => c[0]), "server_bash", "subagent"]);
-    expect(names("ssh-1")).toEqual([...cases.map(c => c[0]), "subagent"]);
+    expect(names("local")).toEqual([...cases.map(c => c[0]), "server_bash", "subagent", "schedule_task"]);
+    expect(names("ssh-1")).toEqual([...cases.map(c => c[0]), "subagent", "schedule_task"]);
     const readOnlyTools = marisaTools({} as HostClient, { ...session, nodeHost: "local" }, turn, guard, true).map(t => t.name);
     expect(readOnlyTools).not.toContain("server_bash");
+    expect(readOnlyTools).not.toContain("schedule_task");
     expect(readOnlyTools).toContain("session_list");
     expect(readOnlyTools).toContain("session_read");
   }
@@ -123,7 +124,10 @@ it("places optional public servers before folders and directs simple work to ser
   expect(remotePrompt).not.toContain("Servers\n");
   expect(readOnlyPrompt).not.toContain("server_bash");
   expect(readOnlyPrompt).not.toContain("Servers\n");
+  expect(readOnlyPrompt).not.toContain("schedule_task");
   expect(prompt).toContain("server_bash directly for simple");
   expect(prompt).toContain("subagent for multi-step");
+  expect(prompt).toContain("schedule_task");
+  expect(remotePrompt).toContain("schedule_task");
   expect(prompt).toContain("| Name | ID | Host |\n| --- | --- | --- |\n| build\\|box | ssh-1 | build.test |\nFolders\n");
 });

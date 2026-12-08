@@ -406,6 +406,23 @@ export interface TodoItem {
   metadata?: Record<string, unknown>;
 }
 export interface SessionTodoState { tasks: TodoItem[]; nextId: number }
+
+export type ScheduledTaskStatus = "pending" | "delivered" | "cancelled";
+
+export interface ScheduledTaskRecord {
+  id: string;
+  sessionId: string;
+  projectId: string;
+  message: string;
+  runAt: string;
+  runAtLocal: string;
+  status: ScheduledTaskStatus;
+  createdAt: string;
+  updatedAt: string;
+  deliveredAt: string | null;
+  cancelledAt: string | null;
+}
+
 export interface SubagentSummaryRecord {
   subSession: AgentSessionRecord;
   folderAlias: string;

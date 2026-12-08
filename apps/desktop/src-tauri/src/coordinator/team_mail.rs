@@ -135,7 +135,7 @@ impl Core {
         }
     }
 
-    fn schedule_team_mail(self: &Arc<Self>, recipient: &str) {
+    pub(super) fn schedule_team_mail(self: &Arc<Self>, recipient: &str) {
         let core = self.clone();
         let recipient = recipient.to_owned();
         tokio::spawn(async move {

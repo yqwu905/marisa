@@ -14,6 +14,7 @@ import type {
   Project,
   ProjectFolder,
   ProjectTask,
+  ScheduledTaskRecord,
   SessionEventPayload,
   SshServerPublicInfo, ServerBashResult, ServerBashTargetInfo,
   TaskStatus,
@@ -25,8 +26,11 @@ export interface AgentTeamMessage {
   id: string;
   senderId: string;
   senderTitle: string;
-  kind: "message" | "completed" | "failed";
+  kind: "message" | "completed" | "failed" | "scheduled";
   text: string;
+  scheduledTaskId?: string;
+  scheduledFor?: string;
+  deliveredAt?: string;
 }
 
 /**
@@ -382,6 +386,45 @@ export interface HostCallbackRpcMethods {
     result: {
       subSession: AgentSessionRecord; folderAlias: string; todos: SessionTodoState;
       messages: Array<{ role: string; text: string; timestamp: string }>;
+    };
+  };
+  "host.schedule.create": {
+    params: {
+      projectId: string;
+      sessionId: string;
+      message: string;
+      runAt?: string;
+      delaySeconds?: number;
+    };
+    result: {
+      task: ScheduledTaskRecord;
+      currentTime: string;
+      timeZone?: string | null;
+    };
+  };
+  "host.schedule.list": {
+    params: {
+      projectId: string;
+      sessionId: string;
+      includeCompleted?: boolean;
+    };
+    result: {
+      tasks: ScheduledTaskRecord[];
+      currentTime: string;
+      timeZone?: string | null;
+    };
+  };
+  "host.schedule.cancel": {
+    params: {
+      projectId: string;
+      sessionId: string;
+      taskId: string;
+    };
+    result: {
+      task: ScheduledTaskRecord;
+      cancelled: boolean;
+      currentTime: string;
+      timeZone?: string | null;
     };
   };
   "host.question.request": { params: { turnId: number; request: AskUserQuestionRequest }; result: AskUserQuestionResponse };

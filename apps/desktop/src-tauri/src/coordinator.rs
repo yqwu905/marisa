@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod notification_tests;
+mod scheduled_tasks;
 mod server_bash;
 #[cfg(test)]
 mod session_archive_tests;
@@ -465,6 +466,7 @@ pub struct Core {
     title_revisions: Mutex<HashMap<String, u64>>,
     context_revisions: Mutex<HashMap<String, ContextRevisionState>>,
     context_boundary_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    schedule_wake: Arc<tokio::sync::Notify>,
 }
 pub fn defaults() -> AppSettings {
     AppSettings {
@@ -682,6 +684,7 @@ impl Core {
             title_revisions: Default::default(),
             context_revisions: Default::default(),
             context_boundary_locks: Default::default(),
+            schedule_wake: Arc::new(tokio::sync::Notify::new()),
         }))
     }
     pub fn events(&self) -> Events {
@@ -1844,6 +1847,7 @@ impl Core {
             let stop = self.prompt_expansion_stop.lock();
             self.exiting.store(true, Ordering::SeqCst);
             stop.cancel();
+            self.schedule_wake.notify_waiters();
         }
         if let Err(error) = self.shutdown_services().await {
             log::error!("Could not shut down Marisa services: {error}");
@@ -6532,6 +6536,7 @@ impl Core {
                 | "host.subagent.resume"
                 | "host.subagent.steer"
                 | "host.subagent.message"
+                | "host.schedule.create"
         ) {
             self.ensure_accepting_work()?;
         }
@@ -6795,6 +6800,11 @@ impl Core {
                 self.subagent(&parent, &method["host.subagent.".len()..], &p)
                     .await?
             }
+            method if method.starts_with("host.schedule.") => {
+                let session = self.owned(gen, field(&p, "sessionId")?)?;
+                ensure!(session["projectId"] == project, "foreign session");
+                self.schedule_tool(&session, &method["host.schedule.".len()..], &p)?
+            }
             _ => bail!("unknown host method {m}"),
         };
         Ok(r)
@@ -6873,6 +6883,7 @@ impl Drop for UpdateShutdown<'_> {
         self.core
             .shutting_down_for_update
             .store(false, Ordering::SeqCst);
+        self.core.schedule_wake.notify_one();
     }
 }
 
@@ -6915,6 +6926,7 @@ impl Drop for AbortGuard<'_> {
             .map(|deferred| deferred.notification);
         drop(aborting);
         self.core.notify(deferred);
+        self.core.schedule_wake.notify_one();
     }
 }
 struct TurnGuard {

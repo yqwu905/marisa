@@ -16,6 +16,7 @@ import {
   type QuestionDraft,
 } from "../../components/AskUserQuestionCard";
 import { ApprovalCard } from "../../components/ApprovalCard";
+import { ScheduleTaskToolCallPill } from "../../components/ScheduleTaskToolCallPill";
 import { ServerBashToolCard } from "../../components/ServerBashToolCard";
 import { SubagentToolCallPill } from "../../components/SubagentCard";
 import { computeCompactTodoView, TodoToolCallPill } from "../../components/TodoDock";
@@ -992,6 +993,7 @@ describe("Tool call intent", () => {
   it.each([
     ["ask_user_question", AskUserQuestionResultCard],
     ["subagent", SubagentToolCallPill],
+    ["schedule_task", ScheduleTaskToolCallPill],
     ["todo", TodoToolCallPill],
     ["server_bash", ServerBashToolCard],
   ] as const)("renders intent beside the %s tool name", (toolName, Card) => {
@@ -999,6 +1001,36 @@ describe("Tool call intent", () => {
       toolCall: { ...call, toolName, intent },
     }));
     expect(html).toContain(`title="${intent}">${intent}</span>`);
+  });
+
+  it("renders schedule_task action, schedule timing, and cancellation status", () => {
+    const createHtml = renderToStaticMarkup(React.createElement(ScheduleTaskToolCallPill, {
+      toolCall: {
+        toolCallId: "tc-sched-1",
+        toolName: "schedule_task",
+        args: { action: "create", delaySeconds: 90, message: "check deploy" },
+        status: "running",
+        output: "",
+      },
+    }));
+    expect(createHtml).toContain("schedule_task · create");
+    expect(createHtml).toContain("+1m30s");
+    expect(createHtml).toContain("check deploy");
+    expect(createHtml).toContain("运行中");
+
+    const cancelHtml = renderToStaticMarkup(React.createElement(ScheduleTaskToolCallPill, {
+      toolCall: {
+        toolCallId: "tc-sched-2",
+        toolName: "schedule_task",
+        args: { action: "cancel", taskId: "abcdef123456" },
+        status: "done",
+        output: JSON.stringify({ cancelled: true }),
+        details: { cancelled: true, task: { id: "abcdef123456", status: "cancelled" } },
+      },
+    }));
+    expect(cancelHtml).toContain("schedule_task · cancel");
+    expect(cancelHtml).toContain("#abcdef");
+    expect(cancelHtml).toContain("已取消");
   });
 
   it("shows the intent and proposed arguments before the decision buttons", () => {

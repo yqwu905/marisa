@@ -909,15 +909,17 @@ it("delivers idle and active team mail to the model and deduplicates after reope
       llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
     await rt.call("session.open", p);
     const first = { id: "mail-1", senderId: "child-a", senderTitle: "A", kind: "completed" as const, text: "first finding" };
-    const second = { ...first, id: "mail-2", kind: "message" as const, text: "sibling follow-up" };
+    const second = { ...first, id: "mail-2", kind: "scheduled" as const, text: "check build status", scheduledTaskId: "sched-1", scheduledFor: "2026-12-08T13:00:00.000Z" };
     expect(await rt.call("session.teamMessage", { sessionId: "s", message: first })).toEqual({ accepted: true });
     await vi.waitFor(() => expect(requests[0]).toContain("first finding"));
+    expect(requests[0]).toContain("Agent team update");
     for (let i = 0; i < 2; i++) {
       expect(await rt.call("session.teamMessage", { sessionId: "s", message: second, queueOnly: true, turnId: 1 })).toEqual({ accepted: true });
     }
     release();
-    await vi.waitFor(() => expect(requests[1]).toContain("sibling follow-up"));
-    expect(requests[1].match(/sibling follow-up/g)).toHaveLength(1);
+    await vi.waitFor(() => expect(requests[1]).toContain("check build status"));
+    expect(requests[1]).toContain("Scheduled self-message");
+    expect(requests[1].match(/check build status/g)).toHaveLength(1);
     await vi.waitFor(() => expect(rt.events.some(e => e.payload.kind === "status_changed" &&
       e.payload.status === "idle" && e.payload.turnId === 1)).toBe(true));
     const records = rt.lines.map(line => JSON.parse(line));
@@ -1515,7 +1517,7 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
       session: { ...p.session, sessionKind: "standard", parentSessionId: null } });
     await rt.call("session.prompt", { sessionId: "s", text: "promoted" });
     await vi.waitFor(() => expect(requests).toHaveLength(3));
-    expect(requests[2].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "todo", "memory_edit"]));
+    expect(requests[2].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "schedule_task", "todo", "memory_edit"]));
     expect(JSON.stringify(requests[2].system)).not.toContain("parent snapshot");
     await rt.call("session.close", { sessionId: "s" });
 
@@ -1535,7 +1537,7 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     });
     await rt.call("session.prompt", { sessionId: "forked-side", text: "follow up" });
     await vi.waitFor(() => expect(requests).toHaveLength(4));
-    expect(requests[3].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "todo", "memory_edit"]));
+    expect(requests[3].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "schedule_task", "todo", "memory_edit"]));
     expect(JSON.stringify(requests[3].system)).toContain("User: inherited main secret");
   } finally {
     await rt.end();

@@ -655,8 +655,9 @@ export class SessionHub {
     if (!mail?.id || !mail.senderId || typeof mail.text !== "string") throw new RpcError(-32602, "Invalid team message");
     if (live.recordedTeamMail.has(mail.id)) return { accepted: true, recorded: true };
     if (live.queuedTeamMail.has(mail.id)) return { accepted: true };
+    const prefix = mail.kind === "scheduled" ? "Scheduled self-message\n" : "Agent team update\n";
     const custom = { customType: "marisa-team-message", details: mail, display: false,
-      content: "Agent team update\n" + JSON.stringify(mail) };
+      content: prefix + JSON.stringify(mail) };
     if (!p.queueOnly) {
       this.updateApprovalModel(live, p.smartApprovalModel);
       await this.applyTurnSettings(live, p);

@@ -64,6 +64,7 @@ import {
 } from "./AskUserQuestionCard";
 import { SubagentToolCallPill } from "./SubagentCard";
 import { SubagentFloatingWindow } from "./SubagentFloatingWindow";
+import { ScheduleTaskToolCallPill } from "./ScheduleTaskToolCallPill";
 import { ServerBashToolCard } from "./ServerBashToolCard";
 import { TodoDock, TodoToolCallPill } from "./TodoDock";
 import { ModelPicker } from "./ModelPicker";
@@ -1159,6 +1160,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             toolCall={tc}
                             knownSubagentIds={knownSubagentIds}
                             onSelectSubagent={onSelectSubagent}
+                          />
+                        );
+                      }
+                      if (tc.toolName === "schedule_task") {
+                        return (
+                          <ScheduleTaskToolCallPill
+                            key={tc.toolCallId}
+                            toolCall={tc}
                           />
                         );
                       }

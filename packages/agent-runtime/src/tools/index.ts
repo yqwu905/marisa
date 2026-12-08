@@ -6,6 +6,7 @@ import type { HostClient } from "../host-client.js";
 import { tool } from "./definition.js";
 import type { guardedTools } from "../approval.js";
 import { serverBashTool } from "./server-bash.js";
+import { scheduleTaskTool } from "./schedule-task.js";
 import { sessionTools } from "./sessions.js";
 import { subagentTool } from "./subagent.js";
 import { taskTools } from "./tasks.js";
@@ -37,7 +38,7 @@ export function marisaTools(host: HostClient, session: AgentSessionRecord, curre
       ({ path, oldText, newText }, s) => host.call("host.memory.edit", { ...project, sessionId: session.id, path, oldText, newText }, s)),
   ];
   if (readOnly) return tools.filter(tool => readOnlyNames.has(tool.name));
-  return [...tools, ...(session.nodeHost === "local" ? [serverBashTool(host, session, currentTurn, guarded)] : []), subagentTool(host, session)];
+  return [...tools, ...(session.nodeHost === "local" ? [serverBashTool(host, session, currentTurn, guarded)] : []), subagentTool(host, session), scheduleTaskTool(host, session)];
 }
 
 export function registerTools(pi: ExtensionAPI, tools: ToolDefinition<any>[]) {

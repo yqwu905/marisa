@@ -27,7 +27,7 @@ it("always passes reads and auto mode; ask waits for the UI decision", async () 
   const { instance, call } = policy(allow, false);
   instance.setMode("ask");
   for (const name of ["read", "grep", "find", "ls", "server_list", "project_get", "folder_list", "folder_get", "session_list", "session_read",
-    "task_list", "task_get", "memory_list", "memory_read", "subagent", "todo", "ask_user_question"]) expect(await instance.check({ ...tool, toolName: name })).toBeUndefined();
+    "task_list", "task_get", "memory_list", "memory_read", "subagent", "schedule_task", "todo", "ask_user_question"]) expect(await instance.check({ ...tool, toolName: name })).toBeUndefined();
   instance.setMode("auto");
   expect(await instance.check(tool)).toBeUndefined();
   expect(call).not.toHaveBeenCalled();

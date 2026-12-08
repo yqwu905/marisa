@@ -3,6 +3,7 @@ import type { AskUserQuestionItem, AskUserQuestionResponse } from "@marisa/share
 import type { HostClient } from "../host-client.js";
 import { Questions } from "../tools/ask-user-question.js";
 import { buildQuestionnaireResponse } from "../tools/question-envelope.js";
+import { scheduleTaskTool } from "../tools/schedule-task.js";
 import { subagentTool } from "../tools/subagent.js";
 import { todoTool } from "../tools/todo.js";
 import { replayFromBranch, type TaskDetails } from "../tools/todo-state.js";
@@ -155,4 +156,44 @@ it.each(["project", "folder", "subagent"] as const)("routes subagent actions in 
   if (scope === "project") await expect(run({ action: "create", prompt: "go" })).rejects.toThrow("folder");
   else await run({ action: "create", prompt: "go" });
   await expect(run({ action: "pause" })).rejects.toThrow("subSessionId");
+});
+
+it.each(["project", "folder", "subagent"] as const)("routes and validates schedule_task actions in %s scope", async scope => {
+  const call = vi.fn(async () => ({ ok: true }));
+  const t = scheduleTaskTool({ call } as unknown as HostClient, openParams(scope).session);
+  const run = (args: object) => t.execute("tc", args, undefined, undefined, {} as never);
+  expect(t.parameters.additionalProperties).toBe(false);
+
+  await run({ action: "create", message: "  check deployment  ", delaySeconds: 120 });
+  expect(call).toHaveBeenLastCalledWith("host.schedule.create", {
+    projectId: "p", sessionId: "s", message: "check deployment", delaySeconds: 120,
+  }, undefined);
+
+  await run({ action: "create", message: "evening check", runAt: " 2026-12-08T21:00:00+08:00 " });
+  expect(call).toHaveBeenLastCalledWith("host.schedule.create", {
+    projectId: "p", sessionId: "s", message: "evening check", runAt: "2026-12-08T21:00:00+08:00",
+  }, undefined);
+
+  await run({ action: "list" });
+  expect(call).toHaveBeenLastCalledWith("host.schedule.list", {
+    projectId: "p", sessionId: "s", includeCompleted: false,
+  }, undefined);
+
+  await run({ action: "list", includeCompleted: true });
+  expect(call).toHaveBeenLastCalledWith("host.schedule.list", {
+    projectId: "p", sessionId: "s", includeCompleted: true,
+  }, undefined);
+
+  await run({ action: "cancel", taskId: "  task-1  " });
+  expect(call).toHaveBeenLastCalledWith("host.schedule.cancel", {
+    projectId: "p", sessionId: "s", taskId: "task-1",
+  }, undefined);
+
+  await expect(run({ action: "create", message: "   ", delaySeconds: 10 })).rejects.toThrow("non-empty message");
+  await expect(run({ action: "create", message: "x" })).rejects.toThrow("exactly one");
+  await expect(run({ action: "create", message: "x", delaySeconds: 10, runAt: "2026-12-08T21:00:00Z" })).rejects.toThrow("exactly one");
+  await expect(run({ action: "create", message: "x", runAt: "   " })).rejects.toThrow("blank");
+  await expect(run({ action: "create", message: "x", delaySeconds: 0 })).rejects.toThrow("delaySeconds");
+  await expect(run({ action: "create", message: "x", delaySeconds: 1.5 })).rejects.toThrow("delaySeconds");
+  await expect(run({ action: "cancel", taskId: "  " })).rejects.toThrow("taskId");
 });

@@ -142,6 +142,21 @@ impl Db {
  CREATE TABLE IF NOT EXISTS agent_mailbox(
  id TEXT NOT NULL UNIQUE, recipient TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, message TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS agent_mailbox_recipient ON agent_mailbox(recipient);
+ CREATE TABLE IF NOT EXISTS scheduled_tasks(
+ id TEXT PRIMARY KEY,
+ session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+ message TEXT NOT NULL,
+ run_at_ms INTEGER NOT NULL,
+ run_at TEXT NOT NULL,
+ status TEXT NOT NULL DEFAULT 'pending',
+ created_at TEXT NOT NULL,
+ updated_at TEXT NOT NULL,
+ delivered_at TEXT,
+ cancelled_at TEXT,
+ mail_id TEXT);
+ CREATE INDEX IF NOT EXISTS scheduled_tasks_session_status ON scheduled_tasks(session_id, status, run_at_ms);
+ CREATE INDEX IF NOT EXISTS scheduled_tasks_pending_run ON scheduled_tasks(status, run_at_ms);
  CREATE TABLE IF NOT EXISTS session_forks(
  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
  source_session_id TEXT NOT NULL, source_message_id TEXT NOT NULL, inherited_lines INTEGER NOT NULL);

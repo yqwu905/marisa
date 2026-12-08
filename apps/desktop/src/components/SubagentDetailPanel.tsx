@@ -61,6 +61,7 @@ import {
   AskUserQuestionResultCard,
 } from "./AskUserQuestionCard";
 import { OptionPicker } from "./OptionPicker";
+import { ScheduleTaskToolCallPill } from "./ScheduleTaskToolCallPill";
 import { ServerBashToolCard } from "./ServerBashToolCard";
 import { SubagentToolCallPill } from "./SubagentCard";
 import { SubagentStatusIcon } from "./SubagentFloatingWindow";
@@ -612,6 +613,14 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
                               toolCall={tc}
                               knownSubagentIds={knownSubagentIds}
                               onSelectSubagent={onSelectSubagent}
+                            />
+                          );
+                        }
+                        if (tc.toolName === "schedule_task") {
+                          return (
+                            <ScheduleTaskToolCallPill
+                              key={tc.toolCallId}
+                              toolCall={tc}
                             />
                           );
                         }

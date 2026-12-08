@@ -62,6 +62,7 @@ pub fn run() {
                     log::warn!("Could not recover team mail: {error:#}");
                 }
                 reaper.start_reaper();
+                reaper.start_scheduler();
                 reaper.start_update_checker();
             });
             let host = web_host::WebHostManager::new(

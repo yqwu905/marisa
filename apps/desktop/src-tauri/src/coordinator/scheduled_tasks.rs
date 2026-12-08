@@ -106,11 +106,9 @@ fn parse_run_at_ms(raw: &str, tz: &TimeZone) -> Result<i64> {
 
 fn session_eligible_for_schedule(tx: &Transaction<'_>, session_id: &str) -> Result<Option<Value>> {
     let Some(doc): Option<String> = tx
-        .query_row(
-            "SELECT doc FROM sessions WHERE id=?1",
-            [session_id],
-            |r| r.get(0),
-        )
+        .query_row("SELECT doc FROM sessions WHERE id=?1", [session_id], |r| {
+            r.get(0)
+        })
         .optional()?
     else {
         return Ok(None);
@@ -126,11 +124,9 @@ fn session_eligible_for_schedule(tx: &Transaction<'_>, session_id: &str) -> Resu
             return Ok(None);
         }
         let Some(parent_doc): Option<String> = tx
-            .query_row(
-                "SELECT doc FROM sessions WHERE id=?1",
-                [parent_id],
-                |r| r.get(0),
-            )
+            .query_row("SELECT doc FROM sessions WHERE id=?1", [parent_id], |r| {
+                r.get(0)
+            })
             .optional()?
         else {
             return Ok(None);
@@ -245,9 +241,7 @@ impl Core {
             "list" => {
                 let include_completed = match p.get("includeCompleted") {
                     None | Some(Value::Null) => false,
-                    Some(v) => v
-                        .as_bool()
-                        .context("includeCompleted must be a boolean")?,
+                    Some(v) => v.as_bool().context("includeCompleted must be a boolean")?,
                 };
                 let sql = if include_completed {
                     "SELECT id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,delivered_at,cancelled_at
@@ -263,7 +257,10 @@ impl Core {
                 let conn = self.db.0.lock();
                 let mut stmt = conn.prepare(sql)?;
                 let rows = stmt
-                    .query_map(params![session_id, MAX_LIST_TASKS], ScheduledTaskRow::from_row)?
+                    .query_map(
+                        params![session_id, MAX_LIST_TASKS],
+                        ScheduledTaskRow::from_row,
+                    )?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(json!({
                     "tasks": rows.iter().map(ScheduledTaskRow::to_json).collect::<Vec<_>>(),
@@ -523,16 +520,22 @@ mod tests {
             .db
             .project(None, &json!({"name":"Sched"}), &ApprovalMode::Ask)?;
         let project_id = field(&project, "id")?;
-        let session_a = core
-            .db
-            .session(&json!({"projectId":project_id,"scope":"project","title":"A"}), None)?;
-        let session_b = core
-            .db
-            .session(&json!({"projectId":project_id,"scope":"project","title":"B"}), None)?;
+        let session_a = core.db.session(
+            &json!({"projectId":project_id,"scope":"project","title":"A"}),
+            None,
+        )?;
+        let session_b = core.db.session(
+            &json!({"projectId":project_id,"scope":"project","title":"B"}),
+            None,
+        )?;
 
         // Validation errors
         assert!(core
-            .schedule_tool(&session_a, "create", &json!({"message":"   ","delaySeconds":10}))
+            .schedule_tool(
+                &session_a,
+                "create",
+                &json!({"message":"   ","delaySeconds":10})
+            )
             .is_err());
         assert!(core
             .schedule_tool(&session_a, "create", &json!({"message":"hi"}))
@@ -545,10 +548,18 @@ mod tests {
             )
             .is_err());
         assert!(core
-            .schedule_tool(&session_a, "create", &json!({"message":"hi","delaySeconds":0}))
+            .schedule_tool(
+                &session_a,
+                "create",
+                &json!({"message":"hi","delaySeconds":0})
+            )
             .is_err());
         assert!(core
-            .schedule_tool(&session_a, "create", &json!({"message":"hi","runAt":"2020-01-01T00:00:00Z"}))
+            .schedule_tool(
+                &session_a,
+                "create",
+                &json!({"message":"hi","runAt":"2020-01-01T00:00:00Z"})
+            )
             .is_err());
 
         // Create by delaySeconds and by runAt
@@ -597,7 +608,8 @@ mod tests {
         assert_eq!(pending_only["tasks"].as_array().unwrap().len(), 1);
         assert_eq!(pending_only["tasks"][0]["id"], id2);
 
-        let all_tasks = core.schedule_tool(&session_a, "list", &json!({"includeCompleted":true}))?;
+        let all_tasks =
+            core.schedule_tool(&session_a, "list", &json!({"includeCompleted":true}))?;
         assert_eq!(all_tasks["tasks"].as_array().unwrap().len(), 2);
         Ok(())
     }
@@ -614,9 +626,10 @@ mod tests {
             .db
             .project(None, &json!({"name":"Sched"}), &ApprovalMode::Ask)?;
         let project_id = field(&project, "id")?;
-        let session = core
-            .db
-            .session(&json!({"projectId":project_id,"scope":"project","title":"Coord"}), None)?;
+        let session = core.db.session(
+            &json!({"projectId":project_id,"scope":"project","title":"Coord"}),
+            None,
+        )?;
         let sid = field(&session, "id")?.to_owned();
 
         let created = core.schedule_tool(
@@ -631,11 +644,7 @@ mod tests {
         let (a, b) = tokio::io::duplex(65536);
         let (ar, aw) = tokio::io::split(a);
         let (br, bw) = tokio::io::split(b);
-        let core_peer = Peer::spawn(
-            ar,
-            aw,
-            core.handler("gen-local".into(), false),
-        );
+        let core_peer = Peer::spawn(ar, aw, core.handler("gen-local".into(), false));
         let _runtime_peer = Peer::spawn(
             br,
             bw,
@@ -644,7 +653,9 @@ mod tests {
                 async move {
                     let _ = tx.send((method.clone(), params.clone()));
                     match method.as_str() {
-                        "session.open" => Ok(json!({"sessionId": params["session"]["id"], "model": "test/model"})),
+                        "session.open" => {
+                            Ok(json!({"sessionId": params["session"]["id"], "model": "test/model"}))
+                        }
                         "session.teamMessage" => Ok(json!({"accepted": true})),
                         "session.close" => Ok(json!({"closed": true})),
                         _ => Ok(json!({})),
@@ -774,9 +785,10 @@ mod tests {
             .db
             .project(None, &json!({"name":"Live"}), &ApprovalMode::Ask)?;
         let project_id = field(&project, "id")?;
-        let session = core
-            .db
-            .session(&json!({"projectId":project_id,"scope":"project","title":"Live"}), None)?;
+        let session = core.db.session(
+            &json!({"projectId":project_id,"scope":"project","title":"Live"}),
+            None,
+        )?;
         let sid = field(&session, "id")?.to_owned();
 
         // Pause the session so mail stays in agent_mailbox without needing a live peer
@@ -868,9 +880,10 @@ mod tests {
             .db
             .project(None, &json!({"name":"Active"}), &ApprovalMode::Ask)?;
         let project_id = field(&project, "id")?;
-        let session = core
-            .db
-            .session(&json!({"projectId":project_id,"scope":"project","title":"Busy"}), None)?;
+        let session = core.db.session(
+            &json!({"projectId":project_id,"scope":"project","title":"Busy"}),
+            None,
+        )?;
         let sid = field(&session, "id")?.to_owned();
 
         let (tx, mut rx) = mpsc::unbounded_channel::<(String, Value)>();

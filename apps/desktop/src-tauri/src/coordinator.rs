@@ -2754,6 +2754,10 @@ impl Core {
         )
         .await
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The admission guard must stay held through prompt submission"
+    )]
     async fn prompt_expanded_admitted(
         self: &Arc<Self>,
         id: &str,

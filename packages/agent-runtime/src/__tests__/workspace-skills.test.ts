@@ -141,6 +141,7 @@ while not os.path.exists(stop_file):
         pass
     time.sleep(0.0002)
 `, targetDir, realDir, evilTarget, join(base, "stop")], { stdio: "ignore" });
+    const swapperClosed = new Promise<void>(resolve => swapper.once("close", () => resolve()));
 
     const handle = openWorkspaceSkillHandle(cwd);
     try {
@@ -160,7 +161,7 @@ while not os.path.exists(stop_file):
       expect(safeReads + rejectedReads).toBe(40);
     } finally {
       await writeFile(join(base, "stop"), "1");
-      await new Promise<void>(resolve => swapper.once("exit", () => resolve()));
+      await swapperClosed;
       handle.close();
       await rm(base, { recursive: true, force: true });
     }

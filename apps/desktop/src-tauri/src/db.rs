@@ -139,6 +139,9 @@ impl Db {
  project TEXT GENERATED ALWAYS AS (doc->>'projectId') REFERENCES projects(id) ON DELETE CASCADE,
  folder TEXT GENERATED ALWAYS AS (doc->>'folderId') REFERENCES folders(id) ON DELETE CASCADE,
  parent TEXT GENERATED ALWAYS AS (doc->>'parentSessionId') REFERENCES sessions(id) ON DELETE CASCADE);
+ CREATE TABLE IF NOT EXISTS agent_mailbox(
+ id TEXT NOT NULL UNIQUE, recipient TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, message TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS agent_mailbox_recipient ON agent_mailbox(recipient);
  CREATE TABLE IF NOT EXISTS session_forks(
  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
  source_session_id TEXT NOT NULL, source_message_id TEXT NOT NULL, inherited_lines INTEGER NOT NULL);

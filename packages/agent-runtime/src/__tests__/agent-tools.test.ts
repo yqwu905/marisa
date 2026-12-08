@@ -146,10 +146,12 @@ it.each(["project", "folder", "subagent"] as const)("routes subagent actions in 
   const t = subagentTool({ call } as unknown as HostClient, openParams(scope).session);
   const run = (args: object) => t.execute("tc", args, undefined, undefined, {} as never);
   expect(t.executionMode).toBe("parallel");
-  for (const action of ["create","resume","pause","read","steer","list"]) {
+  for (const action of ["create","resume","pause","read","steer","list","members"]) {
     await run({ action, folderIdOrAlias: "f", subSessionId: "child", model: "chosen", prompt: "test", wait: true });
     expect(call).toHaveBeenLastCalledWith("host.subagent." + action, expect.objectContaining({ parentSessionId: "s", projectId: "p" }), undefined);
   }
+  await run({ action: "message", to: "parent", prompt: "done" });
+  expect(call).toHaveBeenLastCalledWith("host.subagent.message", { parentSessionId: "s", projectId: "p", to: "parent", prompt: "done" }, undefined);
   if (scope === "project") await expect(run({ action: "create", prompt: "go" })).rejects.toThrow("folder");
   else await run({ action: "create", prompt: "go" });
   await expect(run({ action: "pause" })).rejects.toThrow("subSessionId");

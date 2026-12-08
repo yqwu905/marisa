@@ -1,3 +1,4 @@
+import { SessionDisplayStatus } from "../lib/sessionActivity";
 import React, { useEffect, useState } from "react";
 import {
   AlertCircle,
@@ -95,6 +96,7 @@ export const SubagentFloatingWindow: React.FC<SubagentFloatingWindowProps> = ({
     setCollapsed(false);
   }, [sessionId]);
 
+  const displayStatus = React.useContext(SessionDisplayStatus);
   if (runs.length === 0) {
     return null;
   }
@@ -161,7 +163,7 @@ export const SubagentFloatingWindow: React.FC<SubagentFloatingWindowProps> = ({
               const { subSession, isError } = run;
               const isSelected = selectedSubagentId === subSession.id;
               const name = resolveSubagentName(run);
-              const meta = subagentStatusMeta(subSession.status, isError);
+              const meta = subagentStatusMeta(displayStatus(subSession), isError);
               const workspace = resolveSubagentWorkspace(
                 run,
                 folderMap,
@@ -200,7 +202,7 @@ export const SubagentFloatingWindow: React.FC<SubagentFloatingWindowProps> = ({
                   <div className="flex min-w-0 items-center justify-between gap-2">
                     <span className="flex min-w-0 items-center gap-1.5">
                       <SubagentStatusIcon
-                        status={subSession.status}
+                        status={displayStatus(subSession)}
                         isError={isError}
                       />
                       <span

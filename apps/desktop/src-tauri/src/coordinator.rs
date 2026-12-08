@@ -10,6 +10,7 @@ mod session_fork_tests;
 mod session_titles;
 mod side_chats;
 mod subagents;
+mod team_mail;
 use crate::{
     composer::{ExpandedPrompt, PathCache},
     credentials::{self, Vault},
@@ -2651,6 +2652,7 @@ impl Core {
             expanded,
             behavior,
             expected,
+            None,
             &Default::default(),
             permit,
         )
@@ -2660,8 +2662,7 @@ impl Core {
         self: &Arc<Self>,
         id: &str,
         text: &str,
-        behavior: Option<&str>,
-        expected: ExpectedRole,
+        mail: Option<&Value>,
         stop: &CancellationToken,
         permit: OwnedRwLockReadGuard<()>,
     ) -> Result<bool> {
@@ -2669,8 +2670,16 @@ impl Core {
             text: text.to_owned(),
             title_source: text.to_owned(),
         };
-        self.prompt_expanded_admitted(id, prompt, behavior, expected, stop, permit)
-            .await
+        self.prompt_expanded_admitted(
+            id,
+            prompt,
+            None,
+            ExpectedRole::default(),
+            mail,
+            stop,
+            permit,
+        )
+        .await
     }
     async fn prompt_expanded_admitted(
         self: &Arc<Self>,
@@ -2678,6 +2687,7 @@ impl Core {
         prompt: ExpandedPrompt,
         behavior: Option<&str>,
         expected: ExpectedRole,
+        mail: Option<&Value>,
         stop: &CancellationToken,
         _permit: OwnedRwLockReadGuard<()>,
     ) -> Result<bool> {
@@ -2714,6 +2724,12 @@ impl Core {
         ensure!(!stop.is_cancelled(), "Delegation aborted");
         let session = self.db.get(Sessions, id)?;
         expected.check(&session)?;
+        if let Some(mail) = mail {
+            if !self.team_mail_pending(id, field(mail, "id")?)? {
+                return Ok(false);
+            }
+            self.check_team_recipient(&session)?;
+        }
         let project = self.db.get(Projects, field(&session, "projectId")?)?;
         let (model, thinking) = self.effective_settings(&session, &project)?;
         let custom_gateway = self.model_gateway(&n, &model).await?;
@@ -2722,25 +2738,33 @@ impl Core {
         let main_context = side_chat
             .then(|| self.parent_transcript(&session))
             .transpose()?;
-        let has_prior_user_msg = self
-            .history
-            .messages(id)?
-            .iter()
-            .any(|m| m.role == ChatMessageViewRole::User);
+        let has_prior_user_msg = mail.is_none()
+            && self
+                .history
+                .messages(id)?
+                .iter()
+                .any(|m| m.role == ChatMessageViewRole::User);
         let auto_title = side_chat
             && session["title"]
                 .as_str()
                 .is_some_and(|t| t.trim().is_empty() || t == "Side Chat")
             && !has_prior_user_msg;
-        let auto_name_standard = !side_chat
+        let auto_name_standard = mail.is_none()
+            && !side_chat
             && session["scope"] != "subagent"
             && session["titleSource"] == "default"
             && !has_prior_user_msg;
         let already_running = {
             let _pausing = self.pausing.lock();
-            let _aborting = self.aborting.lock();
+            let aborting = self.aborting.lock();
             let _gate = self.input_gate.lock();
             ensure!(!stop.is_cancelled(), "Delegation aborted");
+            if let Some(mail) = mail {
+                ensure!(!aborting.contains_key(id), "Recipient stopping");
+                if !self.team_mail_pending(id, field(mail, "id")?)? {
+                    return Ok(false);
+                }
+            }
             let mut bindings = self.bindings.lock();
             let binding = bindings
                 .get_mut(id)
@@ -2772,7 +2796,7 @@ impl Core {
             }
             already_running
         };
-        let mut p = json!({"sessionId":id,"text":prompt.text,"customModelGateway":custom_gateway,
+        let mut p = json!({"sessionId":id,"customModelGateway":custom_gateway,
             "effectiveModel":model,"effectiveThinkingLevel":thinking,"smartApprovalModel":smart_model});
         if let Some(v) = behavior {
             p["streamingBehavior"] = json!(v)
@@ -2793,7 +2817,21 @@ impl Core {
                 }
             }
         }
-        let r = n.peer.request("session.prompt", p).await;
+        let method = if let Some(mail) = mail {
+            p["message"] = mail.clone();
+            "session.teamMessage"
+        } else {
+            p["text"] = json!(prompt.text);
+            "session.prompt"
+        };
+        let r = n.peer.request(method, p).await;
+        if let Some(mail) = mail.filter(|_| r.as_ref().is_ok_and(|v| v["recorded"] == true)) {
+            self.ack_recorded_team_mail(id, field(mail, "id")?)?;
+            if !already_running {
+                self.set_status(id, "idle")?;
+            }
+            return Ok(false);
+        }
         let accepted = r.as_ref().is_ok_and(|r| r["accepted"] == true);
         if !accepted {
             if let Some(prev) = prev_side_context {
@@ -2938,6 +2976,9 @@ impl Core {
         let _gates = {
             let mut aborting = self.aborting.lock();
             ids = self.db.subtree(id)?;
+            for sid in &ids {
+                self.clear_team_mail(sid)?;
+            }
             ensure!(!ids.is_empty(), "session not found");
             ids.iter()
                 .map(|sid| AbortGuard::enter_locked(self, sid, &mut aborting))
@@ -6000,6 +6041,9 @@ impl Core {
             } else {
                 self.history.append(id, &lines)?
             };
+            for mail in &entries.team_mail_ids {
+                self.ack_team_mail(id, mail)?;
+            }
             if let Some(b) = self.bindings.lock().get_mut(id) {
                 b.history_digest.append(&lines);
                 b.live_messages
@@ -6302,6 +6346,7 @@ impl Core {
                 | SessionStatus::Closed
                 | SessionStatus::Paused
         );
+        let mail_owner = b.owner.upgrade();
         let mut finished = None;
         b.busy = !settled;
         if settled {
@@ -6317,6 +6362,14 @@ impl Core {
             self.retire_if_idle(id, b);
         }
         drop(bindings);
+        if turn_id.is_some()
+            && matches!(status, SessionStatus::Running | SessionStatus::Idle)
+            && *outcome != Some(TurnOutcome::Aborted)
+        {
+            if let Some(owner) = mail_owner {
+                owner.wake_team_mail(id);
+            }
+        }
         if restored {
             self.emit_state_changed(
                 StateChangeScope::Sessions,
@@ -6406,7 +6459,10 @@ impl Core {
         }
         if matches!(
             m,
-            "host.subagent.create" | "host.subagent.resume" | "host.subagent.steer"
+            "host.subagent.create"
+                | "host.subagent.resume"
+                | "host.subagent.steer"
+                | "host.subagent.message"
         ) {
             self.ensure_accepting_work()?;
         }
@@ -6880,7 +6936,9 @@ pub(super) mod tests {
                     Ok(match m.as_str() {
                         "runtime.ping" => json!({"sideChat":true}),
                         "session.open" => json!({"sessionId":p["session"]["id"],"model":null}),
-                        "session.prompt" | "session.steer" => json!({"accepted":true}),
+                        "session.prompt" | "session.teamMessage" | "session.steer" => {
+                            json!({"accepted":true})
+                        }
                         "session.followUp" => json!({"accepted":false}),
                         "session.close" => json!({"closed":true}),
                         "session.abort" => {
@@ -9636,6 +9694,85 @@ pub(super) mod tests {
             Ok(())
         })
         .await?
+    }
+
+    #[tokio::test]
+    async fn team_mail_targets_only_team_members_and_survives_until_recorded() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let parent = remote_child_fixture(&core)?;
+        let pid = field(&parent, "id")?;
+        let project = field(&parent, "projectId")?;
+        let folder = &core.db.list(Folders, Some(project))?[0]["id"];
+        let worker = |title: &str| {
+            core.db.session(
+                &json!({"projectId":project,"scope":"subagent","folderId":folder,"title":title}),
+                Some(pid),
+            )
+        };
+        let sender = worker("sender")?;
+        let receiver = worker("receiver")?;
+        let to = field(&receiver, "id")?;
+        let outside = core
+            .db
+            .session(&json!({"projectId":project,"scope":"project"}), None)?;
+        assert!(core
+            .message_teammate(&sender, field(&outside, "id")?, "foreign")
+            .is_err());
+        assert!(core
+            .message_teammate(&sender, field(&sender, "id")?, "self")
+            .is_err());
+        assert_eq!(
+            core.team_members(pid)?["members"].as_array().unwrap().len(),
+            3
+        );
+
+        core.set_status(to, "paused")?;
+        let (remote, mut requests) = attach(&core, "remote");
+        let receipt = core.message_teammate(&sender, to, "review finding")?;
+        let id = field(&receipt, "messageId")?;
+        assert!(core.team_mail_pending(to, id)?);
+        core.recover_team_mail()?;
+        assert_eq!(core.get_session(to)?["status"], "paused");
+        core.resume_subagent(to, &json!({"prompt":"continue"}))
+            .await?;
+        let mut ready = core.turns.lock()[to].ready.clone();
+        ready.wait_for(|ready| *ready).await?;
+        let gen = core.bindings.lock()[to].generation.clone();
+        core.incoming(
+            &gen,
+            "event.session",
+            json!({"sessionId":to,"rootSessionId":pid,"timestamp":"now",
+            "payload":{"kind":"status_changed","status":"running","turnId":1}}),
+        )?;
+        let delivered = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some((method, p)) = requests.recv().await {
+                if method == "session.teamMessage" {
+                    return Ok::<_, anyhow::Error>(p);
+                }
+            }
+            anyhow::bail!("receiver disconnected")
+        })
+        .await??;
+        assert_eq!(delivered["message"]["senderId"], sender["id"]);
+        assert_eq!(delivered["message"]["text"], "review finding");
+        assert_eq!(delivered["message"]["id"], id);
+        assert_eq!(delivered["queueOnly"], true);
+        assert!(core.team_mail_pending(to, id)?);
+        let entry = json!({"type":"custom_message","customType":"marisa-team-message","id":"entry","details":{"id":id}});
+        core.incoming(
+            &gen,
+            "event.jsonlAppend",
+            json!({"sessionId":to,"lines":[entry.to_string()]}),
+        )?;
+        assert!(!core.team_mail_pending(to, id)?);
+        assert!(core.abort(to).await?);
+        drop(remote);
+        Ok(())
     }
 
     async fn nested_agent_lifecycle() -> Result<()> {

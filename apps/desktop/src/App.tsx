@@ -83,6 +83,7 @@ import {
 } from "./lib/composer";
 import { useSidebarWidths } from "./lib/sidebarLayout";
 import { canArchiveSession, isArchivedSession } from "./lib/sessionArchive";
+import { sessionDisplayStatus, SessionDisplayStatus } from "./lib/sessionActivity";
 import { collectDescendantSubagents } from "./lib/subagents";
 import { readStoredThemeMode, useResolvedTheme } from "./lib/theme";
 import { copyMenuItem, offerContextMenu } from "./lib/contextMenu";
@@ -235,6 +236,10 @@ export const App: React.FC = () => {
     store.settings?.sidebarProjectMode ?? "all";
   const resolvedTheme = useResolvedTheme(themeMode);
 
+  const displayStatus = useMemo(() => sessionDisplayStatus([
+    ...Object.values(store.sessionsByProject).flat(),
+    ...store.sessions,
+  ]), [store.sessionsByProject, store.sessions]);
   const activeSessionCount = store.sessions.filter(
     (s) =>
       s.status === "running" ||
@@ -1268,6 +1273,7 @@ export const App: React.FC = () => {
     : null;
 
   return (
+    <SessionDisplayStatus.Provider value={displayStatus}>
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left Sidebar */}
@@ -1944,7 +1950,7 @@ export const App: React.FC = () => {
               <span className="inline-flex items-center gap-1.5">
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
-                    activeSession.status === "running" ||
+                    displayStatus(activeSession) === "running" ||
                     activeSession.status === "starting"
                       ? "bg-[var(--working)]"
                       : activeSession.status === "error"
@@ -2141,6 +2147,7 @@ export const App: React.FC = () => {
         />
       )}
     </div>
+    </SessionDisplayStatus.Provider>
   );
 };
 

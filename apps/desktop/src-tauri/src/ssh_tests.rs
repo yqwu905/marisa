@@ -456,7 +456,7 @@ impl server::Handler for Host {
                                 _ => anyhow::bail!("unknown mock method {m}"),
                             }
                             let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true,"agentTools":true,"turnIds":true});
-                            if !legacy { result["approvalRecheck"] = json!(true); result["sideChat"] = json!(true); }
+                            if !legacy { result["teamMail"] = json!(true); result["approvalRecheck"] = json!(true); result["sideChat"] = json!(true); }
                             Ok(result)
                         }.boxed()
                     }),

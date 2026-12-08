@@ -5,7 +5,7 @@ use crate::{
     models::*,
     rpc_peer::Peer,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -746,6 +746,48 @@ async fn workspace_custom_provider_discovery_and_streaming() -> Result<()> {
         core.model_settings
             .save(serde_json::from_value(input.clone())?)?;
     }
+    // Exercise background completion across the real host, sidecar and model HTTP boundary.
+    let worker = core.db.session(
+        &json!({"projectId":project["id"],"scope":"subagent","folderId":folder["id"],"title":"Reviewer"}),
+        Some(&session.id),
+    )?;
+    let worker_id = crate::db::field(&worker, "id")?;
+    core.resume_subagent(worker_id, &json!({"prompt":"Review the workspace"}))
+        .await?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_, _, _, first) = received.recv().await.context("missing worker request")?;
+        assert!(serde_json::from_slice::<Value>(&first)?["messages"]
+            .to_string()
+            .contains("Review the workspace"));
+        let (_, _, _, second) = received
+            .recv()
+            .await
+            .context("missing parent continuation")?;
+        let parent_request: Value = serde_json::from_slice(&second)?;
+        let context = parent_request["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string();
+        assert!(
+            context.contains("Custom model reply") && context.contains(worker_id),
+            "{context}"
+        );
+        while let Some(event) = stream.recv().await {
+            if event["sessionId"] == session.id
+                && event["payload"]["kind"] == "status_changed"
+                && event["payload"]["status"] == "idle"
+                && event["payload"]["turnId"].is_number()
+                && !core.history.recorded_team_mail(&session.id)?.is_empty()
+            {
+                break;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(core.history.recorded_team_mail(&session.id)?.len(), 1);
     other.shutdown().await;
     core.shutdown().await;
     upstream.abort();

@@ -1,3 +1,4 @@
+import { SessionDisplayStatus } from "../lib/sessionActivity";
 import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
@@ -522,6 +523,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     () => new Map(folders.map((f) => [f.id, f])),
     [folders]
   );
+  const displayStatus = React.useContext(SessionDisplayStatus);
   const knownSubagentIds = React.useMemo(
     () => new Set(subagentRuns.map((item) => item.run.subSession.id)),
     [subagentRuns]
@@ -534,6 +536,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         session.status === "waiting_approval" ||
         session.status === "waiting_input")
   );
+  const shownStatus = session && displayStatus(session);
+  const treeRunning = isRunning || shownStatus === "running";
   const canForkSession = Boolean(session && onForkSession);
   const activeStreamingMessageId =
     streamingMessageId ?? liveSpeed?.messageId ?? null;
@@ -611,7 +615,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   <span className="flex min-w-0 items-center gap-2">
                     <span
                       className={`h-2 w-2 shrink-0 rounded-full ${
-                        s.status === "running" ||
+                        displayStatus(s) === "running" ||
                         s.status === "starting" ||
                         s.status === "waiting_approval" ||
                         s.status === "waiting_input"
@@ -1384,21 +1388,21 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               >
                 <Sparkles className="h-3.5 w-3.5" />
               </button>
-              {session.status === "waiting_approval" ? (
+              {shownStatus === "waiting_approval" ? (
                 <span className="inline-flex items-center gap-1.5 text-[var(--warning-text)]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   等待审批
                 </span>
-              ) : session.status === "waiting_input" ? (
+              ) : shownStatus === "waiting_input" ? (
                 <span className="inline-flex items-center gap-1.5 text-[var(--warning-text)]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   等待确认
                 </span>
-              ) : session.status === "paused" ? (
+              ) : shownStatus === "paused" ? (
                 <span className="inline-flex items-center gap-1.5 text-[var(--fg-3)]">
                   已暂停
                 </span>
-              ) : isRunning ? (
+              ) : treeRunning ? (
                 <span className="inline-flex items-center gap-1.5 text-[var(--fg-2)]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--working)]" />
                   <span>运行中</span>
@@ -1518,14 +1522,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       </button>
                     </>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => void onAbort(session.id)}
-                    title="停止"
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[var(--danger-bg)] text-[var(--danger)] transition hover:opacity-85"
-                  >
-                    <Square className="h-3 w-3 fill-current" />
-                  </button>
                 </div>
               ) : (
                 <button
@@ -1537,6 +1533,16 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   className="ml-1 inline-flex h-7 w-7 items-center justify-center rounded-full bg-[var(--primary)] text-[var(--primary-fg)] transition hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-35"
                 >
                   <ArrowUp className="h-4 w-4" />
+                </button>
+              )}
+              {treeRunning && (
+                <button
+                  type="button"
+                  onClick={() => void onAbort(session.id)}
+                  title="停止"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[var(--danger-bg)] text-[var(--danger)] transition hover:opacity-85"
+                >
+                  <Square className="h-3 w-3 fill-current" />
                 </button>
               )}
             </div>

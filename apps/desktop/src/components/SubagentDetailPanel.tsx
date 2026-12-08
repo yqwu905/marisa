@@ -1,3 +1,4 @@
+import { SessionDisplayStatus } from "../lib/sessionActivity";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
@@ -171,6 +172,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   onRespondApproval,
   onForkSession,
 }) => {
+  const displayStatus = React.useContext(SessionDisplayStatus);
   const { run } = selectedRun;
   const { subSession, isError, summary } = run;
   const subId = subSession.id;
@@ -302,7 +304,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   };
 
   const name = resolveSubagentName(run);
-  const meta = subagentStatusMeta(status, isError);
+  const meta = subagentStatusMeta(displayStatus(subSession), isError);
   const workspace = resolveSubagentWorkspace(run, folderMap, serverMap);
   const tokenUsage = resolveSubagentTokenUsage(
     subId,
@@ -335,14 +337,14 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
           title: label,
           icon: (
             <SubagentStatusIcon
-              status={item.run.subSession.status}
+              status={displayStatus(item.run.subSession)}
               isError={item.run.isError}
               className="h-3.5 w-3.5 shrink-0"
             />
           ),
         };
       }),
-    [runs]
+    [runs, displayStatus]
   );
 
   const handleSubmit = async (streamingBehavior?: "steer" | "followUp") => {
@@ -413,7 +415,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
             />
           ) : (
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
-              <SubagentStatusIcon status={status} isError={isError} />
+              <SubagentStatusIcon status={displayStatus(subSession)} isError={isError} />
               <span
                 className="truncate text-[13px] font-semibold text-[var(--fg)]"
                 title={name}
@@ -769,7 +771,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
             <div className="space-y-1">
               {childRuns.map(({ run: child }) => {
                 const childMeta = subagentStatusMeta(
-                  child.subSession.status,
+                  displayStatus(child.subSession),
                   child.isError
                 );
                 const childWorkspace = resolveSubagentWorkspace(
@@ -793,7 +795,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
                     <div className="flex items-center justify-between gap-2">
                       <span className="flex min-w-0 items-center gap-1.5">
                         <SubagentStatusIcon
-                          status={child.subSession.status}
+                          status={displayStatus(child.subSession)}
                           isError={child.isError}
                         />
                         <span className="truncate text-[12px] font-medium text-[var(--fg)]">

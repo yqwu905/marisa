@@ -20,13 +20,25 @@ pub struct HistoryEntries {
     pub usage: Vec<UsageEntry>,
     pub tools: Vec<ToolDurationEntry>,
     pub assistant_ids: HashSet<String>,
+    pub team_mail_ids: Vec<String>,
 }
+fn team_mail_id(entry: &Value) -> Option<&str> {
+    if entry["type"] == "custom_message" && entry["customType"] == "marisa-team-message" {
+        entry["details"]["id"].as_str()
+    } else {
+        None
+    }
+}
+
 impl HistoryEntries {
     fn collect(&mut self, entry: &Value, idx: usize) {
         if entry["type"] == "message" && entry["message"]["role"] == "assistant" {
             if let Some(id) = entry["id"].as_str() {
                 self.assistant_ids.insert(id.to_owned());
             }
+        }
+        if let Some(id) = team_mail_id(entry) {
+            self.team_mail_ids.push(id.to_owned());
         }
         self.usage.extend(UsageEntry::parse(entry, idx));
         self.tools.extend(ToolDurationEntry::parse(entry, idx));
@@ -99,6 +111,16 @@ impl SessionStore {
         }
         Ok(entries)
     }
+    pub(super) fn recorded_team_mail(&self, id: &str) -> Result<HashSet<String>> {
+        let mut ids = HashSet::new();
+        self.visit_entries(id, |_, entry| {
+            if let Some(id) = team_mail_id(&entry) {
+                ids.insert(id.to_owned());
+            }
+        })?;
+        Ok(ids)
+    }
+
     pub fn usage_entries(&self, id: &str) -> Result<HistoryEntries> {
         let mut entries = HistoryEntries::default();
         self.visit_entries(id, |idx, value| entries.collect(&value, idx))?;

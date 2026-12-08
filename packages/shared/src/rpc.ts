@@ -20,6 +20,14 @@ import type {
   UpdateTaskInput,
 } from "./models.js";
 
+export interface AgentTeamMessage {
+  id: string;
+  senderId: string;
+  senderTitle: string;
+  kind: "message" | "completed" | "failed";
+  text: string;
+}
+
 /**
  * Strict LF-delimited JSON-RPC 2.0 envelope exchanged over stdio between
  * Tauri Rust Control Plane and Pi Agent Runtime (both local sidecar and remote marisa-agent).
@@ -119,7 +127,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -181,6 +189,10 @@ export interface RuntimeRpcMethods {
       smartApprovalModel?: string | null;
     };
     result: { accepted: boolean };
+  };
+  "session.teamMessage": {
+    params: Omit<RuntimeRpcMethods["session.prompt"]["params"], "text"> & { message: AgentTeamMessage; queueOnly?: boolean; turnId?: number };
+    result: { accepted: boolean; recorded?: boolean };
   };
   "session.followUp": {
     params: { sessionId: string; text: string; turnId?: number };
@@ -352,6 +364,14 @@ export interface HostCallbackRpcMethods {
   "host.subagent.steer": {
     params: SubagentTarget & { prompt: string };
     result: { subSession: AgentSessionRecord; subSessionId: string; accepted: boolean };
+  };
+  "host.subagent.members": {
+    params: SubagentParent;
+    result: { members: Array<Pick<AgentSessionRecord, "id" | "parentSessionId" | "title" | "status">> };
+  };
+  "host.subagent.message": {
+    params: SubagentParent & { to: string; prompt: string };
+    result: { messageId: string; recipientId: string; queued: boolean };
   };
   "host.subagent.list": { params: SubagentParent; result: { subagents: SubagentSummaryRecord[] } };
   "host.subagent.read": {

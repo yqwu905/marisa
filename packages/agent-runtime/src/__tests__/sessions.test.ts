@@ -880,6 +880,57 @@ it("assigns a new turn to a folder follow-up crossing settlement and tags both i
   }
 });
 
+it("delivers idle and active team mail to the model and deduplicates after reopening", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-team-mail-"));
+  const requests: string[] = [];
+  let release!: () => void;
+  const firstResponse = new Promise<void>(resolve => { release = resolve; });
+  const gateway = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    requests.push(JSON.stringify(JSON.parse(raw).messages));
+    if (requests.length === 1) await firstResponse;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(anthropicStream());
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const rt = start("remote-agent", home);
+  try {
+    const p = openParams("folder");
+    p.cwd = home;
+    p.session.model = "anthropic/" + model;
+    p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (gateway.address() as AddressInfo).port,
+      llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+    await rt.call("session.open", p);
+    const first = { id: "mail-1", senderId: "child-a", senderTitle: "A", kind: "completed" as const, text: "first finding" };
+    const second = { ...first, id: "mail-2", kind: "message" as const, text: "sibling follow-up" };
+    expect(await rt.call("session.teamMessage", { sessionId: "s", message: first })).toEqual({ accepted: true });
+    await vi.waitFor(() => expect(requests[0]).toContain("first finding"));
+    for (let i = 0; i < 2; i++) {
+      expect(await rt.call("session.teamMessage", { sessionId: "s", message: second, queueOnly: true, turnId: 1 })).toEqual({ accepted: true });
+    }
+    release();
+    await vi.waitFor(() => expect(requests[1]).toContain("sibling follow-up"));
+    expect(requests[1].match(/sibling follow-up/g)).toHaveLength(1);
+    await vi.waitFor(() => expect(rt.events.some(e => e.payload.kind === "status_changed" &&
+      e.payload.status === "idle" && e.payload.turnId === 1)).toBe(true));
+    const records = rt.lines.map(line => JSON.parse(line));
+    expect(records.filter(e => e.customType === "marisa-team-message").map(e => e.details.id)).toEqual(["mail-1", "mail-2"]);
+    expect(records.some(e => e.type === "message" && e.message.role === "user")).toBe(false);
+    await rt.call("session.close", { sessionId: "s" });
+    await rt.call("session.open", { ...p, initialJsonlLines: [...rt.lines] });
+    expect(await rt.call("session.teamMessage", { sessionId: "s", message: first })).toEqual({ accepted: true, recorded: true });
+    expect(requests).toHaveLength(2);
+  } finally {
+    release();
+    await rt.end();
+    gateway.closeAllConnections();
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 it("changes the model and mode of an in-flight classification over session RPC", async () => {
   const home = await mkdtemp(join(tmpdir(), "marisa-live-policy-"));
   const judges: string[] = [];

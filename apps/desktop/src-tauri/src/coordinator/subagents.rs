@@ -21,7 +21,11 @@ impl Core {
         );
         let pid = field(parent, "id")?;
         match action {
-            "create" => return self.start_child(parent, None, p).await,
+            "create" => return self.start_child(parent, None, p, None).await,
+            "members" => return self.team_members(pid),
+            "message" => {
+                return self.message_teammate(parent, field(p, "to")?, field(p, "prompt")?)
+            }
             "list" => {
                 let mut subagents = Vec::new();
                 for id in self
@@ -73,7 +77,7 @@ impl Core {
                     "messages":messages[start..].iter().map(|m|json!({"role":m.role,"text":m.content,"timestamp":m.timestamp})).collect::<Vec<_>>() }),
                 )
             }
-            "resume" => self.start_child(&direct_parent, Some(id), p).await,
+            "resume" => self.start_child(&direct_parent, Some(id), p, None).await,
             "pause" => {
                 let child = self.pause_subagent(id).await?;
                 Ok(json!({"subSession":child,"subSessionId":id,"folderAlias":alias,"paused":true}))
@@ -90,7 +94,7 @@ impl Core {
 
     pub async fn resume_subagent(self: &Arc<Self>, id: &str, options: &Value) -> Result<Value> {
         let (_, parent, _) = self.child_context(id)?;
-        Ok(self.start_child(&parent, Some(id), options).await?["subSession"].clone())
+        Ok(self.start_child(&parent, Some(id), options, None).await?["subSession"].clone())
     }
 
     async fn lock_resuming_child(&self, id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
@@ -100,11 +104,12 @@ impl Core {
         Ok(session_lock)
     }
 
-    async fn start_child(
+    pub(super) async fn start_child(
         self: &Arc<Self>,
         parent: &Value,
         existing: Option<&str>,
         p: &Value,
+        mail: Option<Value>,
     ) -> Result<Value> {
         let pid = field(parent, "id")?;
         let prompt = match existing {
@@ -183,6 +188,14 @@ impl Core {
                     .try_turn_lock(id)?
                     .context("subagent already working")?,
             );
+            if let Some(mail) = &mail {
+                if child["status"] == "paused" || !self.team_mail_pending(id, field(mail, "id")?)? {
+                    return Ok(
+                        json!({"subSession":child,"subSessionId":id,"status":child["status"]}),
+                    );
+                }
+                self.check_team_recipient(&child)?;
+            }
             let (tx, rx) = oneshot::channel();
             let stop = CancellationToken::new();
             let (ready, receiver) = watch::channel(false);
@@ -219,21 +232,24 @@ impl Core {
         let scheduled =
             json!({"subSession":child,"subSessionId":id,"folderAlias":alias,"status":"starting"});
         let prompt = prompt.to_owned();
+        let background = p["wait"] != true;
         let parent = parent.clone();
         let core = self.clone();
         let handle = tokio::spawn(async move {
-            let _turn = turn_lock;
+            let turn = turn_lock;
             let _cleanup = cleanup;
             let run = async {
                 if config != json!({}) {
                     ensure!(!stop.is_cancelled(), "Subagent aborted");
                     core.config_unless_cancelled(&id, config, &stop).await?;
                 }
-                ensure!(
-                    core.prompt_admitted(&id, &prompt, None, Default::default(), &stop, permit)
-                        .await?,
-                    "Prompt rejected"
-                );
+                let accepted = core
+                    .prompt_admitted(&id, &prompt, mail.as_ref(), &stop, permit)
+                    .await?;
+                if !accepted && mail.is_some() {
+                    return Ok(None);
+                }
+                ensure!(accepted, "Prompt rejected");
                 ready.send_replace(true);
                 let accepted = core.db.get(Sessions, &id)?;
                 if let Err(e) = core.stream(
@@ -244,12 +260,16 @@ impl Core {
                 }
                 tokio::select! { biased;
                     _ = stop.cancelled() => bail!("Subagent aborted"),
-                    reply = rx => Ok(reply.context("Subagent disconnected")?),
+                    reply = rx => Ok(Some(reply.context("Subagent disconnected")?)),
                 }
             };
-            let (mut summary, mut is_error) = run
-                .await
-                .unwrap_or_else(|e: anyhow::Error| (e.to_string(), true));
+            let outcome = run.await;
+            let skipped = matches!(outcome, Ok(None));
+            let (mut summary, mut is_error) = match outcome {
+                Ok(Some(result)) => result,
+                Ok(None) => (String::new(), false),
+                Err(error) => (error.to_string(), true),
+            };
             let pausing = core.pausing.lock();
             let child = core.db.get(Sessions, &id)?;
             let paused =
@@ -269,13 +289,31 @@ impl Core {
                 core.set_status(&id, status)?;
             }
             let child = core.db.get(Sessions, &id)?;
-            core.stream(&parent,json!({"kind":"subagent_completed","subSessionId":id,"folderAlias":alias,"summary":summary,"isError":is_error,"paused":paused}))?;
+            drop(pausing);
+            if background && !skipped && !paused && !stop.is_cancelled() {
+                if let Err(error) = core.enqueue_team_mail(
+                    &child,
+                    field(&parent, "id")?,
+                    if is_error { "failed" } else { "completed" },
+                    &summary,
+                ) {
+                    log::warn!("Could not queue completion for child {id}: {error:#}");
+                }
+            }
+            if !skipped {
+                core.stream(&parent,json!({"kind":"subagent_completed","subSessionId":id,"folderAlias":alias,"summary":summary,"isError":is_error,"paused":paused}))?;
+            }
             core.stream(&parent,json!({"kind":"subagent_updated","subSession":child,"folderAlias":alias,"summary":summary,"isError":is_error}))?;
+            drop(_cleanup);
+            drop(turn);
+            if !paused && !is_error && !stop.is_cancelled() {
+                core.wake_team_mail(&id);
+            }
             Ok(
                 json!({"subSession":child,"subSessionId":id,"folderAlias":alias,"summary":summary,"isError":is_error,"paused":paused,"status":status}),
             )
         });
-        if p["wait"] != true {
+        if background {
             return Ok(scheduled);
         }
         handle.await?

@@ -19,6 +19,7 @@ import {
   resolveSubagentTokenUsage,
   resolveSubagentWorkspace,
 } from "../subagents";
+import { sessionDisplayStatus, SessionDisplayStatus } from "../sessionActivity";
 import { ChatPane } from "../../components/ChatPane";
 import { SubagentDetailPanel } from "../../components/SubagentDetailPanel";
 import { SubagentFloatingWindow } from "../../components/SubagentFloatingWindow";
@@ -151,6 +152,21 @@ const folderMap = new Map<string, ProjectFolder>([
 const serverMap = new Map<string, SshServer>([[remoteServer.id, remoteServer]]);
 
 describe("subagents helpers", () => {
+  it("keeps every ancestor running until the last active descendant settles", () => {
+    const root = makeSession("root", { scope: "project", parentSessionId: null });
+    const parent = makeSession("parent", { parentSessionId: root.id });
+    const grandchild = makeSession("grandchild", { parentSessionId: parent.id, status: "waiting_approval" });
+    const sibling = makeSession("sibling", { parentSessionId: root.id, status: "starting" });
+    const side = makeSession("side", { scope: "folder", sessionKind: "side_chat", parentSessionId: root.id, status: "running" });
+    const records = [root, parent, grandchild, sibling, side];
+    expect(sessionDisplayStatus(records)(root)).toBe("running");
+    expect(sessionDisplayStatus(records)(parent)).toBe("running");
+    grandchild.status = "idle";
+    expect(sessionDisplayStatus(records)(root)).toBe("running");
+    expect(sessionDisplayStatus(records)(parent)).toBe("idle");
+    sibling.status = "paused";
+    expect(sessionDisplayStatus(records)(root)).toBe("idle");
+  });
   it("collects direct and nested descendant subagents in pre-order and guards against cycles", () => {
     const childA: SubagentRunSummary = {
       subSession: makeSession("sub-a", { title: "Worker A", parentSessionId: "root-1" }),
@@ -648,8 +664,7 @@ describe("ChatPane subagent layout", () => {
       completed: true,
     };
 
-    const html = renderToStaticMarkup(
-      React.createElement(ChatPane, {
+    const pane = React.createElement(ChatPane, {
         session: mainSession,
         recentSessions: [mainSession],
         messages: [
@@ -703,8 +718,8 @@ describe("ChatPane subagent layout", () => {
         onOpenTasksBoard: () => {},
         onOpenSettings: () => {},
         onOpenGlobalTokenStats: () => {},
-      })
-    );
+      });
+    const html = renderToStaticMarkup(pane);
 
     expect(html).toContain("主 Agent 的结论输出");
     expect(html).toContain("代码分析子Agent");
@@ -712,5 +727,12 @@ describe("ChatPane subagent layout", () => {
     expect(html).toContain("5.6K tok");
     expect(html).toContain("已完成");
     expect(html).not.toContain("LONG_SUBAGENT_SUMMARY_SHOULD_NOT_RENDER_IN_CHAT_PANE");
+    const nested = makeSession("nested", { parentSessionId: subRun.subSession.id, status: "running" });
+    const display = sessionDisplayStatus([mainSession, subRun.subSession, nested]);
+    const working = renderToStaticMarkup(React.createElement(SessionDisplayStatus.Provider, { value: display }, pane));
+    expect(working).toContain("<span>运行中</span>");
+    expect(working).toContain('title="停止"');
+    expect(working).toContain('aria-label="发送"');
+
   });
 });

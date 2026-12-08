@@ -57,6 +57,9 @@ pub fn run() {
             )?;
             let reaper = core.clone();
             tauri::async_runtime::spawn(async move {
+                if let Err(error) = reaper.recover_team_mail() {
+                    log::warn!("Could not recover team mail: {error:#}");
+                }
                 reaper.start_reaper();
                 reaper.start_update_checker();
             });

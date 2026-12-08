@@ -87,6 +87,8 @@ function replayForkMainContext(entries: readonly FileEntry[]): string | null {
 interface Live {
   pi: AgentSession;
   acceptingQueue: boolean;
+  queuedTeamMail: Set<string>;
+  recordedTeamMail: Set<string>;
   activeTurn(): number | undefined;
   workspaceHandle?: WorkspaceSkillHandle;
   workspaceSkills: Map<string, WorkspaceSkillRef>;
@@ -126,7 +128,7 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, modelProxy: mode === "local-sidecar", agentTools: true, serverBash: true, sideChat: true, contextUsage: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, modelProxy: mode === "local-sidecar", agentTools: true, teamMail: true, serverBash: true, sideChat: true, contextUsage: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar" }),
       "runtime.testMcpServer": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "MCP connection tests require a local sidecar");
         const test = testMcpConnection(p, this.agentDir, () => this.runtime(), this.mcpShutdown.signal);
@@ -141,6 +143,7 @@ export class SessionHub {
       "runtime.generateSessionTitle": p => this.generateTitle(p),
       "session.open": p => this.open(p),
       "session.prompt": p => this.withSession(p.sessionId, live => this.prompt(live, p)),
+      "session.teamMessage": p => this.withSession(p.sessionId, live => this.teamMessage(live, p)),
       "session.steer": (p: QueueInput) => this.withSession(p.sessionId, async live => this.queue(live, p.text, "steer", p.turnId)),
       "session.followUp": (p: QueueInput) => this.withSession(p.sessionId, async live => this.queue(live, p.text, "followUp", p.turnId)),
       "session.abort": p => this.withSession(p.sessionId, async ({ pi }) => {
@@ -558,7 +561,12 @@ export class SessionHub {
         const next = nextContext();
         if (next) emit({ kind: "context_updated", ...next });
       };
-      const live = { pi, params, approval, questions, flush, emit, nextContext, emitContext, beginPrompt, reportPromptError, acceptingQueue: false, activeTurn: () => turnId, workspaceHandle, workspaceSkills, userSkills };
+      const recordedTeamMail = new Set<string>();
+      for (const entry of manager.getBranch()) {
+        if (entry.type === "custom_message" && entry.customType === "marisa-team-message" &&
+            isRecord(entry.details) && typeof entry.details.id === "string") recordedTeamMail.add(entry.details.id);
+      }
+      const live = { pi, queuedTeamMail: new Set<string>(), recordedTeamMail, params, approval, questions, flush, emit, nextContext, emitContext, beginPrompt, reportPromptError, acceptingQueue: false, activeTurn: () => turnId, workspaceHandle, workspaceSkills, userSkills };
       pi.subscribe(event => {
         // Pi drains its queues before agent_end and may run post-turn handlers
         // before isIdle changes. Input arriving in that interval needs a resume.
@@ -576,11 +584,17 @@ export class SessionHub {
           if (result) return translate({ ...event, result, isError: false });
         }
         if (event.type === "agent_settled") {
+          live.queuedTeamMail.clear();
           if (promptFinished) pendingSettlement = event;
           else if (turnId !== undefined) settle(event);
         } else translate(event);
         if (event.type === "message_end") {
           const message = event.message;
+          if (message.role === "custom" && message.customType === "marisa-team-message" &&
+              isRecord(message.details) && typeof message.details.id === "string") {
+            live.recordedTeamMail.add(message.details.id);
+            live.queuedTeamMail.delete(message.details.id);
+          }
           const requestSig = message.role === "assistant" ? requestSignature : undefined;
           if (message.role === "assistant") requestSignature = undefined;
           const usage = message.role === "assistant" && message.usage ? calculateContextTokens(message.usage) : 0;
@@ -626,6 +640,48 @@ export class SessionHub {
     text = expandSkillPrompt(text, live.workspaceHandle, live.workspaceSkills, live.userSkills);
     pi.agent[behavior]({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
     return { accepted: true };
+  }
+
+  private async teamMessage(live: Live, p: Methods["session.teamMessage"]["params"]) {
+    if (live.params.session.sessionKind === "side_chat") throw new RpcError(-32602, "Side Chat is read-only");
+    const { pi } = live;
+    const mail = p.message;
+    if (!mail?.id || !mail.senderId || typeof mail.text !== "string") throw new RpcError(-32602, "Invalid team message");
+    if (live.recordedTeamMail.has(mail.id)) return { accepted: true, recorded: true };
+    if (live.queuedTeamMail.has(mail.id)) return { accepted: true };
+    const custom = { customType: "marisa-team-message", details: mail, display: false,
+      content: "Agent team update\n" + JSON.stringify(mail) };
+    if (!p.queueOnly) {
+      this.updateApprovalModel(live, p.smartApprovalModel);
+      await this.applyTurnSettings(live, p);
+    }
+    if (live.acceptingQueue && pi.agent.state.isStreaming) {
+      if (p.turnId !== undefined && p.turnId !== live.activeTurn()) return { accepted: false };
+      live.queuedTeamMail.add(mail.id);
+      pi.agent.steer({ role: "custom", ...custom, timestamp: Date.now() });
+      return { accepted: true };
+    }
+    if (p.queueOnly || !pi.isIdle) return { accepted: false };
+
+    // Acknowledge admission on agent_start so a sender never waits for the recipient's tools.
+    return new Promise<{ accepted: boolean }>((resolve, reject) => {
+      const finish = live.beginPrompt();
+      const unsubscribe = pi.subscribe(event => {
+        if (event.type === "agent_start") resolve({ accepted: true });
+      });
+      live.queuedTeamMail.add(mail.id);
+      void pi.sendCustomMessage(custom, { triggerTurn: true }).then(() => {
+        finish();
+        resolve({ accepted: true });
+      }, error => {
+        finish(error instanceof Error ? error.message : String(error));
+        reject(error);
+      }).finally(() => {
+        live.queuedTeamMail.delete(mail.id);
+        unsubscribe();
+        live.flush();
+      });
+    });
   }
 
   private async applyTurnSettings({ pi, params }: Live,

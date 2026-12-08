@@ -1,3 +1,4 @@
+import { SessionDisplayStatus } from "../lib/sessionActivity";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
@@ -340,11 +341,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const matchesText = (text: string) =>
     !normalizedQuery || text.toLowerCase().includes(normalizedQuery);
 
+  const displayStatus = React.useContext(SessionDisplayStatus);
   const renderSessionRow = (projectId: string, s: AgentSessionRecord) => {
     const active = s.id === activeSessionId;
     const pendingApprovalCount = approvalCountByRoot.get(s.id) ?? 0;
     const pendingQuestionCount = questionCountByRoot.get(s.id) ?? 0;
-    const running = s.status === "running" || s.status === "starting";
+    const running = displayStatus(s) === "running" || s.status === "starting";
     const recapping = Boolean(recappingTitleBySession?.[s.id]);
     const editing = editingSessionId === s.id;
     const modelTag = shortModelLabel(s.model);
@@ -653,7 +655,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         : undefined;
     const hasActiveSession = folderSessions.some((s) => s.id === activeSessionId);
     const hasRunning = folderSessions.some(
-      (s) => s.status === "running" || s.status === "starting"
+      (s) => displayStatus(s) === "running" || s.status === "starting"
     );
 
     return (

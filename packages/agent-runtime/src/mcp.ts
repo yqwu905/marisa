@@ -15,6 +15,7 @@ import {
 import {
   createDefaultTransport, McpOAuthCredentialStore, McpServerConnection,
 } from "../node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/runtime.js";
+import { runtimeFetch } from "./net.js";
 import { isRecord } from "./rpc-transport.js";
 
 export const mcpToolPatterns = ["tool_search", "mcp__*", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
@@ -44,7 +45,7 @@ function globalServerConfig(name: string, raw: unknown, agentDir: string) {
   return config;
 }
 
-export function redirectSafeFetch(): McpFetch {
+export function redirectSafeFetch(base: McpFetch = fetch): McpFetch {
   return async (input, init = {}) => {
     let url = new URL(input);
     const initialOrigin = url.origin;
@@ -53,7 +54,7 @@ export function redirectSafeFetch(): McpFetch {
     // and omits init.signal during OAuth token refresh so rotated refresh tokens are saved.
     const request = { ...init, headers, redirect: "manual" as const };
     for (let redirects = 0; ; redirects++) {
-      const response = await fetch(url, request);
+      const response = await base(url, request);
       const location = response.headers.get("location");
       const status = response.status;
       if (location === null || ![301, 302, 303, 307, 308].includes(status)) return response;
@@ -77,7 +78,11 @@ export function redirectSafeFetch(): McpFetch {
 
 // Shutdown may race Pi's initialize handshake. Close the transport immediately and
 // let every caller await the same process-group cleanup, including its SIGKILL escalation.
-function abortableTransport(signal: AbortSignal, ...args: Parameters<typeof createDefaultTransport>) {
+function abortableTransport(
+  signal: AbortSignal,
+  fetchMcp: McpFetch,
+  ...args: Parameters<typeof createDefaultTransport>
+) {
   signal.throwIfAborted();
   const [entry, , authProvider] = args;
   const transport = "url" in entry.config
@@ -85,7 +90,7 @@ function abortableTransport(signal: AbortSignal, ...args: Parameters<typeof crea
         url: entry.config.url,
         headers: resolveHeadersOrThrow(entry.config.headers, `MCP server "${entry.name}"`),
         authProvider,
-        fetch: redirectSafeFetch(),
+        fetch: redirectSafeFetch(fetchMcp),
       })
     : createDefaultTransport(...args);
   const close = transport.close.bind(transport);
@@ -126,17 +131,17 @@ export function loadGlobalMcpConfig(path: string, agentDir: string): LoadedMcpCo
   return result;
 }
 
-export function mcpExtensions(agentDir: string, shutdown: AbortSignal, configPath?: string | null) {
+export function mcpExtensions(agentDir: string, shutdown: AbortSignal, configPath?: string | null, fetchMcp: McpFetch = runtimeFetch()) {
   return [createToolSearchExtension(), createMcpExtension({
     loadConfig: () => loadGlobalMcpConfig(configPath ?? join(agentDir, "mcp.json"), agentDir),
-    createTransport: (...args) => abortableTransport(shutdown, ...args),
+    createTransport: (...args) => abortableTransport(shutdown, fetchMcp, ...args),
     logPath: join(agentDir, "mcp.log"), credentials: credentials(agentDir),
   })];
 }
 
 type TestParams = RuntimeRpcMethods["runtime.testMcpServer"]["params"];
 
-export async function testMcpConnection(params: TestParams, agentDir: string, getRuntime: () => Promise<ModelRuntime>, shutdown: AbortSignal): Promise<McpConnectionTestResult> {
+export async function testMcpConnection(params: TestParams, agentDir: string, getRuntime: () => Promise<ModelRuntime>, shutdown: AbortSignal, fetchMcp: McpFetch = runtimeFetch()): Promise<McpConnectionTestResult> {
   const started = Date.now();
   const { name } = params;
   const result: McpConnectionTestResult = { name, status: "failed", tools: [], hasResources: false, durationMs: 0 };
@@ -153,7 +158,7 @@ export async function testMcpConnection(params: TestParams, agentDir: string, ge
       cwd: agentDir, credentials: credentials(agentDir),
       providerToken: async provider => (await (await getRuntime()).getAuth(provider))?.auth.apiKey,
       createTransport: (...args) => {
-        const transport = abortableTransport(signal, ...args);
+        const transport = abortableTransport(signal, fetchMcp, ...args);
         if ("stderr" in transport) stderr = () => String(transport.stderr ?? "").trim().slice(-2000);
         return transport;
       },

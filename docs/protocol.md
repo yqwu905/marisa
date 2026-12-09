@@ -23,6 +23,7 @@ When Rust Core connects to an SSH server with `proxyEnabled: true`:
 3. Rust passes `RemoteProxyConfig` in `session.open`:
    - `httpProxyUrl`: `"http://127.0.0.1:<P_proxy>"`
    - `proxyBashEnabled`: boolean (if `true`, Agent Runtime injects `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` via `createBashTool` `spawnHook`).
+   - `fetchProxyUrl`: `"http://marisa:<T_forward>@127.0.0.1:<P_proxy>"`. Outbound HTTP the runtime issues itself — `web_search` and streamable-HTTP MCP servers — must go through this loopback forward proxy. The runtime never resolves proxies on its own: Bun passes it as `fetch`'s `proxy` option and Node installs an undici dispatcher. Local sidecar sessions receive the same field from the desktop's default upstream proxy settings (system or custom); a `direct` mode sends no `fetchProxyUrl`.
    - `llmGatewayUrl`: `"http://127.0.0.1:<P_gateway>"`
    - `llmGatewayToken`: `"<T_conn>"`
 4. In `remote-agent` mode:

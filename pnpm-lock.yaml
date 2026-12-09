@@ -110,6 +110,9 @@ importers:
       typebox:
         specifier: ^1.1.38
         version: 1.4.7
+      undici:
+        specifier: ^8.12.4
+        version: 8.12.4
     devDependencies:
       '@types/node':
         specifier: ^24.0.0

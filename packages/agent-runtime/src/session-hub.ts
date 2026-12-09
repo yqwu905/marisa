@@ -16,6 +16,7 @@ import type { MessageTokenUsage, RuntimeRpcMethods, SessionContextUsage, Session
 import { ApprovalPolicy, guardedTools, modelClassifier } from "./approval.js";
 import { HostClient } from "./host-client.js";
 import { isExtensionTool, mcpExtensions, mcpToolPatterns, testMcpConnection } from "./mcp.js";
+import { runtimeFetch } from "./net.js";
 import { CodexLogin } from "./codex-login.js";
 import { contextInputs, measureContextUsage, modelContextWindow, modelId, recordContextInputs } from "./context-usage.js";
 import { orientation } from "./prompt.js";
@@ -132,7 +133,7 @@ export class SessionHub {
       "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, modelProxy: mode === "local-sidecar", agentTools: true, teamMail: true, serverBash: true, sideChat: true, contextUsage: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar" }),
       "runtime.testMcpServer": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "MCP connection tests require a local sidecar");
-        const test = testMcpConnection(p, this.agentDir, () => this.runtime(), this.mcpShutdown.signal);
+        const test = testMcpConnection(p, this.agentDir, () => this.runtime(), this.mcpShutdown.signal, runtimeFetch(p.fetchProxyUrl));
         this.mcpTests.add(test);
         return test.finally(() => this.mcpTests.delete(test));
       },
@@ -295,6 +296,9 @@ export class SessionHub {
       throw new RpcError(-32602, "Folder sessions require an absolute directory");
     }
     const remote = this.mode === "remote-agent";
+    // Rust resolves the desktop proxy chain and passes its loopback forward proxy here;
+    // web search and MCP servers must never fall back to a direct connection behind it.
+    const webFetch = runtimeFetch(proxyConfig?.fetchProxyUrl);
     const runtime = await this.runtime(proxyConfig);
     syncCustomModels(runtime, params.customModelGateway ?? null);
     const modelName = params.effectiveModel !== undefined ? params.effectiveModel : session.model || context.project.defaultModel;
@@ -395,7 +399,7 @@ export class SessionHub {
       const initialTodos = replayFromBranch(entries);
       const inheritedMainContext = replayForkMainContext(manager.getBranch());
       const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn, guarded, readOnly)];
-      if (!readOnly && params.webSearchProvider) tools.push(webSearchTool(params.webSearchProvider, guarded));
+      if (!readOnly && params.webSearchProvider) tools.push(webSearchTool(params.webSearchProvider, guarded, webFetch));
       if (!readOnly) tools.push(questions.tool(this.host, {
         sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
       }, currentTurn));
@@ -458,7 +462,7 @@ export class SessionHub {
           return { skills: [...merged.values()], diagnostics };
         },
         noExtensions: true, noThemes: true, noSkills: remote || !!skillsConfig, noPromptTemplates: remote,
-        extensionFactories: [...(mcp ? mcpExtensions(this.agentDir, this.mcpShutdown.signal, params.mcpConfig?.configPath) : []), extension => {
+        extensionFactories: [...(mcp ? mcpExtensions(this.agentDir, this.mcpShutdown.signal, params.mcpConfig?.configPath, webFetch) : []), extension => {
           const todos = todoTool(initialTodos, details => {
             extension.appendEntry("rpiv-todo-state", details);
             flush();

@@ -80,6 +80,7 @@ pub struct Node {
     exited: Option<watch::Receiver<bool>>,
     generation: String,
     local_model_gateway: OnceCell<(String, String)>,
+    local_fetch_proxy: OnceCell<Option<String>>,
 }
 // Tracks the bytes this runtime has seen, including exactly one LF per appended entry.
 struct HistoryDigest {
@@ -1075,6 +1076,7 @@ impl Core {
             supports_context_usage,
             last_used: Mutex::new(Instant::now()),
             local_model_gateway: OnceCell::new(),
+            local_fetch_proxy: OnceCell::new(),
         });
         self.nodes.lock().insert(key, n.clone());
         self.watch_node_disconnect(host, &n);
@@ -2036,12 +2038,14 @@ impl Core {
     ) -> Result<McpConnectionTestResult> {
         let config = self.mcp_settings.resolve_test_config(&input)?;
         let node = self.node("local", false).await?;
+        let fetch_proxy_url = self.local_fetch_proxy(&node).await?;
         let response = node
             .peer
             .request(
                 "runtime.testMcpServer",
                 json!({
                     "name": input.name, "config": config, "configPath": self.mcp_settings.path,
+                    "fetchProxyUrl": fetch_proxy_url,
                 }),
             )
             .await
@@ -2133,6 +2137,51 @@ impl Core {
             "llmGatewayUrl": url, "llmGatewayToken": token, "providers": providers,
             "proxyBuiltin": proxy_builtin,
         }))
+    }
+
+    /// Loopback forward proxy the local runtime uses for its own HTTP (web search, MCP
+    /// servers). Rust owns proxy resolution, so a direct connection never leaves the box
+    /// when the desktop is configured to reach the network through a proxy. Built once per
+    /// node so `session.open` keeps a stable `proxyConfig` across reopens.
+    async fn local_fetch_proxy(self: &Arc<Self>, node: &Node) -> Result<Option<String>> {
+        let url = node
+            .local_fetch_proxy
+            .get_or_try_init(|| async {
+                let (mode, upstream) = {
+                    let settings = self.settings.lock();
+                    (
+                        settings.default_upstream_proxy_mode.clone(),
+                        settings.default_upstream_proxy_url.clone(),
+                    )
+                };
+                if mode == ProxyMode::Direct {
+                    return Ok(None);
+                }
+                let closed = node.peer.closed();
+                let proxy = Arc::new(crate::proxy::Proxy::new(
+                    &mode,
+                    upstream.as_deref(),
+                    &dirs::home_dir().context("missing home")?,
+                    closed.clone(),
+                )?);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let url = proxy.forward_url(u32::from(listener.local_addr()?.port()));
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = closed.cancelled() => break,
+                            connection = listener.accept() => {
+                                let Ok((stream, _)) = connection else { break };
+                                tokio::spawn(proxy.clone().serve(stream, false));
+                            }
+                        }
+                    }
+                });
+                Ok::<_, anyhow::Error>(Some(url))
+            })
+            .await?;
+        Ok(url.clone())
     }
 
     fn check_container(
@@ -2446,21 +2495,36 @@ impl Core {
             .as_str()
             .map(|s| self.db.get(Tasks, s))
             .transpose()?;
-        let mut proxy = node.remote.as_ref().and_then(|r| r.proxy.clone());
+        let mut proxy = match node.remote.as_ref() {
+            Some(remote) => remote.proxy.clone(),
+            None => self
+                .local_fetch_proxy(&node)
+                .await?
+                .map(|url| RemoteProxyConfig {
+                    http_proxy_url: None,
+                    proxy_bash_enabled: false,
+                    fetch_proxy_url: Some(url),
+                    llm_gateway_url: None,
+                    llm_gateway_token: None,
+                    available_models: None,
+                }),
+        };
         if let Some(p) = &mut proxy {
-            let catalog = stop
-                .run_until_cancelled(node.peer.request("runtime.listModels", json!({})))
-                .await
-                .context("Delegation aborted")??;
-            let models = serde_json::from_value(catalog["models"].clone())?;
-            p.available_models = Some(
-                stop.run_until_cancelled(crate::proxy::hydrate_catalog(
-                    models,
-                    &dirs::home_dir().context("missing home")?,
-                ))
-                .await
-                .context("Delegation aborted")??,
-            );
+            if node.remote.is_some() {
+                let catalog = stop
+                    .run_until_cancelled(node.peer.request("runtime.listModels", json!({})))
+                    .await
+                    .context("Delegation aborted")??;
+                let models = serde_json::from_value(catalog["models"].clone())?;
+                p.available_models = Some(
+                    stop.run_until_cancelled(crate::proxy::hydrate_catalog(
+                        models,
+                        &dirs::home_dir().context("missing home")?,
+                    ))
+                    .await
+                    .context("Delegation aborted")??,
+                );
+            }
         }
         let project_record = self.db.get(Projects, project)?;
         let (model, thinking) = self.effective_settings(&s, &project_record)?;
@@ -7076,6 +7140,7 @@ pub(super) mod tests {
                 generation,
                 peer,
                 local_model_gateway: OnceCell::new(),
+                local_fetch_proxy: OnceCell::new(),
             }),
         );
         let (r, w) = tokio::io::split(runtime);
@@ -7678,6 +7743,7 @@ pub(super) mod tests {
                     last_used: Mutex::new(Instant::now()),
                     exited: Some(exited),
                     local_model_gateway: OnceCell::new(),
+                    local_fetch_proxy: OnceCell::new(),
                 }),
             );
             let observe = async {

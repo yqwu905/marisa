@@ -1264,20 +1264,23 @@ async fn run_inner(method: &str, fault: SetupFault) -> Result<()> {
     );
     assert!(remote.contained("/work", "link").await.is_err());
     let config = remote.proxy.as_ref().unwrap();
-    let gateway_port = if bash {
-        let url = reqwest::Url::parse(config.http_proxy_url.as_deref().unwrap())?;
-        assert_eq!(url.username(), "marisa");
-        let password = url.password().unwrap();
-        assert_eq!(hex::decode(password)?.len(), 32);
-        assert_ne!(Some(password), config.llm_gateway_token.as_deref());
-        assert_eq!(url.port(), Some(45001));
-        assert_eq!(state.lock().ports, vec![45001, 45002]);
-        45002
+    // The first forward tunnel carries the runtime's own HTTP; bash reuses it when enabled.
+    let fetch = reqwest::Url::parse(config.fetch_proxy_url.as_deref().unwrap())?;
+    assert_eq!(fetch.username(), "marisa");
+    let password = fetch.password().unwrap();
+    assert_eq!(hex::decode(password)?.len(), 32);
+    assert_ne!(Some(password), config.llm_gateway_token.as_deref());
+    assert_eq!(fetch.port(), Some(45001));
+    assert_eq!(state.lock().ports, vec![45001, 45002]);
+    if bash {
+        assert_eq!(
+            config.http_proxy_url.as_deref(),
+            config.fetch_proxy_url.as_deref()
+        );
     } else {
         assert!(config.http_proxy_url.is_none());
-        assert_eq!(state.lock().ports, vec![45001]);
-        45001
-    };
+    }
+    let gateway_port = 45002;
     assert_eq!(config.llm_gateway_token.as_ref().unwrap().len(), 64);
     let ssh_handle = state.lock().handle.clone().unwrap();
     let mut gateway = ssh_handle

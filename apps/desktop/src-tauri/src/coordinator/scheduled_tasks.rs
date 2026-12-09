@@ -677,6 +677,7 @@ mod tests {
                 exited: None,
                 generation: "gen-local".into(),
                 local_model_gateway: OnceCell::new(),
+                local_fetch_proxy: tokio::sync::OnceCell::new(),
             }),
         );
 
@@ -920,6 +921,7 @@ mod tests {
                 exited: None,
                 generation: "gen-busy".into(),
                 local_model_gateway: OnceCell::new(),
+                local_fetch_proxy: tokio::sync::OnceCell::new(),
             }),
         );
         core.bindings.lock().insert(

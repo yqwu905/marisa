@@ -1277,6 +1277,9 @@ pub struct RemoteProxyConfig {
     pub proxy_bash_enabled: bool,
     pub llm_gateway_url: Option<String>,
     pub llm_gateway_token: Option<String>,
+    /// Loopback forward proxy for the runtime's own HTTP (web search, MCP servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_proxy_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_models: Option<Vec<ModelCatalogItem>>,
 }

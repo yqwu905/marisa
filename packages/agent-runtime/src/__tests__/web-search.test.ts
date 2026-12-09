@@ -1,6 +1,6 @@
 import type { CallToolResult, McpFetch } from "@earendil-works/pi-mcp";
 import { expect, it, vi } from "vitest";
-import { searchWeb } from "../tools/web-search.js";
+import { searchWeb, webSearchTool } from "../tools/web-search.js";
 
 const url = "https://example.org/docs";
 const hit = { url, title: "Documentation", snippets: ["Search excerpt"], excerpts: ["Search excerpt"] };
@@ -53,4 +53,40 @@ it("does not send invalid or canceled queries", async () => {
   await expect(searchWeb("parallel", "  ", undefined, fetchMcp)).rejects.toThrow("requires a query");
   await expect(searchWeb("parallel", query, controller.signal, fetchMcp)).rejects.toThrow("Canceled");
   expect(fetchMcp).not.toHaveBeenCalled();
+});
+
+it("reports an unroutable provider as a connect failure instead of a search timeout", async () => {
+  const refused: McpFetch = async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:9"); };
+  await expect(searchWeb("exa", query, undefined, refused)).rejects.toThrow(/Exa web search could not connect: connect ECONNREFUSED/);
+  const hanging: McpFetch = (_url, request) => new Promise((_resolve, reject) => {
+    request?.signal?.addEventListener("abort", () => reject(request.signal?.reason), { once: true });
+  });
+  await expect(searchWeb("exa", query, undefined, hanging, { connectTimeoutMs: 20 }))
+    .rejects.toThrow("Exa web search could not connect. Check the network or proxy settings.");
+});
+
+it("keeps a slow search inside its own budget after a successful handshake", async () => {
+  const fetchMcp: McpFetch = async (_url, request) => {
+    const { id, method } = JSON.parse(String(request?.body));
+    if (method === "initialize") return Response.json({ jsonrpc: "2.0", id, result: {
+      protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" },
+    } });
+    if (method === "notifications/initialized") return new Response(null, { status: 202 });
+    return new Promise((_resolve, reject) => {
+      request?.signal?.addEventListener("abort", () => reject(request.signal?.reason), { once: true });
+    });
+  };
+  await expect(searchWeb("parallel", query, undefined, fetchMcp, { callTimeoutMs: 20 }))
+    .rejects.toThrow("Parallel web search timed out.");
+});
+
+it("searches through the fetch supplied by the session", async () => {
+  const { calls, fetchMcp } = server({ content: [{ type: "text", text: `Title: Documentation\nURL: ${url}\nSearch excerpt` }] });
+  const guarded = (<T,>(definition: T) => definition) as unknown as Parameters<typeof webSearchTool>[1];
+  const tool = webSearchTool("exa", guarded, fetchMcp) as unknown as {
+    execute(id: string, params: { query: string }, signal?: AbortSignal): Promise<{ content: Array<{ type: string; text: string }> }>;
+  };
+  const result = await tool.execute("call-1", { query }, undefined);
+  expect(calls).toHaveLength(1);
+  expect(result.content[0]).toEqual({ type: "text", text: expect.stringContaining(url) });
 });

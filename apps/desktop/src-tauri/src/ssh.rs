@@ -886,18 +886,18 @@ impl Remote {
                         server.upstream_proxy_url.as_deref(),
                     )?,
                 );
-                let http_proxy_url = if server.proxy_bash_enabled {
-                    let port = during_setup(stop, client.tcpip_forward("127.0.0.1", 0)).await?;
-                    routes.write().insert(port, (proxy.clone(), false));
-                    Some(proxy.forward_url(port))
-                } else {
-                    None
-                };
+                // One forward tunnel serves bash and the runtime's own HTTP; the latter
+                // needs it even when bash proxy injection is off.
+                let port = during_setup(stop, client.tcpip_forward("127.0.0.1", 0)).await?;
+                routes.write().insert(port, (proxy.clone(), false));
+                let forward = proxy.forward_url(port);
+                let http_proxy_url = server.proxy_bash_enabled.then(|| forward.clone());
                 let b = during_setup(stop, client.tcpip_forward("127.0.0.1", 0)).await?;
                 routes.write().insert(b, (proxy.clone(), true));
                 Some(RemoteProxyConfig {
                     http_proxy_url,
                     proxy_bash_enabled: server.proxy_bash_enabled,
+                    fetch_proxy_url: Some(forward),
                     llm_gateway_url: Some(format!("http://127.0.0.1:{b}")),
                     llm_gateway_token: Some(proxy.token().into()),
                     available_models: None,
@@ -1272,6 +1272,7 @@ pub(crate) async fn exec_bash_direct<G>(
             Some(RemoteProxyConfig {
                 http_proxy_url: Some(url),
                 proxy_bash_enabled: true,
+                fetch_proxy_url: None,
                 llm_gateway_url: None,
                 llm_gateway_token: None,
                 available_models: None,
@@ -2055,6 +2056,7 @@ mod bash_script_tests {
         let proxy = RemoteProxyConfig {
             http_proxy_url: Some("http://proxy.test/it's-a-path".into()),
             proxy_bash_enabled: true,
+            fetch_proxy_url: None,
             llm_gateway_token: Some("secret-test-value".into()),
             llm_gateway_url: None,
             available_models: None,

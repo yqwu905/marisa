@@ -75,13 +75,16 @@ export type JsonRpcMessage =
   | JsonRpcFailure;
 
 /**
- * Proxy & LLM Gateway runtime parameters passed by Rust Control Plane to a remote marisa-agent.
+ * Proxy & LLM Gateway runtime parameters passed by Rust Control Plane to a marisa-agent,
+ * locally or over SSH.
  */
 export interface RemoteProxyConfig {
   /** Local loopback proxy URL on the SSH server, e.g. http://127.0.0.1:43210 */
   httpProxyUrl: string | null;
   /** Inject HTTP_PROXY/HTTPS_PROXY into bash subprocesses */
   proxyBashEnabled: boolean;
+  /** Loopback forward proxy for the runtime's own HTTP (web search, MCP servers) */
+  fetchProxyUrl?: string | null;
   /** Local loopback LLM Gateway base URL on the SSH server, e.g. http://127.0.0.1:43211 */
   llmGatewayUrl: string | null;
   /** Ephemeral per-connection bearer token accepted by Rust Local LLM Gateway (NOT a real API key!) */
@@ -145,6 +148,8 @@ export interface RuntimeRpcMethods {
       /** Raw Pi mcp.json server entry object (stdio or streamable HTTP). */
       config: Record<string, unknown>;
       configPath?: string | null;
+      /** Loopback forward proxy for the probe's HTTP transport. */
+      fetchProxyUrl?: string | null;
     };
     result: McpConnectionTestResult;
   };

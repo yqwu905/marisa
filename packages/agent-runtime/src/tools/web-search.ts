@@ -3,6 +3,7 @@ import type { WebSearchProvider } from "@marisa/shared";
 import { Type } from "typebox";
 import type { guardedTools } from "../approval.js";
 import { redirectSafeFetch } from "../mcp.js";
+import { runtimeFetch } from "../net.js";
 import { isRecord } from "../rpc-transport.js";
 
 export const WEB_SEARCH_TOOL_NAME = "web_search";
@@ -10,7 +11,8 @@ export const WEB_SEARCH_TOOL_NAME = "web_search";
 const MAX_RESULTS = 5;
 const MAX_QUERY_LENGTH = 400;
 const MAX_OUTPUT_LENGTH = 12_000;
-const REQUEST_TIMEOUT_MS = 20_000;
+const CONNECT_TIMEOUT_MS = 8_000;
+const CALL_TIMEOUT_MS = 20_000;
 
 const providers = {
   you: {
@@ -26,6 +28,20 @@ const providers = {
     args: (query: string) => ({ objective: query, search_queries: [query] }),
   },
 } satisfies Record<WebSearchProvider, { label: string; url: string; tool: string; args(query: string): Record<string, unknown> }>;
+
+/** Tests shorten the two deadlines; production uses the constants above. */
+export interface SearchLimits {
+  connectTimeoutMs?: number;
+  callTimeoutMs?: number;
+}
+
+function within(deadline: AbortSignal, signal?: AbortSignal | null) {
+  return signal ? AbortSignal.any([deadline, signal]) : deadline;
+}
+
+function message(error: unknown) {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 300);
+}
 
 function textBlocks(result: CallToolResult) {
   return result.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n").trim();
@@ -53,47 +69,70 @@ function compactResults(structured: unknown): string | undefined {
   return sources.join("\n\n");
 }
 
-export async function searchWeb(provider: WebSearchProvider, input: string, signal?: AbortSignal, fetchMcp: McpFetch = redirectSafeFetch()) {
+export async function searchWeb(
+  provider: WebSearchProvider,
+  input: string,
+  signal?: AbortSignal,
+  fetchMcp: McpFetch = redirectSafeFetch(runtimeFetch()),
+  limits: SearchLimits = {},
+) {
   if (!Object.hasOwn(providers, provider)) throw new Error("Unknown web search provider");
   const target = providers[provider];
   const query = input.trim();
   if (!query || query.length > MAX_QUERY_LENGTH) throw new Error("Web search requires a query of 1–400 characters.");
 
-  const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  const request = signal ? AbortSignal.any([deadline, signal]) : deadline;
-  request.throwIfAborted();
-  const client = new McpClient({ name: "Marisa", version: "1.0.0", requestTimeoutMs: REQUEST_TIMEOUT_MS });
+  const connectDeadline = AbortSignal.timeout(limits.connectTimeoutMs ?? CONNECT_TIMEOUT_MS);
+  const connect = within(connectDeadline, signal);
+  connect.throwIfAborted();
+  // The transport reuses one fetch for the handshake and the tool call, so the deadline
+  // widens once the session exists. An unroutable provider then fails as a connect error
+  // instead of consuming the whole search budget.
+  const phase = { signal: connect };
+  const client = new McpClient({ name: "Marisa", version: "1.0.0", requestTimeoutMs: limits.callTimeoutMs ?? CALL_TIMEOUT_MS });
   try {
-    await client.connect(new StreamableHttpTransport({
-      url: target.url,
-      openGetStream: false,
-      maxMessageBytes: 512 * 1024,
-      fetch: (url, init = {}) => fetchMcp(url, {
-        ...init, signal: init.signal ? AbortSignal.any([request, init.signal]) : request,
-      }),
-    }));
-    const result = await client.callTool(target.tool, target.args(query), { signal: request });
-    if (result.isError) throw new Error(textBlocks(result) || "Search tool returned an error.");
-    const output = compactResults(result.structuredContent) ??
-      (textBlocks(result) || (result.structuredContent == null ? "" : JSON.stringify(result.structuredContent)));
-    const text = output.length > MAX_OUTPUT_LENGTH
-      ? output.slice(0, MAX_OUTPUT_LENGTH) + "\n[Results truncated]"
-      : output || "No web results found.";
-    return { text, provider: target.label };
-  } catch (error) {
-    signal?.throwIfAborted();
-    const message = error instanceof Error ? error.message : String(error);
-    if (deadline.aborted) throw new Error(`${target.label} web search timed out.`, { cause: error });
-    if ((error instanceof McpHttpError && error.status === 429) || /rate limit|too many requests|quota exceeded/i.test(message)) {
-      throw new Error(`${target.label} web search reached its free rate limit. Try again later or change the provider in Settings.`, { cause: error });
+    try {
+      await client.connect(new StreamableHttpTransport({
+        url: target.url,
+        openGetStream: false,
+        maxMessageBytes: 512 * 1024,
+        fetch: (url, init = {}) => fetchMcp(url, { ...init, signal: within(phase.signal, init.signal) }),
+      }));
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (connectDeadline.aborted) {
+        throw new Error(`${target.label} web search could not connect. Check the network or proxy settings.`, { cause: error });
+      }
+      throw new Error(`${target.label} web search could not connect: ${message(error)}`, { cause: error });
     }
-    throw new Error(`${target.label} web search failed: ${message.slice(0, 300)}`, { cause: error });
+    const deadline = AbortSignal.timeout(limits.callTimeoutMs ?? CALL_TIMEOUT_MS);
+    const request = within(deadline, signal);
+    phase.signal = request;
+    request.throwIfAborted();
+    try {
+      const result = await client.callTool(target.tool, target.args(query), { signal: request });
+      if (result.isError) throw new Error(textBlocks(result) || "Search tool returned an error.");
+      const output = compactResults(result.structuredContent) ??
+        (textBlocks(result) || (result.structuredContent == null ? "" : JSON.stringify(result.structuredContent)));
+      const text = output.length > MAX_OUTPUT_LENGTH
+        ? output.slice(0, MAX_OUTPUT_LENGTH) + "\n[Results truncated]"
+        : output || "No web results found.";
+      return { text, provider: target.label };
+    } catch (error) {
+      signal?.throwIfAborted();
+      const detail = message(error);
+      if (deadline.aborted) throw new Error(`${target.label} web search timed out.`, { cause: error });
+      if ((error instanceof McpHttpError && error.status === 429) || /rate limit|too many requests|quota exceeded/i.test(detail)) {
+        throw new Error(`${target.label} web search reached its free rate limit. Try again later or change the provider in Settings.`, { cause: error });
+      }
+      throw new Error(`${target.label} web search failed: ${detail}`, { cause: error });
+    }
   } finally {
     await client.close();
   }
 }
 
-export function webSearchTool(provider: WebSearchProvider, guarded: ReturnType<typeof guardedTools>) {
+export function webSearchTool(provider: WebSearchProvider, guarded: ReturnType<typeof guardedTools>, baseFetch: McpFetch = runtimeFetch()) {
+  const fetchMcp = redirectSafeFetch(baseFetch);
   return guarded({
     name: WEB_SEARCH_TOOL_NAME,
     label: WEB_SEARCH_TOOL_NAME,
@@ -104,7 +143,7 @@ export function webSearchTool(provider: WebSearchProvider, guarded: ReturnType<t
       query: Type.String({ minLength: 1, maxLength: MAX_QUERY_LENGTH, description: "A concise public web search query. Omit secrets and private context." }),
     }, { additionalProperties: false }),
     async execute(_id, { query }, signal) {
-      const result = await searchWeb(provider, query, signal);
+      const result = await searchWeb(provider, query, signal, fetchMcp);
       return { content: [{ type: "text", text: result.text }], details: { provider: result.provider } };
     },
   });

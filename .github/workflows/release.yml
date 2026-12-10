@@ -9,6 +9,14 @@ on:
       tag:
         description: "Release tag (e.g. v0.2.0)"
         required: true
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      commit:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -27,6 +35,8 @@ jobs:
       commit: ${{ steps.version.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Verify package versions
         id: version

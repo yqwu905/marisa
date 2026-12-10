@@ -23,7 +23,7 @@ When Rust Core connects to an SSH server with `proxyEnabled: true`:
 3. Rust passes `RemoteProxyConfig` in `session.open`:
    - `httpProxyUrl`: `"http://127.0.0.1:<P_proxy>"`
    - `proxyBashEnabled`: boolean (if `true`, Agent Runtime injects `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` via `createBashTool` `spawnHook`).
-   - `fetchProxyUrl`: `"http://marisa:<T_forward>@127.0.0.1:<P_proxy>"`. Outbound HTTP the runtime issues itself — `web_search` and streamable-HTTP MCP servers — must go through this loopback forward proxy. The runtime never resolves proxies on its own: Bun passes it as `fetch`'s `proxy` option and Node installs an undici dispatcher. Local sidecar sessions receive the same field from the desktop's default upstream proxy settings (system or custom); a `direct` mode sends no `fetchProxyUrl`.
+   - `fetchProxyUrl`: `"http://marisa:<T_forward>@127.0.0.1:<P_proxy>"`. Outbound HTTP the runtime issues itself — `web_fetch`, `web_search`, and streamable-HTTP MCP servers — goes through this loopback forward proxy. The runtime never resolves proxies on its own: Bun passes it as `fetch`'s `proxy` option and Node installs an undici dispatcher. Local sidecar sessions always receive `fetchProxyUrl` backed by Rust's `Proxy::forward` (including in `direct` mode), so Rust's `public_address` check blocks private, loopback, and link-local destinations across `direct`, `system`, and `custom` modes. `web_fetch` fails closed when `fetchProxyUrl` is absent.
    - `llmGatewayUrl`: `"http://127.0.0.1:<P_gateway>"`
    - `llmGatewayToken`: `"<T_conn>"`
 4. In `remote-agent` mode:
@@ -54,6 +54,7 @@ Project sessions run on the local sidecar. Folder and subagent sessions run in t
 | `session_read` | Read-only tool calling `host.session.read`. Reads a same-project session's metadata, `folderAlias`, `linkedTask`, `todos`, and paginated conversation context (`from`: `end`/`start`, `offset`, `maxMessages`, `maxChars`, `includeToolCalls`, `includeThinking`). Compacts wire prompt wrappers and enforces same-project isolation. Available in read-only Side Chats. |
 | `subagent` | Calls `host.subagent.{create,read,pause,resume,steer,list,members,message}`. The host binds the caller to its peer. Management actions operate on descendants. Members lists the current team tree. Message addresses another member by session ID, `parent` or `root`. Create accepts a folder ID or alias. Folder and subagent callers default to their own folder, and project callers supply a folder. The maximum depth is three below a root. |
 | `schedule_task` | Calls `host.schedule.{create,list,cancel}` (unavailable in read-only Side Chats). Persists per-session one-shot scheduled self-messages in SQLite `scheduled_tasks` with either relative `delaySeconds` or ISO-8601 `runAt`. When due, the host atomically marks the task `delivered` and enqueues a `kind: "scheduled"` message into `agent_mailbox` for delivery via `session.teamMessage` (waking idle sessions or steering active turns, and cancelling due tasks on archived/closed sessions). |
+| `web_fetch` | Available in all non-read-only Project Coordinator, folder, and subagent sessions regardless of whether `webSearchProvider` is configured (advertised as `webFetch: true` in `runtime.ping`). Fetches a public `http:` or `https:` URL through `proxyConfig.fetchProxyUrl` (failing closed if absent), manually following up to 5 HTTP/HTTPS redirects while stripping `Authorization`, `Cookie`, and `Proxy-Authorization` across origins. Streams up to 2 MiB raw, converts HTML to Markdown, passes through `text/plain`, `text/markdown`, and `application/json`, rejects unsupported binary content types, and supports `offset`/`maxChars` pagination returning final URL, HTTP status, content type, `truncated`, and `nextOffset`. Guarded by `ApprovalPolicy`. |
 
 The host rejects `host.server.bashTarget`, `host.server.bash` and `server_bash` approval requests from SSH peers for every target. Remote sessions use their native Pi `bash` on their own host.
 
@@ -81,7 +82,7 @@ For `server_bash`, the effective mode is the stricter of the session policy and 
 
 Implemented inside Pi extension `tool_call` hook:
 - Read-only tools (`read`, `grep`, `find`, `ls`, `server_list`, `server_get`, `project_*`, `folder_list`, `folder_get`, `session_list`, `session_read`, `task_list`, `task_get`, `memory_list`, `memory_read`) ALWAYS execute without blocking.
-- Mutating / shell tools (`bash`, `server_bash`, `write`, `edit`):
+- Mutating, shell, and external web tools (`bash`, `server_bash`, `write`, `edit`, `web_search`, `web_fetch`):
   - `auto`: Allow immediately.
   - `ask`: Call `host.approval.request` -> UI displays ApprovalCard -> allow or block with user reason.
   - `smart` (Model Auto-Approve, Codex-style):

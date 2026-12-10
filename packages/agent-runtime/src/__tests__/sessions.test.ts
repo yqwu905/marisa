@@ -2069,3 +2069,91 @@ it("persists request input signatures across standard chat reopens and invalidat
     await rm(home, { recursive: true, force: true });
   }
 }, 20000);
+
+it("exposes web_fetch across coordinator, local folder, and remote sessions without webSearchProvider, and omits it in read-only side chats", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-web-fetch-sessions-"));
+  const agent = join(home, "agent");
+  const cwd = join(home, "work");
+  await Promise.all([mkdir(agent, { recursive: true }), mkdir(cwd, { recursive: true })]);
+  const requests: Array<{ tools: Array<{ name: string }> }> = [];
+  const server = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    requests.push(JSON.parse(text));
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(anthropicStream());
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = (server.address() as AddressInfo).port;
+  await writeFile(join(agent, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl: "http://127.0.0.1:" + port } } }));
+  await writeFile(join(agent, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
+  const local = start("local-sidecar", home, { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: agent });
+  const remote = start("remote-agent", home, { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: agent });
+  try {
+    expect(await local.call("runtime.ping", {})).toMatchObject({ webFetch: true });
+    expect(await remote.call("runtime.ping", {})).toMatchObject({ webFetch: true });
+
+    // Project Coordinator without webSearchProvider
+    const coord = openParams("project");
+    coord.session.id = "coord";
+    coord.session.model = "anthropic/" + model;
+    coord.session.nodeHost = "local";
+    coord.session.approvalMode = "auto";
+    await local.call("session.open", coord);
+    await local.call("session.prompt", { sessionId: "coord", text: "Check tools" });
+    await vi.waitFor(() => expect(requests.length).toBe(1));
+    expect(requests[0].tools.map(t => t.name)).toContain("web_fetch");
+    expect(requests[0].tools.map(t => t.name)).not.toContain("web_search");
+
+    // Local folder session without webSearchProvider
+    const folder = openParams("folder");
+    folder.session.id = "folder";
+    folder.cwd = cwd;
+    folder.session.model = "anthropic/" + model;
+    folder.session.nodeHost = "local";
+    folder.session.approvalMode = "auto";
+    await local.call("session.open", folder);
+    await local.call("session.prompt", { sessionId: "folder", text: "Check tools" });
+    await vi.waitFor(() => expect(requests.length).toBe(2));
+    expect(requests[1].tools.map(t => t.name)).toContain("web_fetch");
+
+    // Read-only side chat omits web_fetch
+    const side = openParams("folder");
+    side.session.id = "side";
+    side.session.parentSessionId = "folder";
+    side.session.sessionKind = "side_chat";
+    side.readOnly = true;
+    side.cwd = cwd;
+    side.session.model = "anthropic/" + model;
+    side.session.nodeHost = "local";
+    await local.call("session.open", side);
+    await local.call("session.prompt", { sessionId: "side", text: "Check tools" });
+    await vi.waitFor(() => expect(requests.length).toBe(3));
+    expect(requests[2].tools.map(t => t.name)).not.toContain("web_fetch");
+
+    // Remote SSH folder session without webSearchProvider
+    const ssh = openParams("folder");
+    ssh.session.id = "ssh";
+    ssh.cwd = cwd;
+    ssh.session.model = "anthropic/" + model;
+    ssh.session.nodeHost = "srv-1";
+    ssh.session.approvalMode = "auto";
+    ssh.proxyConfig = {
+      httpProxyUrl: null,
+      proxyBashEnabled: false,
+      fetchProxyUrl: "http://marisa:secret@127.0.0.1:43210",
+      llmGatewayUrl: "http://127.0.0.1:" + port,
+      llmGatewayToken: "token",
+      availableModels: [{ provider: "anthropic", id: model, fullId: "anthropic/" + model, name: model, hasAuth: true }],
+    };
+    await remote.call("session.open", ssh);
+    await remote.call("session.prompt", { sessionId: "ssh", text: "Check tools" });
+    await vi.waitFor(() => expect(requests.length).toBe(4));
+    expect(requests[3].tools.map(t => t.name)).toContain("web_fetch");
+  } finally {
+    await Promise.all([local.end(), remote.end()]);
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 20000);

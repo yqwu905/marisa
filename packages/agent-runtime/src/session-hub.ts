@@ -31,6 +31,7 @@ import { Questions } from "./tools/ask-user-question.js";
 import { todoTool } from "./tools/todo.js";
 import { replayFromBranch } from "./tools/todo-state.js";
 import { marisaTools, registerTools } from "./tools/index.js";
+import { webFetchTool } from "./tools/web-fetch.js";
 import { webSearchTool } from "./tools/web-search.js";
 import {
   WORKSPACE_SKILL_SOURCES, discoverWorkspaceSkills, expandSkillPrompt, isLexicallyWithin,
@@ -130,7 +131,7 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, modelProxy: mode === "local-sidecar", agentTools: true, teamMail: true, serverBash: true, sideChat: true, contextUsage: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, modelProxy: mode === "local-sidecar", agentTools: true, teamMail: true, serverBash: true, sideChat: true, contextUsage: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar", webFetch: true }),
       "runtime.testMcpServer": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "MCP connection tests require a local sidecar");
         const test = testMcpConnection(p, this.agentDir, () => this.runtime(), this.mcpShutdown.signal, runtimeFetch(p.fetchProxyUrl));
@@ -297,8 +298,10 @@ export class SessionHub {
     }
     const remote = this.mode === "remote-agent";
     // Rust resolves the desktop proxy chain and passes its loopback forward proxy here;
-    // web search and MCP servers must never fall back to a direct connection behind it.
-    const webFetch = runtimeFetch(proxyConfig?.fetchProxyUrl);
+    // web_fetch fails closed when fetchProxyUrl is missing so SSRF checks cannot be bypassed.
+    const fetchProxyUrl = proxyConfig?.fetchProxyUrl?.trim() || null;
+    const webFetch = runtimeFetch(fetchProxyUrl);
+    const webFetchTransport = fetchProxyUrl ? webFetch : null;
     const runtime = await this.runtime(proxyConfig);
     syncCustomModels(runtime, params.customModelGateway ?? null);
     const modelName = params.effectiveModel !== undefined ? params.effectiveModel : session.model || context.project.defaultModel;
@@ -400,6 +403,7 @@ export class SessionHub {
       const inheritedMainContext = replayForkMainContext(manager.getBranch());
       const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn, guarded, readOnly)];
       if (!readOnly && params.webSearchProvider) tools.push(webSearchTool(params.webSearchProvider, guarded, webFetch));
+      if (!readOnly) tools.push(webFetchTool(guarded, webFetchTransport));
       if (!readOnly) tools.push(questions.tool(this.host, {
         sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
       }, currentTurn));

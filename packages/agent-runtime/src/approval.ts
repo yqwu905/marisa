@@ -10,6 +10,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ApprovalDecision, ApprovalMode, ApprovalRequest, ServerBashTargetInfo } from "@marisa/shared";
 import type { HostClient } from "./host-client.js";
 import { splitToolArguments } from "./tools/intent.js";
+import { WEB_FETCH_TOOL_NAME } from "./tools/web-fetch.js";
 import { WEB_SEARCH_TOOL_NAME } from "./tools/web-search.js";
 
 interface ToolCall { toolCallId: string; toolName: string; input: Record<string, unknown> }
@@ -287,8 +288,8 @@ export class ApprovalPolicy {
 
   async check(call: ToolCall, signal?: AbortSignal): Promise<ToolCallEventResult | undefined> {
     const mcp = call.toolName.startsWith("mcp__");
-    const webSearch = call.toolName === WEB_SEARCH_TOOL_NAME;
-    if (!mcp && !webSearch && !["bash", "write", "edit", "server_bash"].includes(call.toolName)) return;
+    const webTool = call.toolName === WEB_SEARCH_TOOL_NAME || call.toolName === WEB_FETCH_TOOL_NAME;
+    if (!mcp && !webTool && !["bash", "write", "edit", "server_bash"].includes(call.toolName)) return;
     try {
       const hints = mcp ? this.getToolAnnotations?.(call.toolName) : undefined;
       this.prepared.delete(call.toolCallId);
@@ -321,7 +322,7 @@ export class ApprovalPolicy {
         if (mode === "smart") {
           riskSummary = mcp
             ? (hints?.destructiveHint === true ? "MCP tool declares a destructive action." : null)
-            : webSearch ? null : obviousRisk(action, cwd, !!target && (target.nodeHost !== "local" || this.context.nodeHost !== "local")) ?? null;
+            : webTool ? null : obviousRisk(action, cwd, !!target && (target.nodeHost !== "local" || this.context.nodeHost !== "local")) ?? null;
           if (!riskSummary) {
             const change = new AbortController();
             this.classifiers.add(change);

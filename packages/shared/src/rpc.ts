@@ -83,7 +83,7 @@ export interface RemoteProxyConfig {
   httpProxyUrl: string | null;
   /** Inject HTTP_PROXY/HTTPS_PROXY into bash subprocesses */
   proxyBashEnabled: boolean;
-  /** Loopback forward proxy for the runtime's own HTTP (web search, MCP servers) */
+  /** Loopback forward proxy for the runtime's own HTTP (web fetch, web search, MCP servers) */
   fetchProxyUrl?: string | null;
   /** Local loopback LLM Gateway base URL on the SSH server, e.g. http://127.0.0.1:43211 */
   llmGatewayUrl: string | null;
@@ -135,7 +135,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; webFetch?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {

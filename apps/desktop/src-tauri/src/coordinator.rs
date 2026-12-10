@@ -84,6 +84,7 @@ pub struct Node {
     generation: String,
     local_model_gateway: OnceCell<(String, String)>,
     local_fetch_proxy: OnceCell<Option<String>>,
+    supports_network_settings: bool,
 }
 // Tracks the bytes this runtime has seen, including exactly one LF per appended entry.
 struct HistoryDigest {
@@ -482,6 +483,8 @@ pub fn defaults() -> AppSettings {
         web_host_port: default_web_host_port(),
         default_upstream_proxy_mode: ProxyMode::System,
         default_upstream_proxy_url: None,
+        proxy_no_proxy: String::new(),
+        verify_ssl: true,
         default_approval_mode: ApprovalMode::Smart,
         smart_approval_model: None,
         sidecar_idle_timeout_sec: 300,
@@ -843,6 +846,8 @@ impl Core {
             &[
                 "defaultUpstreamProxyMode",
                 "defaultUpstreamProxyUrl",
+                "proxyNoProxy",
+                "verifySsl",
                 "defaultApprovalMode",
                 "smartApprovalModel",
                 "sidecarIdleTimeoutSec",
@@ -855,7 +860,15 @@ impl Core {
                 "webSearchProvider",
             ],
         )?;
-        let next: AppSettings = serde_json::from_value(v)?;
+        let mut next: AppSettings = serde_json::from_value(v)?;
+        next.proxy_no_proxy = next.proxy_no_proxy.trim().to_owned();
+        if next.default_upstream_proxy_mode == ProxyMode::Custom
+            && (patch.get("defaultUpstreamProxyMode").is_some()
+                || patch.get("defaultUpstreamProxyUrl").is_some())
+        {
+            crate::proxy::http_proxy_url(next.default_upstream_proxy_url.as_deref())
+                .context("请输入有效的 HTTP 代理 URL")?;
+        }
         credentials::atomic(
             &self.root.join("settings.json"),
             &serde_json::to_vec_pretty(&next)?,
@@ -863,6 +876,8 @@ impl Core {
         if s.include_prerelease_updates != next.include_prerelease_updates
             || s.default_upstream_proxy_mode != next.default_upstream_proxy_mode
             || s.default_upstream_proxy_url != next.default_upstream_proxy_url
+            || s.proxy_no_proxy != next.proxy_no_proxy
+            || s.verify_ssl != next.verify_ssl
         {
             self.updater.on_settings_updated(&next);
         }
@@ -1050,6 +1065,7 @@ impl Core {
                 secret,
                 &self.root,
                 &self.resources,
+                self.settings.clone(),
                 handler,
                 force,
                 stop,
@@ -1100,7 +1116,24 @@ impl Core {
             last_used: Mutex::new(Instant::now()),
             local_model_gateway: OnceCell::new(),
             local_fetch_proxy: OnceCell::new(),
+            supports_network_settings: true,
         });
+        let _network = self.lock("runtime-network".into()).lock_owned().await;
+        if let Err(error) = self.configure_node_network(&n).await {
+            n.peer.close();
+            if let Some(remote) = &n.remote {
+                if let Some(channel) = &n.remote_channel {
+                    let _ = remote.close_side_channel(channel).await;
+                } else {
+                    let _ = remote.close().await;
+                    self.server_state(
+                        host,
+                        json!({"status":"error","lastError":error.to_string()}),
+                    )?;
+                }
+            }
+            return Err(error);
+        }
         self.nodes.lock().insert(key, n.clone());
         self.watch_node_disconnect(host, &n);
         Ok(n)
@@ -2174,24 +2207,13 @@ impl Core {
     /// servers). Rust owns proxy resolution, so a direct connection never leaves the box
     /// when the desktop is configured to reach the network through a proxy. Built once per
     /// node so `session.open` keeps a stable `proxyConfig` across reopens.
-    async fn local_fetch_proxy(self: &Arc<Self>, node: &Node) -> Result<Option<String>> {
+    async fn local_fetch_proxy(&self, node: &Node) -> Result<Option<String>> {
         let url = node
             .local_fetch_proxy
             .get_or_try_init(|| async {
-                let (mode, upstream) = {
-                    let settings = self.settings.lock();
-                    (
-                        settings.default_upstream_proxy_mode.clone(),
-                        settings.default_upstream_proxy_url.clone(),
-                    )
-                };
-                if mode == ProxyMode::Direct {
-                    return Ok(None);
-                }
                 let closed = node.peer.closed();
-                let proxy = Arc::new(crate::proxy::Proxy::new(
-                    &mode,
-                    upstream.as_deref(),
+                let proxy = Arc::new(crate::proxy::Proxy::for_local_forward(
+                    self.settings.clone(),
                     &dirs::home_dir().context("missing home")?,
                     closed.clone(),
                 )?);
@@ -3920,12 +3942,63 @@ impl Core {
         }
     }
 
+    async fn configure_node_network(&self, node: &Node) -> Result<()> {
+        if !node.supports_network_settings {
+            return Ok(());
+        }
+        let fetch_proxy_url = match &node.remote {
+            Some(remote) => remote
+                .proxy
+                .as_ref()
+                .and_then(|proxy| proxy.fetch_proxy_url.clone()),
+            None => self.local_fetch_proxy(node).await?,
+        };
+        let verify_ssl = self.settings.lock().verify_ssl;
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            node.peer.request(
+                "runtime.configureNetwork",
+                json!({
+                    "fetchProxyUrl": fetch_proxy_url,
+                    "verifySsl": verify_ssl,
+                }),
+            ),
+        )
+        .await
+        .context("Timed out applying runtime network settings")??;
+        ensure!(
+            answer["ok"] == true,
+            "Runtime did not confirm network settings"
+        );
+        Ok(())
+    }
+
     pub async fn save_runtime_settings(&self, patch: &Value) -> Result<AppSettings> {
-        if patch.get("smartApprovalModel").is_none() {
+        if patch.get("verifySsl").is_none() && patch.get("smartApprovalModel").is_none() {
             return self.update_settings(patch);
         }
-        let (_, changed) = self.save_settings(patch)?;
-        if changed || self.has_unsynced_approval_model() {
+        let (_, model_changed) = self.save_settings(patch)?;
+        if patch.get("verifySsl").is_some() {
+            // Serialize with node startup and always send the newest saved value.
+            let _network = self.lock("runtime-network".into()).lock_owned().await;
+            let nodes: Vec<_> = self
+                .nodes
+                .lock()
+                .values()
+                .filter(|node| node.supports_network_settings && node.peer.alive())
+                .cloned()
+                .collect();
+            let results = futures_util::future::join_all(
+                nodes.iter().map(|node| self.configure_node_network(node)),
+            )
+            .await;
+            for result in results {
+                result?;
+            }
+        }
+        if patch.get("smartApprovalModel").is_some()
+            && (model_changed || self.has_unsynced_approval_model())
+        {
             self.sync_smart_approval_model().await?;
         }
         Ok(self.settings.lock().clone())
@@ -7198,6 +7271,7 @@ pub(super) mod tests {
                 peer,
                 local_model_gateway: OnceCell::new(),
                 local_fetch_proxy: OnceCell::new(),
+                supports_network_settings: false,
             }),
         );
         let (r, w) = tokio::io::split(runtime);
@@ -7605,6 +7679,52 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn global_network_settings_persist_and_reconfigure_running_agent() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let (tx, mut calls) = mpsc::unbounded_channel();
+        let _peer = attach_with(
+            &core,
+            "local",
+            Arc::new(move |method, params| {
+                let tx = tx.clone();
+                async move {
+                    assert_eq!(method, "runtime.configureNetwork");
+                    tx.send(params)?;
+                    Ok(json!({"ok": true}))
+                }
+                .boxed()
+            }),
+        );
+        {
+            let mut nodes = core.nodes.lock();
+            let node = nodes.get_mut(&("local".into(), false)).unwrap();
+            Arc::get_mut(node).unwrap().supports_network_settings = true;
+        }
+        let selected = core.save_runtime_settings(&json!({
+            "defaultUpstreamProxyMode": "custom", "defaultUpstreamProxyUrl": "http://localhost:8080",
+            "proxyNoProxy": " .example.test,127.0.0.1 ", "verifySsl": false,
+        })).await?;
+        assert_eq!(selected.proxy_no_proxy, ".example.test,127.0.0.1");
+        let first = calls.try_recv()?;
+        assert_eq!(first["verifySsl"], false);
+        let endpoint = first["fetchProxyUrl"]
+            .as_str()
+            .context("missing loopback proxy")?;
+        assert_eq!(reqwest::Url::parse(endpoint)?.host_str(), Some("127.0.0.1"));
+        let on_disk: AppSettings =
+            serde_json::from_slice(&std::fs::read(root.path().join("settings.json"))?)?;
+        assert_eq!(on_disk, selected);
+        core.save_runtime_settings(&json!({"verifySsl": true}))
+            .await?;
+        assert_eq!(
+            calls.try_recv()?,
+            json!({"fetchProxyUrl": endpoint,"verifySsl": true})
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn web_search_settings_refresh_local_and_ssh_sessions() -> Result<()> {
         let root = tempfile::tempdir()?;
         let core = shared_instance(root.path())?;
@@ -7803,6 +7923,7 @@ pub(super) mod tests {
                     exited: Some(exited),
                     local_model_gateway: OnceCell::new(),
                     local_fetch_proxy: OnceCell::new(),
+                    supports_network_settings: false,
                 }),
             );
             let observe = async {
@@ -9584,7 +9705,11 @@ pub(super) mod tests {
             core.db.get(Servers, &ids[2])?["upstreamProxyUrl"],
             "http://proxy.test:8080"
         );
-        core.update_settings(&json!({"defaultUpstreamProxyMode":"custom"}))?;
+        assert!(core
+            .update_settings(&json!({"defaultUpstreamProxyMode":"custom"}))
+            .is_err());
+        // Existing settings files can still have the old, incomplete custom-proxy configuration.
+        core.settings.lock().default_upstream_proxy_mode = ProxyMode::Custom;
         let result = core
             .import_ssh_config_hosts(
                 vec![import_input("missing-default-url", "new.test")],

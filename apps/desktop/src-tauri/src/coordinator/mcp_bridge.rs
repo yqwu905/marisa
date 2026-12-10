@@ -211,6 +211,7 @@ mod tests {
                 peer: node.peer.clone(),
                 local_model_gateway: OnceCell::new(),
                 local_fetch_proxy: OnceCell::new(),
+                supports_network_settings: node.supports_network_settings,
             }),
         );
         peer

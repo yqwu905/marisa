@@ -32,7 +32,7 @@ subtle = "2"
 hyper = { version = "1", features = ["server", "http1", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-proxy-system"] }
 http-body-util = "0.1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "system-proxy"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "stream", "system-proxy"] }
 tokio-tungstenite = { version = "0.26", default-features = false }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 percent-encoding = "2"

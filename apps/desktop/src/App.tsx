@@ -42,7 +42,7 @@ import {
   subscribeNotificationModalBlock,
 } from "./lib/notifications";
 import { useMarisaStore, type ForkSessionRequest } from "./state/useMarisaStore";
-import { Sidebar } from "./components/Sidebar";
+import { Sidebar, type SidebarSessionFilter } from "./components/Sidebar";
 import { SidebarResizeHandle } from "./components/SidebarResizeHandle";
 import { ChatPane } from "./components/ChatPane";
 import { TaskBoardPanel } from "./components/TaskBoardPanel";
@@ -125,6 +125,7 @@ export const App: React.FC = () => {
   }, [webLoggingOut]);
 
   const store = useMarisaStore();
+  const [sidebarSessionFilter, setSidebarSessionFilter] = useState<SidebarSessionFilter>("all");
   const [rightPanelState, setRightPanelState] = useState<RightPanelVisibilityState>(
     () => readStoredRightPanelState()
   );
@@ -1259,6 +1260,26 @@ export const App: React.FC = () => {
   const showTasksBoard = activeTabId === "tasks";
   const showChat =
     !activePopoutTab && !showTokenStats && !showSettings && !showTasksBoard;
+  const { unreadSessionIds, markSessionRead } = store;
+  const visibleSessionId = showChat && activeSession ? activeSession.id : null;
+  const visibleSessionUnread = visibleSessionId !== null && unreadSessionIds.has(visibleSessionId);
+
+  useEffect(() => {
+    if (!visibleSessionId || !visibleSessionUnread) return;
+    const markReadIfFocused = () => {
+      if (document.visibilityState === "visible" && document.hasFocus()) {
+        markSessionRead(visibleSessionId);
+      }
+    };
+    markReadIfFocused();
+    window.addEventListener("focus", markReadIfFocused);
+    document.addEventListener("visibilitychange", markReadIfFocused);
+    return () => {
+      window.removeEventListener("focus", markReadIfFocused);
+      document.removeEventListener("visibilitychange", markReadIfFocused);
+    };
+  }, [markSessionRead, visibleSessionId, visibleSessionUnread]);
+
   const sidebarLayout = useSidebarWidths(showRightDrawer);
 
   const modalProject =
@@ -1282,6 +1303,9 @@ export const App: React.FC = () => {
           projects={store.projects}
           activeProjectId={store.activeProjectId}
           sidebarProjectMode={sidebarProjectMode}
+          sessionFilter={sidebarSessionFilter}
+          onSessionFilterChange={setSidebarSessionFilter}
+          unreadSessionIds={unreadSessionIds}
           resolvedTheme={resolvedTheme}
           onToggleSidebarProjectMode={handleToggleSidebarMode}
           onToggleTheme={handleToggleTheme}

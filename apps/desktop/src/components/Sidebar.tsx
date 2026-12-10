@@ -5,8 +5,6 @@ import {
   ArchiveRestore,
   ArrowUpCircle,
   BarChart3,
-  ChevronDown,
-  ChevronRight,
   Columns3,
   Edit3,
   Eye,
@@ -51,11 +49,22 @@ import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
 import { SIDEBAR_WIDTH_BOUNDS } from "../lib/sidebarLayout";
 
+const SESSION_FILTERS = [
+  { id: "all", label: "所有" },
+  { id: "active", label: "活跃" },
+  { id: "archived", label: "归档" },
+] as const;
+
+export type SidebarSessionFilter = (typeof SESSION_FILTERS)[number]["id"];
+
 interface SidebarProps {
   width?: number;
   projects: Project[];
   activeProjectId: string | null;
   sidebarProjectMode: SidebarProjectMode;
+  sessionFilter: SidebarSessionFilter;
+  onSessionFilterChange: (filter: SidebarSessionFilter) => void;
+  unreadSessionIds: ReadonlySet<string>;
   resolvedTheme: "dark" | "light";
   onToggleSidebarProjectMode: () => void;
   onToggleTheme: () => void;
@@ -116,6 +125,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   projects,
   activeProjectId,
   sidebarProjectMode,
+  sessionFilter,
+  onSessionFilterChange,
+  unreadSessionIds,
   resolvedTheme,
   onToggleSidebarProjectMode,
   onToggleTheme,
@@ -151,13 +163,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenTerminal,
 }) => {
   const [query, setQuery] = useState("");
-  const [archivedExpanded, setArchivedExpanded] = useState(false);
-  const [searchArchivedOverride, setSearchArchivedOverride] = useState<boolean | null>(null);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameCancelledRef = useRef(false);
   const normalizedQuery = query.trim().toLowerCase();
+  const activeOnly = sessionFilter === "active";
+  const archivedOnly = sessionFilter === "archived";
 
   useEffect(() => {
     if (!editingSessionId) return;
@@ -237,36 +249,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
       ? sessions
       : sessionsByProject[projectId] ?? (projectId === activeProjectId ? sessions : []);
 
-  const getProjectSessions = (projectId: string): AgentSessionRecord[] =>
-    getRawProjectSessions(projectId).filter(
-      (s) => isStandardSession(s) && !isArchivedSession(s)
-    );
-
-  const allArchivedItems = useMemo(
+  const archivedItems = useMemo(
     () =>
-      collectSidebarArchivedSessions({
-        projects,
-        activeProjectId,
-        sidebarProjectMode,
-        folders,
-        foldersByProject,
-        sessions,
-        sessionsByProject,
-      }),
-    [
-      projects,
-      activeProjectId,
-      sidebarProjectMode,
-      folders,
-      foldersByProject,
-      sessions,
-      sessionsByProject,
-    ]
-  );
-
-  const filteredArchivedItems = useMemo(
-    () =>
-      normalizedQuery
+      archivedOnly
         ? collectSidebarArchivedSessions({
             projects,
             activeProjectId,
@@ -277,10 +262,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             sessionsByProject,
             query: normalizedQuery,
           })
-        : allArchivedItems,
+        : [],
     [
-      normalizedQuery,
-      allArchivedItems,
+      archivedOnly,
       projects,
       activeProjectId,
       sidebarProjectMode,
@@ -288,24 +272,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
       foldersByProject,
       sessions,
       sessionsByProject,
+      normalizedQuery,
     ]
   );
-
-  const isActiveSessionArchived = useMemo(
-    () =>
-      Boolean(
-        activeSessionId &&
-          allArchivedItems.some((item) => item.session.id === activeSessionId)
-      ),
-    [activeSessionId, allArchivedItems]
-  );
-
-  useEffect(() => {
-    if (isActiveSessionArchived) {
-      setArchivedExpanded(true);
-      setSearchArchivedOverride(null);
-    }
-  }, [activeSessionId, isActiveSessionArchived]);
 
   const busyRootsByProject = useMemo(() => {
     const map = new Map<string, Set<string>>();
@@ -329,14 +298,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
     pendingApprovals,
     pendingQuestions,
   ]);
-
-  useEffect(() => {
-    setSearchArchivedOverride(null);
-  }, [normalizedQuery]);
-
-  const showArchivedList = normalizedQuery
-    ? searchArchivedOverride ?? true
-    : archivedExpanded;
 
   const matchesText = (text: string) =>
     !normalizedQuery || text.toLowerCase().includes(normalizedQuery);
@@ -409,6 +370,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   ? "bg-[var(--fg-4)]"
                   : "bg-[var(--success)]"
               }`}
+            />
+          )}
+          {unreadSessionIds.has(s.id) && (
+            <span
+              role="img"
+              aria-label="未读"
+              title="未读"
+              className="h-2 w-2 shrink-0 rounded-full bg-[var(--info)]"
             />
           )}
           {editing ? (
@@ -734,7 +703,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const renderProjectTree = (project: Project, showHeader: boolean) => {
     const pFolders = getProjectFolders(project.id);
-    const pSessions = getProjectSessions(project.id);
+    const busyRoots = busyRootsByProject.get(project.id);
+    const pSessions = getRawProjectSessions(project.id).filter(
+      (s) =>
+        isStandardSession(s) &&
+        !isArchivedSession(s) &&
+        (!activeOnly || busyRoots?.has(s.id) || unreadSessionIds.has(s.id))
+    );
     const coordinatorSessions = pSessions.filter((s) => s.scope === "project");
     const folderSessionsMap = new Map<string, AgentSessionRecord[]>();
     for (const s of pSessions) {
@@ -757,13 +732,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
         const visibleSessions = folderMatch
           ? fSessions
           : fSessions.filter((s) => matchesText(s.title));
-        return { folder: f, sessions: visibleSessions, keep: folderMatch || visibleSessions.length > 0 };
+        return { folder: f, sessions: visibleSessions, folderMatch };
       })
-      .filter((item) => item.keep);
+      .filter(({ sessions, folderMatch }) =>
+        sessions.length > 0 || (!activeOnly && folderMatch)
+      );
 
     if (
-      normalizedQuery &&
-      !projectMatches &&
+      (activeOnly || !projectMatches) &&
       filteredCoord.length === 0 &&
       filteredFolders.length === 0
     ) {
@@ -843,7 +819,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        {!showHeader && filteredCoord.length === 0 && (
+        {!showHeader && !activeOnly && filteredCoord.length === 0 && (
           <div className="flex items-center justify-between rounded-[7px] border border-[var(--border)] bg-[var(--surface-hover)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--fg-2)]">
             <span className="inline-flex items-center gap-1.5">
               <Sparkles className="h-3.5 w-3.5 text-[var(--violet)]" />
@@ -860,7 +836,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        {filteredFolders.length === 0 && !showHeader ? (
+        {filteredFolders.length === 0 && !showHeader && !activeOnly ? (
           <button
             type="button"
             onClick={() => onOpenEditProject(project.id)}
@@ -882,6 +858,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const activeProject =
     projects.find((p) => p.id === activeProjectId) ?? null;
+  const showProjectHeaders = sidebarProjectMode === "all";
+  const scopedProjects = showProjectHeaders
+    ? projects
+    : activeProject
+      ? [activeProject]
+      : [];
+  const projectTrees = archivedOnly
+    ? []
+    : scopedProjects
+        .map((project) => renderProjectTree(project, showProjectHeaders))
+        .filter((tree) => tree !== null);
 
   return (
     <aside
@@ -1007,9 +994,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* Scrollable Projects & Sessions Tree */}
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-2.5 pb-3">
-        {projects.length === 0 ? (
+      <div className="px-2.5 pb-2">
+        <div
+          role="group"
+          aria-label="会话筛选"
+          className="grid grid-cols-3 gap-0.5 rounded-[7px] bg-[var(--sidebar-input)] p-0.5"
+        >
+          {SESSION_FILTERS.map(({ id, label }) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={sessionFilter === id}
+              onClick={() => onSessionFilterChange(id)}
+              className={`h-7 rounded-[5px] text-[11.5px] font-medium transition ${
+                sessionFilter === id
+                  ? "bg-[var(--sidebar-card)] text-[var(--fg)] shadow-[var(--shadow-card)]"
+                  : "text-[var(--fg-3)] hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-2.5 pb-3">
+        {projects.length === 0 && (
           <button
             type="button"
             onClick={onOpenNewProject}
@@ -1018,84 +1028,57 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <FolderPlus className="h-4 w-4" />
             新建项目
           </button>
-        ) : sidebarProjectMode === "all" ? (
+        )}
+        {!showProjectHeaders && projects.length > 0 && (
+          <div className="flex items-center gap-1.5">
+            <select
+              value={activeProjectId ?? ""}
+              onChange={(e) => onSelectProject(e.target.value)}
+              aria-label="选择项目"
+              className="orca-input h-8 min-w-0 flex-1 bg-[var(--sidebar-card)] pl-2.5 pr-7 text-[12.5px] font-medium"
+            >
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            {activeProject && (
+              <button
+                type="button"
+                onClick={() => onOpenEditProject(activeProject.id)}
+                title="编辑项目"
+                className="orca-icon-btn h-8 w-8 shrink-0 border border-[var(--border)] bg-[var(--sidebar-card)]"
+              >
+                <Edit3 className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+        {archivedOnly ? (
+          archivedItems.length > 0 ? (
+            <div className="space-y-0.5">{archivedItems.map(renderArchivedSessionRow)}</div>
+          ) : (
+            <div className="px-2 py-1 text-[11.5px] text-[var(--fg-3)]">
+              {normalizedQuery ? "无匹配会话" : "暂无归档会话"}
+            </div>
+          )
+        ) : (
           <div className="space-y-3">
-            {projects.map((project, idx) => (
-              <React.Fragment key={project.id}>
+            {projectTrees.map((tree, idx) => (
+              <React.Fragment key={tree.key}>
                 {idx > 0 && <div className="border-t border-[var(--border)]" />}
-                {renderProjectTree(project, true)}
+                {tree}
               </React.Fragment>
             ))}
-          </div>
-        ) : (
-          <div className="space-y-2.5">
-            <div className="flex items-center gap-1.5">
-              <select
-                value={activeProjectId ?? ""}
-                onChange={(e) => onSelectProject(e.target.value)}
-                aria-label="选择项目"
-                className="orca-input h-8 min-w-0 flex-1 bg-[var(--sidebar-card)] pl-2.5 pr-7 text-[12.5px] font-medium"
-              >
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-              {activeProject && (
-                <button
-                  type="button"
-                  onClick={() => onOpenEditProject(activeProject.id)}
-                  title="编辑项目"
-                  className="orca-icon-btn h-8 w-8 shrink-0 border border-[var(--border)] bg-[var(--sidebar-card)]"
-                >
-                  <Edit3 className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-
-            {activeProject && renderProjectTree(activeProject, false)}
+            {activeOnly && projectTrees.length === 0 && (
+              <div className="px-2 py-1 text-[11.5px] text-[var(--fg-3)]">
+                {normalizedQuery ? "无匹配会话" : "暂无活跃会话"}
+              </div>
+            )}
           </div>
         )}
       </div>
-
-      {/* Collapsible Archived Sessions Section */}
-      {filteredArchivedItems.length > 0 && (
-        <div className="shrink-0 border-t border-[var(--border)]">
-          <button
-            type="button"
-            onClick={() => {
-              if (normalizedQuery) {
-                setSearchArchivedOverride(!showArchivedList);
-              } else {
-                setArchivedExpanded((v) => !v);
-              }
-            }}
-            aria-expanded={showArchivedList}
-            className="flex h-8 w-full items-center justify-between px-3 text-[11.5px] font-medium text-[var(--fg-3)] transition hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg-2)]"
-          >
-            <span className="inline-flex items-center gap-1.5">
-              {showArchivedList ? (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-              )}
-              <Archive className="h-3.5 w-3.5 shrink-0" />
-              <span>已归档</span>
-            </span>
-            <span className="font-mono-code text-[11px] text-[var(--fg-3)]">
-              {filteredArchivedItems.length}
-            </span>
-          </button>
-          {showArchivedList && (
-            <div className="max-h-[240px] space-y-0.5 overflow-y-auto px-2.5 pb-2">
-              {filteredArchivedItems.map((item) =>
-                renderArchivedSessionRow(item)
-              )}
-            </div>
-          )}
-        </div>
-      )}
 
       {/* Sidebar Footer */}
       <div className="flex h-10 shrink-0 items-center justify-between border-t border-[var(--border)] px-2.5">

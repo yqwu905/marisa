@@ -255,6 +255,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             smartApprovalModel: form.smartApprovalModel,
             defaultUpstreamProxyMode: form.defaultUpstreamProxyMode,
             defaultUpstreamProxyUrl: form.defaultUpstreamProxyUrl,
+            proxyNoProxy: form.proxyNoProxy,
+            verifySsl: form.verifySsl,
             sidecarIdleTimeoutSec: form.sidecarIdleTimeoutSec,
             autoCheckUpdates: form.autoCheckUpdates,
             includePrereleaseUpdates: form.includePrereleaseUpdates,
@@ -357,6 +359,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         await onSaveSettings({
           defaultUpstreamProxyMode: form.defaultUpstreamProxyMode,
           defaultUpstreamProxyUrl: form.defaultUpstreamProxyUrl,
+          proxyNoProxy: form.proxyNoProxy,
+          verifySsl: form.verifySsl,
           autoCheckUpdates: form.autoCheckUpdates,
           includePrereleaseUpdates: form.includePrereleaseUpdates,
         });
@@ -812,47 +816,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                     <div className="flex items-center justify-between gap-4 px-4 py-3">
                       <span className="text-[13px] font-medium text-[var(--fg)]">
-                        上游代理
-                      </span>
-                      <select
-                        value={form.defaultUpstreamProxyMode}
-                        onChange={(e) => {
-                          setSavedNotice(false);
-                          setForm({
-                            ...form,
-                            defaultUpstreamProxyMode: e.target.value as ProxyMode,
-                          });
-                        }}
-                        className="orca-input h-8 w-52 pl-2.5 pr-7 text-[12.5px]"
-                      >
-                        <option value="direct">直连</option>
-                        <option value="system">系统代理</option>
-                        <option value="custom">自定义</option>
-                      </select>
-                    </div>
-
-                    {form.defaultUpstreamProxyMode === "custom" && (
-                      <div className="flex items-center justify-between gap-4 px-4 py-3">
-                        <span className="text-[13px] font-medium text-[var(--fg)]">
-                          代理 URL
-                        </span>
-                        <input
-                          value={form.defaultUpstreamProxyUrl ?? ""}
-                          onChange={(e) => {
-                            setSavedNotice(false);
-                            setForm({
-                              ...form,
-                              defaultUpstreamProxyUrl: e.target.value || null,
-                            });
-                          }}
-                          placeholder="http://127.0.0.1:7890"
-                          className="orca-input font-mono-code h-8 w-52 px-2.5 text-[12.5px]"
-                        />
-                      </div>
-                    )}
-
-                    <div className="flex items-center justify-between gap-4 px-4 py-3">
-                      <span className="text-[13px] font-medium text-[var(--fg)]">
                         Sidecar 空闲休眠
                       </span>
                       <div className="inline-flex items-center gap-2">
@@ -872,6 +835,85 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         />
                         <span className="text-[12px] text-[var(--fg-3)]">秒</span>
                       </div>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="space-y-2">
+                  <h3 className="px-0.5 text-[12px] font-semibold text-[var(--fg-3)]">
+                    全局代理
+                  </h3>
+                  <div className="divide-y divide-[var(--border)] overflow-hidden rounded-[10px] border border-[var(--border-card)] bg-[var(--surface)] shadow-[var(--shadow-card)]">
+                    <div className="flex items-center justify-between gap-4 px-4 py-3">
+                      <label htmlFor="global-proxy-mode" className="text-[13px] font-medium text-[var(--fg)]">
+                        代理模式
+                      </label>
+                      <select
+                        id="global-proxy-mode"
+                        value={form.defaultUpstreamProxyMode}
+                        onChange={(e) => {
+                          setSavedNotice(false);
+                          setForm({
+                            ...form,
+                            defaultUpstreamProxyMode: e.target.value as ProxyMode,
+                          });
+                        }}
+                        className="orca-input h-8 w-52 pl-2.5 pr-7 text-[12.5px]"
+                      >
+                        <option value="direct">直连</option>
+                        <option value="system">系统代理</option>
+                        <option value="custom">手动代理</option>
+                      </select>
+                    </div>
+
+                    {form.defaultUpstreamProxyMode === "custom" && (
+                      <div className="flex items-center justify-between gap-4 px-4 py-3">
+                        <label htmlFor="global-proxy-url" className="text-[13px] font-medium text-[var(--fg)]">
+                          代理 URL
+                        </label>
+                        <input
+                          id="global-proxy-url"
+                          value={form.defaultUpstreamProxyUrl ?? ""}
+                          onChange={(e) => {
+                            setSavedNotice(false);
+                            setForm({
+                              ...form,
+                              defaultUpstreamProxyUrl: e.target.value || null,
+                            });
+                          }}
+                          placeholder="http://127.0.0.1:7890"
+                          className="orca-input font-mono-code h-8 w-52 px-2.5 text-[12.5px]"
+                        />
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between gap-4 px-4 py-3">
+                      <label htmlFor="global-no-proxy" className="text-[13px] font-medium text-[var(--fg)]">
+                        NO_PROXY
+                      </label>
+                      <input
+                        id="global-no-proxy"
+                        value={form.proxyNoProxy}
+                        onChange={(e) => {
+                          setSavedNotice(false);
+                          setForm({ ...form, proxyNoProxy: e.target.value });
+                        }}
+                        placeholder="localhost,.example.com,10.0.0.0/8"
+                        className="orca-input font-mono-code h-8 w-52 px-2.5 text-[12.5px]"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-4 px-4 py-3">
+                      <span className="text-[13px] font-medium text-[var(--fg)]">SSL 验证</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label="SSL 验证"
+                        aria-checked={form.verifySsl}
+                        onClick={() => {
+                          setSavedNotice(false);
+                          setForm({ ...form, verifySsl: !form.verifySsl });
+                        }}
+                        className="orca-switch"
+                      />
                     </div>
                   </div>
                 </section>

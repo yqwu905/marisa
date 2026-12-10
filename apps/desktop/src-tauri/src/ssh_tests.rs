@@ -452,11 +452,12 @@ impl server::Handler for Host {
                                 "session.open" => return Ok(json!({"sessionId":params["session"]["id"]})),
                                 "session.abort" => return Ok(json!({"aborted":true})),
                                 "session.close" => return Ok(json!({"closed":true})),
+                                "runtime.configureNetwork" => return Ok(json!({"ok":true})),
                                 "runtime.ping" => {}
                                 _ => anyhow::bail!("unknown mock method {m}"),
                             }
                             let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true,"agentTools":true,"turnIds":true});
-                            if !legacy { result["teamMail"] = json!(true); result["approvalRecheck"] = json!(true); result["sideChat"] = json!(true); }
+                            if !legacy { result["networkSettings"] = json!(true); result["teamMail"] = json!(true); result["approvalRecheck"] = json!(true); result["sideChat"] = json!(true); }
                             Ok(result)
                         }.boxed()
                     }),
@@ -1072,6 +1073,7 @@ async fn run_inner(method: &str, fault: SetupFault) -> Result<()> {
                 None,
                 root.path(),
                 root.path(),
+                core.settings.clone(),
                 Arc::new(|_, _| async { anyhow::bail!("unexpected callback") }.boxed()),
                 false,
                 &stop,

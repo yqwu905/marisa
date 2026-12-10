@@ -27,6 +27,8 @@ import {
 const sampleSettings: AppSettings = {
   defaultUpstreamProxyMode: "direct",
   defaultUpstreamProxyUrl: null,
+  proxyNoProxy: "",
+  verifySsl: true,
   defaultApprovalMode: "smart",
   smartApprovalModel: null,
   sidecarIdleTimeoutSec: 300,

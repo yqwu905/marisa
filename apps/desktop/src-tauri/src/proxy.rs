@@ -16,7 +16,10 @@ use hyper::{
     service::service_fn,
     Method, Request, Response, StatusCode, Uri,
 };
-use hyper_util::{client::proxy::matcher::Matcher, rt::TokioIo};
+use hyper_util::{
+    client::proxy::matcher::{Intercept, Matcher},
+    rt::TokioIo,
+};
 use parking_lot::Mutex;
 use rand::RngCore;
 use reqwest::Url;
@@ -48,6 +51,7 @@ fn plain(code: StatusCode, msg: &'static str) -> Response<Body> {
 #[derive(Clone)]
 pub struct Proxy {
     route: Route,
+    global_settings: Option<Arc<Mutex<AppSettings>>>,
     client: reqwest::Client,
     models: Option<ModelGateway>,
     closed: tokio_util::sync::CancellationToken,
@@ -66,26 +70,101 @@ enum ModelGateway {
     },
     Remote {
         settings: Arc<ModelSettings>,
-        custom_client: reqwest::Client,
+        mode: ProxyMode,
+        url: Option<String>,
     },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NetworkPolicy {
+    no_proxy: String,
+    skip_ssl_verification: bool,
+}
+
+impl From<&AppSettings> for NetworkPolicy {
+    fn from(settings: &AppSettings) -> Self {
+        Self {
+            no_proxy: settings.proxy_no_proxy.clone(),
+            skip_ssl_verification: !settings.verify_ssl,
+        }
+    }
+}
+
+struct ProxyBypass {
+    all: bool,
+    matcher: Matcher,
+}
+
+impl ProxyBypass {
+    fn new(exclusions: &str) -> Self {
+        Self {
+            all: exclusions.split(',').any(|entry| entry.trim() == "*"),
+            // An intercept indicates the host is not excluded. The URI is
+            // a sentinel for matching and is never used as a network target.
+            matcher: Matcher::builder()
+                .all("http://localhost")
+                .no(exclusions)
+                .build(),
+        }
+    }
+
+    fn contains(&self, dest: &Uri) -> bool {
+        self.all || self.matcher.intercept(dest).is_none()
+    }
 }
 
 #[derive(Clone)]
 enum Route {
     Direct,
-    System(Arc<Matcher>),
+    System,
     Custom(Url),
+    Global,
 }
-pub fn upstream_client(mode: &ProxyMode, upstream: Option<&str>) -> Result<reqwest::ClientBuilder> {
+
+fn system_proxy_url(intercept: Intercept) -> Option<Url> {
+    let mut url = Url::parse(&intercept.uri().to_string()).ok()?;
+    if let Some(auth) = intercept.basic_auth() {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(auth.as_bytes().strip_prefix(b"Basic ")?)
+            .ok()?;
+        let (user, password) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
+        url.set_username(user).ok()?;
+        url.set_password(Some(password)).ok()?;
+    } else if let Some((user, password)) = intercept.raw_auth() {
+        url.set_username(user).ok()?;
+        url.set_password(Some(password)).ok()?;
+    }
+    Some(url)
+}
+
+pub(crate) fn upstream_client(
+    mode: &ProxyMode,
+    upstream: Option<&str>,
+    policy: &NetworkPolicy,
+) -> Result<reqwest::ClientBuilder> {
     let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(policy.skip_ssl_verification)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15));
+    let bypass = ProxyBypass::new(&policy.no_proxy);
     Ok(match mode {
         ProxyMode::Direct => client.no_proxy(),
-        ProxyMode::System => client,
-        ProxyMode::Custom => client
-            .no_proxy()
-            .proxy(reqwest::Proxy::all(http_proxy_url(upstream)?.as_str())?),
+        _ if bypass.all => client.no_proxy(),
+        ProxyMode::System if policy.no_proxy.is_empty() => client,
+        ProxyMode::System => {
+            let system = Matcher::from_system();
+            client.no_proxy().proxy(reqwest::Proxy::custom(move |url| {
+                let dest = url.as_str().parse().ok()?;
+                if bypass.contains(&dest) {
+                    return None;
+                }
+                system.intercept(&dest).and_then(system_proxy_url)
+            }))
+        }
+        ProxyMode::Custom => client.no_proxy().proxy(
+            reqwest::Proxy::all(http_proxy_url(upstream)?.as_str())?
+                .no_proxy(reqwest::NoProxy::from_string(&policy.no_proxy)),
+        ),
     })
 }
 
@@ -101,14 +180,12 @@ pub(crate) fn http_proxy_url(upstream: Option<&str>) -> Result<Url> {
 pub(crate) fn provider_client(
     mode: &ProxyMode,
     upstream: Option<&str>,
+    policy: &NetworkPolicy,
 ) -> Result<reqwest::ClientBuilder> {
-    let client = upstream_client(mode, upstream)?;
-    Ok(match mode {
-        ProxyMode::Custom => client,
-        ProxyMode::System | ProxyMode::Direct => client.dns_resolver(Arc::new(GatewayResolver {
-            system_proxy: *mode == ProxyMode::System,
-        })),
-    })
+    let client = upstream_client(mode, upstream, policy)?;
+    Ok(client.dns_resolver(Arc::new(GatewayResolver {
+        system_proxy: *mode != ProxyMode::Direct,
+    })))
 }
 
 impl Proxy {
@@ -120,7 +197,7 @@ impl Proxy {
     ) -> Result<Self> {
         let route = match mode {
             ProxyMode::Direct => Route::Direct,
-            ProxyMode::System => Route::System(Arc::new(Matcher::from_system())),
+            ProxyMode::System => Route::System,
             ProxyMode::Custom => Route::Custom(http_proxy_url(upstream)?),
         };
         let forward_password = random_token();
@@ -129,8 +206,9 @@ impl Proxy {
         let forward_auth_digest = auth_digest(encoded.as_bytes());
         Ok(Self {
             route,
+            global_settings: None,
             closed,
-            client: provider_client(mode, upstream)?.build()?,
+            client: provider_client(mode, upstream, &NetworkPolicy::default())?.build()?,
             models: None,
             token: random_token(),
             forward_password,
@@ -145,12 +223,30 @@ impl Proxy {
         settings: Arc<ModelSettings>,
         mode: &ProxyMode,
         upstream: Option<&str>,
-    ) -> Result<Self> {
+        global: Arc<Mutex<AppSettings>>,
+    ) -> Self {
         self.models = Some(ModelGateway::Remote {
             settings,
-            custom_client: upstream_client(mode, upstream)?.build()?,
+            mode: mode.clone(),
+            url: upstream.map(str::to_owned),
         });
-        Ok(self)
+        self.with_global_settings(global)
+    }
+
+    pub fn with_global_settings(mut self, settings: Arc<Mutex<AppSettings>>) -> Self {
+        self.global_settings = Some(settings);
+        self
+    }
+
+    pub fn for_local_forward(
+        settings: Arc<Mutex<AppSettings>>,
+        home: &std::path::Path,
+        closed: tokio_util::sync::CancellationToken,
+    ) -> Result<Self> {
+        let mut proxy =
+            Self::new(&ProxyMode::Direct, None, home, closed)?.with_global_settings(settings);
+        proxy.route = Route::Global;
+        Ok(proxy)
     }
 
     pub fn for_local_models(
@@ -197,42 +293,51 @@ impl Proxy {
         tokio::select! { biased; _ = closed.cancelled() => {}, _ = connection => {} }
     }
     fn upstream(&self, dest: &Uri) -> Result<Option<(String, u16, Option<HeaderValue>)>> {
-        match &self.route {
-            Route::Direct => Ok(None),
-            Route::Custom(u) => {
-                let auth = if u.username().is_empty() {
-                    None
-                } else {
-                    Some(HeaderValue::from_str(&format!(
-                        "Basic {}",
-                        base64::engine::general_purpose::STANDARD.encode(format!(
-                            "{}:{}",
-                            decode(u.username())?,
-                            decode(u.password().unwrap_or(""))?
-                        ))
-                    ))?)
-                };
-                Ok(Some((
-                    u.host_str().unwrap().into(),
-                    u.port_or_known_default().unwrap(),
-                    auth,
-                )))
-            }
-            Route::System(m) => {
-                let Some(i) = m.intercept(dest) else {
-                    return Ok(None);
-                };
-                ensure!(
-                    i.uri().scheme_str() == Some("http"),
-                    "expected HTTP system proxy"
-                );
-                Ok(Some((
-                    i.uri().host().context("invalid proxy host")?.into(),
-                    i.uri().port_u16().unwrap_or(80),
-                    i.basic_auth().cloned(),
-                )))
-            }
+        let global = self
+            .global_settings
+            .as_ref()
+            .map(|settings| settings.lock().clone());
+        if global.as_ref().is_some_and(|settings| {
+            !settings.proxy_no_proxy.is_empty()
+                && ProxyBypass::new(&settings.proxy_no_proxy).contains(dest)
+        }) {
+            return Ok(None);
         }
+        let route = match &self.route {
+            Route::Global => {
+                let global = global.as_ref().context("missing global proxy settings")?;
+                match global.default_upstream_proxy_mode {
+                    ProxyMode::Direct => Route::Direct,
+                    ProxyMode::System => Route::System,
+                    ProxyMode::Custom => Route::Custom(http_proxy_url(
+                        global.default_upstream_proxy_url.as_deref(),
+                    )?),
+                }
+            }
+            route => route.clone(),
+        };
+        let matched = match route {
+            Route::Direct => None,
+            Route::System => Matcher::from_system().intercept(dest),
+            Route::Custom(url) => Matcher::builder().all(url.as_str()).build().intercept(dest),
+            Route::Global => unreachable!("global proxy route was resolved"),
+        };
+        let Some(proxy) = matched else {
+            return Ok(None);
+        };
+        let uri = proxy.uri();
+        ensure!(
+            uri.scheme_str() == Some("http"),
+            "expected HTTP upstream proxy"
+        );
+        Ok(Some((
+            uri.host()
+                .context("invalid proxy host")?
+                .trim_matches(['[', ']'])
+                .into(),
+            uri.port_u16().unwrap_or(80),
+            proxy.basic_auth().cloned(),
+        )))
     }
     async fn forward(&self, req: Request<Incoming>) -> Result<Response<Body>> {
         let credential = req
@@ -279,17 +384,26 @@ impl Proxy {
             .trim_matches(['[', ']']);
         let port = dest.port_u16().unwrap_or(if tunnel { 443 } else { 80 });
         ensure!(!host.contains('@') && port > 0, "invalid destination");
-        let addr = public_address(host, port).await?;
-        self.forward_to(req, dest, addr).await
+        let upstream = self.upstream(&dest)?;
+        let addr = if matches!(self.route, Route::Global) && upstream.is_none() {
+            // Only the local sidecar's forward socket may access private destinations.
+            tokio::net::lookup_host((host, port))
+                .await?
+                .next()
+                .context("host has no addresses")?
+        } else {
+            public_address(host, port).await?
+        };
+        self.forward_to(req, dest, addr, upstream).await
     }
     async fn forward_to(
         &self,
         mut req: Request<Incoming>,
         dest: Uri,
         addr: SocketAddr,
+        mut upstream: Option<(String, u16, Option<HeaderValue>)>,
     ) -> Result<Response<Body>> {
         let tunnel = req.method() == Method::CONNECT;
-        let mut upstream = self.upstream(&dest)?;
         let tcp = if let Some((h, p, _)) = &upstream {
             connect((h.as_str(), *p)).await?
         } else {
@@ -481,15 +595,30 @@ impl Proxy {
             Some(ModelGateway::Local { settings, defaults }) => {
                 let defaults = defaults.lock().clone();
                 settings
-                    .proxy_client(false, Some(&defaults))?
+                    .proxy_client(
+                        false,
+                        Some((
+                            &defaults.default_upstream_proxy_mode,
+                            defaults.default_upstream_proxy_url.as_deref(),
+                        )),
+                        &NetworkPolicy::from(&defaults),
+                    )?
                     .context("missing local model client")?
             }
             Some(ModelGateway::Remote {
                 settings,
-                custom_client,
-            }) => settings
-                .proxy_client(!custom, None)?
-                .unwrap_or_else(|| if custom { custom_client } else { &self.client }.clone()),
+                mode,
+                url,
+            }) => {
+                let policy = self
+                    .global_settings
+                    .as_ref()
+                    .map(|global| NetworkPolicy::from(&*global.lock()))
+                    .unwrap_or_default();
+                settings
+                    .proxy_client(!custom, Some((mode, url.as_deref())), &policy)?
+                    .context("missing remote model client")?
+            }
             None => self.client.clone(),
         };
         let r = client
@@ -757,6 +886,92 @@ mod tests {
         Ok(addr)
     }
     #[tokio::test]
+    async fn global_proxy_routes_and_bypasses_without_recreating_the_listener() -> Result<()> {
+        let tmp = tempdir()?;
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let origin_url = format!("http://{}/", origin.local_addr()?);
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let settings = Arc::new(Mutex::new(AppSettings {
+            default_upstream_proxy_mode: ProxyMode::Custom,
+            default_upstream_proxy_url: Some(format!("http://{}", upstream.local_addr()?)),
+            proxy_no_proxy: "127.0.0.1,.example.test,10.0.0.0/8".into(),
+            ..crate::coordinator::defaults()
+        }));
+        let proxy = Proxy::for_local_forward(settings.clone(), tmp.path(), Default::default())?;
+        let probe = |url: &str| proxy.upstream(&url.parse()?);
+        assert!(probe("https://assets.example.test/")?.is_none());
+        assert!(probe("https://10.1.2.3/")?.is_none());
+        assert!(probe("https://other.test/")?.is_some());
+        let forward = proxy.forward_password.clone();
+        let addr = serve(proxy, false).await?;
+        let agent = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!(
+                "http://marisa:{forward}@{addr}"
+            ))?)
+            .build()?;
+        let provider = {
+            let current = settings.lock();
+            upstream_client(
+                &current.default_upstream_proxy_mode,
+                current.default_upstream_proxy_url.as_deref(),
+                &NetworkPolicy::from(&*current),
+            )?
+            .build()?
+        };
+        let origin_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = origin.accept().await?;
+                let mut reader = BufReader::new(stream);
+                assert!(headers(&mut reader).await?.starts_with("GET / HTTP"));
+                reader
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndirect",
+                    )
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let upstream_task = tokio::spawn(async move {
+            let (stream, _) = upstream.accept().await?;
+            let mut reader = BufReader::new(stream);
+            assert!(headers(&mut reader)
+                .await?
+                .starts_with("GET http://93.184.216.34:80/"));
+            reader
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproxy",
+                )
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        assert_eq!(
+            provider.get(&origin_url).send().await?.text().await?,
+            "direct"
+        );
+        assert_eq!(
+            agent
+                .get("http://93.184.216.34/")
+                .send()
+                .await?
+                .text()
+                .await?,
+            "proxy"
+        );
+
+        {
+            let mut current = settings.lock();
+            current.default_upstream_proxy_mode = ProxyMode::Direct;
+            current.proxy_no_proxy.clear();
+        }
+        assert_eq!(agent.get(&origin_url).send().await?.text().await?, "direct");
+        origin_task.await??;
+        upstream_task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn authenticated_sse_starts_before_upstream_finishes() -> Result<()> {
         let home = tempdir()?;
         let origin = TcpListener::bind("127.0.0.1:0").await?;
@@ -849,10 +1064,14 @@ mod tests {
         let defaults = Arc::new(Mutex::new(crate::coordinator::defaults()));
         // A valid override wins even if the fallback proxy is incomplete.
         defaults.lock().default_upstream_proxy_mode = ProxyMode::Custom;
-        let desktop =
-            Proxy::for_local_models(settings.clone(), defaults, root.path(), Default::default())?;
+        let desktop = Proxy::for_local_models(
+            settings.clone(),
+            defaults.clone(),
+            root.path(),
+            Default::default(),
+        )?;
         let mut ssh = Proxy::new(&ProxyMode::Direct, None, root.path(), Default::default())?
-            .with_custom_models(settings.clone(), &ProxyMode::Direct, None)?;
+            .with_custom_models(settings.clone(), &ProxyMode::Direct, None, defaults);
         // Keep SSH host and credential checks intact but make the authorized upstream observable.
         std::fs::create_dir_all(root.path().join(".pi/agent"))?;
         std::fs::write(
@@ -912,7 +1131,9 @@ mod tests {
             assert!(!request.contains(&token) && !request.contains("Basic hidden"));
         }
         save_proxy(serde_json::json!({"mode":null}))?;
-        assert!(settings.proxy_client(false, None)?.is_none());
+        assert!(settings
+            .proxy_client(false, None, &NetworkPolicy::default())?
+            .is_none());
         Ok(())
     }
 
@@ -1063,7 +1284,7 @@ mod tests {
             let p = proxy.clone();
             async move {
                 let dest = Uri::from_static("http://example.test/page");
-                p.forward_to(req, dest, selected).await
+                p.forward_to(req, dest, selected, None).await
             }
         });
         tokio::spawn(

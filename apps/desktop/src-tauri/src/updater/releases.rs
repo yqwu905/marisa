@@ -1,6 +1,5 @@
-use crate::models::{
-    AppSettings, ProxyMode, UpdateAssetInfo, UpdateInstallKind, UpdateReleaseInfo,
-};
+use crate::models::{AppSettings, UpdateAssetInfo, UpdateInstallKind, UpdateReleaseInfo};
+use crate::proxy::{upstream_client, NetworkPolicy};
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::{header, redirect, Client, Response, StatusCode, Url};
 use semver::{BuildMetadata, Version};
@@ -166,28 +165,22 @@ impl Source {
             "x-github-api-version",
             header::HeaderValue::from_static("2022-11-28"),
         );
-        let builder = Client::builder()
-            .user_agent(format!("Marisa/{current}"))
-            .default_headers(headers)
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(60))
-            .redirect(redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() > 10 || !Self::permits(attempt.url(), origin.as_ref()) {
-                    attempt.error("Blocked an untrusted or excessive update redirect")
-                } else {
-                    attempt.follow()
-                }
-            }));
-        let builder = match settings.default_upstream_proxy_mode {
-            ProxyMode::Direct => builder.no_proxy(),
-            ProxyMode::System => builder,
-            ProxyMode::Custom => builder.no_proxy().proxy(reqwest::Proxy::all(
-                settings
-                    .default_upstream_proxy_url
-                    .as_deref()
-                    .context("Missing custom proxy URL")?,
-            )?),
-        };
+        let builder = upstream_client(
+            &settings.default_upstream_proxy_mode,
+            settings.default_upstream_proxy_url.as_deref(),
+            &NetworkPolicy::from(settings),
+        )?
+        .user_agent(format!("Marisa/{current}"))
+        .default_headers(headers)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .redirect(redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() > 10 || !Self::permits(attempt.url(), origin.as_ref()) {
+                attempt.error("Blocked an untrusted or excessive update redirect")
+            } else {
+                attempt.follow()
+            }
+        }));
         Ok(builder.build()?)
     }
 

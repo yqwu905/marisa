@@ -874,6 +874,8 @@ export interface AppSettings {
   webSearchProvider: WebSearchProvider | null;
   defaultUpstreamProxyMode: ProxyMode;
   defaultUpstreamProxyUrl: string | null;
+  proxyNoProxy: string;
+  verifySsl: boolean;
   defaultApprovalMode: ApprovalMode;
   smartApprovalModel: string | null;
   sidecarIdleTimeoutSec: number;

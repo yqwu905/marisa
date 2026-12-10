@@ -397,6 +397,7 @@ mod tests {
                 peer,
                 local_model_gateway: OnceCell::new(),
                 local_fetch_proxy: tokio::sync::OnceCell::new(),
+                supports_network_settings: false,
             }),
         );
         let (r, w) = tokio::io::split(runtime);

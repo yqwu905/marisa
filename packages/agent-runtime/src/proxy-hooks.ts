@@ -7,6 +7,8 @@ import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { ModelRuntime, type BashSpawnHook } from "@earendil-works/pi-coding-agent";
 import { MODEL_THINKING_LEVELS, type CustomModelGateway, type RemoteProxyConfig } from "@marisa/shared";
 
+import { runtimeProxyEnv } from "./net.js";
+
 export const CUSTOM_PROVIDER_PREFIX = "marisa-custom-";
 const customGateway = new WeakMap<ModelRuntime, CustomModelGateway>();
 const gatewayKey = "marisa-gateway";
@@ -63,11 +65,16 @@ function customOptions(runtime: ModelRuntime, model: { provider: string; id: str
   return { apiKey: gatewayKey, fetch: gatewayFetch(model.provider, config), transport: "sse" as const };
 }
 
-function localOptions(runtime: ModelRuntime, model: { provider: string; id: string; api: string }) {
+function localOptions(runtime: ModelRuntime, model: { provider: string; id: string; api: string }, env?: Record<string, string>) {
   const custom = customOptions(runtime, model);
   if (custom) return custom;
   const config = customGateway.get(runtime);
-  if (!config?.proxyBuiltin) return undefined;
+  if (!config?.proxyBuiltin) {
+    const proxy = runtimeProxyEnv();
+    if (model.api === "openai-codex-responses" && proxy) return { transport: "sse" as const };
+    if (model.api === "bedrock-converse-stream" && proxy) return { env: { ...env, ...proxy } };
+    return undefined;
+  }
   // Virtual models resolve to another model through streamSimple before sending a request.
   if (model.api === "pi-virtual") return undefined;
   if (!httpApis.has(model.api)) throw new Error("Model proxy is unavailable for " + model.provider + "/" + model.id);
@@ -80,9 +87,9 @@ export function installLocalModelGateway(runtime: ModelRuntime) {
   runtime.getAvailable = async (provider, options) => (await available(provider, options)).filter(model => customModelListed(runtime, model));
   runtime.getAvailableSnapshot = () => snapshot().filter(model => customModelListed(runtime, model));
   const simple = runtime.streamSimple.bind(runtime);
-  runtime.streamSimple = (model, context, options) => simple(model, context, { ...options, ...localOptions(runtime, model) });
+  runtime.streamSimple = (model, context, options) => simple(model, context, { ...options, ...localOptions(runtime, model, options?.env) });
   const stream = runtime.stream.bind(runtime);
-  runtime.stream = (model, context, options) => stream(model, context, Object.assign({}, options, localOptions(runtime, model)));
+  runtime.stream = (model, context, options) => stream(model, context, Object.assign({}, options, localOptions(runtime, model, options?.env)));
   return runtime;
 }
 

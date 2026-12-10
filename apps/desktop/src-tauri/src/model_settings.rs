@@ -2,7 +2,7 @@
 use crate::{
     credentials::{self, Vault},
     models::{AppSettings, ProxyMode},
-    proxy::{http_proxy_url, provider_client, upstream_client},
+    proxy::{http_proxy_url, provider_client, upstream_client, NetworkPolicy},
 };
 use anyhow::{bail, ensure, Context, Result};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
@@ -171,6 +171,7 @@ impl ModelProxySettings {
 
 struct ProxyClients {
     settings: ModelProxySettings,
+    policy: NetworkPolicy,
     general: Client,
     restricted: Client,
 }
@@ -245,30 +246,32 @@ impl ModelSettings {
     pub fn proxy_client(
         &self,
         restricted: bool,
-        fallback: Option<&AppSettings>,
+        fallback: Option<(&ProxyMode, Option<&str>)>,
+        policy: &NetworkPolicy,
     ) -> Result<Option<Client>> {
         let _lock = self.lock(false)?;
         let mut proxy = self.load()?.proxy;
         let mut cache = self.proxy_clients.lock();
         if proxy.mode.is_none() {
-            let Some(fallback) = fallback else {
+            let Some((mode, url)) = fallback else {
                 *cache = None;
                 return Ok(None);
             };
             proxy = ModelProxySettings {
-                mode: Some(fallback.default_upstream_proxy_mode.clone()),
-                url: fallback.default_upstream_proxy_url.clone(),
+                mode: Some(mode.clone()),
+                url: url.map(str::to_owned),
             };
         }
         if cache
             .as_ref()
-            .is_none_or(|clients| clients.settings != proxy)
+            .is_none_or(|clients| clients.settings != proxy || clients.policy != *policy)
         {
             let mode = proxy.mode.as_ref().context("missing model proxy mode")?;
             let url = proxy.url.as_deref();
             *cache = Some(ProxyClients {
-                general: upstream_client(mode, url)?.build()?,
-                restricted: provider_client(mode, url)?.build()?,
+                general: upstream_client(mode, url, policy)?.build()?,
+                restricted: provider_client(mode, url, policy)?.build()?,
+                policy: policy.clone(),
                 settings: proxy,
             });
         }
@@ -417,7 +420,7 @@ impl ModelSettings {
                 settings.default_upstream_proxy_url.as_deref(),
             ),
         };
-        let client = upstream_client(mode, url)?
+        let client = upstream_client(mode, url, &NetworkPolicy::from(&settings))?
             .timeout(Duration::from_secs(30))
             .build()?;
         let mut response = client

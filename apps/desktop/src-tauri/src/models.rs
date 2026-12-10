@@ -1126,6 +1126,10 @@ pub struct AppSettings {
     pub web_host_port: u16,
     pub default_upstream_proxy_mode: ProxyMode,
     pub default_upstream_proxy_url: Option<String>,
+    #[serde(default)]
+    pub proxy_no_proxy: String,
+    #[serde(default = "default_true")]
+    pub verify_ssl: bool,
     pub default_approval_mode: ApprovalMode,
     pub smart_approval_model: Option<String>,
     pub sidecar_idle_timeout_sec: u64,

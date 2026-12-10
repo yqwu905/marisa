@@ -16,7 +16,7 @@ import type { MessageTokenUsage, RuntimeRpcMethods, SessionContextUsage, Session
 import { ApprovalPolicy, guardedTools, modelClassifier } from "./approval.js";
 import { HostClient } from "./host-client.js";
 import { isExtensionTool, mcpExtensions, mcpToolPatterns, testMcpConnection } from "./mcp.js";
-import { runtimeFetch } from "./net.js";
+import { configureRuntimeNetwork, runtimeFetch } from "./net.js";
 import { CodexLogin } from "./codex-login.js";
 import { contextInputs, measureContextUsage, modelContextWindow, modelId, recordContextInputs } from "./context-usage.js";
 import { orientation } from "./prompt.js";
@@ -130,7 +130,11 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, modelProxy: mode === "local-sidecar", agentTools: true, teamMail: true, serverBash: true, sideChat: true, contextUsage: true, turnIds: true, approvalRecheck: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, modelProxy: mode === "local-sidecar", agentTools: true, teamMail: true, serverBash: true, sideChat: true, contextUsage: true, turnIds: true, approvalRecheck: true, networkSettings: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar" }),
+      "runtime.configureNetwork": p => {
+        configureRuntimeNetwork(p);
+        return { ok: true };
+      },
       "runtime.testMcpServer": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "MCP connection tests require a local sidecar");
         const test = testMcpConnection(p, this.agentDir, () => this.runtime(), this.mcpShutdown.signal, runtimeFetch(p.fetchProxyUrl));

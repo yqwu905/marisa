@@ -763,6 +763,7 @@ impl Remote {
         secret: Option<String>,
         root: &Path,
         resources: &Path,
+        settings: Arc<parking_lot::Mutex<AppSettings>>,
         handler: Handler,
         force: bool,
         stop: &CancellationToken,
@@ -789,6 +790,7 @@ impl Remote {
                 routes,
                 root,
                 resources,
+                settings.clone(),
                 handler.clone(),
                 force,
                 stop,
@@ -818,6 +820,7 @@ impl Remote {
         routes: Routes,
         root: &Path,
         resources: &Path,
+        settings: Arc<parking_lot::Mutex<AppSettings>>,
         handler: Handler,
         force: bool,
         stop: &CancellationToken,
@@ -884,7 +887,8 @@ impl Remote {
                         Arc::new(crate::model_settings::ModelSettings::new(root)?),
                         &server.upstream_proxy_mode,
                         server.upstream_proxy_url.as_deref(),
-                    )?,
+                        settings.clone(),
+                    ),
                 );
                 // One forward tunnel serves bash and the runtime's own HTTP; the latter
                 // needs it even when bash proxy injection is off.
@@ -943,7 +947,7 @@ impl Remote {
                     }
                 }
             }
-            bail!("Install an updated marisa-agent-{os}-{arch} with agentTools, teamMail, turnIds and approvalRecheck support in {} and check SSH execute/write access to {bin}. Attempts: {}",
+            bail!("Install an updated marisa-agent-{os}-{arch} with agentTools, teamMail, turnIds, approvalRecheck and networkSettings support in {} and check SSH execute/write access to {bin}. Attempts: {}",
                 root.join("cache/agents").display(), attempts.failures.join(", "))
         }.await;
         if !matches!(result, Ok(Some(_))) {
@@ -1242,6 +1246,7 @@ pub(crate) async fn exec_bash_direct<G>(
     server: &SshServer,
     secret: Option<String>,
     root: &Path,
+    settings: Arc<parking_lot::Mutex<AppSettings>>,
     command: BashCommand<'_, G>,
 ) -> Result<RemoteBashOutput> {
     let routes = Routes::default();
@@ -1261,7 +1266,7 @@ pub(crate) async fn exec_bash_direct<G>(
                 server.upstream_proxy_url.as_deref(),
                 &dirs::home_dir().context("missing home")?,
                 closing.clone(),
-            )?);
+            )?.with_global_settings(settings));
             let port = tokio::select! { biased;
                 _ = command.stop.cancelled() => bail!("Command aborted"),
                 _ = tokio::time::sleep_until(command.deadline) => return Ok(OutputTail::default().finish(None,true)),
@@ -1694,8 +1699,9 @@ async fn start_agent(
             v["agentTools"] == true
                 && v["teamMail"] == true
                 && v["turnIds"] == true
-                && v["approvalRecheck"] == true,
-            "remote agent lacks agentTools, teamMail, turnIds or approvalRecheck"
+                && v["approvalRecheck"] == true
+                && v["networkSettings"] == true,
+            "remote agent lacks required tool, approval, or network settings support"
         );
         Ok::<_, anyhow::Error>(v)
     })

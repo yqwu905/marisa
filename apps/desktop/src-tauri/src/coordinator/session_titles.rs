@@ -389,6 +389,8 @@ mod tests {
                 read_only: false,
                 supports_session_title,
                 supports_context_usage: false,
+                supports_remote_mcp_bridge: false,
+                supports_inline_skills: false,
                 remote_channel: None,
                 last_used: Mutex::new(Instant::now()),
                 exited: None,

@@ -108,16 +108,117 @@ export interface SessionSkillEntry {
   baseDir: string;
   body: string;
   disableModelInvocation: boolean;
+  inline?: boolean;
 }
 
 export interface SessionSkillsConfig {
   /** Validated, containment-checked, enabled user skills in priority order. */
   skills: SessionSkillEntry[];
+  /** When true, entries are self-contained inline snapshots and must not be stat/realpath checked on disk. */
+  inline?: boolean;
+}
+
+export interface SessionPromptTemplateEntry {
+  name: string;
+  description: string;
+  argumentHint?: string;
+  content: string;
+  filePath: string;
 }
 
 export interface SessionMcpConfig {
   /** Path to the user mcp.json file. Defaults to <agentDir>/mcp.json when omitted. */
   configPath?: string | null;
+}
+
+export interface BridgedMcpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
+export interface BridgedMcpServerInfo {
+  name: string;
+  description?: string;
+  instructions?: string;
+  exposure: "direct" | "deferred" | "hidden";
+  hasResources: boolean;
+}
+
+export interface BridgedMcpToolInfo {
+  server: string;
+  name: string;
+  registeredName: string;
+  title?: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  annotations?: BridgedMcpToolAnnotations;
+  exposure: "direct" | "deferred" | "hidden";
+}
+
+export interface BridgedMcpListToolsResult {
+  servers: BridgedMcpServerInfo[];
+  tools: BridgedMcpToolInfo[];
+  errors?: string[];
+}
+
+export interface BridgedMcpCallToolResult {
+  content: Array<Record<string, unknown>>;
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+}
+
+export interface BridgedMcpResourceInfo {
+  server: string;
+  uri: string;
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+  size?: number;
+}
+
+export interface BridgedMcpResourceTemplateInfo {
+  server: string;
+  uriTemplate: string;
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+}
+
+export interface BridgedMcpListingError {
+  server: string;
+  error: string;
+}
+
+export interface BridgedMcpListResourcesResult {
+  server?: string;
+  resources: BridgedMcpResourceInfo[];
+  nextCursor?: string;
+  errors?: BridgedMcpListingError[];
+}
+
+export interface BridgedMcpListResourceTemplatesResult {
+  server?: string;
+  resourceTemplates: BridgedMcpResourceTemplateInfo[];
+  nextCursor?: string;
+  errors?: BridgedMcpListingError[];
+}
+
+export interface BridgedMcpResourceContent {
+  uri: string;
+  mimeType?: string;
+  text?: string;
+  blob?: string;
+}
+
+export interface BridgedMcpReadResourceResult {
+  server: string;
+  uri: string;
+  contents: BridgedMcpResourceContent[];
 }
 
 export interface SessionInitContext {
@@ -135,7 +236,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; remoteMcpBridge?: boolean; inlineSkills?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -152,6 +253,64 @@ export interface RuntimeRpcMethods {
       fetchProxyUrl?: string | null;
     };
     result: McpConnectionTestResult;
+  };
+  "runtime.mcp.listTools": {
+    params: {
+      requestId?: string;
+      configPath?: string | null;
+      fetchProxyUrl?: string | null;
+      configRevision?: number;
+    };
+    result: BridgedMcpListToolsResult;
+  };
+  "runtime.mcp.callTool": {
+    params: {
+      requestId: string;
+      server: string;
+      tool: string;
+      args?: Record<string, unknown>;
+      configPath?: string | null;
+      fetchProxyUrl?: string | null;
+      configRevision?: number;
+    };
+    result: BridgedMcpCallToolResult;
+  };
+  "runtime.mcp.listResources": {
+    params: {
+      requestId: string;
+      server?: string;
+      cursor?: string;
+      configPath?: string | null;
+      fetchProxyUrl?: string | null;
+      configRevision?: number;
+    };
+    result: BridgedMcpListResourcesResult;
+  };
+  "runtime.mcp.listResourceTemplates": {
+    params: {
+      requestId: string;
+      server?: string;
+      cursor?: string;
+      configPath?: string | null;
+      fetchProxyUrl?: string | null;
+      configRevision?: number;
+    };
+    result: BridgedMcpListResourceTemplatesResult;
+  };
+  "runtime.mcp.readResource": {
+    params: {
+      requestId: string;
+      server: string;
+      uri: string;
+      configPath?: string | null;
+      fetchProxyUrl?: string | null;
+      configRevision?: number;
+    };
+    result: BridgedMcpReadResourceResult;
+  };
+  "runtime.mcp.cancel": {
+    params: { requestId: string };
+    result: { cancelled: boolean };
   };
   "runtime.generateSessionTitle": {
     params: {
@@ -183,7 +342,9 @@ export interface RuntimeRpcMethods {
       customModelGateway?: CustomModelGateway | null;
       smartApprovalModel?: string | null;
       skillsConfig?: SessionSkillsConfig | null;
+      promptTemplates?: SessionPromptTemplateEntry[] | null;
       mcpConfig?: SessionMcpConfig | null;
+      mcpBridge?: boolean | null;
       globalAgentsContent?: string;
       webSearchProvider?: WebSearchProvider;
     };
@@ -431,6 +592,50 @@ export interface HostCallbackRpcMethods {
       currentTime: string;
       timeZone?: string | null;
     };
+  };
+  "host.mcp.listTools": {
+    params: {
+      sessionId: string;
+      turnId: number;
+    };
+    result: BridgedMcpListToolsResult;
+  };
+  "host.mcp.callTool": {
+    params: {
+      sessionId: string;
+      turnId: number;
+      server: string;
+      tool: string;
+      args?: Record<string, unknown>;
+    };
+    result: BridgedMcpCallToolResult;
+  };
+  "host.mcp.listResources": {
+    params: {
+      sessionId: string;
+      turnId: number;
+      server?: string;
+      cursor?: string;
+    };
+    result: BridgedMcpListResourcesResult;
+  };
+  "host.mcp.listResourceTemplates": {
+    params: {
+      sessionId: string;
+      turnId: number;
+      server?: string;
+      cursor?: string;
+    };
+    result: BridgedMcpListResourceTemplatesResult;
+  };
+  "host.mcp.readResource": {
+    params: {
+      sessionId: string;
+      turnId: number;
+      server: string;
+      uri: string;
+    };
+    result: BridgedMcpReadResourceResult;
   };
   "host.question.request": { params: { turnId: number; request: AskUserQuestionRequest }; result: AskUserQuestionResponse };
   /** Ask Rust Core to surface an approval card in UI and block until user decides */

@@ -393,9 +393,91 @@ impl SkillsSettings {
                 source_root: string(source_root),
                 body: body.to_owned(),
                 disable_model_invocation: item.disable_model_invocation,
+                inline: None,
             });
         });
-        Ok(SessionSkillsConfig { skills })
+        Ok(SessionSkillsConfig {
+            skills,
+            inline: None,
+        })
+    }
+    pub fn session_prompt_templates(&self) -> Result<Vec<SessionPromptTemplateEntry>> {
+        let dir = self.agent_dir.join("prompts");
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut paths = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_file() {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        let mut templates = Vec::new();
+        let mut seen = HashSet::new();
+        for path in paths {
+            let Some(name) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen.insert(name.to_owned()) {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if raw.len() as u64 > MAX_BYTES || raw.contains('\0') {
+                continue;
+            }
+            let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            let (mut description, argument_hint, body) = match skill_frontmatter(raw) {
+                Some((header, body)) => {
+                    let yaml = serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(header).ok();
+                    let field = |key: &str| {
+                        yaml.as_ref()
+                            .and_then(|map| map.get(key))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                    };
+                    (
+                        field("description").unwrap_or_default(),
+                        field("argument-hint"),
+                        body,
+                    )
+                }
+                None => (String::new(), None, raw),
+            };
+            if description.is_empty() {
+                if let Some(first_line) = body.lines().find(|line| !line.trim().is_empty()) {
+                    let mut chars = first_line.chars();
+                    description = chars.by_ref().take(60).collect();
+                    if chars.next().is_some() {
+                        description.push_str("...");
+                    }
+                }
+            }
+            templates.push(SessionPromptTemplateEntry {
+                name: name.to_owned(),
+                description,
+                argument_hint: argument_hint.filter(|s| !s.is_empty()),
+                content: body.to_owned(),
+                file_path: string(&path),
+            });
+        }
+        Ok(templates)
     }
     fn owned_root(&self, file: &Path) -> Option<(PathBuf, PathBuf)> {
         for root in [self.root.join("skills"), self.agent_dir.join("skills")] {
@@ -1016,6 +1098,45 @@ mod tests {
                 .content,
             "allowed support"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn session_prompt_templates_parses_frontmatter_and_first_line_fallback() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent_dir = root.path().join("agent");
+        let settings = SkillsSettings {
+            root: root.path().to_path_buf(),
+            home: Some(root.path().to_path_buf()),
+            agent_dir: agent_dir.clone(),
+        };
+        assert!(settings.session_prompt_templates()?.is_empty());
+
+        let prompts = agent_dir.join("prompts");
+        write(
+            &prompts.join("review.md"),
+            "---\ndescription: Review a file\nargument-hint: <file>\n---\nPlease review $1\n",
+        )?;
+        write(
+            &prompts.join("plain.md"),
+            "First line summary without frontmatter\nSecond line body\n",
+        )?;
+        write(&prompts.join("ignored.txt"), "not markdown")?;
+
+        let templates = settings.session_prompt_templates()?;
+        assert_eq!(templates.len(), 2);
+        assert_eq!(templates[0].name, "plain");
+        assert_eq!(
+            templates[0].description,
+            "First line summary without frontmatter"
+        );
+        assert_eq!(templates[0].argument_hint, None);
+        assert!(templates[0].content.contains("Second line body"));
+
+        assert_eq!(templates[1].name, "review");
+        assert_eq!(templates[1].description, "Review a file");
+        assert_eq!(templates[1].argument_hint.as_deref(), Some("<file>"));
+        assert_eq!(templates[1].content, "Please review $1\n");
         Ok(())
     }
 }

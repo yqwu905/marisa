@@ -1821,12 +1821,27 @@ pub struct SessionSkillEntry {
     pub file_path: String,
     pub base_dir: String,
     pub disable_model_invocation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSkillsConfig {
     pub skills: Vec<SessionSkillEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPromptTemplateEntry {
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+    pub content: String,
+    pub file_path: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

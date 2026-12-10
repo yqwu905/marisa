@@ -134,6 +134,8 @@ export type GeneralSettingsDraft = Pick<
   | "smartApprovalModel"
   | "defaultUpstreamProxyMode"
   | "defaultUpstreamProxyUrl"
+  | "proxyNoProxy"
+  | "verifySsl"
   | "sidecarIdleTimeoutSec"
   | "autoCheckUpdates"
   | "includePrereleaseUpdates"
@@ -163,6 +165,8 @@ export function extractGeneralDraft(settings: AppSettings): GeneralSettingsDraft
     smartApprovalModel: settings.smartApprovalModel ?? null,
     defaultUpstreamProxyMode: settings.defaultUpstreamProxyMode,
     defaultUpstreamProxyUrl: settings.defaultUpstreamProxyUrl ?? null,
+    proxyNoProxy: settings.proxyNoProxy ?? "",
+    verifySsl: settings.verifySsl ?? true,
     sidecarIdleTimeoutSec: settings.sidecarIdleTimeoutSec,
     autoCheckUpdates: settings.autoCheckUpdates,
     includePrereleaseUpdates: settings.includePrereleaseUpdates,
@@ -202,6 +206,14 @@ export function mergeGeneralDraftOnSettingsChange(
     next.defaultUpstreamProxyUrl = nextSettings.defaultUpstreamProxyUrl ?? null;
     changed = true;
   }
+  if (prevSettings.proxyNoProxy !== nextSettings.proxyNoProxy) {
+    next.proxyNoProxy = nextSettings.proxyNoProxy ?? "";
+    changed = true;
+  }
+  if (prevSettings.verifySsl !== nextSettings.verifySsl) {
+    next.verifySsl = nextSettings.verifySsl ?? true;
+    changed = true;
+  }
   if (prevSettings.sidecarIdleTimeoutSec !== nextSettings.sidecarIdleTimeoutSec) {
     next.sidecarIdleTimeoutSec = nextSettings.sidecarIdleTimeoutSec;
     changed = true;
@@ -227,6 +239,8 @@ export function hasUnsavedGeneralDraft(
     (draft.smartApprovalModel ?? null) !== (settings.smartApprovalModel ?? null) ||
     draft.defaultUpstreamProxyMode !== settings.defaultUpstreamProxyMode ||
     (draft.defaultUpstreamProxyUrl ?? "") !== (settings.defaultUpstreamProxyUrl ?? "") ||
+    draft.proxyNoProxy !== (settings.proxyNoProxy ?? "") ||
+    draft.verifySsl !== (settings.verifySsl ?? true) ||
     draft.sidecarIdleTimeoutSec !== settings.sidecarIdleTimeoutSec ||
     draft.autoCheckUpdates !== settings.autoCheckUpdates ||
     draft.includePrereleaseUpdates !== settings.includePrereleaseUpdates
@@ -240,6 +254,8 @@ export function hasUnsavedUpdateDraft(
   return (
     draft.defaultUpstreamProxyMode !== settings.defaultUpstreamProxyMode ||
     (draft.defaultUpstreamProxyUrl ?? "") !== (settings.defaultUpstreamProxyUrl ?? "") ||
+    draft.proxyNoProxy !== (settings.proxyNoProxy ?? "") ||
+    draft.verifySsl !== (settings.verifySsl ?? true) ||
     draft.autoCheckUpdates !== settings.autoCheckUpdates ||
     draft.includePrereleaseUpdates !== settings.includePrereleaseUpdates
   );

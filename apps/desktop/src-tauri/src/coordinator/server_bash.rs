@@ -601,7 +601,8 @@ impl Core {
                     remote.exec_bash_until(exec).await
                 } else {
                     let (server, secret) = connection.context("Missing SSH configuration")?;
-                    ssh::exec_bash_direct(&server, secret, &core.root, exec).await
+                    ssh::exec_bash_direct(&server, secret, &core.root, core.settings.clone(), exec)
+                        .await
                 }
             }
             .await;

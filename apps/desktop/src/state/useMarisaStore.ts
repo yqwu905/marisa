@@ -73,6 +73,12 @@ import {
   findOwningStandardSessionId,
   isArchivedSession,
 } from "../lib/sessionArchive";
+import {
+  clearUnreadSessionIds,
+  isUnreadSessionEvent,
+  readUnreadSessionIds,
+  writeUnreadSessionIds,
+} from "../lib/sessionUnread";
 import { stripMessageDecorationsForTitle } from "../lib/composer";
 import { createSerializedSettingsUpdater } from "../lib/settingsDraft";
 import { pickNewerContextUsage } from "../lib/contextStatus";
@@ -207,6 +213,8 @@ export interface MarisaStore {
   sessionsByProject: Record<string, AgentSessionRecord[]>;
   activeSessionId: string | null;
   setActiveSessionId: (id: string | null) => void;
+  unreadSessionIds: ReadonlySet<string>;
+  markSessionRead: (sessionId: string) => void;
   messagesBySession: Record<string, ChatMessageView[]>;
   todosBySession: Record<string, SessionTodoState>;
   todoCompletedHiddenBySession: Record<string, number[]>;
@@ -391,6 +399,12 @@ export function useMarisaStore(): MarisaStore {
   const [sessions, setSessions] = useState<AgentSessionRecord[]>([]);
   const [sessionsByProject, setSessionsByProject] = useState<Record<string, AgentSessionRecord[]>>({});
   const [activeSessionId, setActiveSessionIdState] = useState<string | null>(null);
+  const [unreadSessionIds, setUnreadSessionIds] = useState(readUnreadSessionIds);
+  const markSessionRead = useCallback((sessionId: string) => {
+    setUnreadSessionIds((current) => clearUnreadSessionIds(current, new Set([sessionId])));
+  }, []);
+  useEffect(() => writeUnreadSessionIds(unreadSessionIds), [unreadSessionIds]);
+
   const [messagesBySession, setMessagesBySession] = useState<
     Record<string, ChatMessageView[]>
   >({});
@@ -1753,6 +1767,7 @@ export function useMarisaStore(): MarisaStore {
 
       if (deletedIds.size === 0) return;
 
+      setUnreadSessionIds((current) => clearUnreadSessionIds(current, deletedIds));
       const exact = Boolean(options?.exactIds);
       setSessions((prev) => pruneSessionList(prev, deletedIds, exact));
       setSessionsByProject((prev) => {
@@ -2002,6 +2017,12 @@ export function useMarisaStore(): MarisaStore {
       if (payload.kind !== "title_updated" && payload.kind !== "context_updated") {
         streamEpochGuardRef.current.invalidate(sessionId);
         liveTurnTouchSeqRef.current[sessionId] = ++liveTurnSeqCounterRef.current;
+      }
+
+      if (isUnreadSessionEvent(evt, activeTurnAssistantIdsRef.current[sessionId])) {
+        setUnreadSessionIds((current) =>
+          current.has(sessionId) ? current : new Set(current).add(sessionId)
+        );
       }
 
       switch (payload.kind) {
@@ -4719,6 +4740,8 @@ export function useMarisaStore(): MarisaStore {
     sessionsByProject,
     activeSessionId,
     setActiveSessionId,
+    unreadSessionIds,
+    markSessionRead,
     messagesBySession,
     todosBySession,
     todoCompletedHiddenBySession,

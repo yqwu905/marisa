@@ -1277,7 +1277,11 @@ fn main() -> io::Result<()> {
             held.lock()?;
             let mut request = String::new();
             io::stdin().read_line(&mut request)?;
-            println!(r#"{{"jsonrpc":"2.0","id":"host-1","result":{{"mode":"local-sidecar","agentTools":true,"turnIds":true,"codexLogin":true,"serverBash":true,"approvalRecheck":true,"mcp":true,"skillsConfig":true}}}}"#);
+            println!(r#"{{"jsonrpc":"2.0","id":"host-1","result":{{"mode":"local-sidecar","agentTools":true,"teamMail":true,"turnIds":true,"codexLogin":true,"serverBash":true,"approvalRecheck":true,"mcp":true,"skillsConfig":true,"modelProxy":true,"networkSettings":true}}}}"#);
+            request.clear();
+            io::stdin().read_line(&mut request)?;
+            assert!(request.contains("runtime.configureNetwork"));
+            println!(r#"{{"jsonrpc":"2.0","id":"host-2","result":{{"ok":true}}}}"#);
             io::copy(&mut io::stdin(), &mut io::sink())?;
             if Path::new("unresponsive").exists() {
                 thread::sleep(Duration::from_secs(30));

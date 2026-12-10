@@ -2377,6 +2377,7 @@ async fn config_reply_does_not_overwrite_newer_live_context_arriving_before_resu
                 peer,
                 local_model_gateway: tokio::sync::OnceCell::new(),
                 local_fetch_proxy: tokio::sync::OnceCell::new(),
+                supports_network_settings: false,
             }),
         );
         let (rr, mut rw) = tokio::io::split(runtime);
@@ -2662,6 +2663,7 @@ async fn delayed_stats_read_cannot_overwrite_live_snapshot_after_config_reconcil
             peer,
             local_model_gateway: tokio::sync::OnceCell::new(),
             local_fetch_proxy: tokio::sync::OnceCell::new(),
+            supports_network_settings: false,
         }),
     );
     let (rr, mut rw) = tokio::io::split(runtime);
@@ -2821,6 +2823,7 @@ async fn unsequenced_old_model_event_in_flight_does_not_suppress_new_model_confi
             peer,
             local_model_gateway: tokio::sync::OnceCell::new(),
             local_fetch_proxy: tokio::sync::OnceCell::new(),
+            supports_network_settings: false,
         }),
     );
     let (rr, mut rw) = tokio::io::split(runtime);
@@ -2964,6 +2967,7 @@ async fn stats_reads_around_model_commit_cannot_displace_live_snapshot() -> Resu
             peer,
             local_model_gateway: tokio::sync::OnceCell::new(),
             local_fetch_proxy: tokio::sync::OnceCell::new(),
+            supports_network_settings: false,
         }),
     );
     let (rr, mut rw) = tokio::io::split(runtime);
@@ -3143,6 +3147,7 @@ async fn config_reconciliation_preserves_newer_history_cursor() -> Result<()> {
                 peer,
                 local_model_gateway: tokio::sync::OnceCell::new(),
                 local_fetch_proxy: tokio::sync::OnceCell::new(),
+                supports_network_settings: false,
             }),
         );
         let (rr, mut rw) = tokio::io::split(runtime);
@@ -3330,6 +3335,7 @@ async fn unsequenced_same_model_events_follow_rpc_receive_order() -> Result<()> 
                 peer,
                 local_model_gateway: tokio::sync::OnceCell::new(),
                 local_fetch_proxy: tokio::sync::OnceCell::new(),
+                supports_network_settings: false,
             }),
         );
         let (rr, mut rw) = tokio::io::split(runtime);
@@ -6709,6 +6715,7 @@ async fn legacy_reopen_uses_reported_default_model_and_rejects_delayed_old_model
             peer,
             local_model_gateway: tokio::sync::OnceCell::new(),
             local_fetch_proxy: tokio::sync::OnceCell::new(),
+            supports_network_settings: false,
         }),
     );
     let (rr, rw) = tokio::io::split(runtime);

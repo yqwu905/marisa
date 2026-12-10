@@ -1,0 +1,77 @@
+name: Daily Release
+
+on:
+  schedule:
+    - cron: "0 19 * * *" # 03:00 Asia/Shanghai (UTC+8)
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview the next release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Check for unreleased commits on main
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.prepare.outputs.tag }}
+      commit: ${{ steps.prepare.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Prepare release version
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          latest=$(gh repo view "$GITHUB_REPOSITORY" --json latestRelease --jq '.latestRelease.tagName // ""')
+          tag=$(node scripts/prepare-daily-release.mjs "$latest")
+          if [[ -z "$tag" ]]; then
+            echo "No unreleased commits on main."
+            exit 0
+          fi
+
+          echo "Next release: $tag"
+          git diff --stat
+          if [[ "$DRY_RUN" == true ]]; then
+            git diff --check
+            exit 0
+          fi
+
+          if ! git diff --quiet; then
+            git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -am "Release Marisa $tag"
+            git push origin HEAD:refs/heads/main
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      commit: ${{ needs.prepare.outputs.commit }}

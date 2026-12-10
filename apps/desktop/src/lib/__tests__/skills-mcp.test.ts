@@ -819,6 +819,8 @@ describe("skillsAndMcp helpers", () => {
     const sampleSettings: AppSettings = {
       defaultUpstreamProxyMode: "system",
       defaultUpstreamProxyUrl: null,
+      proxyNoProxy: "",
+      verifySsl: true,
       defaultApprovalMode: "smart",
       smartApprovalModel: null,
       sidecarIdleTimeoutSec: 300,

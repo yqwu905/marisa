@@ -383,6 +383,8 @@ const mockState: {
   settings: {
     defaultUpstreamProxyMode: "system",
     defaultUpstreamProxyUrl: "http://127.0.0.1:7890",
+    proxyNoProxy: "",
+    verifySsl: true,
     defaultApprovalMode: "smart",
     smartApprovalModel: "anthropic/claude-haiku-4-5",
     sidecarIdleTimeoutSec: 300,

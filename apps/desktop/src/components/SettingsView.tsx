@@ -932,7 +932,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <div className="flex flex-wrap items-center gap-2 text-[13px]">
                           <span className="font-medium text-[var(--fg)]">版本</span>
                           <span className="font-mono-code rounded-[5px] bg-[var(--surface-2)] px-2 py-0.5 text-[11.5px] text-[var(--fg-2)]">
-                            v{updateState?.currentVersion ?? "0.7.1"}
+                            v{updateState?.currentVersion ?? "0.7.2"}
                           </span>
                           {updateState?.status === "up_to_date" && (
                             <span className="inline-flex items-center gap-1 text-[12px] text-[var(--success-text)]">

@@ -17,7 +17,9 @@ import type {
   BridgedMcpToolAnnotations,
   BridgedMcpToolInfo,
   McpConnectionTestResult,
+  PluginMcpSource,
   RuntimeRpcMethods,
+  SessionMcpConfig,
 } from "@marisa/shared";
 import { FileAuthStorageBackend } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/auth-storage.js";
 import {
@@ -117,18 +119,14 @@ function abortableTransport(
   return transport;
 }
 
-// Read only the selected global file. Project mcp.json can start processes and must
-// never participate in this loader, even when the session has a project cwd.
-export function loadGlobalMcpConfig(path: string, agentDir: string): LoadedMcpConfig {
+// Accept only the selected user file and the desktop’s enabled package manifests.
+// A project cwd must never contribute MCP process definitions.
+export function loadGlobalMcpConfig(path: string, agentDir: string, plugins: readonly PluginMcpSource[] = []): LoadedMcpConfig {
   const result: LoadedMcpConfig = { servers: [], errors: [], autoEnableCodemode: false };
-  try {
-    const doc: unknown = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
-    if (!isRecord(doc) || (doc.mcpServers !== undefined && !isRecord(doc.mcpServers))) {
-      throw new Error("Expected an mcpServers object");
-    }
-    const namespaces = new Set<string>();
-    for (const [name, raw] of Object.entries(doc.mcpServers ?? {})) {
-      const config = globalServerConfig(name, raw, agentDir);
+  const namespaces = new Set<string>();
+  const addServers = (servers: Record<string, unknown>, baseDir: string, source: string) => {
+    for (const [name, raw] of Object.entries(servers)) {
+      const config = globalServerConfig(name, raw, baseDir);
       if (typeof config === "string") { result.errors.push(config); continue; }
       const namespace = name.replaceAll("-", "_");
       if (namespaces.has(namespace)) { result.errors.push("Conflicting MCP namespace: " + name); continue; }
@@ -137,17 +135,25 @@ export function loadGlobalMcpConfig(path: string, agentDir: string): LoadedMcpCo
       for (const [tool, exposure] of Object.entries(config.toolExposure ?? {})) {
         if (exposure === "codemode") config.toolExposure![tool] = "deferred";
       }
-      result.servers.push({ name, config, source: path, scope: "global" });
+      result.servers.push({ name, config, source, scope: "global" });
     }
+  };
+  try {
+    const doc: unknown = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+    if (!isRecord(doc) || (doc.mcpServers !== undefined && !isRecord(doc.mcpServers))) {
+      throw new Error("Expected an mcpServers object");
+    }
+    addServers(doc.mcpServers ?? {}, agentDir, path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") result.errors.push(path + ": " + String(error));
   }
+  for (const plugin of plugins) addServers(plugin.mcpServers, plugin.baseDir, join(plugin.baseDir, "plugin.json"));
   return result;
 }
 
-export function mcpExtensions(agentDir: string, shutdown: AbortSignal, configPath?: string | null, fetchMcp: McpFetch = runtimeFetch()) {
+export function mcpExtensions(agentDir: string, shutdown: AbortSignal, settings?: SessionMcpConfig | null, fetchMcp: McpFetch = runtimeFetch()) {
   return [createToolSearchExtension(), createMcpExtension({
-    loadConfig: () => loadGlobalMcpConfig(configPath ?? join(agentDir, "mcp.json"), agentDir),
+    loadConfig: () => loadGlobalMcpConfig(settings?.configPath ?? join(agentDir, "mcp.json"), agentDir, settings?.pluginSources),
     createTransport: (...args) => abortableTransport(shutdown, fetchMcp, ...args),
     logPath: join(agentDir, "mcp.log"), credentials: credentials(agentDir),
   })];
@@ -270,9 +276,10 @@ export class LocalMcpBridge {
     configPath?: string | null,
     configRevision?: number,
     fetchProxyUrl?: string | null,
+    pluginSources?: readonly PluginMcpSource[],
   ): Promise<BridgePool> {
     const resolvedPath = configPath ?? join(this.agentDir, "mcp.json");
-    const key = `${resolvedPath}\0${configRevision ?? 0}\0${fetchProxyUrl ?? ""}`;
+    const key = `${resolvedPath}\0${configRevision ?? 0}\0${fetchProxyUrl ?? ""}\0${JSON.stringify(pluginSources ?? [])}`;
     if (this.pool?.key === key) return this.pool;
     if (this.poolInit) {
       await this.poolInit.catch(() => {});
@@ -284,7 +291,7 @@ export class LocalMcpBridge {
       if (previous) {
         await Promise.allSettled([...previous.connections.values()].map(conn => conn.close()));
       }
-      const loaded = loadGlobalMcpConfig(resolvedPath, this.agentDir);
+      const loaded = loadGlobalMcpConfig(resolvedPath, this.agentDir, pluginSources);
       const fetchMcp = runtimeFetch(fetchProxyUrl);
       const creds = credentials(this.agentDir);
       const entries = loaded.servers.filter(entry => entry.config.enabled !== false);
@@ -329,7 +336,7 @@ export class LocalMcpBridge {
 
   async listTools(params: RuntimeRpcMethods["runtime.mcp.listTools"]["params"]): Promise<BridgedMcpListToolsResult> {
     return this.runWithSignal(params.requestId, async signal => {
-      const pool = await this.getPool(params.configPath, params.configRevision, params.fetchProxyUrl);
+      const pool = await this.getPool(params.configPath, params.configRevision, params.fetchProxyUrl, params.pluginSources);
       const errors = [...pool.errors];
       const servers: BridgedMcpServerInfo[] = [];
       const tools: BridgedMcpToolInfo[] = [];
@@ -398,7 +405,7 @@ export class LocalMcpBridge {
 
   async callTool(params: RuntimeRpcMethods["runtime.mcp.callTool"]["params"]): Promise<BridgedMcpCallToolResult> {
     return this.runWithSignal(params.requestId, async signal => {
-      const pool = await this.getPool(params.configPath, params.configRevision, params.fetchProxyUrl);
+      const pool = await this.getPool(params.configPath, params.configRevision, params.fetchProxyUrl, params.pluginSources);
       const connection = pool.connections.get(params.server);
       const entry = pool.entries.find(e => e.name === params.server);
       if (!connection || !entry) {
@@ -436,7 +443,7 @@ export class LocalMcpBridge {
 
   async listResources(params: RuntimeRpcMethods["runtime.mcp.listResources"]["params"]): Promise<BridgedMcpListResourcesResult> {
     return this.runWithSignal(params.requestId, async signal => {
-      const pool = await this.getPool(params.configPath, params.configRevision, params.fetchProxyUrl);
+      const pool = await this.getPool(params.configPath, params.configRevision, params.fetchProxyUrl, params.pluginSources);
       await Promise.allSettled(pool.entries.map(async entry => {
         const conn = pool.connections.get(entry.name);
         if (conn && conn.state !== "connected") await this.connectWithSignal(conn, signal).catch(() => {});
@@ -486,7 +493,7 @@ export class LocalMcpBridge {
     params: RuntimeRpcMethods["runtime.mcp.listResourceTemplates"]["params"],
   ): Promise<BridgedMcpListResourceTemplatesResult> {
     return this.runWithSignal(params.requestId, async signal => {
-      const pool = await this.getPool(params.configPath, params.configRevision, params.fetchProxyUrl);
+      const pool = await this.getPool(params.configPath, params.configRevision, params.fetchProxyUrl, params.pluginSources);
       await Promise.allSettled(pool.entries.map(async entry => {
         const conn = pool.connections.get(entry.name);
         if (conn && conn.state !== "connected") await this.connectWithSignal(conn, signal).catch(() => {});
@@ -534,7 +541,7 @@ export class LocalMcpBridge {
 
   async readResource(params: RuntimeRpcMethods["runtime.mcp.readResource"]["params"]): Promise<BridgedMcpReadResourceResult> {
     return this.runWithSignal(params.requestId, async signal => {
-      const pool = await this.getPool(params.configPath, params.configRevision, params.fetchProxyUrl);
+      const pool = await this.getPool(params.configPath, params.configRevision, params.fetchProxyUrl, params.pluginSources);
       const conn = pool.connections.get(params.server);
       if (conn && conn.state !== "connected") {
         await this.connectWithSignal(conn, signal);

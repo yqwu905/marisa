@@ -705,6 +705,32 @@ pub async fn save_global_agents(
 }
 
 #[tauri::command]
+pub async fn get_plugins(c: App<'_>) -> Reply<crate::plugins::PluginsOverview> {
+    let root = c.root.clone();
+    Ok(
+        tokio::task::spawn_blocking(move || crate::plugins::overview(&root))
+            .await
+            .context("Plugin discovery failed")??,
+    )
+}
+
+#[tauri::command]
+pub async fn set_plugin_enabled(
+    c: App<'_>,
+    id: String,
+    enabled: bool,
+) -> Reply<crate::plugins::PluginsOverview> {
+    let root = c.root.clone();
+    let result =
+        tokio::task::spawn_blocking(move || crate::plugins::set_enabled(&root, &id, enabled))
+            .await
+            .context("Plugin settings task failed")??;
+    c.emit_state_changed(StateChangeScope::Skills, None);
+    c.emit_state_changed(StateChangeScope::Mcp, None);
+    Ok(result)
+}
+
+#[tauri::command]
 pub async fn get_skills_overview(c: App<'_>) -> Reply<SkillsOverview> {
     let settings = c.skills_settings.clone();
     let result = tokio::task::spawn_blocking(move || settings.get_skills_overview())

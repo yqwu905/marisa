@@ -1,3 +1,4 @@
+mod app_docs;
 mod bash;
 mod binaries;
 mod browser;
@@ -14,6 +15,7 @@ mod memory;
 mod model_settings;
 mod models;
 mod notifications;
+mod plugins;
 mod proxy;
 mod rpc_peer;
 mod session_store;
@@ -92,6 +94,8 @@ pub fn run() {
             commands::open_update_release_page,
             commands::read_global_agents,
             commands::save_global_agents,
+            commands::get_plugins,
+            commands::set_plugin_enabled,
             commands::get_skills_overview,
             commands::read_skill_content,
             commands::create_skill,

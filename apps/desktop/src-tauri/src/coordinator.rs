@@ -2600,9 +2600,13 @@ impl Core {
         let runtime_mcp_gen =
             (!read_only && (host == "local" || node.supports_remote_mcp_bridge)).then_some(mcp_gen);
         if host == "local" {
-            params["skillsConfig"] = json!(self.skills_settings.session_skills_config()?);
+            let plugins = crate::plugins::contributions(&self.root);
+            params["skillsConfig"] = json!(self
+                .skills_settings
+                .session_skills_config(plugins.skill_dirs)?);
             if !read_only {
                 params["mcpConfig"] = json!(SessionMcpConfig {
+                    plugin_sources: plugins.mcp_sources,
                     config_path: Some(self.mcp_settings.path.to_string_lossy().into_owned())
                 });
             }
@@ -2616,7 +2620,10 @@ impl Core {
                 _ => {}
             }
             if node.supports_inline_skills {
-                let mut skills_config = self.skills_settings.session_skills_config()?;
+                let plugins = crate::plugins::contributions(&self.root);
+                let mut skills_config = self
+                    .skills_settings
+                    .session_skills_config(plugins.skill_dirs)?;
                 skills_config.inline = Some(true);
                 params["skillsConfig"] = json!(skills_config);
                 params["promptTemplates"] =
@@ -6701,7 +6708,8 @@ impl Core {
             ensure!(
                 matches!(
                     m,
-                    "host.project.get"
+                    "host.docs.read"
+                        | "host.project.get"
                         | "host.folder.list"
                         | "host.folder.get"
                         | "host.server.list"
@@ -6895,6 +6903,7 @@ impl Core {
             rows.into_iter().find(|v| v["id"] == key || v[alias] == key)
         };
         let r = match m {
+            "host.docs.read" => crate::app_docs::read(p.get("topic"))?,
             "host.server.bashTarget" => self.bash_target(gen, &p)?,
             "host.server.bash" => json!(self.server_bash(gen, &p).await?),
             "host.server.list" => json!({"servers":self.db.public_servers(project)?}),
@@ -7841,6 +7850,79 @@ pub(super) mod tests {
             true
         );
         assert!(open.get("mcpConfig").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plugin_activation_reaches_sessions_and_docs_are_available_in_side_chats() -> Result<()>
+    {
+        use crate::commands::{self, App};
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let base = root.path().join("plugins/hello");
+        std::fs::create_dir_all(base.join("skills/hello"))?;
+        std::fs::write(
+            base.join("plugin.json"),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1, "id": "hello", "name": "Hello", "version": "1", "skills": true,
+                "mcpServers": {"greet": {"command": "fixture"}}
+            }))?,
+        )?;
+        std::fs::write(
+            base.join("skills/hello/SKILL.md"),
+            "---\ndescription: greet someone\n---\nSay hello.",
+        )?;
+        let parent = project_session(&core)?;
+        let parent_id = field(&parent, "id")?;
+        let (_peer, mut calls) = attach(&core, "local");
+        core.open(parent_id).await?;
+        assert!(calls.try_recv()?.1["mcpConfig"]
+            .get("pluginSources")
+            .is_none());
+        commands::set_plugin_enabled(App(&core), "hello".into(), true)
+            .await
+            .map_err(|e| e.0)?;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                .await?
+                .unwrap()
+                .0,
+            "session.close"
+        );
+        core.open(parent_id).await?;
+        let open = calls.try_recv()?.1;
+        assert_eq!(
+            open["mcpConfig"]["pluginSources"][0]["baseDir"],
+            json!(base.canonicalize()?)
+        );
+        assert_eq!(
+            open["mcpConfig"]["pluginSources"][0]["mcpServers"]["greet"]["command"],
+            "fixture"
+        );
+        assert_eq!(open["skillsConfig"]["skills"][0]["body"], "Say hello.");
+        let chat = core.db.session(
+            &json!({"scope":"project","sessionKind":"side_chat","projectId":parent["projectId"]}),
+            Some(parent_id),
+        )?;
+        let (side_peer, mut side_calls) = attach_role(&core, "local", true);
+        core.open(field(&chat, "id")?).await?;
+        assert_eq!(side_calls.try_recv()?.0, "runtime.ping");
+        let side = side_calls.try_recv()?.1;
+        assert_eq!(side["skillsConfig"], open["skillsConfig"]);
+        assert!(side.get("mcpConfig").is_none());
+        let mut request = json!({"projectId": parent["projectId"]});
+        assert_eq!(
+            side_peer.request("host.docs.read", request.clone()).await?["topic"],
+            "index"
+        );
+        for topic in ["plugins", "configuration", "skills", "mcp"] {
+            request["topic"] = json!(topic);
+            let page = side_peer.request("host.docs.read", request.clone()).await?;
+            assert_eq!(page["topic"], topic);
+            assert!(page["content"].as_str().unwrap().starts_with("# "));
+        }
+        request["topic"] = json!("../settings.json");
+        assert!(side_peer.request("host.docs.read", request).await.is_err());
         Ok(())
     }
 

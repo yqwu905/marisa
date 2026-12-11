@@ -1,0 +1,34 @@
+# MCP 服务
+
+Marisa 的本地可写会话支持 stdio 和流式 HTTP MCP 服务。用户可以在「设置 → MCP」添加、启停、测试和导入全局服务，也可以通过已启用插件的 `mcpServers` 声明服务。里边的键是服务名，可使用 ASCII 字母、数字、下划线和连字符。项目协调会话和本地文件夹会话共用这些来源。
+
+## 全局配置示例
+
+`<Pi 用户目录>/mcp.json`
+
+```json
+{
+  "mcpServers": {
+    "team-docs": {
+      "type": "http",
+      "url": "https://docs.example.org/mcp",
+      "exposure": "deferred",
+      "timeout": 30
+    },
+    "local-catalog": {
+      "command": "node",
+      "args": ["server.mjs"],
+      "cwd": "catalog",
+      "exposure": "direct"
+    }
+  }
+}
+```
+
+示例中的 URL 和服务程序需要替换为实际值。全局 stdio 服务的相对 `cwd` 以 Pi 用户目录为基准；插件服务以插件根目录为基准。省略 `cwd` 时使用对应的基准目录。程序参数由进程直接接收。HTTP 可以配置 `headers`，stdio 可以配置 `env`。只读侧聊及 SSH 会话均不会启动桌面的 MCP 服务。
+
+## 发现与验证
+
+`direct` 直接提供工具，`deferred` 通过 `tool_search` 按需发现，`hidden` 隐藏工具。Marisa 将默认曝光和 `codemode` 映射为按需发现。工具名采用 `mcp__<服务名>__<工具名>`，服务名中的连字符会转换为下划线。全局配置优先于插件，各插件按 ID 排序，同一命名空间只取第一个有效定义。插件服务保存在各自清单中，在「设置 → 插件」可以查看其服务名。
+
+测试全局服务时使用 MCP 设置的连接测试，查看返回的工具和错误。测试插件时在本地普通会话中搜索并调用其工具。若无法发现，检查插件和服务是否同时启用、进程能否从桌面环境启动、相对目录、工具曝光策略以及同名服务。MCP 运行日志在 `<Pi 用户目录>/mcp.log`。

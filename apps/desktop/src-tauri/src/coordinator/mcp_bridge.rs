@@ -108,6 +108,7 @@ impl Core {
         let fetch_proxy_url = self.local_fetch_proxy(&local_node).await?;
         let config_revision = self.runtime_mcp_gen.load(Ordering::Acquire);
         let config_path = self.mcp_settings.path.to_string_lossy().into_owned();
+        let plugins = crate::plugins::contributions(&self.root);
 
         let (runtime_method, mut payload) = match method {
             "host.mcp.listTools" => ("runtime.mcp.listTools", json!({})),
@@ -144,6 +145,9 @@ impl Core {
         };
         payload["requestId"] = json!(request_id);
         payload["configPath"] = json!(config_path);
+        if !plugins.mcp_sources.is_empty() {
+            payload["pluginSources"] = json!(plugins.mcp_sources);
+        }
         payload["fetchProxyUrl"] = json!(fetch_proxy_url);
         payload["configRevision"] = json!(config_revision);
 

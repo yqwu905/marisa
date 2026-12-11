@@ -126,7 +126,14 @@ export interface SessionPromptTemplateEntry {
   filePath: string;
 }
 
+export interface PluginMcpSource {
+  baseDir: string;
+  mcpServers: Record<string, unknown>;
+}
+
 export interface SessionMcpConfig {
+  /** Validated user-installed packages in plugin ID order, local writable sessions only. */
+  pluginSources?: PluginMcpSource[];
   /** Path to the user mcp.json file. Defaults to <agentDir>/mcp.json when omitted. */
   configPath?: string | null;
 }
@@ -236,7 +243,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; remoteMcpBridge?: boolean; inlineSkills?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; remoteMcpBridge?: boolean; inlineSkills?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -262,6 +269,7 @@ export interface RuntimeRpcMethods {
     params: {
       requestId?: string;
       configPath?: string | null;
+      pluginSources?: PluginMcpSource[];
       fetchProxyUrl?: string | null;
       configRevision?: number;
     };
@@ -274,6 +282,7 @@ export interface RuntimeRpcMethods {
       tool: string;
       args?: Record<string, unknown>;
       configPath?: string | null;
+      pluginSources?: PluginMcpSource[];
       fetchProxyUrl?: string | null;
       configRevision?: number;
     };
@@ -285,6 +294,7 @@ export interface RuntimeRpcMethods {
       server?: string;
       cursor?: string;
       configPath?: string | null;
+      pluginSources?: PluginMcpSource[];
       fetchProxyUrl?: string | null;
       configRevision?: number;
     };
@@ -296,6 +306,7 @@ export interface RuntimeRpcMethods {
       server?: string;
       cursor?: string;
       configPath?: string | null;
+      pluginSources?: PluginMcpSource[];
       fetchProxyUrl?: string | null;
       configRevision?: number;
     };
@@ -307,6 +318,7 @@ export interface RuntimeRpcMethods {
       server: string;
       uri: string;
       configPath?: string | null;
+      pluginSources?: PluginMcpSource[];
       fetchProxyUrl?: string | null;
       configRevision?: number;
     };
@@ -464,6 +476,10 @@ export interface HostCallbackRpcMethods {
       total: number;
       truncated: boolean;
     };
+  };
+  "host.docs.read": {
+    params: { projectId: string; topic?: string };
+    result: { topic: string; content: string };
   };
   "host.session.read": {
     params: {

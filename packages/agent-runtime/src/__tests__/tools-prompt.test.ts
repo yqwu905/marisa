@@ -19,6 +19,7 @@ it("routes every tool through its typed host callback and supplies session-owned
   const fields = { parentTaskId: "t1", blockedBy: ["t2"], folderIds: ["f"] };
   const note = { author: "agent", sessionId: "s", content: "progress" };
   const cases: [string, object, string, object][] = [
+    ["marisa_docs", { topic: "plugins" }, "docs.read", project],
     ["server_list", {}, "server.list", project], ["server_get", { serverIdOrName: "server" }, "server.get", project],
     ["project_get", {}, "project.get", project], ["folder_list", {}, "folder.list", project],
     ["folder_get", { folderIdOrAlias: "source" }, "folder.get", project],
@@ -61,6 +62,7 @@ it("routes every tool through its typed host callback and supplies session-owned
     const readOnlyTools = marisaTools({} as HostClient, { ...session, nodeHost: "local" }, turn, guard, true).map(t => t.name);
     expect(readOnlyTools).not.toContain("server_bash");
     expect(readOnlyTools).not.toContain("schedule_task");
+    expect(readOnlyTools).toContain("marisa_docs");
     expect(readOnlyTools).toContain("session_list");
     expect(readOnlyTools).toContain("session_read");
   }

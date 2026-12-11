@@ -98,7 +98,7 @@ async fn spawn_candidates(
         }
     }
     anyhow::bail!(
-        "Install an updated local marisa-agent with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy and networkSettings support. Attempts: {}",
+        "Install an updated local marisa-agent with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs and pluginMcp support. Attempts: {}",
         failures.join(", ")
     )
 }
@@ -169,6 +169,8 @@ async fn start(
                 && r["serverBash"] == true
                 && r["modelProxy"] == true
                 && r["networkSettings"] == true
+                && r["marisaDocs"] == true
+                && r["pluginMcp"] == true
             {
                 let capabilities = SidecarCapabilities {
                     session_title: r["sessionTitle"] == true,
@@ -177,7 +179,7 @@ async fn start(
                 };
                 return Ok((guard.0.take().unwrap(), exited, capabilities));
             }
-            "Update the local marisa-agent binary to a version with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy and networkSettings support and reconnect"
+            "Update the local marisa-agent binary to a version with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs and pluginMcp support and reconnect"
         }
         _ => "local sidecar failed runtime.ping",
     };
@@ -214,7 +216,7 @@ mod tests {
             (&missing_recheck, true, true, false),
         ] {
             std::fs::create_dir_all(path.parent().unwrap())?;
-            let mut reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"teamMail":true,"turnIds":true,"codexLogin":codex_login,"serverBash":server_bash,"approvalRecheck":recheck,"networkSettings":true}});
+            let mut reply = json!({"jsonrpc":"2.0","id":"host-1","result":{"mode":"local-sidecar","agentTools":true,"teamMail":true,"turnIds":true,"codexLogin":codex_login,"serverBash":server_bash,"approvalRecheck":recheck,"networkSettings":true,"marisaDocs":true,"pluginMcp":true}});
             if path != &cached {
                 reply["result"]["modelProxy"] = json!(true);
                 reply["result"]["mcp"] = json!(true);

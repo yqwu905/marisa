@@ -12,6 +12,12 @@ Multi-host Pi Agent desktop workbench built with **Tauri v2**, **Rust (`russh` /
 - **Project Tasks & Shared Memory**: Human + Agent collaborative 2-level task board (read/create/update via tools, physical delete in UI) and centralized `~/.marisa/projects/<id>/memory/` (`MEMORY.md` + topic files) shared across local and SSH sessions.
 - **Model Auto-Approve & Low-Memory Workbench**: Three approval modes (`auto`, Codex-style `smart` LLM classifier with escalation cards, `ask`), plus lazy-loaded read-only file preview and embedded local/SSH PTY terminal tabs.
 
+## Plugins and Agent documentation
+
+Install a plugin under `~/.marisa/plugins/<id>/`, then enable it in **设置 → 插件**. Each package can provide Skills, MCP servers, or both. The [plugin guide](docs/agent/plugins.md) includes a two-file starter and a working MCP tool example.
+
+Agents can call `marisa_docs` to read the manual shipped with the desktop app, including from an SSH session or a read-only Side Chat. The same pages are available in the [Agent manual](docs/agent/index.md).
+
 ## Development
 
 ```bash

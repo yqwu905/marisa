@@ -1,0 +1,297 @@
+use crate::{
+    credentials, mcp_settings,
+    models::PluginMcpSource,
+    skills_settings::{open_canonical_dir, read_support},
+};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Manifest {
+    schema_version: u32,
+    id: String,
+    name: String,
+    version: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    skills: bool,
+    #[serde(default)]
+    mcp_servers: Map<String, Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInfo {
+    id: String,
+    name: String,
+    version: String,
+    description: String,
+    enabled: bool,
+    skills: bool,
+    server_names: Vec<String>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct PluginsOverview {
+    directory: PathBuf,
+    plugins: Vec<PluginInfo>,
+}
+
+#[derive(Default)]
+pub struct Contributions {
+    pub skill_dirs: Vec<PathBuf>,
+    pub mcp_sources: Vec<PluginMcpSource>,
+}
+
+fn directory(root: &Path) -> Result<PathBuf> {
+    Ok(root.canonicalize()?.join("plugins"))
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() <= 64
+        && id.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+}
+
+fn manifest(directory: &Path, id: &str) -> Result<Manifest> {
+    ensure!(
+        valid_id(id),
+        "插件 ID 仅支持小写字母、数字和单个连字符，最长 64 字符"
+    );
+    let dir = open_canonical_dir(&directory.join(id))?;
+    let text = read_support(&dir, Path::new("plugin.json")).context("无法读取 plugin.json")?;
+    let manifest: Manifest = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+    ensure!(manifest.schema_version == 1, "不支持的 schemaVersion");
+    ensure!(manifest.id == id, "插件 ID 必须与目录名一致");
+    ensure!(
+        !manifest.name.trim().is_empty() && !manifest.version.trim().is_empty(),
+        "缺少名称或版本"
+    );
+    ensure!(
+        manifest.skills || !manifest.mcp_servers.is_empty(),
+        "插件需要声明 Skills 或 MCP"
+    );
+    if manifest.skills {
+        ensure!(
+            dir.symlink_metadata("skills").is_ok_and(|m| m.is_dir()),
+            "缺少 skills 目录"
+        );
+    }
+    let (_, errors) = mcp_settings::validate_all(&manifest.mcp_servers);
+    ensure!(errors.is_empty(), "{}", errors.join("；"));
+    Ok(manifest)
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Settings {
+    enabled: BTreeSet<String>,
+}
+
+fn settings(root: &Path) -> Result<Settings> {
+    match fs::read(root.join("plugin-settings.json")) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn contributions(root: &Path) -> Contributions {
+    load_contributions(root).unwrap_or_else(|error| {
+        log::warn!("Could not load plugins: {error:#}");
+        Contributions::default()
+    })
+}
+
+fn load_contributions(root: &Path) -> Result<Contributions> {
+    let _lock = credentials::settings_lock(&root.join("plugin-settings.lock"), false)?;
+    let directory = directory(root)?;
+    let mut result = Contributions::default();
+    for id in settings(root)?.enabled {
+        let plugin = match manifest(&directory, &id) {
+            Ok(plugin) => plugin,
+            Err(error) => {
+                log::warn!("Skipping plugin {id}: {error:#}");
+                continue;
+            }
+        };
+        let base_dir = directory.join(id);
+        if plugin.skills {
+            result.skill_dirs.push(base_dir.join("skills"));
+        }
+        if !plugin.mcp_servers.is_empty() {
+            result.mcp_sources.push(PluginMcpSource {
+                base_dir,
+                mcp_servers: plugin.mcp_servers,
+            });
+        }
+    }
+    Ok(result)
+}
+
+fn overview_with(root: &Path, settings: &Settings) -> Result<PluginsOverview> {
+    let directory = directory(root)?;
+    // Include enabled IDs even if the user moved or removed the package.
+    let mut ids = settings.enabled.clone();
+    match fs::symlink_metadata(&directory) {
+        Ok(meta) => {
+            ensure!(meta.is_dir(), "插件目录必须是常规目录");
+            let dir = open_canonical_dir(&directory)?;
+            for entry in dir.entries()? {
+                let entry = entry?;
+                let id = entry.file_name().to_string_lossy().into_owned();
+                if !id.starts_with('.') && entry.file_type()?.is_dir() {
+                    ids.insert(id);
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    let plugins = ids
+        .into_iter()
+        .map(|id| {
+            let enabled = settings.enabled.contains(&id);
+            match manifest(&directory, &id) {
+                Ok(p) => PluginInfo {
+                    id,
+                    name: p.name,
+                    version: p.version,
+                    description: p.description,
+                    enabled,
+                    skills: p.skills,
+                    server_names: p.mcp_servers.into_iter().map(|(name, _)| name).collect(),
+                    error: None,
+                },
+                Err(e) => PluginInfo {
+                    name: id.clone(),
+                    id,
+                    version: String::new(),
+                    description: String::new(),
+                    enabled,
+                    skills: false,
+                    server_names: vec![],
+                    error: Some(format!("{e:#}")),
+                },
+            }
+        })
+        .collect();
+    Ok(PluginsOverview { directory, plugins })
+}
+
+pub fn overview(root: &Path) -> Result<PluginsOverview> {
+    let _lock = credentials::settings_lock(&root.join("plugin-settings.lock"), false)?;
+    overview_with(root, &settings(root)?)
+}
+
+pub fn set_enabled(root: &Path, id: &str, enabled: bool) -> Result<PluginsOverview> {
+    let _lock = credentials::settings_lock(&root.join("plugin-settings.lock"), true)?;
+    let mut settings = settings(root)?;
+    if enabled {
+        manifest(&directory(root)?, id)?;
+        settings.enabled.insert(id.to_owned());
+    } else {
+        settings.enabled.remove(id);
+    }
+    let overview = overview_with(root, &settings)?;
+    credentials::atomic(
+        &root.join("plugin-settings.json"),
+        &serde_json::to_vec_pretty(&settings)?,
+    )?;
+    Ok(overview)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{models::SkillSourceKind, skills_settings::SkillsSettings};
+    use serde_json::json;
+
+    #[test]
+    fn invalid_packages_are_isolated_and_settings_survive_reopen() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        assert!(overview(root)?.plugins.is_empty());
+        let base = root.join("plugins/hello");
+        fs::create_dir_all(base.join("skills/hello"))?;
+        fs::write(
+            base.join("skills/hello/SKILL.md"),
+            "---\ndescription: greet\n---\nHello",
+        )?;
+        let manifest = json!({"schemaVersion":1, "id":"hello", "name":"Hello", "version":"1", "skills":true,
+            "mcpServers":{"hello":{"command":"node","env":{"TOKEN":"fixture-private-value"}}}});
+        let path = base.join("plugin.json");
+        fs::write(&path, manifest.to_string())?;
+        fs::create_dir(root.join("plugins/broken"))?;
+        assert!(set_enabled(root, "../plugins/hello", true).is_err());
+        assert!(set_enabled(root, "broken", true).is_err());
+        let overview = set_enabled(root, "hello", true)?;
+        assert!(!serde_json::to_string(&overview)?.contains("fixture-private-value"));
+        assert!(overview.plugins[0].error.is_some());
+        assert!(overview.plugins[1].enabled);
+        let settings = SkillsSettings::new(root);
+        let skills = settings.get_skills_overview()?.skills;
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].source, SkillSourceKind::Plugin);
+        assert!(!skills[0].editable && !skills[0].deletable);
+        set_enabled(root, "hello", false)?;
+        assert!(settings.get_skills_overview()?.skills.is_empty());
+        assert!(contributions(root).mcp_sources.is_empty());
+        set_enabled(root, "hello", true)?;
+        for invalid in [
+            json!({"schemaVersion":2}),
+            json!({"id":"mismatch"}),
+            json!({"mcpServers":{"invalid":{"command":"tool","url":"https://example.org"}}}),
+        ] {
+            let mut changed = manifest.clone();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            fs::write(&path, changed.to_string())?;
+            assert!(contributions(root).skill_dirs.is_empty());
+            assert!(contributions(root).mcp_sources.is_empty());
+        }
+        fs::write(&path, manifest.to_string())?;
+        assert_eq!(contributions(root).skill_dirs.len(), 1);
+        fs::remove_dir_all(&base)?;
+        let missing = super::overview(root)?;
+        assert!(missing.plugins[1].enabled && missing.plugins[1].error.is_some());
+        assert_eq!(set_enabled(root, "hello", false)?.plugins.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_cannot_redirect_a_package_or_its_manifest() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let external = tempfile::tempdir()?;
+        let outside = external.path().join("plugin.json");
+        fs::write(
+            &outside,
+            r#"{"schemaVersion":1,"id":"test","name":"Test","version":"1","mcpServers":{"test":{"command":"test"}}}"#,
+        )?;
+        let base = root.path().join("plugins/test");
+        fs::create_dir_all(&base)?;
+        symlink(&outside, base.join("plugin.json"))?;
+        assert!(set_enabled(root.path(), "test", true).is_err());
+        fs::remove_dir_all(&base)?;
+        symlink(external.path(), &base)?;
+        assert!(set_enabled(root.path(), "test", true).is_err());
+        Ok(())
+    }
+}

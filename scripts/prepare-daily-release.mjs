@@ -51,7 +51,6 @@ for (const path of [
 
 setVersion("apps/desktop/src-tauri/Cargo.toml", /^(version = ")[^"]+(")$/m, nextVersion);
 setVersion("apps/desktop/src-tauri/Cargo.lock", /(\[\[package\]\]\nname = "marisa-desktop"\nversion = ")[^"]+(")/, nextVersion);
-setVersion(".github/workflows/verify-windows-installer.yml", /^(        default: ")v[^"]+(")$/m, nextTag);
 
 for (const path of [
   "apps/desktop/src/App.tsx",

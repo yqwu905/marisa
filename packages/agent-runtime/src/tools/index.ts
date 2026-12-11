@@ -12,7 +12,7 @@ import { subagentTool } from "./subagent.js";
 import { taskTools } from "./tasks.js";
 import { withToolIntent } from "./intent.js";
 
-const readOnlyNames = new Set(["server_list", "server_get", "project_get", "folder_list", "folder_get",
+const readOnlyNames = new Set(["marisa_docs", "server_list", "server_get", "project_get", "folder_list", "folder_get",
   "session_list", "session_read", "task_list", "task_get", "memory_list", "memory_read"]);
 
 export function marisaTools(host: HostClient, session: AgentSessionRecord, currentTurn: () => number, guarded: ReturnType<typeof guardedTools>, readOnly = false): ToolDefinition<any>[] {
@@ -20,6 +20,9 @@ export function marisaTools(host: HostClient, session: AgentSessionRecord, curre
   const empty = Type.Object({}, { additionalProperties: false });
   const str = Type.String();
   const tools = [
+    tool("marisa_docs", "Read the Marisa application manual. Omit topic for the index or choose configuration, plugins, skills, or mcp.",
+      Type.Object({ topic: Type.Optional(str) }, { additionalProperties: false }),
+      ({ topic }, signal) => host.call("host.docs.read", { ...project, topic }, signal)),
     tool("server_list", "List project SSH servers.", empty, (_, s) => host.call("host.server.list", project, s)),
     tool("server_get", "Get public details of an SSH server.", Type.Object({ serverIdOrName: str }, { additionalProperties: false }),
       ({ serverIdOrName }, s) => host.call("host.server.get", { ...project, serverIdOrName }, s)),

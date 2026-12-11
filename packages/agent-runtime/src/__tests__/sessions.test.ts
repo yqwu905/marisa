@@ -1469,7 +1469,7 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     expect(snapshots().at(-1)!.inputSignature).not.toBe(initial.inputSignature);
     await rt.call("session.open", p);
     const allowed = [...(project ? [] : ["read", "grep", "find", "ls"]), "server_list", "server_get", "project_get", "folder_list",
-      "folder_get", "session_list", "session_read", "task_list", "task_get", "memory_list", "memory_read"].sort();
+      "folder_get", "session_list", "session_read", "task_list", "task_get", "memory_list", "memory_read", "marisa_docs"].sort();
     for (let turn = 1; turn <= 2; turn++) {
       const previousCount = snapshots().length;
       await rt.call("session.prompt", { sessionId: "s", text: "question " + turn,
@@ -1838,7 +1838,7 @@ it("follows bounded same-origin MCP redirects with HTTP method and body semantic
   }
 }, 15000);
 
-it("activates direct MCP tools and discovers deferred tools while keeping read-only sessions isolated", async () => {
+it("activates user and plugin MCP tools, discovers deferred tools and isolates read-only sessions", async () => {
   const home = await mkdtemp(join(tmpdir(), "marisa-mcp-session-"));
   const agent = join(home, ".pi", "agent"), cwd = join(home, "workspace");
   const record = join(home,"pids"), configPath = join(home,"selected.json");
@@ -1846,7 +1846,17 @@ it("activates direct MCP tools and discovers deferred tools while keeping read-o
   await writeFile(join(agent, "fixture.mjs"), mockMcp);
   await writeFile(join(cwd, "fixture.mjs"), 'throw new Error("workspace decoy")');
   const command = { command:process.execPath,args:["fixture.mjs",record,"ok"] };
-  await writeFile(configPath,JSON.stringify({mcpServers:{fixture:{...command,exposure:"direct",toolExposure:{search_deferred:"deferred",search_codemode:"codemode"}}}}));
+  await writeFile(configPath, JSON.stringify({ mcpServers: { global: { ...command, exposure: "direct" } } }));
+  const pluginDir = join(home, "plugins", "fixture");
+  await mkdir(pluginDir, { recursive: true });
+  await writeFile(join(pluginDir, "fixture.mjs"), mockMcp);
+  const pluginSources = [{ baseDir: pluginDir, mcpServers: {
+    fixture: { ...command, exposure: "direct", toolExposure: { search_deferred: "deferred", search_codemode: "codemode" } },
+    global: { command: "shadowed-decoy" },
+  } }];
+  const loaded = loadGlobalMcpConfig(configPath, agent, pluginSources);
+  expect(loaded.servers.map(s => [s.name, "cwd" in s.config && s.config.cwd])).toEqual([["global", agent], ["fixture", pluginDir]]);
+  expect(loaded.errors).toContain("Conflicting MCP namespace: global");
   await writeFile(join(cwd,".pi","mcp.json"),JSON.stringify({mcpServers:{untrusted:{...command,exposure:"direct"}}}));
   const requests: { tools: { name: string }[]; system: unknown }[] = [];
   const server = createServer(async (req,res) => {
@@ -1868,13 +1878,13 @@ it("activates direct MCP tools and discovers deferred tools while keeping read-o
   try {
     const p = openParams("folder");
     p.cwd=cwd; p.session.model="anthropic/"+model; p.session.nodeHost="local";
-    p.session.sessionKind="standard"; p.session.approvalMode="ask"; p.mcpConfig={configPath};
+    p.session.sessionKind="standard"; p.session.approvalMode="ask"; p.mcpConfig={configPath, pluginSources};
     p.webSearchProvider = "exa";
     await rt.call("session.open",p);
     await rt.call("session.prompt",{sessionId:"s",text:"List the fixture tools"});
     await rt.settled;
     const toolNames = requests.map(r=>r.tools.map(t=>t.name));
-    expect(toolNames[0]).toEqual(expect.arrayContaining(["tool_search","mcp__fixture__lookup","web_search"]));
+    expect(toolNames[0]).toEqual(expect.arrayContaining(["tool_search","mcp__global__lookup","mcp__fixture__lookup","web_search"]));
     expect(toolNames[0]).not.toContain("mcp__fixture__search_codemode");
     expect(toolNames[0]).not.toContain("mcp__fixture__search_deferred");
     expect(toolNames[1]).toContain("mcp__fixture__search_codemode");

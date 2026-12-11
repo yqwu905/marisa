@@ -1530,7 +1530,7 @@ mod tests {
             write(&core.root, &format!("skills/{name}.md"),
                 "---\ndescription: Manual user skill\ndisable-model-invocation: true\n---\nUser instructions.")?;
         }
-        let config = core.skills_settings.session_skills_config()?;
+        let config = core.skills_settings.session_skills_config(vec![])?;
         assert!(["review", "manual", "global"]
             .iter()
             .all(|name| config.skills.iter().any(|entry| entry.name == *name)));

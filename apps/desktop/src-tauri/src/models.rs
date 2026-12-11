@@ -1563,6 +1563,7 @@ pub enum SkillSourceKind {
     Claude,
     PiSettings,
     Custom,
+    Plugin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1835,6 +1836,15 @@ pub struct SessionSkillsConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PluginMcpSource {
+    pub base_dir: std::path::PathBuf,
+    pub mcp_servers: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionMcpConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_sources: Vec<PluginMcpSource>,
     pub config_path: Option<String>,
 }

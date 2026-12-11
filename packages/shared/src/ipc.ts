@@ -43,6 +43,7 @@ import type {
   SkillCatalogItem,
   SkillFileContent,
   SkillsOverview,
+  PluginsOverview,
   SshConfigDiscoveryResult,
   SshImportConflictStrategy,
   SshPathCompletionResult,
@@ -286,6 +287,8 @@ export interface TauriCommandMap {
   save_global_agents: { args: { content: string; expectedContent: string }; result: null };
 
   // Skills Management
+  get_plugins: { args: Record<string, never>; result: PluginsOverview };
+  set_plugin_enabled: { args: { id: string; enabled: boolean }; result: PluginsOverview };
   get_skills_overview: { args: Record<string, never>; result: SkillsOverview };
   read_skill_content: {
     args: { id: string; relativePath?: string | null };

@@ -47,6 +47,8 @@ export const MCP_SERVER_NAME_RE = /^[A-Za-z0-9_-]+$/;
 
 export function skillSourceLabel(source: SkillSourceKind): string {
   switch (source) {
+    case "plugin":
+      return "插件";
     case "marisa":
       return "Marisa";
     case "pi":

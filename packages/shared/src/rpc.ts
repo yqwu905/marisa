@@ -115,7 +115,14 @@ export interface SessionSkillsConfig {
   skills: SessionSkillEntry[];
 }
 
+export interface PluginMcpSource {
+  baseDir: string;
+  mcpServers: Record<string, unknown>;
+}
+
 export interface SessionMcpConfig {
+  /** Validated user-installed packages in plugin ID order, local writable sessions only. */
+  pluginSources?: PluginMcpSource[];
   /** Path to the user mcp.json file. Defaults to <agentDir>/mcp.json when omitted. */
   configPath?: string | null;
 }
@@ -135,7 +142,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -303,6 +310,10 @@ export interface HostCallbackRpcMethods {
       total: number;
       truncated: boolean;
     };
+  };
+  "host.docs.read": {
+    params: { projectId: string; topic?: string };
+    result: { topic: string; content: string };
   };
   "host.session.read": {
     params: {

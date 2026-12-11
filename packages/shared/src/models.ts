@@ -1057,7 +1057,24 @@ export interface PromptSkillInvocation {
   name: string;
 }
 
+export interface PluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+  skills: boolean;
+  serverNames: string[];
+  error: string | null;
+}
+
+export interface PluginsOverview {
+  directory: string;
+  plugins: PluginInfo[];
+}
+
 export type SkillSourceKind =
+  | "plugin"
   | "marisa"
   | "pi"
   | "agents"

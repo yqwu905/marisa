@@ -9,6 +9,7 @@ export function orientation({ scope, nodeHost }: Pick<AgentSessionRecord, "scope
   return [
     "Role: " + role, "Project: " + project.name,
     "Include intent in every tool call. In one short sentence in the user's language, explain what the call is meant to accomplish for the current task.",
+    "Consult marisa_docs before answering questions about Marisa settings, developing or installing plugins, Skills, or MCP. Use its index to choose a topic.",
     ...(readOnly
       ? ["This is a read-only /btw side conversation. Answer independently using the main transcript as reference. Only inspection tools are available."]
       : [

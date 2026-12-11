@@ -70,10 +70,12 @@ const SOURCE_FILTERS: Array<{ id: "all" | SkillSourceKind; label: string }> = [
   { id: "pi", label: "Pi" },
   { id: "agents", label: "Agents" },
   { id: "claude", label: "Claude" },
+  { id: "plugin", label: "插件" },
   { id: "custom", label: "自定义" },
 ];
 
 const SOURCE_BADGE_CLASS: Record<SkillSourceKind, string> = {
+  plugin: "bg-[var(--violet-bg)] text-[var(--violet)]",
   marisa: "bg-[var(--info-bg)] text-[var(--info)]",
   pi: "bg-[var(--violet-bg)] text-[var(--violet)]",
   agents: "bg-[var(--surface-2)] text-[var(--fg-2)]",

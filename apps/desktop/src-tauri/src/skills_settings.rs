@@ -115,7 +115,7 @@ fn open_dir(path: &Path) -> Result<Dir> {
 
 // Reopen a previously canonical path without following links introduced after discovery.
 // Pin each component before opening its child, including the skill's final directory.
-fn open_canonical_dir(path: &Path) -> Result<Dir> {
+pub(crate) fn open_canonical_dir(path: &Path) -> Result<Dir> {
     ensure!(path.is_absolute(), "技能路径必须是绝对路径");
     let root = path.ancestors().last().context("缺少文件系统根目录")?;
     let mut handle = open_dir(root)?.into_std_file();
@@ -231,7 +231,7 @@ fn support_parent(root: &Dir, path: &Path) -> Result<Dir> {
     Ok(Dir::from_std_file(dir))
 }
 
-fn read_support(root: &Dir, path: &Path) -> Result<String> {
+pub(crate) fn read_support(root: &Dir, path: &Path) -> Result<String> {
     let parent = support_parent(root, path)?;
     let name = path.file_name().context("缺少文件名")?;
     ensure!(parent.symlink_metadata(name)?.is_file(), "需要常规附属文件");
@@ -377,11 +377,11 @@ impl SkillsSettings {
         }
         (sources, extra)
     }
-    pub fn session_skills_config(&self) -> Result<SessionSkillsConfig> {
+    pub fn session_skills_config(&self, plugin_dirs: Vec<PathBuf>) -> Result<SessionSkillsConfig> {
         let _lock = self.lock(false)?;
         let stored = self.load()?;
         let mut skills = Vec::new();
-        self.scan(&stored, false, |item, source_root, body| {
+        self.scan(&stored, plugin_dirs, false, |item, source_root, body| {
             let base = Path::new(&item.id)
                 .parent()
                 .expect("canonical skill file has a parent");
@@ -422,16 +422,23 @@ impl SkillsSettings {
         None
     }
     fn overview(&self, stored: &Stored, list_supporting: bool) -> SkillsOverview {
-        self.scan(stored, list_supporting, |_, _, _| {})
+        let plugins = crate::plugins::contributions(&self.root);
+        self.scan(stored, plugins.skill_dirs, list_supporting, |_, _, _| {})
     }
 
     fn scan(
         &self,
         stored: &Stored,
+        plugin_dirs: Vec<PathBuf>,
         list_supporting: bool,
         mut on_enabled: impl FnMut(&ManagedSkillItem, &Path, &str),
     ) -> SkillsOverview {
-        let (sources, extra_paths) = self.user_skill_sources(stored);
+        let (mut sources, extra_paths) = self.user_skill_sources(stored);
+        sources.extend(
+            plugin_dirs
+                .into_iter()
+                .map(|path| (SkillSourceKind::Plugin, path)),
+        );
         let mut overview = SkillsOverview {
             marisa_skills_dir: string(&self.root.join("skills")),
             pi_skills_dir: Some(string(&self.agent_dir.join("skills"))),
@@ -442,7 +449,13 @@ impl SkillsSettings {
         let mut ids = HashSet::new();
         let mut winners = HashMap::<String, String>::new();
         for (source, path) in sources {
-            let (dir, base, source_root, files) = if path.is_file() {
+            let (dir, base, source_root, files) = if source == SkillSourceKind::Plugin {
+                let Ok(dir) = open_canonical_dir(&path) else {
+                    continue;
+                };
+                let files = discover_files(&dir);
+                (dir, path.clone(), path, files)
+            } else if path.is_file() {
                 if path.extension().is_none_or(|s| s != "md") {
                     continue;
                 }
@@ -494,7 +507,8 @@ impl SkillsSettings {
                         winners.insert(header.name.clone(), string(&file));
                     }
                     let parent = file.parent().context("缺少父目录")?;
-                    let editable = dir.symlink_metadata(&rel)?.is_file()
+                    let editable = source != SkillSourceKind::Plugin
+                        && dir.symlink_metadata(&rel)?.is_file()
                         && !fs::symlink_metadata(&base)?.is_symlink()
                         && canonical == source_root.join(&rel);
                     let supporting_files = if list_supporting && file.ends_with("SKILL.md") {
@@ -547,7 +561,8 @@ impl SkillsSettings {
     pub(crate) fn enabled_skill_files(&self) -> Result<Vec<(ManagedSkillItem, String)>> {
         let _lock = self.lock(false)?;
         let mut result = Vec::new();
-        self.scan(&self.load()?, false, |item, _, body| {
+        let plugins = crate::plugins::contributions(&self.root);
+        self.scan(&self.load()?, plugins.skill_dirs, false, |item, _, body| {
             result.push((item.clone(), body.to_owned()));
         });
         Ok(result)
@@ -819,7 +834,7 @@ mod tests {
         let off = toggle(false)?;
         assert!(!off.skills[0].enabled && off.skills[1].shadowed_by.is_none());
         assert_eq!(off.skills[2].shadowed_by, Some(string(&pi)));
-        let session = settings.session_skills_config()?;
+        let session = settings.session_skills_config(vec![])?;
         assert_eq!(session.skills.len(), 1);
         assert_eq!(session.skills[0].file_path, string(&pi.canonicalize()?));
         assert_eq!(session.skills[0].name, "review");
@@ -846,7 +861,7 @@ mod tests {
             assert!(settings.create_skill(create_input(name)).is_err());
         }
         let item = settings.create_skill(create_input("my-skill"))?;
-        let snapshot = settings.session_skills_config()?.skills.remove(0);
+        let snapshot = settings.session_skills_config(vec![])?.skills.remove(0);
         assert_eq!(
             snapshot.source_root,
             string(&tmp.path().join("skills").canonicalize()?)
@@ -937,7 +952,7 @@ mod tests {
         })?;
         assert!(settings.delete_skill(&item.id)?);
         assert!(!Path::new(&item.base_dir).exists());
-        assert!(settings.session_skills_config()?.skills.is_empty());
+        assert!(settings.session_skills_config(vec![])?.skills.is_empty());
         Ok(())
     }
 
@@ -953,7 +968,7 @@ mod tests {
         symlink(outside.path(), root.path().join("skills"))?;
         assert!(settings.create_skill(create_input("escape")).is_err());
         assert!(settings.get_skills_overview()?.skills.is_empty());
-        assert!(settings.session_skills_config()?.skills.is_empty());
+        assert!(settings.session_skills_config(vec![])?.skills.is_empty());
         fs::remove_file(root.path().join("skills"))?;
         let item = settings.create_skill(create_input("safe"))?;
         symlink(outside.path(), Path::new(&item.base_dir).join("linked"))?;
@@ -973,7 +988,7 @@ mod tests {
             settings.get_skills_overview()?.skills[0].supporting_files,
             ["docs/public.md"]
         );
-        assert_eq!(settings.session_skills_config()?.skills.len(), 1);
+        assert_eq!(settings.session_skills_config(vec![])?.skills.len(), 1);
         for alias in ["alias", "alias-dir/public.md"] {
             assert!(settings.read_skill_content(&item.id, Some(alias)).is_err());
         }

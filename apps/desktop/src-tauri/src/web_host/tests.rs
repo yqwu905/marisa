@@ -1422,13 +1422,28 @@ async fn global_agents_settings_create_update_and_clear_the_pi_file() -> Result<
 }
 
 #[tokio::test]
-async fn skills_and_mcp_settings_are_available_over_web_ipc() -> Result<()> {
+async fn plugins_skills_and_mcp_settings_are_available_over_web_ipc() -> Result<()> {
     let f = Fixture::new(None).await?;
     async fn invoke(f: &Fixture, command: &str, args: Value) -> Result<Value> {
         let response = parse(f.invoke(command, args).send().await?).await?;
         assert_eq!(response["ok"], true, "{command}: {response}");
         Ok(response["data"].clone())
     }
+    let plugins = invoke(&f, "get_plugins", json!({})).await?;
+    let package = std::path::Path::new(plugins["directory"].as_str().unwrap()).join("sample");
+    std::fs::create_dir_all(&package)?;
+    std::fs::write(
+        package.join("plugin.json"),
+        r#"{"schemaVersion":1,"id":"sample","name":"Sample","version":"1","mcpServers":{"sample":{"command":"test"}}}"#,
+    )?;
+    let enabled = invoke(
+        &f,
+        "set_plugin_enabled",
+        json!({"id":"sample","enabled":true}),
+    )
+    .await?;
+    assert_eq!(enabled["plugins"][0]["serverNames"], json!(["sample"]));
+    assert_eq!(enabled["plugins"][0]["enabled"], true);
     let skill = invoke(
         &f,
         "create_skill",

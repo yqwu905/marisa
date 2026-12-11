@@ -130,7 +130,7 @@ export class SessionHub {
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, customModels: true, modelProxy: mode === "local-sidecar", agentTools: true, teamMail: true, serverBash: true, sideChat: true, contextUsage: true, turnIds: true, approvalRecheck: true, networkSettings: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar" }),
+      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, marisaDocs: true, pluginMcp: mode === "local-sidecar", customModels: true, modelProxy: mode === "local-sidecar", agentTools: true, teamMail: true, serverBash: true, sideChat: true, contextUsage: true, turnIds: true, approvalRecheck: true, networkSettings: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar" }),
       "runtime.configureNetwork": p => {
         configureRuntimeNetwork(p);
         return { ok: true };
@@ -466,7 +466,7 @@ export class SessionHub {
           return { skills: [...merged.values()], diagnostics };
         },
         noExtensions: true, noThemes: true, noSkills: remote || !!skillsConfig, noPromptTemplates: remote,
-        extensionFactories: [...(mcp ? mcpExtensions(this.agentDir, this.mcpShutdown.signal, params.mcpConfig?.configPath, webFetch) : []), extension => {
+        extensionFactories: [...(mcp ? mcpExtensions(this.agentDir, this.mcpShutdown.signal, params.mcpConfig, webFetch) : []), extension => {
           const todos = todoTool(initialTodos, details => {
             extension.appendEntry("rpiv-todo-state", details);
             flush();
@@ -500,9 +500,8 @@ export class SessionHub {
         model, thinkingLevel: thinkingLevel(params.effectiveThinkingLevel !== undefined ? params.effectiveThinkingLevel : session.thinkingLevel) ?? customThinkingLevel(runtime, model),
       }));
       await pi.bindExtensions({ mode: "rpc", onError: error => console.error(error.error) });
-      // Pi restores the tool selection from JSONL. A promoted chat starts with
-      // the full selection even when its last recorded turn was read-only.
-      if (session.sessionKind === "standard") {
+      // Reconcile historical tool lists with the current role after promotion or an app update.
+      if (session.sessionKind === "standard" || readOnly) {
         pi.setActiveToolsByName([...names, ...(mcp ? ["tool_search", ...pi.getActiveToolNames().filter(isExtensionTool)] : [])]);
       }
       const agentSession = pi;

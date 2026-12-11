@@ -215,7 +215,7 @@ fn document(text: &str) -> Result<ConfigFile> {
     Ok(serde_json::from_str(text.trim_start_matches('\u{feff}'))?)
 }
 
-fn validate_all(servers: &Object) -> (Vec<McpServerEntryConfig>, Vec<String>) {
+pub(crate) fn validate_all(servers: &Object) -> (Vec<McpServerEntryConfig>, Vec<String>) {
     let mut found = Vec::new();
     let mut errors = Vec::new();
     let mut namespaces = HashSet::new();

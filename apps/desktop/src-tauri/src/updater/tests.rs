@@ -1277,7 +1277,7 @@ fn main() -> io::Result<()> {
             held.lock()?;
             let mut request = String::new();
             io::stdin().read_line(&mut request)?;
-            println!(r#"{{"jsonrpc":"2.0","id":"host-1","result":{{"mode":"local-sidecar","agentTools":true,"teamMail":true,"turnIds":true,"codexLogin":true,"serverBash":true,"approvalRecheck":true,"mcp":true,"skillsConfig":true,"modelProxy":true,"networkSettings":true}}}}"#);
+            println!(r#"{{"jsonrpc":"2.0","id":"host-1","result":{{"mode":"local-sidecar","agentTools":true,"teamMail":true,"turnIds":true,"codexLogin":true,"serverBash":true,"approvalRecheck":true,"mcp":true,"skillsConfig":true,"modelProxy":true,"networkSettings":true,"marisaDocs":true,"pluginMcp":true}}}}"#);
             request.clear();
             io::stdin().read_line(&mut request)?;
             assert!(request.contains("runtime.configureNetwork"));

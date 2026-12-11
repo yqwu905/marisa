@@ -2600,6 +2600,10 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       }
       mockState.globalAgentsContent = String(a.content);
       return null as TauriCommandMap[K]["result"];
+    case "get_plugins":
+      return { directory: "~/.marisa/plugins", plugins: [] } as TauriCommandMap[K]["result"];
+    case "set_plugin_enabled":
+      throw new Error("未找到插件");
     case "get_skills_overview": {
       const overview: SkillsOverview = {
         marisaSkillsDir: "~/.marisa/skills",

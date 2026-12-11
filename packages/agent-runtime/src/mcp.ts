@@ -7,7 +7,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { StreamableHttpTransport, type McpFetch } from "@earendil-works/pi-mcp";
 import { resolveHeadersOrThrow } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/resolve-config-value.js";
-import type { McpConnectionTestResult, RuntimeRpcMethods } from "@marisa/shared";
+import type { McpConnectionTestResult, PluginMcpSource, RuntimeRpcMethods, SessionMcpConfig } from "@marisa/shared";
 import { FileAuthStorageBackend } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/auth-storage.js";
 import {
   isMcpToolName, validateMcpServerConfig,
@@ -103,18 +103,14 @@ function abortableTransport(
   return transport;
 }
 
-// Read only the selected global file. Project mcp.json can start processes and must
-// never participate in this loader, even when the session has a project cwd.
-export function loadGlobalMcpConfig(path: string, agentDir: string): LoadedMcpConfig {
+// Accept only the selected user file and the desktop’s enabled package manifests.
+// A project cwd must never contribute MCP process definitions.
+export function loadGlobalMcpConfig(path: string, agentDir: string, plugins: readonly PluginMcpSource[] = []): LoadedMcpConfig {
   const result: LoadedMcpConfig = { servers: [], errors: [], autoEnableCodemode: false };
-  try {
-    const doc: unknown = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
-    if (!isRecord(doc) || (doc.mcpServers !== undefined && !isRecord(doc.mcpServers))) {
-      throw new Error("Expected an mcpServers object");
-    }
-    const namespaces = new Set<string>();
-    for (const [name, raw] of Object.entries(doc.mcpServers ?? {})) {
-      const config = globalServerConfig(name, raw, agentDir);
+  const namespaces = new Set<string>();
+  const addServers = (servers: Record<string, unknown>, baseDir: string, source: string) => {
+    for (const [name, raw] of Object.entries(servers)) {
+      const config = globalServerConfig(name, raw, baseDir);
       if (typeof config === "string") { result.errors.push(config); continue; }
       const namespace = name.replaceAll("-", "_");
       if (namespaces.has(namespace)) { result.errors.push("Conflicting MCP namespace: " + name); continue; }
@@ -123,17 +119,25 @@ export function loadGlobalMcpConfig(path: string, agentDir: string): LoadedMcpCo
       for (const [tool, exposure] of Object.entries(config.toolExposure ?? {})) {
         if (exposure === "codemode") config.toolExposure![tool] = "deferred";
       }
-      result.servers.push({ name, config, source: path, scope: "global" });
+      result.servers.push({ name, config, source, scope: "global" });
     }
+  };
+  try {
+    const doc: unknown = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+    if (!isRecord(doc) || (doc.mcpServers !== undefined && !isRecord(doc.mcpServers))) {
+      throw new Error("Expected an mcpServers object");
+    }
+    addServers(doc.mcpServers ?? {}, agentDir, path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") result.errors.push(path + ": " + String(error));
   }
+  for (const plugin of plugins) addServers(plugin.mcpServers, plugin.baseDir, join(plugin.baseDir, "plugin.json"));
   return result;
 }
 
-export function mcpExtensions(agentDir: string, shutdown: AbortSignal, configPath?: string | null, fetchMcp: McpFetch = runtimeFetch()) {
+export function mcpExtensions(agentDir: string, shutdown: AbortSignal, settings?: SessionMcpConfig | null, fetchMcp: McpFetch = runtimeFetch()) {
   return [createToolSearchExtension(), createMcpExtension({
-    loadConfig: () => loadGlobalMcpConfig(configPath ?? join(agentDir, "mcp.json"), agentDir),
+    loadConfig: () => loadGlobalMcpConfig(settings?.configPath ?? join(agentDir, "mcp.json"), agentDir, settings?.pluginSources),
     createTransport: (...args) => abortableTransport(shutdown, fetchMcp, ...args),
     logPath: join(agentDir, "mcp.log"), credentials: credentials(agentDir),
   })];

@@ -1,6 +1,6 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
   AgentSessionRecord,
   ApprovalRequest,
@@ -591,74 +591,74 @@ describe("session archive mock IPC contract", () => {
 });
 
 describe("session archive UI rendering", () => {
-  it("shows only the selected session group and respects the project scope", () => {
-    const project = makeProject("proj-1", "Marisa");
-    const otherProject = makeProject("proj-2", "Other");
-    const folder = makeFolder("f-1", project.id, "desktop");
-    const idle = makeSession("s-idle", { title: "已读空闲会话" });
-    const running = makeSession("s-running", { title: "运行会话", status: "running" });
-    const unread = makeSession("s-unread", {
-      title: "未读回复会话",
-      scope: "folder",
-      folderId: folder.id,
-    });
-    const coordinating = makeSession("s-coordinating", { title: "协调子任务会话" });
-    const child = makeSession("s-child", {
-      title: "运行中的子任务会话",
-      scope: "subagent",
-      parentSessionId: coordinating.id,
-      status: "running",
-    });
-    const archived = makeSession("s-archived", {
-      title: "历史归档会话",
-      archivedAt: "2026-12-08T00:00:00.000Z",
-    });
-    const otherArchived = makeSession("s-other-archived", {
-      title: "其他项目历史会话",
-      projectId: otherProject.id,
-      archivedAt: "2026-12-08T00:00:00.000Z",
-    });
-    const sessions = [idle, running, unread, coordinating, child, archived];
-    const props: Omit<React.ComponentProps<typeof Sidebar>, "sessionFilter"> = {
-      projects: [project, otherProject],
-      activeProjectId: project.id,
-      sidebarProjectMode: "single",
-      resolvedTheme: "dark",
-      onToggleSidebarProjectMode: () => {},
-      onToggleTheme: () => {},
-      onSelectProject: () => {},
-      onOpenHome: () => {},
-      onOpenNewProject: () => {},
-      onOpenEditProject: () => {},
-      onOpenTasksBoard: () => {},
-      tasksBoardActive: false,
-      activeProjectTaskCount: 0,
-      onOpenTokenStats: () => {},
-      tokenStatsActive: false,
-      onOpenSettings: () => {},
-      settingsActive: false,
-      updateState: null,
-      onOpenUpdates: () => {},
-      servers: [],
-      folders: [folder],
-      foldersByProject: { [project.id]: [folder] },
-      sessions,
-      sessionsByProject: { [project.id]: sessions, [otherProject.id]: [otherArchived] },
-      activeSessionId: idle.id,
-      unreadSessionIds: new Set([unread.id, archived.id]),
-      onSessionFilterChange: () => {},
-      pendingQuestions: [],
-      pendingApprovals: [],
-      onSelectSession: () => {},
-      onCreateProjectSession: () => {},
-      onCreateFolderSession: () => {},
-      onRenameSession: () => {},
-      onSetSessionArchived: () => {},
-      onDeleteSession: () => {},
-      onOpenFilePreview: () => {},
-      onOpenTerminal: () => {},
-    };
+  const project = makeProject("proj-1", "Marisa");
+  const otherProject = makeProject("proj-2", "Other");
+  const folder = makeFolder("f-1", project.id, "desktop");
+  const idle = makeSession("s-idle", { title: "已读空闲会话" });
+  const running = makeSession("s-running", { title: "运行会话", status: "running" });
+  const unread = makeSession("s-unread", {
+    title: "未读回复会话",
+    scope: "folder",
+    folderId: folder.id,
+  });
+  const coordinating = makeSession("s-coordinating", { title: "协调子任务会话" });
+  const child = makeSession("s-child", {
+    title: "运行中的子任务会话",
+    scope: "subagent",
+    parentSessionId: coordinating.id,
+    status: "running",
+  });
+  const archived = makeSession("s-archived", {
+    title: "历史归档会话",
+    archivedAt: "2026-12-08T00:00:00.000Z",
+  });
+  const otherArchived = makeSession("s-other-archived", {
+    title: "其他项目历史会话",
+    projectId: otherProject.id,
+    archivedAt: "2026-12-08T00:00:00.000Z",
+  });
+  const sessions = [idle, running, unread, coordinating, child, archived];
+  const props: Omit<React.ComponentProps<typeof Sidebar>, "sessionFilter"> = {
+    projects: [project, otherProject],
+    activeProjectId: project.id,
+    sidebarProjectMode: "single",
+    resolvedTheme: "dark",
+    onToggleSidebarProjectMode: () => {},
+    onToggleTheme: () => {},
+    onSelectProject: () => {},
+    onOpenHome: () => {},
+    onOpenNewProject: () => {},
+    onOpenEditProject: () => {},
+    onOpenTasksBoard: () => {},
+    tasksBoardActive: false,
+    activeProjectTaskCount: 0,
+    onOpenTokenStats: () => {},
+    tokenStatsActive: false,
+    onOpenSettings: () => {},
+    settingsActive: false,
+    updateState: null,
+    onOpenUpdates: () => {},
+    servers: [],
+    folders: [folder],
+    foldersByProject: { [project.id]: [folder] },
+    sessions,
+    sessionsByProject: { [project.id]: sessions, [otherProject.id]: [otherArchived] },
+    activeSessionId: idle.id,
+    unreadSessionIds: new Set([unread.id, archived.id]),
+    onSessionFilterChange: () => {},
+    pendingQuestions: [],
+    pendingApprovals: [],
+    onSelectSession: () => {},
+    onCreateProjectSession: () => {},
+    onCreateFolderSession: () => {},
+    onRenameSession: () => {},
+    onSetSessionArchived: () => {},
+    onDeleteSession: () => {},
+    onOpenFilePreview: () => {},
+    onOpenTerminal: () => {},
+  };
 
+  it("shows only the selected session group and respects the project scope", () => {
     const all = renderToStaticMarkup(React.createElement(Sidebar, {
       ...props, sessionFilter: "all",
     }));
@@ -698,6 +698,58 @@ describe("session archive UI rendering", () => {
     }));
     expect(allProjectArchives).toContain(archived.title);
     expect(allProjectArchives).toContain(otherArchived.title);
+  });
+
+  it("restores project and folder disclosure independently in both project modes", () => {
+    const getItem = vi.fn();
+    vi.stubGlobal("localStorage", { getItem });
+    try {
+      for (const sidebarProjectMode of ["single", "all"] as const) {
+        const render = () => renderToStaticMarkup(React.createElement(Sidebar, {
+          ...props, sidebarProjectMode, sessionFilter: "all",
+        }));
+        getItem.mockReturnValue(JSON.stringify([`folder:${folder.id}`]));
+        const folderCollapsed = render();
+        expect(folderCollapsed).toContain('aria-expanded="false" aria-label="展开目录 desktop"');
+        expect(folderCollapsed).not.toContain(unread.title);
+        expect(folderCollapsed).toContain(idle.title);
+
+        getItem.mockReturnValue(JSON.stringify([`project:${project.id}`]));
+        const projectCollapsed = render();
+        expect(projectCollapsed).toContain('aria-expanded="false" aria-label="展开项目 Marisa"');
+        expect(projectCollapsed).not.toContain(folder.alias);
+        expect(projectCollapsed).not.toContain(idle.title);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows activity on the executing SSH host across projects until its last agent stops", () => {
+    const remote = { ...folder, locationType: "ssh" as const, sshServerId: "server-a" };
+    const otherRemote = { ...remote, id: "f-2", alias: "other-dir", sshServerId: "server-b" };
+    const otherSessions = [
+      makeSession("worker", {
+        projectId: otherProject.id, scope: "subagent", status: "running", nodeHost: "server-a",
+      }),
+      makeSession("side", {
+        projectId: otherProject.id, sessionKind: "side_chat", status: "starting", nodeHost: "server-a",
+      }),
+    ];
+    const render = (workers: AgentSessionRecord[]) => renderToStaticMarkup(React.createElement(Sidebar, {
+      ...props, sessionFilter: "all", folders: [remote, otherRemote],
+      sessionsByProject: { [otherProject.id]: workers },
+    }));
+    for (const remaining of [otherSessions, otherSessions.slice(1)]) {
+      const html = render(remaining);
+      const folderButton = (alias: string) => html.split(`aria-label="折叠目录 ${alias}"`)[1].split("</button>")[0];
+      expect(folderButton(remote.alias)).toContain('aria-label="Agent 运行中"');
+      expect(folderButton(otherRemote.alias)).not.toContain("animate-spin");
+      expect(html).toContain('aria-label="服务器上有运行中的 Agent"');
+    }
+    const waiting = render(otherSessions.map((s) => ({ ...s, status: "waiting_input" })));
+    expect(waiting).not.toContain('aria-label="Agent 运行中"');
+    expect(waiting).not.toContain('aria-label="服务器上有运行中的 Agent"');
   });
 
   it("renders 已归档 badge and disables the archive button specifically while running", () => {

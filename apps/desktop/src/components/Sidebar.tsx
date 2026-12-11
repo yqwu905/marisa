@@ -5,6 +5,7 @@ import {
   ArchiveRestore,
   ArrowUpCircle,
   BarChart3,
+  ChevronRight,
   Columns3,
   Edit3,
   Eye,
@@ -47,6 +48,7 @@ import {
 } from "../lib/sessionArchive";
 import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
+import { useSidebarDisclosure } from "../lib/sidebarDisclosure";
 import { SIDEBAR_WIDTH_BOUNDS } from "../lib/sidebarLayout";
 
 const SESSION_FILTERS = [
@@ -120,6 +122,24 @@ function shortModelLabel(model: string | null): string | null {
   return parts[parts.length - 1] || model;
 }
 
+function ProjectDisclosure({ name, expanded, onToggle }: {
+  name: string;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-expanded={expanded}
+      aria-label={`${expanded ? "折叠" : "展开"}项目 ${name}`}
+      onClick={onToggle}
+      className="orca-icon-btn h-6 w-6 shrink-0"
+    >
+      <ChevronRight className={`h-3.5 w-3.5 transition-transform ${expanded ? "rotate-90" : ""}`} />
+    </button>
+  );
+}
+
 export const Sidebar: React.FC<SidebarProps> = ({
   width = SIDEBAR_WIDTH_BOUNDS.left.default,
   projects,
@@ -168,6 +188,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameCancelledRef = useRef(false);
   const normalizedQuery = query.trim().toLowerCase();
+  const disclosure = useSidebarDisclosure(normalizedQuery);
   const activeOnly = sessionFilter === "active";
   const archivedOnly = sessionFilter === "archived";
 
@@ -244,10 +265,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return foldersByProject[projectId] ?? (projectId === activeProjectId ? folders : []);
   };
 
-  const getRawProjectSessions = (projectId: string): AgentSessionRecord[] =>
-    projectId === activeProjectId && sessions.length > 0
-      ? sessions
-      : sessionsByProject[projectId] ?? (projectId === activeProjectId ? sessions : []);
+  const rawSessionsByProject = useMemo(
+    () => activeProjectId && sessions.length > 0
+      ? { ...sessionsByProject, [activeProjectId]: sessions }
+      : sessionsByProject,
+    [activeProjectId, sessions, sessionsByProject]
+  );
+
+  const runningServerIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const projectSessions of Object.values(rawSessionsByProject)) {
+      for (const { nodeHost, status } of projectSessions) {
+        if (nodeHost !== "local" && (status === "starting" || status === "running")) {
+          ids.add(nodeHost);
+        }
+      }
+    }
+    return ids;
+  }, [rawSessionsByProject]);
 
   const archivedItems = useMemo(
     () =>
@@ -278,26 +313,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const busyRootsByProject = useMemo(() => {
     const map = new Map<string, Set<string>>();
-    for (const project of projects) {
-      const raw =
-        project.id === activeProjectId && sessions.length > 0
-          ? sessions
-          : sessionsByProject[project.id] ??
-            (project.id === activeProjectId ? sessions : []);
-      map.set(
-        project.id,
-        collectBusyRootSessionIds(raw, pendingApprovals, pendingQuestions)
-      );
+    for (const [projectId, raw] of Object.entries(rawSessionsByProject)) {
+      map.set(projectId, collectBusyRootSessionIds(raw, pendingApprovals, pendingQuestions));
     }
     return map;
-  }, [
-    projects,
-    activeProjectId,
-    sessions,
-    sessionsByProject,
-    pendingApprovals,
-    pendingQuestions,
-  ]);
+  }, [rawSessionsByProject, pendingApprovals, pendingQuestions]);
 
   const matchesText = (text: string) =>
     !normalizedQuery || text.toLowerCase().includes(normalizedQuery);
@@ -313,7 +333,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const modelTag = shortModelLabel(s.model);
     const canArchive = canArchiveSession(
       s,
-      getRawProjectSessions(projectId),
+      rawSessionsByProject[projectId] ?? [],
       pendingApprovals,
       pendingQuestions,
       busyRootsByProject.get(projectId)
@@ -616,27 +636,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const renderFolderCard = (
     projectId: string,
     folder: ProjectFolder,
-    folderSessions: AgentSessionRecord[]
+    folderSessions: AgentSessionRecord[],
+    hasRunning: boolean
   ) => {
     const srv =
       folder.locationType === "ssh" && folder.sshServerId
         ? serverById.get(folder.sshServerId)
         : undefined;
     const hasActiveSession = folderSessions.some((s) => s.id === activeSessionId);
-    const hasRunning = folderSessions.some(
-      (s) => displayStatus(s) === "running" || s.status === "starting"
-    );
+    const groupKey = `folder:${folder.id}`;
+    const expanded = !disclosure.collapsed.has(groupKey);
+    const openFolderMenu = (event: React.MouseEvent<HTMLElement>) => offerContextMenu(event, [
+      { label: "浏览文件", run: () => onOpenFilePreview(folder) },
+      { label: "打开终端", run: () => onOpenTerminal(folder) },
+      { label: "新建会话", run: () => onCreateFolderSession(projectId, folder) },
+      copyMenuItem("复制目录路径", folder.path),
+    ]);
 
     return (
       <div
         key={folder.id}
-        tabIndex={0}
-        onContextMenu={(event) => offerContextMenu(event, [
-          { label: "浏览文件", run: () => onOpenFilePreview(folder) },
-          { label: "打开终端", run: () => onOpenTerminal(folder) },
-          { label: "新建会话", run: () => onCreateFolderSession(projectId, folder) },
-          copyMenuItem("复制目录路径", folder.path),
-        ])}
+        onContextMenu={openFolderMenu}
         className={`rounded-[10px] border px-2 py-1.5 transition ${
           hasActiveSession
             ? "border-[var(--border-strong)] bg-[var(--sidebar-card)] shadow-[var(--shadow-card)]"
@@ -644,9 +664,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }`}
       >
         <div className="group flex items-center justify-between gap-1.5 px-1 py-0.5">
-          <div className="flex min-w-0 items-center gap-1.5" title={folder.path}>
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-label={`${expanded ? "折叠" : "展开"}目录 ${folder.alias}`}
+            onClick={() => disclosure.toggle(groupKey)}
+            onContextMenu={openFolderMenu}
+            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+            title={folder.path}
+          >
+            <ChevronRight className={`h-3 w-3 shrink-0 text-[var(--fg-3)] transition-transform ${expanded ? "rotate-90" : ""}`} />
             {hasRunning ? (
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--working)]" />
+              <Loader2 aria-label="Agent 运行中" className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--working)]" />
             ) : folder.locationType === "local" ? (
               <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--success)]" />
             ) : (
@@ -659,10 +688,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span className="font-mono-code truncate text-[12.5px] font-medium text-[var(--fg)]">
               {folder.alias}
             </span>
-            <span className="shrink-0 rounded bg-[var(--sidebar-hover)] px-1.5 py-0.5 text-[10px] text-[var(--fg-3)]">
+            <span className="max-w-[45%] shrink-0 truncate rounded bg-[var(--sidebar-hover)] px-1.5 py-0.5 text-[10px] text-[var(--fg-3)]">
               {folder.locationType === "local" ? "local" : srv?.name ?? "ssh"}
             </span>
-          </div>
+          </button>
 
           <div className="flex shrink-0 items-center gap-0.5 opacity-75 transition group-hover:opacity-100">
             <button
@@ -692,7 +721,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
 
-        {folderSessions.length > 0 && (
+        {expanded && folderSessions.length > 0 && (
           <div className="mt-1 space-y-0.5 pl-1.5">
             {folderSessions.map((s) => renderSessionRow(projectId, s))}
           </div>
@@ -704,7 +733,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const renderProjectTree = (project: Project, showHeader: boolean) => {
     const pFolders = getProjectFolders(project.id);
     const busyRoots = busyRootsByProject.get(project.id);
-    const pSessions = getRawProjectSessions(project.id).filter(
+    const pSessions = (rawSessionsByProject[project.id] ?? []).filter(
       (s) =>
         isStandardSession(s) &&
         !isArchivedSession(s) &&
@@ -732,7 +761,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         const visibleSessions = folderMatch
           ? fSessions
           : fSessions.filter((s) => matchesText(s.title));
-        return { folder: f, sessions: visibleSessions, folderMatch };
+        const hasRunning = f.locationType === "ssh"
+          ? f.sshServerId !== null && runningServerIds.has(f.sshServerId)
+          : fSessions.some((s) => displayStatus(s) === "running" || s.status === "starting");
+        return { folder: f, sessions: visibleSessions, folderMatch, hasRunning };
       })
       .filter(({ sessions, folderMatch }) =>
         sessions.length > 0 || (!activeOnly && folderMatch)
@@ -747,11 +779,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
 
     const isSelectedProject = project.id === activeProjectId;
+    const groupKey = `project:${project.id}`;
+    const expanded = !disclosure.collapsed.has(groupKey);
 
     return (
       <div key={project.id} className="space-y-1.5">
         {showHeader && (
-          <div className="group flex items-center justify-between gap-1 px-1.5 py-0.5">
+          <div className="group flex items-center gap-1 px-1 py-0.5">
+            <ProjectDisclosure
+              name={project.name}
+              expanded={expanded}
+              onToggle={() => disclosure.toggle(groupKey)}
+            />
             <button
               type="button"
               onClick={() => onSelectProject(project.id)}
@@ -761,7 +800,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 { label: "新建协调会话", run: () => onCreateProjectSession(project.id) },
                 copyMenuItem("复制项目名称", project.name),
               ])}
-              className={`flex min-w-0 items-center gap-1.5 text-left text-[12.5px] font-semibold transition ${
+              className={`flex min-w-0 flex-1 items-center gap-1.5 text-left text-[12.5px] font-semibold transition ${
                 isSelectedProject
                   ? "text-[var(--fg)]"
                   : "text-[var(--fg-2)] hover:text-[var(--fg)]"
@@ -795,9 +834,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        {filteredCoord.length > 0 && (
-          <div className="space-y-0.5 px-0.5">
-            {!showHeader && (
+        {expanded && (
+          <>
+            {!showHeader && (!activeOnly || filteredCoord.length > 0) && (
               <div className="flex items-center justify-between rounded-[7px] border border-[var(--border)] bg-[var(--surface-hover)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--fg-2)]">
                 <span className="inline-flex items-center gap-1.5">
                   <Sparkles className="h-3.5 w-3.5 text-[var(--violet)]" />
@@ -813,44 +852,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </button>
               </div>
             )}
-            <div className="space-y-0.5">
-              {filteredCoord.map((s) => renderSessionRow(project.id, s))}
-            </div>
-          </div>
-        )}
-
-        {!showHeader && !activeOnly && filteredCoord.length === 0 && (
-          <div className="flex items-center justify-between rounded-[7px] border border-[var(--border)] bg-[var(--surface-hover)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--fg-2)]">
-            <span className="inline-flex items-center gap-1.5">
-              <Sparkles className="h-3.5 w-3.5 text-[var(--violet)]" />
-              项目协调
-            </span>
-            <button
-              type="button"
-              onClick={() => onCreateProjectSession(project.id)}
-              title="新建协调会话"
-              className="orca-icon-btn h-5 w-5"
-            >
-              <Plus className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
-
-        {filteredFolders.length === 0 && !showHeader && !activeOnly ? (
-          <button
-            type="button"
-            onClick={() => onOpenEditProject(project.id)}
-            className="flex w-full items-center justify-center gap-1.5 rounded-[8px] border border-dashed border-[var(--border-strong)] py-2 text-[12px] text-[var(--fg-3)] transition hover:text-[var(--fg)]"
-          >
-            <FolderPlus className="h-4 w-4" />
-            添加文件夹
-          </button>
-        ) : (
-          <div className="space-y-1">
-            {filteredFolders.map(({ folder, sessions: fSessions }) =>
-              renderFolderCard(project.id, folder, fSessions)
+            {filteredCoord.length > 0 && (
+              <div className="space-y-0.5 px-0.5">
+                {filteredCoord.map((s) => renderSessionRow(project.id, s))}
+              </div>
             )}
-          </div>
+            {filteredFolders.length === 0 && !showHeader && !activeOnly ? (
+              <button
+                type="button"
+                onClick={() => onOpenEditProject(project.id)}
+                className="flex w-full items-center justify-center gap-1.5 rounded-[8px] border border-dashed border-[var(--border-strong)] py-2 text-[12px] text-[var(--fg-3)] transition hover:text-[var(--fg)]"
+              >
+                <FolderPlus className="h-4 w-4" />
+                添加文件夹
+              </button>
+            ) : (
+              <div className="space-y-1">
+                {filteredFolders.map(({ folder, sessions, hasRunning }) =>
+                  renderFolderCard(project.id, folder, sessions, hasRunning)
+                )}
+              </div>
+            )}
+          </>
         )}
       </div>
     );
@@ -922,7 +945,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <input
             type="text"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              if (next.trim().toLowerCase() !== normalizedQuery) disclosure.resetSearch();
+              setQuery(next);
+            }}
             placeholder="搜索"
             aria-label="搜索项目与会话"
             className="w-full min-w-0 bg-transparent text-[12px] text-[var(--fg)] placeholder-[var(--fg-3)] outline-none"
@@ -1031,6 +1058,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
         {!showProjectHeaders && projects.length > 0 && (
           <div className="flex items-center gap-1.5">
+            {activeProject && !archivedOnly && (
+              <ProjectDisclosure
+                name={activeProject.name}
+                expanded={!disclosure.collapsed.has(`project:${activeProject.id}`)}
+                onToggle={() => disclosure.toggle(`project:${activeProject.id}`)}
+              />
+            )}
             <select
               value={activeProjectId ?? ""}
               onChange={(e) => onSelectProject(e.target.value)}
@@ -1112,7 +1146,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           title="SSH 服务器"
           className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[11.5px] text-[var(--fg-3)] transition hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
         >
-          <Server className="h-3.5 w-3.5" />
+          {runningServerIds.size > 0 ? (
+            <Loader2 aria-label="服务器上有运行中的 Agent" className="h-3.5 w-3.5 animate-spin text-[var(--working)]" />
+          ) : (
+            <Server className="h-3.5 w-3.5" />
+          )}
           <span
             className={`h-2 w-2 rounded-full ${
               connectedServersCount > 0 ? "bg-[var(--success)]" : "bg-[var(--fg-4)]"

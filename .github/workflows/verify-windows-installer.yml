@@ -4,9 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to verify"
-        required: true
-        default: "v0.7.0"
+        description: "Release tag to verify (defaults to the latest release)"
+        required: false
+
+permissions:
+  contents: read
 
 jobs:
   verify-nsis-and-msi:
@@ -15,10 +17,18 @@ jobs:
       - name: Download and verify SHA256
         shell: pwsh
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           $tag = $env:RELEASE_TAG
-          $base = "https://github.com/${{ github.repository }}/releases/download/$tag"
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = gh release view --repo $env:GITHUB_REPOSITORY --json tagName --jq .tagName
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tag)) {
+              throw "Could not resolve the latest release tag"
+            }
+          }
+          Write-Host "Verifying release $tag"
+          $base = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag"
           New-Item -ItemType Directory -Force -Path verify | Out-Null
           Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile "verify/SHA256SUMS.txt"
           Get-Content verify/SHA256SUMS.txt

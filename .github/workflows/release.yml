@@ -121,7 +121,7 @@ jobs:
 
   shared-assets:
     if: needs.metadata.outputs.run == ''
-    name: Build frontend and Linux SSH agents
+    name: Build frontend, Linux and Intel Mac agents
     needs: metadata
     runs-on: ubuntu-22.04
     steps:
@@ -147,15 +147,26 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter @marisa/shared build
 
-      - name: Build frontend and compile both Linux agents
+      - name: Build frontend and compile agents
         run: |
           pnpm --filter @marisa/desktop build &
           frontend=$!
           node packages/agent-runtime/scripts/build-binary.mjs --target=bun-linux-x64 &
           x64=$!
+          node packages/agent-runtime/scripts/build-binary.mjs --target=bun-darwin-x64 &
+          intel=$!
           node packages/agent-runtime/scripts/build-binary.mjs --target=bun-linux-arm64
           wait "$x64"
           wait "$frontend"
+          wait "$intel"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intel-agent
+          path: packages/agent-runtime/bin/marisa-agent-darwin-x64
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
 
       - uses: actions/upload-artifact@v4
         with:
@@ -168,14 +179,46 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ needs.metadata.outputs.prebuild == 'true' && 2 || 7 }}
 
+  intel-agent:
+    name: Verify packaged agent on Intel hardware
+    needs: [metadata, shared-assets]
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-source
+      - run: tar -xf source.tar
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: ${{ needs.metadata.outputs.cold != 'true' && 'pnpm' || '' }}
+      - run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @marisa/shared build
+      - uses: actions/download-artifact@v4
+        with:
+          name: intel-agent
+          path: packages/agent-runtime/bin
+      - name: Verify local agent
+        shell: bash
+        env:
+          AGENT: darwin-x64
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: bash scripts/verify-release-agent.sh
+
   desktop:
+    if: needs.metadata.outputs.run == ''
+    needs: metadata
+    permissions:
+      actions: read
+      contents: read
     env:
       # Keep optimized release builds, with less LLVM work on hosted runners.
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
       CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.platform == 'windows-x64' && '16' || '64' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
     name: Build ${{ matrix.platform }}
-    needs: [metadata, shared-assets]
     strategy:
       fail-fast: false
       matrix:
@@ -227,7 +270,7 @@ jobs:
           cache: ${{ needs.metadata.outputs.cold != 'true' && 'pnpm' || '' }}
 
       - uses: oven-sh/setup-bun@v2
-        if: runner.os != 'Linux'
+        if: runner.os != 'Linux' && matrix.platform != 'macos-x64'
         with:
           no-cache: ${{ needs.metadata.outputs.cold == 'true' }}
           bun-version: "1.3.14"
@@ -247,6 +290,29 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter @marisa/shared build
 
+      - name: Compile local agent
+        if: runner.os != 'Linux' && matrix.platform != 'macos-x64'
+        run: node packages/agent-runtime/scripts/build-binary.mjs --target=bun-${{ matrix.agent }}
+
+      # Overlap toolchain and package installation with the shared build.
+      # The shared-assets upload is last, after the Intel agent is available.
+      - name: Wait for shared assets
+        uses: actions/github-script@v7
+        timeout-minutes: 5
+        with:
+          script: |
+            const repo = { ...context.repo, run_id: context.runId };
+            while (true) {
+              const { data } = await github.rest.actions.listWorkflowRunArtifacts(repo);
+              if (data.artifacts.some(a => a.name === 'shared-assets' && !a.expired)) break;
+              const jobs = await github.rest.actions.listJobsForWorkflowRun(repo);
+              const build = jobs.data.jobs.find(j => j.name.endsWith('Build frontend, Linux and Intel Mac agents'));
+              if (build?.conclusion && build.conclusion !== 'success') {
+                throw new Error('Shared build ' + build.conclusion);
+              }
+              await new Promise(resolve => setTimeout(resolve, 3000));
+            }
+
       - uses: actions/download-artifact@v4
         with:
           name: shared-assets
@@ -256,25 +322,23 @@ jobs:
           test -s apps/desktop/dist/index.html
           test -s packages/agent-runtime/bin/marisa-agent-linux-x64
           test -s packages/agent-runtime/bin/marisa-agent-linux-arm64
+          chmod +x packages/agent-runtime/bin/marisa-agent-linux-{x64,arm64}
 
-      - name: Compile local agent
-        if: runner.os != 'Linux'
-        run: node packages/agent-runtime/scripts/build-binary.mjs --target=bun-${{ matrix.agent }}
+      - uses: actions/download-artifact@v4
+        if: matrix.platform == 'macos-x64'
+        with:
+          name: intel-agent
+          path: packages/agent-runtime/bin
+      - if: matrix.platform == 'macos-x64'
+        run: chmod +x packages/agent-runtime/bin/marisa-agent-darwin-x64
 
       - name: Verify local agent
+        if: matrix.platform != 'macos-x64'
         shell: bash
         env:
           AGENT: ${{ matrix.agent }}
           VERSION: ${{ needs.metadata.outputs.version }}
-        run: |
-          agents=packages/agent-runtime/bin
-          chmod +x "$agents"/marisa-agent-linux-{x64,arm64}
-          agent="$agents/marisa-agent-$AGENT"
-          if [[ "$RUNNER_OS" == Windows ]]; then agent+=.exe; fi
-          actual=$("$agent" --version)
-          test "${actual%$'\r'}" = "$VERSION"
-          export MARISA_TEST_BINARY="$(node -p 'require("node:path").resolve(process.argv[1])' "$agent")"
-          pnpm --filter @marisa/agent-runtime test src/__tests__/sessions.test.ts -t "starts and cancels ChatGPT OAuth|forwards a large inline image"
+        run: bash scripts/verify-release-agent.sh
 
       - name: Build NSIS and MSI in parallel
         if: runner.os == 'Windows'
@@ -282,7 +346,7 @@ jobs:
         working-directory: apps/desktop
         run: |
           config=src-tauri/tauri.release.json
-          pnpm tauri build --config "$config" --no-bundle -- --locked
+          CARGO_BUILD_JOBS=5 pnpm tauri build --config "$config" --no-bundle -- --locked
           # Each Tauri bundler patches the executable with its own bundle type.
           target=x86_64-pc-windows-msvc
           release=src-tauri/target/release
@@ -355,10 +419,10 @@ jobs:
       always() && !cancelled() &&
       (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')) &&
       needs.metadata.result == 'success' &&
-      (needs.metadata.outputs.run != '' || (needs.desktop.result == 'success' && needs.rust.result == 'success'))
+      (needs.metadata.outputs.run != '' || (needs.desktop.result == 'success' && needs.rust.result == 'success' && needs.intel-agent.result == 'success'))
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [metadata, desktop, rust]
+    needs: [metadata, desktop, rust, intel-agent]
     permissions:
       contents: write
       actions: read

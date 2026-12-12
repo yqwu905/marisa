@@ -68,11 +68,10 @@ jobs:
           shared-key: checks-v2-${{ runner.arch }}
           workspaces: apps/desktop/src-tauri -> target
 
-      - name: Install and build frontend assets
+      - name: Build shared contracts for local sidecar tests
         run: |
           pnpm install --frozen-lockfile
           pnpm --filter @marisa/shared build
-          pnpm --filter @marisa/desktop build
 
       - name: Rust format
         working-directory: apps/desktop/src-tauri

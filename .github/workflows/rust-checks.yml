@@ -73,6 +73,10 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter @marisa/shared build
 
+      - name: Test Windows agent shell
+        if: runner.os == 'Windows'
+        run: pnpm --filter @marisa/agent-runtime exec vitest run src/__tests__/background.test.ts
+
       - name: Rust format
         working-directory: apps/desktop/src-tauri
         run: cargo fmt --check

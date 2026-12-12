@@ -7,7 +7,7 @@ import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, toNamespacedPath } from "node:path";
 import { stat } from "node:fs/promises";
 import {
-  calculateContextTokens, createAgentSession, createBashToolDefinition, createEditToolDefinition, createFindToolDefinition,
+  calculateContextTokens, createAgentSession, createEditToolDefinition, createFindToolDefinition,
   createGrepToolDefinition, createLsToolDefinition, createReadToolDefinition, createWriteToolDefinition,
   DefaultResourceLoader, defineTool, getAgentDir, ModelRuntime, type Skill,
   SessionManager, SettingsManager, type AgentSession, type AgentSessionEvent, type FileEntry, type ToolDefinition,
@@ -451,12 +451,12 @@ export class SessionHub {
                   guarded(watchFile(createWriteToolDefinition(cwd))),
                   guarded(watchFile(createEditToolDefinition(cwd))),
                   guarded(
-                    createBashToolDefinition(cwd, {
-                      operations: background.shell(remote ? undefined : settings.getShellPath()),
-                      ...(remote
+                    background.shellTool(
+                      cwd,
+                      remote
                         ? { spawnHook: bashProxyHook(proxyConfig) }
-                        : { commandPrefix: settings.getShellCommandPrefix() }),
-                    })
+                        : { shellPath: settings.getShellPath(), commandPrefix: settings.getShellCommandPrefix() }
+                    )
                   ),
                 ]),
             defineTool(createGrepToolDefinition(cwd)),

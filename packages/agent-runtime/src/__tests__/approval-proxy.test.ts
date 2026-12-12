@@ -297,6 +297,12 @@ it("resolves the server approval floor even in auto mode and blocks bad targets 
   expect(call).toHaveBeenCalledTimes(3);
 });
 
+it.runIf(process.platform === "win32")("checks local PowerShell redirections against the session folder", () => {
+  const check = (command: string) => obviousRisk({ ...tool, input: { command } }, process.cwd());
+  expect(check(String.raw`Write-Output ok > .\build.log`)).toBeUndefined();
+  expect(check(String.raw`Write-Output ok > ..\build.log`)).toBeTruthy();
+});
+
 it("classifies remote commands against their POSIX target and escalates uncertain redirections", async () => {
   const target = { nodeHost: "other", serverName: "Build", targetFingerprint: "build", cwd: "/remote-only/work", effectiveApprovalMode: "smart" };
   const call = vi.fn(async (method, p) => method === "host.server.bashTarget" ? target : { requestId: p.request.id, approved: true });

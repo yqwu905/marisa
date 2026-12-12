@@ -8,80 +8,6 @@ use tokio::{io::AsyncReadExt, process::Command};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
-#[cfg(any(windows, test))]
-fn is_wsl_or_store_bash(path: &std::path::Path, system_root: Option<&str>) -> bool {
-    let normalized = path
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase();
-    if normalized.contains("\\windowsapps\\") {
-        return true;
-    }
-    let root = system_root
-        .filter(|s| !s.is_empty())
-        .unwrap_or(r"C:\Windows")
-        .trim_end_matches(['\\', '/'])
-        .replace('/', "\\")
-        .to_ascii_lowercase();
-    normalized == format!(r"{root}\system32\bash.exe")
-        || normalized == format!(r"{root}\sysnative\bash.exe")
-}
-
-#[cfg(any(windows, test))]
-fn select_windows_bash(
-    program_files: &[Option<std::path::PathBuf>],
-    path_dirs: &[std::path::PathBuf],
-    system_root: Option<&str>,
-    exists: impl Fn(&std::path::Path) -> bool,
-) -> std::path::PathBuf {
-    for root in program_files.iter().flatten() {
-        let candidate = root.join("Git").join("bin").join("bash.exe");
-        if exists(&candidate) {
-            return candidate;
-        }
-    }
-    let mut fallback: Option<std::path::PathBuf> = None;
-    for dir in path_dirs {
-        let candidate = dir.join("bash.exe");
-        if exists(&candidate) {
-            if !is_wsl_or_store_bash(&candidate, system_root) {
-                return candidate;
-            }
-            if fallback.is_none() {
-                fallback = Some(candidate);
-            }
-        }
-        let git = dir.join("git.exe");
-        if exists(&git) {
-            if let Some(parent) = dir.parent() {
-                let candidate = parent.join("bin").join("bash.exe");
-                if exists(&candidate) && !is_wsl_or_store_bash(&candidate, system_root) {
-                    return candidate;
-                }
-            }
-        }
-    }
-    fallback.unwrap_or_else(|| std::path::PathBuf::from("bash"))
-}
-
-#[cfg(windows)]
-fn resolve_windows_bash() -> std::path::PathBuf {
-    let program_files = [
-        std::env::var_os("ProgramFiles").map(std::path::PathBuf::from),
-        std::env::var_os("ProgramFiles(x86)").map(std::path::PathBuf::from),
-    ];
-    let path_dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
-        .map(|v| std::env::split_paths(&v).collect())
-        .unwrap_or_default();
-    let system_root = std::env::var("SystemRoot").ok();
-    select_windows_bash(
-        &program_files,
-        &path_dirs,
-        system_root.as_deref(),
-        std::path::Path::is_file,
-    )
-}
-
 #[cfg(windows)]
 mod win {
     use super::*;
@@ -111,6 +37,31 @@ mod win {
             },
         },
     };
+
+    fn powershell_path() -> Result<std::path::PathBuf> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let on_path = |name: &str| {
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(name))
+                .find(|exe| exe.is_file())
+        };
+        let installed = |root: &str, relative: &str| {
+            std::env::var_os(root)
+                .map(|dir| std::path::PathBuf::from(dir).join(relative))
+                .filter(|exe| exe.is_file())
+        };
+        on_path("pwsh.exe")
+            .or_else(|| installed("ProgramFiles", r"PowerShell\7\pwsh.exe"))
+            .or_else(|| on_path("powershell.exe"))
+            .or_else(|| {
+                installed(
+                    "SystemRoot",
+                    r"System32\WindowsPowerShell\v1.0\powershell.exe",
+                )
+            })
+            .context("Could not find PowerShell (pwsh.exe or powershell.exe)")
+    }
 
     struct ProcessJob(HANDLE);
 
@@ -146,7 +97,7 @@ mod win {
             let ok = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle()) };
             if ok == 0 {
                 return Err(io::Error::last_os_error())
-                    .context("Could not assign bash process to Windows Job Object");
+                    .context("Could not assign PowerShell process to Windows Job Object");
             }
             Ok(())
         }
@@ -181,9 +132,9 @@ mod win {
                 std::thread::yield_now();
                 continue;
             }
-            return Err(err).context("Could not snapshot threads to resume bash");
+            return Err(err).context("Could not snapshot threads to resume PowerShell");
         }
-        let snapshot = snapshot.context("Could not snapshot threads to resume bash")?;
+        let snapshot = snapshot.context("Could not snapshot threads to resume PowerShell")?;
         let mut entry = THREADENTRY32 {
             dwSize: size_of::<THREADENTRY32>() as u32,
             ..Default::default()
@@ -195,14 +146,17 @@ mod win {
                 let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
                 if thread.is_null() {
                     return Err(io::Error::last_os_error())
-                        .context("Could not open bash main thread");
+                        .context("Could not open PowerShell main thread");
                 }
                 threads.push(unsafe { OwnedHandle::from_raw_handle(thread) });
             }
             entry.dwSize = size_of::<THREADENTRY32>() as u32;
             ok = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) };
         }
-        ensure!(!threads.is_empty(), "Could not locate bash main thread");
+        ensure!(
+            !threads.is_empty(),
+            "Could not locate PowerShell main thread"
+        );
         Ok(threads)
     }
 
@@ -210,7 +164,7 @@ mod win {
         for thread in threads {
             if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
                 return Err(io::Error::last_os_error())
-                    .context("Could not resume bash main thread");
+                    .context("Could not resume PowerShell main thread");
             }
         }
         Ok(())
@@ -231,17 +185,20 @@ mod win {
     ) -> Result<BashOutput> {
         let job = ProcessJob::new()?;
         // std::io::pipe() creates non-inheritable handles; std::process::Command
-        // serializes inheritable duplication behind its process-wide spawn lock
-        // and searches PATH without including the desktop process's working dir.
-        let (mut reader, writer) = std::io::pipe().context("Could not create bash output pipe")?;
-        let mut cmd = std::process::Command::new(resolve_windows_bash());
-        cmd.args(["-c", command])
+        // serializes inheritable duplication behind its process-wide spawn lock.
+        let (mut reader, writer) =
+            std::io::pipe().context("Could not create PowerShell output pipe")?;
+        let mut cmd = std::process::Command::new(powershell_path()?);
+        cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!(
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n{command}"
+            ))
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::from(
                 writer
                     .try_clone()
-                    .context("Could not duplicate bash output pipe")?,
+                    .context("Could not duplicate PowerShell output pipe")?,
             ))
             .stderr(Stdio::from(writer))
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
@@ -254,7 +211,7 @@ mod win {
                 // Spawn suspended so the process joins the Job Object before its first
                 // instruction executes, while keeping the authorization gate held through
                 // Job assignment, thread lookup, final deadline/cancel recheck, and resume.
-                match cmd.spawn().context("Could not start bash") {
+                match cmd.spawn().context("Could not start PowerShell") {
                     Err(error) => Launch::Failed(error, None),
                     Ok(mut child) => {
                         drop(cmd);
@@ -513,31 +470,24 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn windows_bash_prefers_git_bash_over_wsl_stub() {
-        use std::path::PathBuf;
-        let system32 = PathBuf::from("C:/Windows/System32");
-        let wsl = system32.join("bash.exe");
-        let program_files = PathBuf::from("C:/Program Files");
-        let git_bash = program_files.join("Git").join("bin").join("bash.exe");
-        let picked = select_windows_bash(
-            &[Some(program_files), None],
-            std::slice::from_ref(&system32),
-            Some(r"C:\Windows"),
-            |p| p == git_bash.as_path() || p == wsl.as_path(),
-        );
-        assert_eq!(picked, git_bash);
-
-        let custom_cmd = PathBuf::from("D:/Tools/Git/cmd");
-        let custom_git = custom_cmd.join("git.exe");
-        let custom_bash = PathBuf::from("D:/Tools/Git").join("bin").join("bash.exe");
-        let picked_from_git = select_windows_bash(
-            &[None, None],
-            &[system32, custom_cmd],
-            Some(r"C:\Windows"),
-            |p| p == wsl.as_path() || p == custom_git.as_path() || p == custom_bash.as_path(),
-        );
-        assert_eq!(picked_from_git, custom_bash);
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn local_powershell_preserves_quotes_utf8_and_exit_code() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let output = exec_local(
+            r#"$value = "你好 'Marisa'"
+[Console]::Write($value)
+[Console]::Error.Write('!')
+exit 7"#,
+            root.path().to_str().unwrap(),
+            Instant::now() + Duration::from_secs(10),
+            &CancellationToken::new(),
+            || Ok(()),
+        )
+        .await?;
+        assert_eq!(output.output, "你好 'Marisa'!");
+        assert_eq!(output.exit_code, Some(7));
+        Ok(())
     }
 
     #[tokio::test]
@@ -545,7 +495,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let dir = root.path().to_str().unwrap();
         let (timeout_ms, sleep_secs, wait_started_secs, settle_ms) = if cfg!(windows) {
-            (1800, "4", 6, 4500)
+            (3500, "6", 8, 6500)
         } else {
             (250, "0.7", 3, 800)
         };
@@ -557,7 +507,19 @@ mod tests {
             } else {
                 Duration::from_millis(timeout_ms)
             };
-            let script = if wait_for_child {
+            let script = if cfg!(windows) {
+                let wait = if wait_for_child {
+                    "Wait-Process -Id $child.Id"
+                } else {
+                    ""
+                };
+                format!(
+                    "[Console]::Write('ready'); \
+                     $child = Start-Process -FilePath (Get-Process -Id $PID).Path -NoNewWindow -PassThru \
+                     -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep {sleep_secs}; Set-Content survived yes'; \
+                     Set-Content started $child.Id; {wait}"
+                )
+            } else if wait_for_child {
                 format!(
                     "printf ready; (sleep {sleep_secs}; touch survived) & echo $! > started; wait"
                 )

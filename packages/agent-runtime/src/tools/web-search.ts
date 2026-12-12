@@ -73,11 +73,14 @@ export async function searchWeb(
   provider: WebSearchProvider,
   input: string,
   signal?: AbortSignal,
-  fetchMcp: McpFetch = redirectSafeFetch(runtimeFetch()),
+  baseFetch: McpFetch = runtimeFetch(),
   limits: SearchLimits = {},
 ) {
   if (!Object.hasOwn(providers, provider)) throw new Error("Unknown web search provider");
   const target = providers[provider];
+  // Keep JSON-RPC intact on same-origin 301/302 redirects. A GET can lead to the
+  // provider's public landing page instead of the MCP endpoint.
+  const fetchMcp = redirectSafeFetch(baseFetch, { preservePost: true });
   const query = input.trim();
   if (!query || query.length > MAX_QUERY_LENGTH) throw new Error("Web search requires a query of 1–400 characters.");
 
@@ -132,7 +135,6 @@ export async function searchWeb(
 }
 
 export function webSearchTool(provider: WebSearchProvider, guarded: ReturnType<typeof guardedTools>, baseFetch: McpFetch = runtimeFetch()) {
-  const fetchMcp = redirectSafeFetch(baseFetch);
   return guarded({
     name: WEB_SEARCH_TOOL_NAME,
     label: WEB_SEARCH_TOOL_NAME,
@@ -143,7 +145,7 @@ export function webSearchTool(provider: WebSearchProvider, guarded: ReturnType<t
       query: Type.String({ minLength: 1, maxLength: MAX_QUERY_LENGTH, description: "A concise public web search query. Omit secrets and private context." }),
     }, { additionalProperties: false }),
     async execute(_id, { query }, signal) {
-      const result = await searchWeb(provider, query, signal, fetchMcp);
+      const result = await searchWeb(provider, query, signal, baseFetch);
       return { content: [{ type: "text", text: result.text }], details: { provider: result.provider } };
     },
   });

@@ -169,6 +169,15 @@ it.each(["project", "folder", "subagent"] as const)("routes and validates schedu
     projectId: "p", sessionId: "s", message: "check deployment", delaySeconds: 120,
   }, undefined);
 
+  await run({ action: "create", message: "daily", cron: "0 9 * * *" });
+  expect(call).toHaveBeenLastCalledWith(
+    "host.schedule.create",
+    { projectId: "p", sessionId: "s", message: "daily", cron: "0 9 * * *" },
+    undefined
+  );
+  await expect(
+    run({ action: "create", message: "x", cron: "0 9 * * *", delaySeconds: 2 })
+  ).rejects.toThrow("alone");
   await run({ action: "create", message: "evening check", runAt: " 2026-12-08T21:00:00+08:00 " });
   expect(call).toHaveBeenLastCalledWith("host.schedule.create", {
     projectId: "p", sessionId: "s", message: "evening check", runAt: "2026-12-08T21:00:00+08:00",
@@ -184,6 +193,14 @@ it.each(["project", "folder", "subagent"] as const)("routes and validates schedu
     projectId: "p", sessionId: "s", includeCompleted: true,
   }, undefined);
 
+  for (const action of ["pause", "resume"] as const) {
+    await run({ action, taskId: "task-1" });
+    expect(call).toHaveBeenLastCalledWith(
+      "host.schedule." + action,
+      { projectId: "p", sessionId: "s", taskId: "task-1" },
+      undefined
+    );
+  }
   await run({ action: "cancel", taskId: "  task-1  " });
   expect(call).toHaveBeenLastCalledWith("host.schedule.cancel", {
     projectId: "p", sessionId: "s", taskId: "task-1",

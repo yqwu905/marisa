@@ -30,6 +30,7 @@ it("routes every tool through its typed host callback and supplies session-owned
     ["task_get", { taskIdOrKey: "t1" }, "task.get", project], ["task_create", { ...fields, title: "t" }, "task.create", owner],
     ["task_update", { taskIdOrKey: "t", appendNote: "progress", status: "done" }, "task.update",
       { ...owner, taskIdOrKey: "t", patch: { status: "done", appendNote: note } }],
+    ["memory_search", {query:"测试",serverId:"ssh-1"}, "memory.search", project],
     ["memory_list", {}, "memory.list", project], ["memory_read", { path: "MEMORY.md" }, "memory.read", project],
     ["memory_write", { path: "x", content: "y" }, "memory.write", owner],
     ["memory_edit", { path: "x", oldText: "a", newText: "b" }, "memory.edit", owner],
@@ -90,10 +91,20 @@ it("publishes server_bash in a local session and formats command results for the
   registerTools({ registerTool } as never, marisaTools({ call } as unknown as HostClient, session, turn, guard));
   const tool = registerTool.mock.calls.find(([t]) => t.name === "server_bash")![0];
   expect(tool.executionMode).toBeUndefined();
-  expect(tool.parameters).toMatchObject({ required: ["command"], additionalProperties: false, properties: {
-    intent: { type: "string" }, command: { minLength: 1 }, serverIdOrName: { minLength: 1 },
-    folderIdOrAlias: { minLength: 1 }, cwd: { minLength: 1 }, timeoutSec: { type: "integer", minimum: 1, maximum: 300 },
-  } });
+  expect(tool.parameters).toMatchObject({
+    required: ["command"],
+    additionalProperties: false,
+    properties: {
+      intent: { type: "string" },
+      command: { minLength: 1 },
+      serverIdOrName: { minLength: 1 },
+      folderIdOrAlias: { minLength: 1 },
+      cwd: { minLength: 1 },
+      timeoutSec: { type: "integer", minimum: 1, maximum: 604800 },
+      background: { type: "boolean" },
+      wakePattern: { type: "string" },
+    },
+  });
   const signal = new AbortController().signal;
   const run = (args: object) => tool.execute("tc", args, signal);
   await expect(run({ command: " ", serverIdOrName: "local" })).rejects.toThrow("blank");
@@ -132,4 +143,25 @@ it("places optional public servers before folders and directs simple work to ser
   expect(prompt).toContain("schedule_task");
   expect(remotePrompt).toContain("schedule_task");
   expect(prompt).toContain("| Name | ID | Host |\n| --- | --- | --- |\n| build\\|box | ssh-1 | build.test |\nFolders\n");
+});
+
+it("omits unavailable capabilities and child profiles for restricted agents", () => {
+  const { session, context } = openParams("folder");
+  const prompt = orientation(
+    {
+      ...session,
+      role: { name: "review", instructions: "Check changes", description: "Review", tools: ["read"] },
+    },
+    { ...context, roles: [{ name: "full", description: "admin profile" }] }
+  );
+  expect(prompt).toContain("Check changes");
+  for (const hidden of [
+    "Use subagent",
+    "server_bash",
+    "schedule_task",
+    "admin profile",
+    "background execution",
+    "marisa_docs",
+  ])
+    expect(prompt).not.toContain(hidden);
 });

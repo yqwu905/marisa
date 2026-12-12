@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "loopback",
+  "name": "IM Loopback",
+  "version": "1.0.0",
+  "imChannels": {
+    "demo": { "command": "node", "args": ["adapter.mjs"] }
+  }
+}

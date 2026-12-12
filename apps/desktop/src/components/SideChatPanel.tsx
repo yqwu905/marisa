@@ -86,6 +86,7 @@ interface SideChatPanelProps {
     targetSideChatId?: string | null,
     streamingBehavior?: "steer" | "followUp",
     options?: {
+      images?: import("@marisa/shared").PromptImage[];
       references?: PromptReference[];
       skill?: PromptSkillInvocation | null;
     }
@@ -313,8 +314,9 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   );
 
   const handleSubmit = async (streamingBehavior?: "steer" | "followUp") => {
+    if (composerRef.current?.readingImages()) return;
     const rawInput = currentDraft.text;
-    const text = rawInput.trim();
+    const text = rawInput.trim() || (currentDraft.images?.length ? "请查看图片" : "");
     const submitKey = draftKey;
     if (!text || !submitKey || sending) return;
     const submittedRefs = reconcileTrackedReferences(text, currentDraft.references);
@@ -323,6 +325,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
     const promptSkill = toPromptSkillInvocation(submittedSkill);
     const failedDraft: ComposerDraft = {
       text,
+      images: currentDraft.images,
       references: submittedRefs,
       activeSkill: submittedSkill,
     };
@@ -350,6 +353,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
       }
       try {
         await onSendSidePrompt(text, targetSideChatId, streamingBehavior, {
+          ...(currentDraft.images?.length ? { images: currentDraft.images } : {}),
           ...(promptRefs.length > 0 ? { references: promptRefs } : {}),
           ...(promptSkill ? { skill: promptSkill } : {}),
         });
@@ -430,10 +434,16 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
             {messages.map((msg) => {
               if (msg.role === "user") {
                 return (
-                  <div key={msg.id} className="flex justify-end">
+                  <div
+                    key={msg.id}
+                    data-chat-session={activeSideChat?.id}
+                    data-chat-message={msg.id}
+                    className="flex justify-end"
+                  >
                     <div className="min-w-0 max-w-[90%] rounded-[11px] border border-[var(--border-card)] bg-[var(--user-bubble)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--fg)]">
                       <UserMessageContent
                         content={msg.content}
+                        images={msg.images}
                         compact
                         className="text-[12.5px]"
                       />
@@ -444,7 +454,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
               if (msg.role === "system") {
                 return (
                   <div
-                    key={msg.id}
+                    key={msg.id} data-chat-session={activeSideChat?.id} data-chat-message={msg.id}
                     className="min-w-0 rounded-[8px] border border-[var(--danger)]/30 bg-[var(--danger-bg)] px-2.5 py-2 text-[12px] text-[var(--danger)]"
                   >
                     <LightweightMarkdown
@@ -458,7 +468,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
 
               const showThinking = openThinkingIds.has(msg.id);
               return (
-                <div key={msg.id} className="flex min-w-0 flex-col gap-2">
+                <div key={msg.id} data-chat-session={activeSideChat?.id} data-chat-message={msg.id} className="flex min-w-0 flex-col gap-2">
                   {msg.thinking && (
                     <div>
                       <button
@@ -703,7 +713,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleSubmit()}
-                  disabled={!input.trim() || sending}
+                  disabled={(!input.trim() && !currentDraft.images?.length) || sending}
                   title="发送"
                   aria-label="发送"
                   className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-[var(--primary)] text-[var(--primary-fg)] transition hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-35"

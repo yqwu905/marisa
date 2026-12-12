@@ -128,6 +128,7 @@ export interface SessionMcpConfig {
 }
 
 export interface SessionInitContext {
+  roles?: { name: string; description: string }[];
   project: Project;
   folders: ProjectFolder[];
   servers?: SshServerPublicInfo[];
@@ -142,7 +143,7 @@ export interface SessionInitContext {
 export interface RuntimeRpcMethods {
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; webFetch?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; webFetch?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -202,6 +203,7 @@ export interface RuntimeRpcMethods {
   };
   "session.prompt": {
     params: {
+      images?: import("./models.js").PromptImage[];
       sessionId: string;
       text: string;
       mainSessionContext?: string | null;
@@ -218,13 +220,14 @@ export interface RuntimeRpcMethods {
     result: { accepted: boolean; recorded?: boolean };
   };
   "session.followUp": {
-    params: { sessionId: string; text: string; turnId?: number };
+    params: { sessionId: string; text: string; turnId?: number; images?: import("./models.js").PromptImage[] };
     result: { accepted: boolean };
   };
   "session.steer": {
-    params: { sessionId: string; text: string; turnId?: number };
+    params: { sessionId: string; text: string; turnId?: number; images?: import("./models.js").PromptImage[] };
     result: { accepted: boolean };
   };
+  "session.backgroundStop": {params: {sessionId: string;id: string};result: {stopped: boolean}};
   "session.abort": {
     params: { sessionId: string };
     result: { aborted: boolean };
@@ -267,10 +270,41 @@ type ServerBashTargetParams = {
 };
 
 export interface HostCallbackRpcMethods {
+  "host.im.send": {
+    params: { projectId: string; sessionId: string; channel: string; recipient: string; text: string };
+    result: { id: string; queued: boolean };
+  };
+  "host.artifact": {
+    params: import("./workbench.js").ArtifactInput;
+    result: import("./workbench.js").ArtifactResult;
+  };
+  "host.background": {
+    params: {
+      projectId: string;
+      sessionId: string;
+      action: string;
+      id?: string;
+      tool?: string;
+      label?: string;
+      output?: string;
+      state?: string;
+    } & import("./workbench.js").WakeSettings;
+    result: unknown;
+  };
   "host.server.bashTarget": { params: ServerBashTargetParams; result: ServerBashTargetInfo };
   "host.server.bash": {
-    params: ServerBashTargetParams & { turnId: number; toolCallId: string; expectedTargetFingerprint: string; evaluatedApprovalMode: ApprovalMode; approvedByUser: boolean; command: string; timeoutSec?: number };
-    result: ServerBashResult;
+    params: ServerBashTargetParams &
+      import("./workbench.js").WakeSettings & {
+        background?: boolean;
+        turnId: number;
+        toolCallId: string;
+        expectedTargetFingerprint: string;
+        evaluatedApprovalMode: ApprovalMode;
+        approvedByUser: boolean;
+        command: string;
+        timeoutSec?: number;
+      };
+    result: ServerBashResult | { jobId: string; state: "running"; tool: "server_bash" };
   };
   "host.server.list": {
     params: { projectId: string };
@@ -355,21 +389,29 @@ export interface HostCallbackRpcMethods {
     };
     result: { task: ProjectTask };
   };
+  "host.web.fetch": {
+    params: {projectId: string;sessionId: string;url:string};
+    result: {url:string;mime:string;text:string;truncated:boolean};
+  };
+  "host.memory.search": {
+    params: { projectId: string; serverId?: string; query: string };
+    result: { hits: import("./workbench.js").MemoryHit[] };
+  };
   "host.memory.list": {
-    params: { projectId: string };
+    params: { serverId?: string; projectId: string };
     result: { files: MemoryFileEntry[] };
   };
   "host.memory.read": {
-    params: { projectId: string; path: string };
+    params: { serverId?: string; projectId: string; path: string };
     result: { path: string; content: string | null };
   };
   "host.memory.write": {
-    params: { sessionId?: string; projectId: string; path: string; content: string };
+    params: { sessionId?: string; serverId?: string; projectId: string; path: string; content: string };
     result: { path: string; sizeBytes: number };
   };
   "host.memory.edit": {
     params: {
-      sessionId?: string; projectId: string;
+      sessionId?: string; serverId?: string; projectId: string;
       path: string;
       oldText: string;
       newText: string;
@@ -377,7 +419,7 @@ export interface HostCallbackRpcMethods {
     result: { path: string; replaced: boolean; sizeBytes: number };
   };
   "host.subagent.create": {
-    params: SubagentParent & SubagentTurnOptions & { folderIdOrAlias?: string; prompt: string; title?: string };
+    params: SubagentParent & SubagentTurnOptions & { folderIdOrAlias?: string; prompt: string; title?: string; isolation?: "worktree"; roleName?: string };
     result: SubagentTurnResult;
   };
   "host.subagent.resume": {
@@ -415,6 +457,8 @@ export interface HostCallbackRpcMethods {
       message: string;
       runAt?: string;
       delaySeconds?: number;
+      intervalSeconds?: number;
+      cron?: string;
     };
     result: {
       task: ScheduledTaskRecord;
@@ -433,6 +477,14 @@ export interface HostCallbackRpcMethods {
       currentTime: string;
       timeZone?: string | null;
     };
+  };
+  "host.schedule.pause": {
+    params: { projectId: string; sessionId: string; taskId: string };
+    result: { task:ScheduledTaskRecord;currentTime: string;timeZone?: string|null };
+  };
+  "host.schedule.resume": {
+    params: { projectId: string; sessionId: string; taskId: string };
+    result: { task:ScheduledTaskRecord;currentTime: string;timeZone?: string|null };
   };
   "host.schedule.cancel": {
     params: {
@@ -468,6 +520,7 @@ export interface RuntimeToHostNotifications {
     timestamp: string;
     payload: SessionEventPayload;
   };
+  "event.fileWrite": { sessionId: string; path: string; status: string };
   "event.jsonlAppend": {
     sessionId: string;
     lines: string[];

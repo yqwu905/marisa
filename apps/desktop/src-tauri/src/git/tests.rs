@@ -367,3 +367,102 @@ async fn posix_colon_and_backslash_paths_in_untracked_and_tracked_diffs() -> Res
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn native_git_lifecycle_and_parallel_isolation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("source");
+    fs::create_dir(&root)?;
+    let f = folder(&root);
+    let repo = Repository::new(&f, None);
+    git(&root, &["init", "-b", "main"]);
+    git(&root, &["config", "user.name", "Fixture"]);
+    git(&root, &["config", "user.email", "fixture@example.invalid"]);
+    git(&root, &["config", "commit.gpgsign", "false"]);
+    fs::write(root.join("a b"), "initial")?;
+    let stage = json!({"action":"stage","path":"a b"});
+    let unstage = json!({"action":"unstage","path":"a b"});
+    repo.operate(&stage).await?;
+    repo.operate(&unstage).await?;
+    assert!(!repo.summary().await?.files[0].staged);
+    repo.operate(&stage).await?;
+    repo.operate(&json!({"action":"commit","message":"initial"}))
+        .await?;
+    let bare = tmp.path().join("remote.git");
+    git(tmp.path(), &["init", "--bare", bare.to_str().unwrap()]);
+    git(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    for op in ["push", "pull"] {
+        repo.operate(&json!({"action":op,"remote":"origin","branch":"main"}))
+            .await?;
+    }
+    repo.operate(&json!({"action":"createBranch","branch":"topic"}))
+        .await?;
+    repo.operate(&json!({"action":"renameBranch","branch":"topic","newName":"renamed"}))
+        .await?;
+    repo.operate(&json!({"action":"switch","branch":"main"}))
+        .await?;
+    repo.operate(&json!({"action":"deleteBranch","branch":"renamed"}))
+        .await?;
+    assert!(repo
+        .operate(&json!({"action":"switch","branch":"--help"}))
+        .await
+        .is_err());
+    let (a, b) = tokio::try_join!(
+        repo.new_tree("parallel-a", true),
+        repo.new_tree("parallel-b", true)
+    )?;
+    assert_ne!(a, b);
+    fs::write(Path::new(&a).join("a b"), "different")?;
+    assert_eq!(fs::read_to_string(Path::new(&b).join("a b"))?, "initial");
+    assert_eq!(
+        repo.operate(&json!({"action":"inspect"})).await?["worktrees"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(repo
+        .operate(&json!({"action":"removeWorktree","path":a}))
+        .await
+        .is_err());
+    for action in ["lockWorktree", "unlockWorktree", "removeWorktree"] {
+        repo.operate(&json!({"action":action,"path":b})).await?;
+    }
+    repo.operate(&json!({"action":"pruneWorktrees"})).await?;
+    assert!(!Path::new(&b).exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn commits_exclude_invisible_changes_and_isolation_preserves_the_subdirectory() -> Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("repo");
+    let scope = root.join("folder demo");
+    fs::create_dir_all(&scope)?;
+    git(&root, &["init", "-b", "main"]);
+    git(&root, &["config", "user.name", "Fixture"]);
+    git(&root, &["config", "user.email", "fixture@example.invalid"]);
+    git(&root, &["config", "commit.gpgsign", "false"]);
+    fs::write(scope.join("visible"), "one")?;
+    fs::write(root.join("outside"), "two")?;
+    git(&root, &["add", "."]);
+    let sub = folder(&scope);
+    let repo = Repository::new(&sub, None);
+    let commit = json!({"action":"commit","branch":"main","message":"inside"});
+    assert!(repo
+        .operate(&commit)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("其他目录"));
+    git(&root, &["rm", "--cached", "outside"]);
+    repo.operate(&commit).await?;
+    fs::write(root.join("outside"), "new")?;
+    git(&root, &["add", "outside"]);
+    assert!(repo.operate(&commit).await.is_err());
+    let tree = repo.new_tree("nested", true).await?;
+    assert!(Path::new(&tree).ends_with("folder demo"));
+    assert_eq!(fs::read_to_string(Path::new(&tree).join("visible"))?, "one");
+    Ok(())
+}

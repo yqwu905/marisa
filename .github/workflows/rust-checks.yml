@@ -1,0 +1,115 @@
+name: Rust checks
+
+on:
+  workflow_call:
+    inputs:
+      cold:
+        type: boolean
+        default: false
+      release-source:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    name: Rust Check & Test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      # Leave macOS capacity for the release matrix during simultaneous main pushes.
+      max-parallel: ${{ (inputs.release-source || github.event_name != 'push') && 4 || 2 }}
+      matrix:
+        include:
+          - platform: Windows x64
+            runner: windows-latest
+          - platform: Linux x64
+            runner: ubuntu-22.04
+          - platform: macOS arm64
+            runner: macos-15
+          - platform: macOS x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        if: ${{ !inputs.release-source }}
+
+      - uses: actions/download-artifact@v4
+        if: inputs.release-source
+        with:
+          name: release-source
+      - if: inputs.release-source
+        run: tar -xf source.tar
+
+      - name: Install Tauri Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: ${{ !inputs.cold && 'pnpm' || '' }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: swatinem/rust-cache@v2
+        if: ${{ !inputs.cold }}
+        with:
+          shared-key: checks-v2-${{ runner.arch }}
+          workspaces: apps/desktop/src-tauri -> target
+
+      - name: Build shared contracts for local sidecar tests
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @marisa/shared build
+
+      - name: Rust format
+        working-directory: apps/desktop/src-tauri
+        run: cargo fmt --check
+
+      - name: Clippy
+        if: ${{ !inputs.release-source || matrix.platform != 'macOS x64' }}
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Native Rust tests
+        working-directory: apps/desktop/src-tauri
+        shell: bash
+        run: |
+          # Leave CPU time for the child processes and SSH fixture servers.
+          if [[ "$RUNNER_OS" == Windows ]]; then export RUST_TEST_THREADS=3; fi
+          cargo test --locked
+
+  # Run Clippy in parallel on Apple Silicon. Time-sensitive process and SSH
+  # tests still execute on native Intel hardware in the matrix above.
+  intel-clippy:
+    if: inputs.release-source
+    runs-on: macos-15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-source
+      - run: tar -xf source.tar
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+        if: ${{ !inputs.cold }}
+        with:
+          shared-key: intel-clippy
+          workspaces: apps/desktop/src-tauri -> target
+      - working-directory: apps/desktop/src-tauri
+        run: cargo clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings

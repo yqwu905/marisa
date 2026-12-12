@@ -8,6 +8,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { ImageStrip, imageTypes, readImages } from "./ImageAttachments";
 import { createPortal } from "react-dom";
 import {
   CheckSquare,
@@ -15,6 +16,7 @@ import {
   FileText,
   Folder,
   Laptop,
+  ImagePlus,
   Loader2,
   MessageSquare,
   RefreshCw,
@@ -53,6 +55,7 @@ import {
 import { ReferenceKindIcon } from "./UserMessageContent";
 
 export interface ComposerInputHandle {
+  readingImages: () => boolean;
   focus: () => void;
   triggerMention: () => void;
   triggerSlash: () => void;
@@ -125,7 +128,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
       sessions,
       tasks,
       draft,
-      onChangeDraft,
+      onChangeDraft: updateDraft,
       allowBtw = false,
       allowRecap = false,
       disabled = false,
@@ -142,6 +145,47 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     const { text: value, references, activeSkill } = draft;
 
     const anchorRef = useRef<HTMLDivElement | null>(null);
+    const imagePicker = useRef<HTMLInputElement>(null);
+    const latest = useRef({ sessionId, draft, updateDraft });
+    latest.current = { sessionId, draft, updateDraft };
+    const [imageError, setImageError] = useState("");
+    const [dragging, setDragging] = useState(false);
+    const pendingImages = useRef(Promise.resolve());
+    const reading = useRef(0);
+    const [loadingImages, setLoadingImages] = useState(false);
+    const onChangeDraft = useCallback(
+      (next: ComposerDraft) => {
+        updateDraft(draft.images?.length ? { ...next, images: draft.images } : next);
+      },
+      [draft.images, updateDraft]
+    );
+    useEffect(() => {
+      setImageError("");
+      setDragging(false);
+    }, [sessionId]);
+    const attach = (files: File[]) => {
+      if (disabled || !files.length) return;
+      reading.current++;
+      setLoadingImages(true);
+      pendingImages.current = pendingImages.current
+        .then(async () => {
+          if (!anchorRef.current || latest.current.sessionId !== sessionId) return;
+          setImageError("");
+          const images = await readImages(files, latest.current.draft.images ?? []);
+          const state = latest.current;
+          if (anchorRef.current && state.sessionId === sessionId) {
+            state.draft = { ...state.draft, images: [...(state.draft.images ?? []), ...images] };
+            state.updateDraft(state.draft);
+          }
+        })
+        .catch((error: Error) => {
+          if (latest.current.sessionId === sessionId) setImageError(error.message);
+        })
+        .finally(() => {
+          if (--reading.current === 0) setLoadingImages(false);
+        });
+    };
+
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     const popupRef = useRef<HTMLDivElement | null>(null);
     const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -518,6 +562,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     useImperativeHandle(
       ref,
       () => ({
+        readingImages: () => reading.current > 0,
         focus: () => {
           textareaRef.current?.focus();
         },
@@ -652,7 +697,65 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     const chipSizeClass = compact ? "text-[10.5px]" : "text-[11.5px]";
 
     return (
-      <div ref={anchorRef} className="relative">
+      <div
+        ref={anchorRef}
+        className={dragging ? "relative rounded-md outline-2 outline-[var(--info)]" : "relative"}
+        onPaste={(e) => {
+          const images = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith("image/"));
+          if (images.length) {
+            e.preventDefault();
+            attach(images);
+          }
+        }}
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes("Files")) {
+            e.preventDefault();
+            setDragging(true);
+          }
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(e) => {
+          if (e.dataTransfer.files.length) {
+            e.preventDefault();
+            setDragging(false);
+            attach(Array.from(e.dataTransfer.files));
+          }
+        }}
+      >
+        <input
+          ref={imagePicker}
+          type="file"
+          multiple
+          accept={imageTypes.join(",")}
+          hidden
+          onChange={(e) => {
+            attach(Array.from(e.target.files ?? []));
+            e.target.value = "";
+          }}
+        />
+        <button
+          type="button"
+          aria-label="添加图片"
+          title="添加图片"
+          disabled={disabled}
+          className="orca-icon-btn absolute bottom-1 right-0 h-6 w-6"
+          onClick={() => imagePicker.current?.click()}
+          aria-busy={loadingImages}
+        >
+          {loadingImages ? <Loader2 size={15} className="animate-spin" /> : <ImagePlus size={15} />}
+        </button>
+        <ImageStrip
+          images={draft.images}
+          remove={(index) => {
+            setImageError("");
+            updateDraft({ ...draft, images: draft.images?.filter((_, i) => i !== index) });
+          }}
+        />
+        {imageError && (
+          <div role="alert" className="text-xs text-[var(--danger)]">
+            {imageError}
+          </div>
+        )}
         {/* Selected Skill & Reference Chips */}
         {hasAttachments && (
           <div className="mb-1 flex flex-wrap items-center gap-1 px-1">
@@ -747,6 +850,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
           onBlur={() => {
             setFocused(false);
           }}
+          style={{paddingRight:30}}
           onChange={handleTextChange}
           onSelect={syncCaret}
           onKeyUp={syncCaret}

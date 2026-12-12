@@ -14,6 +14,16 @@ use std::{
 };
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Adapter {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Manifest {
     schema_version: u32,
@@ -26,6 +36,8 @@ struct Manifest {
     skills: bool,
     #[serde(default)]
     mcp_servers: Map<String, Value>,
+    #[serde(default)]
+    im_channels: std::collections::BTreeMap<String, Adapter>,
 }
 
 #[derive(Serialize)]
@@ -38,6 +50,7 @@ pub struct PluginInfo {
     enabled: bool,
     skills: bool,
     server_names: Vec<String>,
+    im_channels: Vec<String>,
     error: Option<String>,
 }
 
@@ -82,9 +95,23 @@ fn manifest(directory: &Path, id: &str) -> Result<Manifest> {
         "缺少名称或版本"
     );
     ensure!(
-        manifest.skills || !manifest.mcp_servers.is_empty(),
-        "插件需要声明 Skills 或 MCP"
+        manifest.skills || !manifest.mcp_servers.is_empty() || !manifest.im_channels.is_empty(),
+        "插件需要声明 Skills、MCP 或 IM"
     );
+    for (name, adapter) in &manifest.im_channels {
+        ensure!(
+            valid_id(name) && !adapter.command.trim().is_empty() && !adapter.command.contains('\0'),
+            "无效的 IM 通道"
+        );
+        ensure!(
+            adapter.args.iter().all(|a| !a.contains('\0'))
+                && adapter
+                    .env
+                    .iter()
+                    .all(|(k, v)| !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0')),
+            "无效的 IM 参数"
+        );
+    }
     if manifest.skills {
         ensure!(
             dir.symlink_metadata("skills").is_ok_and(|m| m.is_dir()),
@@ -173,6 +200,7 @@ fn overview_with(root: &Path, settings: &Settings) -> Result<PluginsOverview> {
                     description: p.description,
                     enabled,
                     skills: p.skills,
+                    im_channels: p.im_channels.into_keys().collect(),
                     server_names: p.mcp_servers.into_iter().map(|(name, _)| name).collect(),
                     error: None,
                 },
@@ -183,6 +211,7 @@ fn overview_with(root: &Path, settings: &Settings) -> Result<PluginsOverview> {
                     description: String::new(),
                     enabled,
                     skills: false,
+                    im_channels: vec![],
                     server_names: vec![],
                     error: Some(format!("{e:#}")),
                 },
@@ -190,6 +219,17 @@ fn overview_with(root: &Path, settings: &Settings) -> Result<PluginsOverview> {
         })
         .collect();
     Ok(PluginsOverview { directory, plugins })
+}
+
+pub(crate) fn adapter(root: &Path, plugin: &str, channel: &str) -> Result<(PathBuf, Adapter)> {
+    let _lock = credentials::settings_lock(&root.join("plugin-settings.lock"), false)?;
+    ensure!(settings(root)?.enabled.contains(plugin), "IM 插件未启用");
+    let directory = directory(root)?;
+    let adapter = manifest(&directory, plugin)?
+        .im_channels
+        .remove(channel)
+        .context("IM 通道不存在")?;
+    Ok((directory.join(plugin), adapter))
 }
 
 pub fn overview(root: &Path) -> Result<PluginsOverview> {

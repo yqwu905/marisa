@@ -1,4 +1,9 @@
 import type {
+  ArtifactInput, ArtifactResult, ChannelInput, ChannelView, FileWrite, GitInput, GitResult,
+  JobInput, JobRecord, MemoryHit, MemoryInput, RoleFile, ScheduleInput, SessionHit,
+} from "./workbench.js";
+import type { ScheduledTaskRecord } from "./models.js";
+import type {
   AgentSessionRecord,
   AppSettings,
   ApprovalDecision,
@@ -122,6 +127,43 @@ export interface TerminalClosedEvent {
  * Every command uses snake_case command name and camelCase argument/return JSON keys.
  */
 export interface TauriCommandMap {
+  manage_schedules: { args: { input: ScheduleInput }; result: ScheduledTaskRecord[] };
+  search_sessions: {
+    args: { input: { projectId?: string; query: string; offset?: number } };
+    result: SessionHit[];
+  };
+  scoped_memory: {
+    args: { input: MemoryInput };
+    result: { hits?: MemoryHit[]; content?: string | null; deleted?: boolean };
+  };
+  git_operation: { args: { input: GitInput }; result: GitResult };
+  save_text_file: {
+    args: {
+      input: {
+        folderId: string;
+        folderPath: string;
+        serverId: string | null;
+        path: string;
+        expected: string;
+        content: string;
+      };
+    };
+    result: boolean;
+  };
+  watch_writes: {
+    args: { input: { projectId: string; folderId?: string; enabled?: boolean } };
+    result: { folderId: string; error: string | null }[];
+  };
+  write_activity: { args: { projectId: string }; result: FileWrite[] };
+  manage_roles: {
+    args: {
+      input: { action: "list" | "save" | "delete"; name?: string; expected?: string; content?: string };
+    };
+    result: RoleFile[];
+  };
+  background_jobs: { args: { input: JobInput }; result: JobRecord[] | JobRecord | { id: string } };
+  manage_artifacts: { args: { input: ArtifactInput }; result: ArtifactResult };
+  im_channels: { args: { input: ChannelInput }; result: ChannelView[] };
   // Settings & Models
   get_settings: { args: Record<string, never>; result: AppSettings };
   update_settings: { args: { settings: Partial<AppSettings> }; result: AppSettings };
@@ -222,6 +264,7 @@ export interface TauriCommandMap {
   get_session_messages: { args: { sessionId: string }; result: ChatMessageView[] };
   send_session_prompt: {
     args: {
+      images?: import("./models.js").PromptImage[];
       sessionId: string;
       text: string;
       streamingBehavior?: "steer" | "followUp";

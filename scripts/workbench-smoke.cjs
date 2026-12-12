@@ -1,0 +1,665 @@
+const { chromium } = require("playwright");
+const fs = require("node:fs");
+const path = require("node:path");
+const http = require("node:http");
+const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const {
+  MARISA_TEST_URL: url,
+  MARISA_TEST_DIR: dir,
+  MARISA_TEST_PORT: port,
+  MARISA_SCREENSHOTS: shots,
+} = process.env;
+const repo = path.join(dir, "repo");
+const git = (...args) =>
+  execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const requests = [],
+  scripted = new Map();
+const model = http.createServer(async (req, res) => {
+  if (req.method === "GET" && req.url === "http://1.1.1.1/fixture") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end("<title>Offline page</title><script>private</script><p>Marisa sample</p>");
+    return;
+  }
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  const input = JSON.parse(body);
+  requests.push(input);
+  res.writeHead(200, { "Content-Type": "text/event-stream" });
+  const last = input.messages.at(-1);
+  const key =
+    last?.role === "user"
+      ? [...scripted.keys()].find((k) => JSON.stringify(last.content).includes(k))
+      : undefined;
+  const planned = scripted.get(key);
+  scripted.delete(key);
+  const choices = planned
+    ? [
+        {
+          delta: {
+            role: "assistant",
+            tool_calls: planned.map(({ name, args }, index) => ({
+              id: "call_" + requests.length + "_" + index,
+              index,
+              type: "function",
+              function: { name, arguments: JSON.stringify(args) },
+            })),
+          },
+          finish_reason: null,
+        },
+        { delta: {}, finish_reason: "tool_calls" },
+      ]
+    : [
+        { delta: { role: "assistant", content: "Offline reply" }, finish_reason: null },
+        { delta: {}, finish_reason: "stop" },
+      ];
+  res.end(
+    choices
+      .map(
+        (choice) =>
+          "data: " +
+          JSON.stringify({
+            id: "reply" + requests.length,
+            object: "chat.completion.chunk",
+            created: 1,
+            model: "test",
+            choices: [{ index: 0, ...choice }],
+          }) +
+          "\n\n"
+      )
+      .join("") + "data: [DONE]\n\n"
+  );
+});
+async function test() {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+\/?$/.test(url), "run from the Rust test harness");
+  assert.deepEqual(fs.readdirSync(repo), [], "requires a fresh fixture directory");
+  git("init", "-b", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.invalid");
+  fs.writeFileSync(path.join(repo, "demo.ts"), "export const value=1;\n");
+  fs.writeFileSync(
+    path.join(repo, "demo.html"),
+    "<button onclick=\"this.textContent='ok'\">Click</button>"
+  );
+  git("add", ".");
+  git("commit", "-m", "seed");
+  git("init", "--bare", path.join(dir, "remote.git"));
+  git("remote", "add", "origin", path.join(dir, "remote.git"));
+  git("push", "-u", "origin", "main");
+  fs.writeFileSync(path.join(repo, "demo.ts"), "export const value=2;\n");
+  await new Promise((r) => model.listen(Number(port), "127.0.0.1", r));
+  const browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+  });
+  const page = await browser.newPage({ viewport: { width: 1336, height: 850 } });
+  const shot = async (name) => {
+    if (shots) await page.screenshot({ path: path.join(shots, name + ".png") });
+  };
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.route("**/favicon.ico", (route) => route.fulfill({ status: 204 }));
+  page.setDefaultTimeout(6000);
+  try {
+    await page.goto(url);
+    await page.getByText("Smoke main", { exact: true }).first().click();
+    await page.waitForTimeout(600);
+    await shot("start");
+    const wb = page.getByRole("dialog", { name: "工作台" });
+    const button = (label, base = wb) => base.getByRole("button", { name: label, exact: true });
+    const field = (label, base = wb) => base.getByLabel(label, { exact: true });
+    const click = async (label, base = wb) => button(label, base).click();
+    const verify = async (test, message = "condition failed", ms = 8000) => {
+      const start = Date.now();
+      while (!(await test())) {
+        assert.ok(Date.now() - start < ms, message);
+        await page.waitForTimeout(75);
+      }
+    };
+    const enter = async (tab) => {
+      if (!(await wb.isVisible())) await page.keyboard.press("Control+Shift+F");
+      await click(tab, wb.locator("nav"));
+      await page.waitForTimeout(80);
+    };
+    const close = () => click("关闭工作台");
+    const code = async (value, base = wb) => {
+      const editor = base.locator(".cm-content");
+      await editor.click();
+      await page.keyboard.press("Control+a");
+      await page.keyboard.insertText(value);
+    };
+    const input = page.getByPlaceholder("输入消息", { exact: true }).first();
+
+    await enter("协作拓扑");
+    const tree = wb.locator(".wb-tree");
+    await tree.getByText("Smoke child").waitFor();
+    await shot("teams");
+    await tree.locator("[aria-expanded=true]").first().click();
+    await tree.getByText("Smoke child").waitFor({ state: "hidden" });
+    await click("全部展开");
+    await tree.getByText("Smoke child").waitFor();
+    await enter("会话搜索");
+    await field("搜索会话正文").fill("nebula");
+    await wb.locator("mark").getByText("Nebula").first().waitFor();
+    await shot("search");
+    await enter("记忆检索");
+    await field("搜索记忆").fill("范围");
+    await wb.getByText(/Alpha/).waitFor();
+    await field("记忆范围").selectOption({ index: 1 });
+    await field("搜索记忆").fill("范围");
+    await wb.getByText(/Beta/).waitFor();
+    assert.equal(await wb.getByText(/Alpha/).count(), 0);
+    await wb.getByText(/Beta/).click();
+    await field("记忆正文").waitFor();
+    assert.match(await field("记忆正文").inputValue(), /Server note/);
+    await shot("memory");
+    await enter("定时任务");
+    for (const mode of ["interval", "cron"]) {
+      await field("重复方式").selectOption(mode);
+      await field("唤醒消息").fill("smoke-" + mode);
+      await click("创建");
+      await wb.getByText("smoke-" + mode).waitFor();
+      await shot(mode);
+      await click("暂停");
+      await wb.getByText("已暂停", { exact: true }).waitFor();
+      await click("恢复");
+      await button("暂停").waitFor();
+      await click("取消任务");
+      await button("取消任务").waitFor({ state: "hidden" });
+    }
+    await wb.getByLabel("显示历史").check();
+    await wb.getByText("smoke-cron").waitFor();
+    await close();
+    console.log("PASS topology, session search, scoped memory, scheduler");
+
+    const png =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    for (const kind of ["paste", "drop"]) {
+      await input.evaluate(
+        (el, { png, kind }) => {
+          const transfer = new DataTransfer();
+          transfer.items.add(
+            new File([Uint8Array.from(atob(png), (c) => c.charCodeAt(0))], kind + ".png", {
+              type: "image/png",
+            })
+          );
+          el.dispatchEvent(
+            kind === "paste"
+              ? new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true })
+              : new DragEvent("drop", { dataTransfer: transfer, bubbles: true, cancelable: true })
+          );
+        },
+        { png, kind }
+      );
+      await button(kind === "paste" ? "移除图片 1" : "移除图片 2", page).waitFor();
+    }
+    await shot("images");
+    await input.fill("Image check");
+    await input.press("Enter");
+    await page.getByText("Offline reply", { exact: true }).first().waitFor({ timeout: 20000 });
+    assert.ok(
+      requests.some((req) =>
+        req.messages.some(
+          (m) =>
+            m.role === "user" &&
+            Array.isArray(m.content) &&
+            m.content.filter((i) => i.type === "image_url").length === 2
+        )
+      )
+    );
+    await button("查看图片 2", page).first().waitFor();
+    await page.reload();
+    await page.getByText("Smoke main", { exact: true }).first().click();
+    await button("查看图片 2", page).first().waitFor();
+    await page
+      .locator('input[type=file][accept*="image"]')
+      .first()
+      .setInputFiles({ name: "single.png", mimeType: "image/png", buffer: Buffer.from(png, "base64") });
+    await button("移除图片 1", page).waitFor();
+    const at = requests.length;
+    await input.press("Enter");
+    await verify(
+      () =>
+        requests
+          .slice(at)
+          .some((req) => req.messages.at(-1)?.content?.some?.((p) => p.type === "image_url")),
+      "send a single image without text",
+      18000
+    );
+    await verify(async () => (await button("查看图片 1", page).count()) === 2, "two image messages");
+    console.log("PASS clipboard, drop, model gateway and image history");
+
+    await enter("Git");
+    await click("暂存");
+    await button("取消暂存").waitFor();
+    assert.equal(git("diff", "--cached", "--name-only"), "demo.ts");
+    await click("取消暂存");
+    await button("暂存").waitFor();
+    assert.equal(git("diff", "--cached", "--name-only"), "");
+    await click("暂存");
+    await button("取消暂存").waitFor();
+    await field("提交信息").fill("from browser");
+    await shot("git");
+    await click("提交暂存");
+    await wb.getByText("工作区干净").waitFor();
+    assert.equal(git("log", "-1", "--format=%s"), "from browser");
+    const confirmed = async (label, root = wb) => {
+      await click(label, root);
+      await click("确认");
+      await wb.locator("fieldset:not([disabled])").waitFor();
+      assert.equal(await wb.getByRole("alert").count(), 0);
+    };
+    await confirmed("推送");
+    assert.equal(
+      git("--git-dir", path.join(dir, "remote.git"), "rev-parse", "main"),
+      git("rev-parse", "HEAD")
+    );
+    await confirmed("拉取");
+    await click("分支");
+    await field("新分支名").fill("topic");
+    await click("创建并切换");
+    const row = (text) => wb.locator("div.wb-row.wb-card").filter({ hasText: text });
+    await row("topic").getByText("当前").waitFor();
+    await field("新分支名").fill("topic-2");
+    await confirmed("重命名", row("topic"));
+    assert.equal(git("branch", "--show-current"), "topic-2");
+    await confirmed("切换", row("main"));
+    await confirmed("删除", row("topic-2"));
+    assert.equal(git("branch", "--list", "topic-2"), "");
+    await click("工作树");
+    await field("新分支名").fill("isolated");
+    await click("新建工作树");
+    await button("锁定").waitFor();
+    await click("锁定");
+    await button("解锁").waitFor();
+    await shot("worktrees");
+    await click("解锁");
+    await button("锁定").waitFor();
+    await confirmed("移除");
+    await confirmed("清理失效记录");
+    assert.equal(git("worktree", "list").split("\n").length, 1);
+    await close();
+    console.log("PASS native Git index, commit, push/pull, branches and worktrees");
+
+    await click("文件目录", page);
+    await page.getByText("demo.ts", { exact: true }).first().click();
+    await click("在编辑器中打开", page);
+    await code("export const result = 11;", page);
+    await page.keyboard.press("Control+s");
+    const source = path.join(repo, "demo.ts");
+    await verify(
+      () => fs.readFileSync(source, "utf8") === "export const result = 11;",
+      "code editor save"
+    );
+    await shot("editor");
+    await code("overwritten", page);
+    fs.writeFileSync(source, "external");
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.getByText("磁盘文件已变更").waitFor();
+    assert.ok(await button("保存 *", page).isDisabled());
+    assert.equal(fs.readFileSync(source, "utf8"), "external");
+    await click("退出编辑", page);
+    await click("放弃更改", page);
+    await enter("文件写入");
+    await wb.getByText(/source\/demo.ts/).waitFor();
+    await click("开始监听");
+    await button("停止监听").waitFor();
+    fs.writeFileSync(path.join(repo, "watch.txt"), "from outside");
+    await wb
+      .getByText(/source\/watch.txt/)
+      .first()
+      .waitFor();
+    await shot("writes");
+    await click("停止监听");
+    await button("开始监听").waitFor();
+    await close();
+    await page.getByText("Smoke main", { exact: true }).first().click();
+    console.log("PASS editor, external modification protection, write activity");
+
+    await enter("产物");
+    await field("产物名称").fill("Demo");
+    await code(
+      "<h1>Demo</h1><button id='b' onclick=\"this.innerText='OK'\">Run</button><script>try{parent.document.title='broken'}catch{document.body.setAttribute('isolated','yes')}fetch('/api/auth/status').catch(()=>document.body.setAttribute('blocked','yes'))</script>"
+    );
+    await click("保存 *");
+    await field("产物版本").waitFor();
+    await click("预览");
+    const viewer = page.frameLocator('iframe[title="HTML 交互预览"]');
+    await viewer.locator("button").click();
+    await viewer.getByText("OK", { exact: true }).waitFor();
+    await viewer.locator('body[isolated="yes"][blocked="yes"]').waitFor();
+    await shot("preview");
+    await click("源码");
+    await code("<h2>Version two</h2>");
+    await click("保存 *");
+    await verify(async () => (await field("产物版本").inputValue()) === "2");
+    await field("产物版本").selectOption("1");
+    await click("恢复此版");
+    await verify(async () => (await field("产物版本").inputValue()) === "3");
+    assert.match(await wb.locator(".cm-content").innerText(), /Demo/);
+    const download = page.waitForEvent("download");
+    await click("导出");
+    assert.equal((await download).suggestedFilename(), "Demo.html");
+    await click("删除");
+    await click("确认删除");
+    await wb.getByText("暂无记录").waitFor();
+    await close();
+    console.log("PASS artifacts, revision restore, download, isolated interactive preview");
+
+    await enter("后台任务");
+    await field("后台命令").fill("printf 'RUN'; sleep 0.4; printf 'NING 24' >&2; sleep 60");
+    await field("唤醒条件").fill("RUNNING [0-9]+");
+    await wb.getByLabel("正则").check();
+    await wb.getByLabel("退出时唤醒").uncheck();
+    await click("后台运行");
+    await wb.getByText("已匹配").waitFor();
+    await wb.locator("pre").getByText("RUNNING 24", { exact: true }).waitFor();
+    await shot("job");
+    await click("停止");
+    await wb.getByText("已停止").first().waitFor();
+    await verify(
+      () => requests.some((r) => JSON.stringify(r.messages).includes("output matched")),
+      "job mailbox delivery",
+      18000
+    );
+    await enter("IM 通道");
+    await field("允许的联系人").fill("alice");
+    await click("连接");
+    await field("IM 消息").fill("Local loopback");
+    await click("发送");
+    await wb.getByText("收到 · alice").waitFor();
+    await shot("channels");
+    await click("断开");
+    await wb.getByText("已断开").waitFor();
+    await verify(
+      () => requests.some((r) => JSON.stringify(r.messages).includes("Local loopback")),
+      "IM mailbox delivery",
+      18000
+    );
+    await close();
+    console.log("PASS background process and regex wake, IM plugin roundtrip into runtime");
+
+    const callTools = async (key, planned) => {
+      const before = requests.length;
+      const toolCount = () => requests.at(-1)?.messages.filter((m) => m.role === "tool").length ?? 0;
+      const replies = () => page.getByText("Offline reply", { exact: true }).count();
+      const count = await replies();
+      scripted.set(key, planned);
+      await input.fill(key);
+      await input.press("Enter");
+      await verify(
+        async () => requests.length >= before + 2 && (await replies()) > count,
+        key + " did not return",
+        30000
+      );
+      const response = requests
+        .slice(before)
+        .flatMap((r) => r.messages)
+        .filter((m) => m.role === "tool");
+      assert.ok(toolCount() || response.length, "no tool results");
+      return response
+        .slice(-planned.length)
+        .map((m) => JSON.stringify(m.content))
+        .join("\n");
+    };
+    const fetchResult = await callTools("FetchCase", [
+      { name: "web_fetch", args: { url: "http://1.1.1.1/fixture" } },
+    ]);
+    assert.match(fetchResult, /Marisa sample/);
+    assert.doesNotMatch(fetchResult, /private/);
+    await page.locator("summary").filter({ hasText: "Offline page" }).click();
+    await page.locator("details[open] pre").getByText("Marisa sample", { exact: true }).waitFor();
+    await shot("webfetch");
+    const artifact = await callTools("ArtifactCase", [
+      {
+        name: "artifact",
+        args: {
+          action: "create",
+          kind: "markdown",
+          title: "Model artifact",
+          content: "# Local document",
+        },
+      },
+    ]);
+    assert.match(artifact, /Model artifact/);
+    await page
+      .getByRole("button", { name: /Model artifact/ })
+      .first()
+      .click();
+    await wb.getByRole("heading", { name: "Local document" }).waitFor();
+    await close();
+    const result = await callTools("ShellCase", [
+      {
+        name: "bash",
+        args: {
+          command: "printf HELLO; sleep 2; printf WORLD",
+          background: true,
+          wakePattern: "HELL",
+          wakeOnExit: false,
+        },
+      },
+    ]);
+    assert.match(result, /jobId/);
+    await page
+      .getByRole("button", { name: /后台任务 · bash.*printf HELLO/ })
+      .first()
+      .click();
+    await wb.getByText("已匹配").waitFor();
+    await verify(
+      async () => (await wb.locator("pre").innerText()) === "HELLOWORLD",
+      "detached process did not complete"
+    );
+    await close();
+    const serverJob = await callTools("HostJob", [
+      {
+        name: "server_bash",
+        args: {
+          folderIdOrAlias: "source",
+          command: "printf tick; sleep 1; printf tock",
+          background: true,
+          wakeOnExit: false,
+        },
+      },
+    ]);
+    assert.match(serverJob, /jobId/);
+    await page
+      .getByRole("button", { name: /后台任务 · server_bash.*printf tick/ })
+      .first()
+      .click();
+    await verify(
+      async () => (await wb.locator("pre").innerText()) === "ticktock",
+      "host process did not complete after turn"
+    );
+    await close();
+    const search = await callTools("RecallCase", [
+      { name: "session_list", args: { query: "子任务证据", includeSubagents: true } },
+      { name: "memory_search", args: { query: "Alpha" } },
+    ]);
+    assert.match(search, /Smoke child/);
+    assert.match(search, /Alpha/);
+    const recurring = await callTools("PlanCase", [
+      {
+        name: "schedule_task",
+        args: {
+          action: "create",
+          message: "Scheduled by tool",
+          delaySeconds: 3600,
+          intervalSeconds: 3600,
+        },
+      },
+    ]);
+    assert.match(recurring, /intervalSeconds/);
+    await enter("定时任务");
+    await wb.getByText("Scheduled by tool", { exact: true }).waitFor();
+    await click("取消任务");
+    await button("取消任务").waitFor({ state: "hidden" });
+    await close();
+    await callTools("WriteCase", [
+      { name: "write", args: { path: "created.md", content: "new material" } },
+    ]);
+    assert.equal(fs.readFileSync(path.join(repo, "created.md"), "utf8"), "new material");
+    await enter("文件写入");
+    await wb.getByText(/source\/created.md/).waitFor();
+    await close();
+    console.log("PASS agent web_fetch, artifact, background bash and file activity through model RPC");
+
+    const branches = ["AlphaTask", "BetaTask"];
+    const locations = () =>
+      git("worktree", "list", "--porcelain")
+        .split("\n")
+        .filter((l) => l.startsWith("worktree "))
+        .map((l) => l.slice(9));
+    const initialTrees = locations().length;
+    const parentRequest = requests.length;
+    for (const title of branches)
+      scripted.set("Run " + title, [{ name: "write", args: { path: "isolated.txt", content: title } }]);
+    const results = await callTools(
+      "WorktreeCase",
+      branches.map((title) => ({
+        name: "subagent",
+        args: {
+          action: "create",
+          title,
+          folderIdOrAlias: "source",
+          prompt: "Run " + title,
+          isolation: "worktree",
+          wait: true,
+        },
+      }))
+    );
+    await verify(
+      () => locations().length === initialTrees + 2,
+      "worktrees missing " + results.slice(0, 240)
+    );
+    const copies = locations()
+      .filter((loc) => fs.existsSync(path.join(loc, "isolated.txt")))
+      .map((loc) => fs.readFileSync(path.join(loc, "isolated.txt"), "utf8"));
+    assert.deepEqual(copies.sort(), branches);
+    assert.ok(!fs.existsSync(path.join(repo, "isolated.txt")));
+    assert.ok(requests.slice(parentRequest).length >= 5);
+    await enter("协作拓扑");
+    for (const title of branches)
+      await wb.locator(".wb-tree").getByText(title, { exact: true }).waitFor();
+    await shot("parallel");
+    await close();
+    console.log("PASS concurrent agent tool calls and independent writes to the same relative path");
+
+    await enter("IM 通道");
+    await field("允许的联系人").fill("alice");
+    await click("连接");
+    await field("IM 消息").waitFor();
+    await close();
+    const sent = await callTools("AdapterCase", [
+      {
+        name: "im_send",
+        args: { channel: "loopback/demo", recipient: "alice", text: "Offline approved reply" },
+      },
+    ]);
+    assert.match(sent, /queued/);
+    await enter("IM 通道");
+    await wb.getByText("收到 · alice").first().waitFor();
+    assert.equal(await wb.getByText("Offline approved reply", { exact: true }).count(), 2);
+    await click("断开");
+    await wb.getByText("已断开").waitFor();
+    await close();
+    console.log("PASS agent IM reply through the loopback adapter");
+
+    await enter("Agent 角色");
+    const role = field("角色文件");
+    await role.fill(
+      "---\nname: inspector\ndescription: Offline reviewer\ntools: [read, grep, write]\ndisallowedTools: [write, bash]\n---\nReview only the selected files."
+    );
+    await click("工具权限");
+    await field("允许 write").waitFor();
+    assert.ok(await field("禁用 write").isChecked());
+    assert.ok(!(await field("允许 write").isChecked()));
+    await field("允许 write").check();
+    assert.ok(!(await field("禁用 write").isChecked()));
+    await field("禁用 write").check();
+    await field("允许 grep").uncheck();
+    await field("允许 grep").check();
+    await click("角色源码");
+    assert.match(await role.inputValue(), /Review only the selected files/);
+    await click("保存");
+    await wb.getByText("Offline reviewer").waitFor();
+    await click("工具权限");
+    await field("允许 read").waitFor();
+    await shot("permissions");
+    await click("角色源码");
+    await field("角色工作目录").selectOption({ label: "source" });
+    await wb.getByLabel("独立工作树").check();
+    await shot("role");
+    await click("新建会话");
+    await wb.waitFor({ state: "hidden" });
+    await page.getByText("inspector", { exact: true }).first().waitFor();
+    assert.ok(git("worktree", "list").includes("marisa/inspector-"));
+    assert.ok(
+      fs.readFileSync(path.join(dir, "app/agents/inspector.md"), "utf8").includes("disallowedTools")
+    );
+    const previous = requests.length;
+    await input.fill("Review the code");
+    await input.press("Enter");
+    await verify(() => requests.length > previous, "role prompt", 16000);
+    const inspected = requests.at(-1);
+    assert.match(JSON.stringify(inspected.messages), /Review only the selected files/);
+    const names = inspected.tools.map((t) => t.function.name);
+    assert.deepEqual(names.sort(), ["grep", "read"]);
+    console.log("PASS custom role, scoped tools, isolated worktree and model prompt");
+
+    await enter("会话搜索");
+    await field("搜索会话正文").fill("子任务证据");
+    await wb.locator("mark").getByText("子任务证据").first().click();
+    await page
+      .locator("[data-chat-session][data-chat-message]")
+      .filter({ hasText: "Nebula 子任务证据" })
+      .first()
+      .waitFor();
+    await shot("jump");
+    const light = page.getByTitle("浅色模式");
+    if (await light.count()) await light.first().click();
+    await enter("协作拓扑");
+    await field("团队").selectOption({ index: 0 });
+    await shot("light");
+    await page.setViewportSize({ width: 570, height: 730 });
+    for (const label of [
+      "会话搜索",
+      "协作拓扑",
+      "Agent 角色",
+      "Git",
+      "文件写入",
+      "记忆检索",
+      "后台任务",
+      "产物",
+      "IM 通道",
+      "定时任务",
+    ]) {
+      await enter(label);
+      await page.waitForTimeout(170);
+      const overflow = await wb.locator(".wb-content").evaluate((el) => el.scrollWidth - el.clientWidth);
+      assert.ok(overflow < 3, label + " has horizontal overflow: " + overflow);
+      assert.ok(
+        await wb
+          .locator("nav button")
+          .evaluateAll((btns) => btns.every((el) => el.scrollWidth <= el.clientWidth + 1)),
+        label + " navigation label overflow"
+      );
+      await shot("small-" + label);
+    }
+    await close();
+    await page.setViewportSize({ width: 1336, height: 850 });
+    console.log("PASS message navigation, light and narrow layout across 10 workbench pages");
+    assert.deepEqual(errors, []);
+  } catch (e) {
+    console.error((await page.locator("body").innerText()).slice(-680), errors);
+    throw e;
+  } finally {
+    await shot("last");
+
+    await browser.close();
+  }
+}
+test()
+  .catch((e) => {
+    console.error(e);
+    process.exitCode = 1;
+  })
+  .finally(() => model.close());

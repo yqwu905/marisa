@@ -1,6 +1,6 @@
 {
   "name": "marisa-monorepo",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "private": true,
   "packageManager": "pnpm@11.1.2",
   "scripts": {
@@ -12,5 +12,8 @@
     "build:desktop": "pnpm --filter @marisa/desktop build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test"
+  },
+  "devDependencies": {
+    "playwright": "1.61.1"
   }
 }

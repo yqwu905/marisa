@@ -41,6 +41,7 @@ export interface TrackedSkillInvocation {
 }
 
 export interface ComposerDraft {
+  images?: import("@marisa/shared").PromptImage[];
   text: string;
   references: TrackedPromptReference[];
   activeSkill: TrackedSkillInvocation | null;
@@ -59,6 +60,7 @@ export function createEmptyComposerDraft(): ComposerDraft {
 export function isComposerDraftEmpty(draft: ComposerDraft | undefined): boolean {
   if (!draft) return true;
   return (
+    !draft.images?.length &&
     draft.text.length === 0 &&
     draft.references.length === 0 &&
     draft.activeSkill === null
@@ -103,6 +105,9 @@ export function mergeRestoredComposerDraft(
     reconcileTrackedSkill(nextText, failed.activeSkill) ??
     reconcileTrackedSkill(nextText, current?.activeSkill ?? null);
   return {
+    ...(failed.images?.length || current?.images?.length
+      ? { images: [...(failed.images ?? []), ...(current?.images ?? [])] }
+      : {}),
     text: nextText,
     references: reconciledRefs,
     activeSkill: reconciledSkill,

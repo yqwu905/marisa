@@ -1,3 +1,4 @@
+import { WebFetchCard, ArtifactCard, BackgroundCard } from "./WorkbenchToolCard";
 import { SessionDisplayStatus } from "../lib/sessionActivity";
 import React, { useEffect, useRef, useState } from "react";
 import {
@@ -133,13 +134,15 @@ interface ChatPaneProps {
     text: string,
     streamingBehavior?: "steer" | "followUp",
     options?: {
+      images?: import("@marisa/shared").PromptImage[];
       references?: PromptReference[];
       skill?: PromptSkillInvocation | null;
     }
   ) => Promise<void>;
   onSendBtw?: (
     text: string,
-    references?: TrackedPromptReference[]
+    references?: TrackedPromptReference[],
+    images?: import("@marisa/shared").PromptImage[]
   ) => Promise<boolean | void>;
   onRenameSession?: (sessionId: string, title: string) => Promise<unknown>;
   onRecapTitle?: (sessionId: string, hint?: string) => Promise<unknown>;
@@ -683,8 +686,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const sending = Boolean(sendingBySession[session.id]);
 
   const handleSubmit = async (streamingBehavior?: "steer" | "followUp") => {
+    if (composerRef.current?.readingImages()) return;
     const targetSessionId = session.id;
-    const text = currentDraft.text.trim();
+    const text = currentDraft.text.trim() || (currentDraft.images?.length ? "请查看图片" : "");
     if (!text || sending) return;
     const submittedRefs = reconcileTrackedReferences(text, currentDraft.references);
     const submittedSkill = reconcileTrackedSkill(text, currentDraft.activeSkill);
@@ -692,6 +696,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     const promptSkill = toPromptSkillInvocation(submittedSkill);
     const failedDraft: ComposerDraft = {
       text,
+      images: currentDraft.images,
       references: submittedRefs,
       activeSkill: submittedSkill,
     };
@@ -705,7 +710,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       }));
     };
     const recap = parseRecapCommand(text);
-    if (recap.isRecap && onRecapTitle) {
+    if (recap.isRecap && onRecapTitle && !currentDraft.images?.length) {
       if (recappingTitle) return;
       setSessionSending(targetSessionId, true);
       setSessionDraft(targetSessionId, EMPTY_COMPOSER_DRAFT);
@@ -725,8 +730,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       try {
         const btwRefs = reconcileTrackedReferences(btw.prompt, submittedRefs);
         const handled = await onSendBtw(
-          btw.prompt,
-          btwRefs.length > 0 ? btwRefs : undefined
+          btw.prompt || (currentDraft.images?.length ? "请查看图片" : ""),
+          btwRefs.length > 0 ? btwRefs : undefined,
+          currentDraft.images
         );
         if (handled === false) {
           restore();
@@ -742,6 +748,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     setSessionDraft(targetSessionId, EMPTY_COMPOSER_DRAFT);
     try {
       await onSendPrompt(targetSessionId, text, streamingBehavior, {
+        ...(currentDraft.images?.length ? { images: currentDraft.images } : {}),
         ...(promptRefs.length > 0 ? { references: promptRefs } : {}),
         ...(promptSkill ? { skill: promptSkill } : {}),
       });
@@ -1073,7 +1080,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               const isHighlighted = highlightedUserMessageId === msg.id;
               return (
                 <div
-                  key={msg.id}
+                  key={msg.id} data-chat-session={session?.id} data-chat-message={msg.id}
                   ref={(node) => {
                     if (node) {
                       userMessageRefs.current.set(msg.id, node);
@@ -1091,7 +1098,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                         : "border-[var(--border-card)]"
                     }`}
                   >
-                    <UserMessageContent content={msg.content} />
+                    <UserMessageContent content={msg.content} images={msg.images} />
                   </div>
                 </div>
               );
@@ -1100,7 +1107,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             if (isSystem) {
               return (
                 <div
-                  key={msg.id}
+                  key={msg.id} data-chat-session={session?.id} data-chat-message={msg.id}
                   className="min-w-0 rounded-[9px] border border-[var(--danger)]/30 bg-[var(--danger-bg)] px-3.5 py-2.5 text-[13px] text-[var(--danger)]"
                 >
                   <LightweightMarkdown content={msg.content} copyLabel="复制消息" />
@@ -1109,7 +1116,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             }
 
             return (
-              <div key={msg.id} className="flex min-w-0 flex-col gap-2.5">
+              <div key={msg.id} data-chat-session={session?.id} data-chat-message={msg.id} className="flex min-w-0 flex-col gap-2.5">
                 {msg.thinking && (
                   <div>
                     <button
@@ -1162,6 +1169,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             onSelectSubagent={onSelectSubagent}
                           />
                         );
+                      }
+                      if (
+                        tc.details?.jobId &&
+                        tc.details.tool === tc.toolName &&
+                        tc.details.state === "running"
+                      ) {
+                        return <BackgroundCard key={tc.toolCallId} toolCall={tc} />;
+                      }
+                      if (tc.toolName === "web_fetch") {
+                        return <WebFetchCard key={tc.toolCallId} toolCall={tc} />;
+                      }
+                      if (tc.toolName === "artifact") {
+                        return <ArtifactCard key={tc.toolCallId} toolCall={tc} />;
                       }
                       if (tc.toolName === "schedule_task") {
                         return (
@@ -1515,7 +1535,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       <button
                         type="button"
                         onClick={() => void handleSubmit("steer")}
-                        disabled={!input.trim()}
+                        disabled={(!input.trim() && !currentDraft.images?.length)}
                         className="orca-btn-ghost h-7 px-2.5 text-[12px]"
                       >
                         <CornerDownLeft className="h-3.5 w-3.5" />
@@ -1524,7 +1544,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       <button
                         type="button"
                         onClick={() => void handleSubmit("followUp")}
-                        disabled={!input.trim()}
+                        disabled={(!input.trim() && !currentDraft.images?.length)}
                         className="orca-btn-ghost h-7 px-2.5 text-[12px]"
                       >
                         追问
@@ -1536,7 +1556,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleSubmit()}
-                  disabled={!input.trim() || sending}
+                  disabled={(!input.trim() && !currentDraft.images?.length) || sending}
                   title="发送"
                   aria-label="发送"
                   className="ml-1 inline-flex h-7 w-7 items-center justify-center rounded-full bg-[var(--primary)] text-[var(--primary-fg)] transition hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-35"

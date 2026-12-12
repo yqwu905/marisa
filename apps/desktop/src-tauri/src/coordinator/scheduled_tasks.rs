@@ -23,6 +23,8 @@ struct ScheduledTaskRow {
     updated_at: String,
     delivered_at: Option<String>,
     cancelled_at: Option<String>,
+    interval_seconds: Option<i64>,
+    cron: Option<String>,
 }
 
 impl ScheduledTaskRow {
@@ -39,6 +41,8 @@ impl ScheduledTaskRow {
             updated_at: row.get(8)?,
             delivered_at: row.get(9)?,
             cancelled_at: row.get(10)?,
+            interval_seconds: row.get(11)?,
+            cron: row.get(12)?,
         })
     }
 
@@ -55,6 +59,8 @@ impl ScheduledTaskRow {
             "updatedAt": self.updated_at,
             "deliveredAt": self.delivered_at,
             "cancelledAt": self.cancelled_at,
+            "intervalSeconds": self.interval_seconds,
+            "cron": self.cron,
         })
     }
 }
@@ -139,7 +145,89 @@ fn session_eligible_for_schedule(tx: &Transaction<'_>, session_id: &str) -> Resu
     Ok(Some(session))
 }
 
+// crontab weekdays start at 0, the cron crate starts at 1. Expand numeric
+// ranges here so that Sunday aliases 0 and 7 and stepped ranges are unambiguous.
+fn cron_next(expr: &str, now: i64) -> Result<i64> {
+    ensure!(expr.len() <= 128, "cron too long");
+    let fields: Vec<_> = expr.split_whitespace().collect();
+    ensure!(fields.len() == 5, "expected five cron fields");
+    let mut days = std::collections::BTreeSet::new();
+    for item in fields[4].split(',') {
+        let (range, step) = item.split_once('/').unwrap_or((item, "1"));
+        let step: usize = step.parse()?;
+        ensure!((1..=7).contains(&step), "invalid weekday step");
+        let (lo, hi) = if range == "*" {
+            (0, 6)
+        } else if let Some((l, h)) = range.split_once('-') {
+            (l.parse::<u8>()?, h.parse::<u8>()?)
+        } else {
+            let d = range.parse::<u8>()?;
+            (d, d)
+        };
+        ensure!(lo <= hi && hi <= 7, "invalid weekday");
+        for n in (lo..=hi).step_by(step) {
+            days.insert((n % 7 + 1).to_string());
+        }
+    }
+    // Reject zero steps before handing any expression to the iterator.
+    for f in &fields[..4] {
+        for part in f.split(',') {
+            if let Some((_, step)) = part.split_once('/') {
+                ensure!(step.parse::<u16>()? > 0, "invalid cron step");
+            }
+        }
+    }
+    let weekdays = days.into_iter().collect::<Vec<_>>().join(",");
+    let after = DateTime::<Utc>::from_timestamp_millis(now)
+        .context("invalid date")?
+        .with_timezone(&Local);
+    let next = |day: &str, week: &str| -> Result<Option<i64>> {
+        let spec = format!("0 {} {} {day} {} {week}", fields[0], fields[1], fields[3]);
+        let schedule = spec.parse::<cron::Schedule>()?;
+        Ok(schedule.after(&after).next().map(|d| d.timestamp_millis()))
+    };
+    // Vixie cron uses OR when both date fields are restricted. A wildcard
+    // (including */n) instead requires both fields to match.
+    let occurrence = if !fields[2].starts_with('*') && !fields[4].starts_with('*') {
+        next(fields[2], "*")?
+            .into_iter()
+            .chain(next("*", &weekdays)?)
+            .min()
+    } else {
+        next(fields[2], &weekdays)?
+    };
+    occurrence.context("cron has no future occurrence")
+}
+
 impl Core {
+    pub fn manage_schedules(self: &Arc<Self>, p: &Value) -> Result<Value> {
+        let action = field(p, "action")?;
+        if action == "list" {
+            let project = field(p, "projectId")?;
+            let conn = self.db.0.lock();
+            let mut stmt = conn.prepare("SELECT id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,delivered_at,cancelled_at,interval_seconds,cron
+             FROM scheduled_tasks WHERE project_id=?1
+             ORDER BY status IN ('pending','paused') DESC, CASE WHEN status IN ('pending','paused') THEN run_at_ms ELSE -run_at_ms END")?;
+            let rows = stmt.query_map([project], ScheduledTaskRow::from_row)?;
+            let mut tasks = Vec::new();
+            let mut past = 0;
+            for row in rows {
+                let task = row?;
+                if !matches!(task.status.as_str(), "pending" | "paused") {
+                    past += 1;
+                    if past > MAX_LIST_TASKS {
+                        break;
+                    }
+                }
+                tasks.push(task.to_json());
+            }
+            return Ok(Value::Array(tasks));
+        }
+        let session = self.db.get(Sessions, field(p, "sessionId")?)?;
+        let result = self.schedule_tool(&session, action, p)?;
+        Ok(json!([result["task"]]))
+    }
+
     pub(super) fn schedule_tool(
         self: &Arc<Self>,
         session: &Value,
@@ -167,11 +255,29 @@ impl Core {
                 );
                 let run_at_val = p.get("runAt").filter(|v| !v.is_null());
                 let delay_val = p.get("delaySeconds").filter(|v| !v.is_null());
+                let interval = p
+                    .get("intervalSeconds")
+                    .map(|v| {
+                        v.as_i64()
+                            .filter(|s| (60..=MAX_DELAY_SECONDS).contains(s))
+                            .context("intervalSeconds must be 60..31536000")
+                    })
+                    .transpose()?;
+                let cron = p
+                    .get("cron")
+                    .map(|v| v.as_str().context("cron must be a string"))
+                    .transpose()?;
                 ensure!(
-                    run_at_val.is_some() != delay_val.is_some(),
+                    if cron.is_some() {
+                        run_at_val.is_none() && delay_val.is_none() && interval.is_none()
+                    } else {
+                        run_at_val.is_some() != delay_val.is_some()
+                    },
                     "create requires exactly one of runAt or delaySeconds"
                 );
-                let target_ms = if let Some(delay) = delay_val {
+                let target_ms = if let Some(expr) = cron {
+                    cron_next(expr, now_ms)?
+                } else if let Some(delay) = delay_val {
                     let seconds = delay
                         .as_i64()
                         .filter(|s| (1..=MAX_DELAY_SECONDS).contains(s))
@@ -201,7 +307,7 @@ impl Core {
                     let mut conn = self.db.0.lock();
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     let pending_count: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM scheduled_tasks WHERE session_id=?1 AND status='pending'",
+                        "SELECT COUNT(*) FROM scheduled_tasks WHERE session_id=?1 AND status IN ('pending','paused')",
                         [session_id],
                         |r| r.get(0),
                     )?;
@@ -210,8 +316,8 @@ impl Core {
                         "Session reached the maximum of {MAX_PENDING_PER_SESSION} pending scheduled tasks"
                     );
                     tx.execute(
-                        "INSERT INTO scheduled_tasks(id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at)
-                         VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?7)",
+                        "INSERT INTO scheduled_tasks(id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,interval_seconds,cron)
+                         VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?7,?8,?9)",
                         params![
                             task_id,
                             session_id,
@@ -219,11 +325,11 @@ impl Core {
                             message,
                             target_ms,
                             run_at_utc,
-                            now_utc
+                            now_utc,interval,cron
                         ],
                     )?;
                     let row = tx.query_row(
-                        "SELECT id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,delivered_at,cancelled_at
+                        "SELECT id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,delivered_at,cancelled_at,interval_seconds,cron
                          FROM scheduled_tasks WHERE id=?1",
                         [&task_id],
                         ScheduledTaskRow::from_row,
@@ -244,13 +350,13 @@ impl Core {
                     Some(v) => v.as_bool().context("includeCompleted must be a boolean")?,
                 };
                 let sql = if include_completed {
-                    "SELECT id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,delivered_at,cancelled_at
+                    "SELECT id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,delivered_at,cancelled_at,interval_seconds,cron
                      FROM scheduled_tasks WHERE session_id=?1
-                     ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END, run_at_ms ASC, rowid ASC
+                     ORDER BY CASE WHEN status IN ('pending','paused') THEN 0 ELSE 1 END, run_at_ms ASC, rowid ASC
                      LIMIT ?2"
                 } else {
-                    "SELECT id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,delivered_at,cancelled_at
-                     FROM scheduled_tasks WHERE session_id=?1 AND status='pending'
+                    "SELECT id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,delivered_at,cancelled_at,interval_seconds,cron
+                     FROM scheduled_tasks WHERE session_id=?1 AND status IN ('pending','paused')
                      ORDER BY run_at_ms ASC, rowid ASC
                      LIMIT ?2"
                 };
@@ -268,6 +374,53 @@ impl Core {
                     "timeZone": time_zone,
                 }))
             }
+            "pause" | "resume" => {
+                let task_id = field(p, "taskId")?.trim();
+                let mut conn = self.db.0.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let read = || {
+                    tx.query_row(
+                    "SELECT id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,delivered_at,cancelled_at,interval_seconds,cron
+                     FROM scheduled_tasks WHERE id=?1 AND session_id=?2",
+                    params![task_id,session_id],
+                    ScheduledTaskRow::from_row
+                ).optional()?.context("Scheduled task not found")
+                };
+                let row = read()?;
+                ensure!(
+                    row.interval_seconds.is_some() || row.cron.is_some(),
+                    "Only recurring schedules can pause"
+                );
+                let mut at = row.run_at_ms;
+                let status = if action == "pause" {
+                    ensure!(row.status == "pending", "Schedule is not pending");
+                    "paused"
+                } else {
+                    ensure!(row.status == "paused", "Schedule is not paused");
+                    ensure!(
+                        session_eligible_for_schedule(&tx, session_id)?.is_some(),
+                        "Session unavailable"
+                    );
+                    // Skip ticks missed while paused. No catch-up wake on resume.
+                    if at <= now_ms {
+                        if let Some(seconds) = row.interval_seconds {
+                            let step = seconds * 1000;
+                            at += ((now_ms - at) / step + 1) * step;
+                        } else {
+                            at = cron_next(row.cron.as_deref().context("Missing cron")?, now_ms)?;
+                        }
+                    }
+                    "pending"
+                };
+                tx.execute("UPDATE scheduled_tasks SET status=?1,run_at=?2,run_at_ms=?3,updated_at=?4 WHERE id=?5 AND session_id=?6",
+                    params![status,format_utc_rfc3339(at),at,format_utc_rfc3339(now_ms),task_id,session_id])?;
+                let updated = read()?;
+                tx.commit()?;
+                self.schedule_wake.notify_one();
+                Ok(
+                    json!({"task": updated.to_json(),"currentTime":current_time,"timeZone":time_zone}),
+                )
+            }
             "cancel" => {
                 let task_id = field(p, "taskId")?.trim();
                 ensure!(!task_id.is_empty(), "cancel requires taskId");
@@ -277,24 +430,24 @@ impl Core {
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     let existing = tx
                         .query_row(
-                            "SELECT id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,delivered_at,cancelled_at
+                            "SELECT id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,delivered_at,cancelled_at,interval_seconds,cron
                              FROM scheduled_tasks WHERE id=?1 AND session_id=?2",
                             params![task_id, session_id],
                             ScheduledTaskRow::from_row,
                         )
                         .optional()?
                         .context("Scheduled task not found")?;
-                    let cancelled = if existing.status == "pending" {
+                    let cancelled = if matches!(existing.status.as_str(), "pending" | "paused") {
                         tx.execute(
                             "UPDATE scheduled_tasks SET status='cancelled', cancelled_at=?1, updated_at=?1
-                             WHERE id=?2 AND session_id=?3 AND status='pending'",
+                             WHERE id=?2 AND session_id=?3 AND status IN ('pending','paused')",
                             params![now_utc, task_id, session_id],
                         )? > 0
                     } else {
                         false
                     };
                     let updated = tx.query_row(
-                        "SELECT id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,delivered_at,cancelled_at
+                        "SELECT id,session_id,project_id,message,run_at_ms,run_at,status,created_at,updated_at,delivered_at,cancelled_at,interval_seconds,cron
                          FROM scheduled_tasks WHERE id=?1 AND session_id=?2",
                         params![task_id, session_id],
                         ScheduledTaskRow::from_row,
@@ -344,7 +497,7 @@ impl Core {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let due = {
                 let mut stmt = tx.prepare(
-                    "SELECT id,session_id,message,run_at FROM scheduled_tasks
+                    "SELECT id,session_id,message,run_at,run_at_ms,interval_seconds,cron FROM scheduled_tasks
                      WHERE status='pending' AND run_at_ms<=?1
                      ORDER BY run_at_ms ASC, rowid ASC",
                 )?;
@@ -355,13 +508,16 @@ impl Core {
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
                             r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, Option<i64>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             };
 
-            for (task_id, session_id, message, run_at) in due {
+            for (task_id, session_id, message, run_at, at, interval, cron) in due {
                 if aborting.contains_key(&session_id) {
                     deferred_for_abort = true;
                     continue;
@@ -385,11 +541,25 @@ impl Core {
                     "scheduledFor": run_at,
                     "deliveredAt": now_utc,
                 });
-                let updated = tx.execute(
+                // Coalesce missed ticks after sleep. Advance on the original clock
+                // and enqueue the wake in the same transaction as the next deadline.
+                let next = if let Some(seconds) = interval {
+                    let step = seconds * 1000;
+                    Some(at + ((now_ms - at) / step + 1) * step)
+                } else {
+                    cron.as_deref()
+                        .and_then(|expr| cron_next(expr, now_ms).ok())
+                };
+                let updated = if let Some(next) = next {
+                    tx.execute("UPDATE scheduled_tasks SET run_at_ms=?1,run_at=?2,delivered_at=?3,updated_at=?3,mail_id=?4 WHERE id=?5 AND status='pending'",
+                        params![next,format_utc_rfc3339(next),now_utc,mail_id,task_id])?
+                } else {
+                    tx.execute(
                     "UPDATE scheduled_tasks SET status='delivered', delivered_at=?1, updated_at=?1, mail_id=?2
                      WHERE id=?3 AND status='pending'",
                     params![now_utc, mail_id, task_id],
-                )?;
+                )?
+                };
                 if updated > 0 {
                     tx.execute(
                         "INSERT INTO agent_mailbox(id,recipient,message) VALUES(?1,?2,?3)",
@@ -481,6 +651,79 @@ mod tests {
     use super::*;
     use rusqlite::params;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn cron_matches_either_restricted_day_and_accepts_both_sundays() -> Result<()> {
+        use chrono::TimeZone;
+        let local = |day: u32| {
+            Local
+                .with_ymd_and_hms(2026, 1, day, 9, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp_millis()
+        };
+        // Thursday, January 1. Monday comes before the 15th.
+        assert_eq!(cron_next("0 9 15 * 1", local(1))?, local(5));
+        assert_eq!(cron_next("0 9 2 * 1", local(1))?, local(2));
+        assert_eq!(cron_next("0 9 * * 0", local(1))?, local(4));
+        assert_eq!(cron_next("0 9 * * 7", local(1))?, local(4));
+        assert_eq!(cron_next("0 9 * * 1-5", local(2))?, local(5));
+        assert!(cron_next("0 9 * * 8", local(1)).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recurring_schedules_coalesce_and_cancel() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let project = core
+            .db
+            .project(None, &json!({"name":"Recurring"}), &ApprovalMode::Ask)?;
+        let session = core.db.session(
+            &json!({"projectId":project["id"],"scope":"project","title":"Test"}),
+            None,
+        )?;
+        let mut p = json!({"sessionId":session["id"],"action":"create","message":"repeat","delaySeconds":1,"intervalSeconds":60});
+        let created = core.manage_schedules(&p)?;
+        let pause = json!({"sessionId":session["id"],"action":"pause","taskId":created[0]["id"]});
+        assert_eq!(core.manage_schedules(&pause)?[0]["status"], "paused");
+        assert!(core.manage_schedules(&pause).is_err());
+        assert!(core
+            .process_due_scheduled_tasks_at(Utc::now().timestamp_millis() + 120_000)?
+            .next_run_at_ms
+            .is_none());
+        let mut resume = pause.clone();
+        resume["action"] = json!("resume");
+        let created = core.manage_schedules(&resume)?;
+        assert_eq!(created[0]["status"], "pending");
+        let at = DateTime::parse_from_rfc3339(field(&created[0], "runAt")?)?.timestamp_millis();
+        assert_eq!(
+            core.process_due_scheduled_tasks_at(at + 121_000)?
+                .next_run_at_ms,
+            Some(at + 180_000)
+        );
+        let list = core.manage_schedules(&json!({"action":"list","projectId":project["id"]}))?;
+        assert_eq!(list[0]["intervalSeconds"], 60);
+        assert!(list[0]["deliveredAt"].is_string());
+        core.manage_schedules(&pause)?;
+        core.manage_schedules(
+            &json!({"action":"cancel","sessionId":session["id"],"taskId":list[0]["id"]}),
+        )?;
+        assert!(core
+            .process_due_scheduled_tasks_at(at + 240_000)?
+            .next_run_at_ms
+            .is_none());
+        p["cron"] = json!("* * * * *");
+        assert!(core.manage_schedules(&p).is_err());
+        assert!(cron_next("0 9 * * 1-5", at)? > at);
+        assert!(cron_next("*/0 * * * *", at).is_err());
+        assert!(cron_next("0 25 * * *", at).is_err());
+        Ok(())
+    }
 
     #[test]
     fn parses_rfc3339_zoned_and_local_timestamps() -> Result<()> {

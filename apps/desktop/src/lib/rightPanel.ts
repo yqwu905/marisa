@@ -19,7 +19,7 @@ export const RIGHT_PANEL_IDS: readonly RightPanelId[] = [
 ] as const;
 
 export type CenterPopoutTab =
-  | { id: string; kind: "file"; folder: ProjectFolder; path: string }
+  | { id: string; kind: "file"; folder: ProjectFolder; path: string; editRequest?: number }
   | {
       id: string;
       kind: "diff";

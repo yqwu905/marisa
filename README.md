@@ -10,11 +10,15 @@ Multi-host Pi Agent desktop workbench built with **Tauri v2**, **Rust (`russh` /
 - **Air-Gapped SSH Agent Deployment & Reverse Proxy**: Pure Rust SSH client (`russh`) with offline SFTP agent deployment (`linux-x64`, `linux-arm64`), per-connection authenticated HTTP/CONNECT reverse proxy for remote `bash`, and a Local LLM Auth Gateway so real API keys never touch remote disks or environments.
 - **Multi-Folder Hybrid Projects & Reusable Subagents**: Attach local and multi-host SSH folders to a project; create native single-folder sessions or Project Coordinator sessions that delegate in parallel to reusable, inspectable folder subagents.
 - **Project Tasks & Shared Memory**: Human + Agent collaborative 2-level task board (read/create/update via tools, physical delete in UI) and centralized `~/.marisa/projects/<id>/memory/` (`MEMORY.md` + topic files) shared across local and SSH sessions.
-- **Model Auto-Approve & Low-Memory Workbench**: Three approval modes (`auto`, Codex-style `smart` LLM classifier with escalation cards, `ask`), plus lazy-loaded read-only file preview and embedded local/SSH PTY terminal tabs.
+- **Model Auto-Approve & Low-Memory Workbench**: Three approval modes (`auto`, Codex-style `smart` LLM classifier with escalation cards, `ask`), plus a lazy-loaded CodeMirror editor and embedded local/SSH PTY terminal tabs.
+
+## Agent workbench
+
+Open **工作台** in the sidebar, or press `Ctrl/Cmd + Shift + F` to search conversations. The [workbench guide](docs/agent/workbench.md) covers role files and permissions, parallel Git worktrees, file monitoring, the team tree, background jobs, recurring schedules, memory search, image attachments and versioned artifacts with an interactive HTML sandbox. See the [comparison and verification matrix](docs/workbench-comparison.md) for design references and test coverage.
 
 ## Plugins and Agent documentation
 
-Install a plugin under `~/.marisa/plugins/<id>/`, then enable it in **设置 → 插件**. Each package can provide Skills, MCP servers, or both. The [plugin guide](docs/agent/plugins.md) includes a two-file starter and a working MCP tool example.
+Install a plugin under `~/.marisa/plugins/<id>/`, then enable it in **设置 → 插件**. Each package can provide Skills, MCP servers and IM channels. The [plugin guide](docs/agent/plugins.md) includes a two-file starter and a working MCP tool example.
 
 Agents can call `marisa_docs` to read the manual shipped with the desktop app, including from an SSH session or a read-only Side Chat. The same pages are available in the [Agent manual](docs/agent/index.md).
 
@@ -32,4 +36,15 @@ pnpm dev:tauri
 ```bash
 pnpm --filter @marisa/agent-runtime test
 cd apps/desktop/src-tauri && cargo test
+```
+
+For the full browser test, run the following commands from the repository root after installing dependencies. Use a local Chromium by setting `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` or install it with Playwright. The test uses temporary directories, a loopback model, a local Git remote and an example IM adapter.
+
+```bash
+pnpm build:shared
+pnpm build:runtime
+pnpm build:desktop
+pnpm exec playwright install chromium
+cd apps/desktop/src-tauri
+cargo test --locked --lib workbench_browser_smoke -- --ignored --nocapture
 ```

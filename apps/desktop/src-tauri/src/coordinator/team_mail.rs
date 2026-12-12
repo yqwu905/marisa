@@ -214,6 +214,7 @@ impl Core {
                     .prompt_admitted(
                         recipient,
                         "",
+                        vec![],
                         Some(&mail),
                         &CancellationToken::new(),
                         permit,

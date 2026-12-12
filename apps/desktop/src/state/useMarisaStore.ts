@@ -333,6 +333,7 @@ export interface MarisaStore {
     options?: {
       expectedSessionKind?: SessionKind;
       expectedParentSessionId?: string | null;
+      images?: import("@marisa/shared").PromptImage[];
       references?: PromptReference[];
       skill?: PromptSkillInvocation | null;
     }
@@ -529,6 +530,7 @@ export function useMarisaStore(): MarisaStore {
   const archiveQueueRef = useRef(createKeyedSerialQueue());
   const settingsSyncTrackerRef = useRef(createSettingsSyncTracker());
   const refreshAllSeqRef = useRef(0);
+  const projectRevisionRef = useRef(0);
   const questionTrackerRef = useRef(createPendingReconcileTracker());
   const approvalTrackerRef = useRef(createPendingReconcileTracker());
   const statusTrackerRef = useRef(createSessionStatusTracker());
@@ -1215,7 +1217,8 @@ export function useMarisaStore(): MarisaStore {
     let pendingReleasesDeferred = false;
     setLoading(true);
     try {
-      const [cfg, mdls, modelCfg, srvs, projs, approvals, questions, upd, webHost] = await Promise.all([
+      let projectRevision = projectRevisionRef.current;
+      const [cfg, mdls, modelCfg, srvs, initialProjects, approvals, questions, upd, webHost] = await Promise.all([
         invokeCmd("get_settings", {}),
         invokeCmd("list_models", {}).catch(() => [] as ModelCatalogItem[]),
         invokeCmd("get_model_settings", {}),
@@ -1228,6 +1231,13 @@ export function useMarisaStore(): MarisaStore {
           ? Promise.resolve(null)
           : invokeCmd("get_web_host_status", {}).catch(() => null),
       ]);
+      // Model discovery can still be in flight when the user creates a project.
+      // Only refresh the stale list, keeping the rest of this startup snapshot.
+      let projs = initialProjects;
+      while (projectRevision !== projectRevisionRef.current && refreshSeq === refreshAllSeqRef.current) {
+        projectRevision = projectRevisionRef.current;
+        projs = await invokeCmd("list_projects", {});
+      }
       if (refreshSeq !== refreshAllSeqRef.current) {
         return failedResult;
       }
@@ -2380,6 +2390,7 @@ export function useMarisaStore(): MarisaStore {
             if (idx >= 0) {
               list[idx] = {
                 ...list[idx],
+                images: payload.images ?? list[idx].images,
                 content: payload.text || list[idx].content,
                 thinking: payload.thinking ?? list[idx].thinking,
                 usage: payload.usage ?? list[idx].usage,
@@ -2909,8 +2920,13 @@ export function useMarisaStore(): MarisaStore {
 
       if (scopes.has("projects")) {
         try {
-          const projs = await invokeCmd("list_projects", {});
-          if (disposed) return;
+          let revision: number;
+          let projs: Project[];
+          do {
+            revision = projectRevisionRef.current;
+            projs = await invokeCmd("list_projects", {});
+            if (disposed) return;
+          } while (revision !== projectRevisionRef.current);
           const liveProjects = reconcileProjectSnapshot(
             statusTrackerRef.current,
             projs
@@ -3531,7 +3547,9 @@ export function useMarisaStore(): MarisaStore {
     (input: ProjectInput) =>
       wrapErr(async () => {
         const proj = await invokeCmd("create_project", { input });
-        setProjects((prev) => [...prev, proj]);
+        projectRevisionRef.current += 1;
+        projectTreeRefreshSeqRef.current += 1;
+        setProjects((prev) => [...prev.filter((p) => p.id !== proj.id), proj]);
         setFoldersByProject((prev) => ({ ...prev, [proj.id]: [] }));
         setSessionsByProject((prev) => ({ ...prev, [proj.id]: [] }));
         setActiveProjectId(proj.id);
@@ -3544,6 +3562,7 @@ export function useMarisaStore(): MarisaStore {
     (id: string, input: Partial<ProjectInput>) =>
       wrapErr(async () => {
         const proj = await invokeCmd("update_project", { id, input });
+        projectRevisionRef.current += 1;
         setProjects((prev) => prev.map((p) => (p.id === id ? proj : p)));
         return proj;
       }),
@@ -3554,6 +3573,7 @@ export function useMarisaStore(): MarisaStore {
     (id: string) =>
       wrapErr(async () => {
         const res = await invokeCmd("delete_project", { id });
+        projectRevisionRef.current += 1;
         const seedIds = collectProjectSeedSessionIds(id, {
           sessions: sessionsRef.current,
           sessionsByProject: sessionsByProjectRef.current,
@@ -4280,6 +4300,7 @@ export function useMarisaStore(): MarisaStore {
       options?: {
         expectedSessionKind?: SessionKind;
         expectedParentSessionId?: string | null;
+        images?: import("@marisa/shared").PromptImage[];
         references?: PromptReference[];
         skill?: PromptSkillInvocation | null;
       }
@@ -4295,6 +4316,7 @@ export function useMarisaStore(): MarisaStore {
               {
                 id: optimisticId,
                 role: "user",
+                images: options?.images,
                 content: text,
                 timestamp: new Date().toISOString(),
               },
@@ -4312,6 +4334,7 @@ export function useMarisaStore(): MarisaStore {
             ...(options?.expectedParentSessionId !== undefined
               ? { expectedParentSessionId: options.expectedParentSessionId }
               : {}),
+            ...(options?.images?.length ? { images: options.images } : {}),
             ...(options?.references && options.references.length > 0
               ? { references: options.references }
               : {}),

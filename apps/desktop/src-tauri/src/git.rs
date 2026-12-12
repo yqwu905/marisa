@@ -1,3 +1,4 @@
+mod operations;
 use crate::{
     models::{GitDiffFileEntry, GitDiffSummary, GitFileDiff, GitFileStatus, ProjectFolder},
     ssh::{self, capture, ExecOutput, Remote},

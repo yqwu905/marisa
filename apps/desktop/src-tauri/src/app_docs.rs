@@ -11,6 +11,7 @@ pub fn read(topic: Option<&Value>) -> Result<Value> {
     };
     let content = match topic {
         "index" => include_str!("../../../../docs/agent/index.md"),
+        "workbench" => include_str!("../../../../docs/agent/workbench.md"),
         "configuration" => include_str!("../../../../docs/agent/configuration.md"),
         "plugins" => include_str!("../../../../docs/agent/plugins.md"),
         "skills" => include_str!("../../../../docs/agent/skills.md"),

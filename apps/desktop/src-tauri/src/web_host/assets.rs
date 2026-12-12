@@ -159,6 +159,14 @@ impl Assets {
         let Ok(path) = clean_path(uri.path()) else {
             return empty(StatusCode::BAD_REQUEST);
         };
+        if path == "__marisa_preview.html" {
+            let bytes = if method == Method::HEAD {
+                Bytes::new()
+            } else {
+                Bytes::from_static(crate::preview::BOOTSTRAP.as_bytes())
+            };
+            return crate::preview::response(Full::new(bytes));
+        }
         let route = path != "assets"
             && !path.starts_with("assets/")
             && std::path::Path::new(&path).extension().is_none();

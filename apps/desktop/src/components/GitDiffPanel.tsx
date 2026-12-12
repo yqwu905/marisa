@@ -236,7 +236,9 @@ export const GitDiffPanel: React.FC<GitDiffPanelProps> = ({
       {/* Branch & Aggregate Diff Strip */}
       <div className="font-mono-code flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg)] px-2.5 text-[11px]">
         <div className="flex min-w-0 items-center gap-1.5 text-[var(--fg-2)]">
+          <button className="orca-icon-btn h-6 w-6" title="管理 Git" onClick={()=>window.dispatchEvent(new Event("marisa:git"))}>
           <GitBranch className="h-3 w-3 shrink-0 text-[var(--fg-3)]" />
+          </button>
           <span className="truncate font-medium text-[var(--fg)]">
             {matchingSummary?.isGitRepo
               ? matchingSummary.branch ?? matchingSummary.headShortSha ?? "HEAD"

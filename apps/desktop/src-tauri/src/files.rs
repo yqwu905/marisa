@@ -131,3 +131,137 @@ pub(crate) fn text_preview(rel: &str, bytes: &[u8], size: u64, limit: usize) -> 
         content,
     }
 }
+
+const EDIT_LIMIT: usize = 1024 * 1024;
+fn unchanged(current: FileContentPreview, expected: &str) -> Result<()> {
+    ensure!(
+        !current.truncated && !current.is_binary && current.content == expected,
+        "文件已被修改，请重新加载"
+    );
+    Ok(())
+}
+
+/// Compare against exactly the text the editor loaded. Install the temporary
+/// sibling only after a second comparison, preserving executable permissions.
+pub async fn replace_text(
+    f: &ProjectFolder,
+    path: &str,
+    expected: &str,
+    content: &str,
+    remote: Option<&Remote>,
+) -> Result<()> {
+    use russh_sftp::protocol::{FileAttributes, OpenFlags};
+    use std::io::Write;
+    use tokio::io::AsyncWriteExt;
+    let rel = relative(path)?;
+    ensure!(
+        !path.is_empty() && !content.contains('\0') && content.len() <= EDIT_LIMIT,
+        "invalid text file or size"
+    );
+    unchanged(
+        preview(f, path, Some(EDIT_LIMIT as u64), remote).await?,
+        expected,
+    )?;
+    let tmp = format!(".marisa-{}.tmp", crate::db::id());
+    if let Some(r) = remote {
+        let dest = r.contained(&f.path, path).await?;
+        let parent = dest
+            .rsplit_once('/')
+            .ok_or_else(|| anyhow::anyhow!("invalid remote path"))?
+            .0;
+        let temp = format!("{parent}/{tmp}");
+        let attrs = r.sftp.metadata(&dest).await?;
+        let mut mode = FileAttributes::empty();
+        mode.permissions = Some(attrs.permissions.unwrap_or(0o600) & 0o777);
+        let mut writer = r
+            .sftp
+            .open_with_flags_and_attributes(
+                &temp,
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                mode.clone(),
+            )
+            .await?;
+        let result = async {
+            writer.write_all(content.as_bytes()).await?;
+            writer.shutdown().await?;
+            r.sftp.set_metadata(&temp, mode).await?;
+            unchanged(
+                preview(f, path, Some(EDIT_LIMIT as u64), Some(r)).await?,
+                expected,
+            )?;
+            ensure!(
+                dest == r.contained(&f.path, path).await?,
+                "remote path changed"
+            );
+            let out = r
+                .exec_output(
+                    &format!(
+                        "mv -fT -- {} {}",
+                        crate::ssh::quote(&temp),
+                        crate::ssh::quote(&dest)
+                    ),
+                    std::time::Duration::from_secs(15),
+                    4096,
+                )
+                .await?;
+            ensure!(out.code == 0, "{}", String::from_utf8_lossy(&out.stderr));
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            let _ = r.sftp.remove_file(temp).await;
+        }
+        return result;
+    }
+    let dir = Dir::open_ambient_dir(&f.path, cap_std::ambient_authority())?;
+    let dest = dir.canonicalize(rel)?;
+    let meta = dir.metadata(&dest)?;
+    ensure!(
+        meta.is_file() && !meta.permissions().readonly(),
+        "file is read-only"
+    );
+    let tmp = dest.with_file_name(tmp);
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = dir.open_with(&tmp, &options)?;
+    let result = (|| -> Result<()> {
+        file.write_all(content.as_bytes())?;
+        file.set_permissions(meta.permissions())?;
+        file.sync_all()?;
+        drop(file);
+        unchanged(preview_local(f, path, EDIT_LIMIT as u64)?, expected)?;
+        ensure!(dir.canonicalize(rel)? == dest, "path changed");
+        dir.rename(&tmp, &dir, dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = dir.remove_file(tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+    #[tokio::test]
+    async fn editor_keeps_external_changes_and_rejects_escapes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let f: ProjectFolder = serde_json::from_value(
+            serde_json::json!({"id":"f","projectId":"p","alias":"test","locationType":"local","sshServerId":null,"path":dir.path(),"description":"","createdAt":"","updatedAt":""}),
+        )?;
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "初始\n")?;
+        replace_text(&f, "a.rs", "初始\n", "fn main() {}", None).await?;
+        assert!(replace_text(&f, "a.rs", "初始\n", "bad", None)
+            .await
+            .is_err());
+        assert!(replace_text(&f, "../a.rs", "", "bad", None).await.is_err());
+        assert_eq!(std::fs::read_to_string(file)?, "fn main() {}");
+        Ok(())
+    }
+}

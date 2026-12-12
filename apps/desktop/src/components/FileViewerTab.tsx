@@ -5,17 +5,102 @@ import { invokeCmd } from "../lib/tauri";
 import { copyText } from "../lib/browserCompat";
 import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
+import { HtmlPreview } from "./HtmlPreview";
+const CodeEditor = React.lazy(() => import("./CodeEditor"));
+
 interface FileViewerTabProps {
+  editRequest?: number;
+  active?: boolean;
+  onDirty?: (dirty: boolean) => void;
+  onSaved?: () => void;
   folder: ProjectFolder;
   path: string;
 }
 
-const FileViewerTab: React.FC<FileViewerTabProps> = ({ folder, path }) => {
+const FileViewerTab: React.FC<FileViewerTabProps> = ({
+  folder,
+  path,
+  active = true,
+  editRequest = 0,
+  onDirty,
+  onSaved,
+}) => {
   const [preview, setPreview] = useState<FileContentPreview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const reqSeqRef = useRef(0);
+  const [interactive, showHtml] = useState(false);
+  const [savedArtifact, markSaved] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [changed, setChanged] = useState(false);
+  const [editError, report] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [discard, askDiscard] = useState(false);
+  const dirty = editing && preview?.content !== draft;
+  const dirtyCallback = useRef(onDirty);
+  dirtyCallback.current = onDirty;
+  useEffect(() => {
+    dirtyCallback.current?.(dirty);
+  }, [dirty]);
+  const opened = useRef(0);
+  useEffect(() => {
+    if (!active || !preview || loading || !editRequest || opened.current === editRequest) return;
+    opened.current = editRequest;
+    if (editing || changed || preview.isBinary || preview.truncated) return;
+    setDraft(preview.content);
+    showHtml(false);
+    setEditing(true);
+  }, [active, preview, loading, editRequest, editing, changed]);
+  useEffect(() => {
+    if (!active || !preview || preview.truncated || preview.isBinary || saving) return;
+    let cancelled = false;
+    const check = async () => {
+      try {
+        const res = await invokeCmd("read_file_preview", {
+          folderId: folder.id,
+          relativePath: path,
+          maxBytes: 1024 * 1024,
+        });
+        if (!cancelled) setChanged(res.isBinary || res.truncated || res.content !== preview.content);
+      } catch {
+        if (!cancelled) setChanged(true);
+      }
+    };
+    const timer = setInterval(check, 4000);
+    window.addEventListener("focus", check);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      window.removeEventListener("focus", check);
+    };
+  }, [active, folder.id, path, preview, saving]);
+  const save = async () => {
+    if (!dirty || !preview || saving || changed) return;
+    setSaving(true);
+    report("");
+    try {
+      await invokeCmd("save_text_file", {
+        input: {
+          folderId: folder.id,
+          folderPath: folder.path,
+          serverId: folder.sshServerId,
+          path,
+          expected: preview.content,
+          content: draft,
+        },
+      });
+      setPreview({ ...preview, content: draft, sizeBytes: new TextEncoder().encode(draft).length });
+      setChanged(false);
+      markSaved(false);
+      onSaved?.();
+    } catch (e) {
+      report(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const loadFile = useCallback(async () => {
     const seq = ++reqSeqRef.current;
@@ -26,9 +111,15 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({ folder, path }) => {
       const res = await invokeCmd("read_file_preview", {
         folderId: folder.id,
         relativePath: path,
-        maxBytes: 512 * 1024,
+        maxBytes: 1024 * 1024,
       });
       if (seq !== reqSeqRef.current) return;
+      setChanged(false);
+      report("");
+      showHtml(false);
+      markSaved(false);
+      setEditing(false);
+      askDiscard(false);
       setPreview(res);
     } catch (e) {
       if (seq !== reqSeqRef.current) return;
@@ -54,7 +145,7 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({ folder, path }) => {
 
   const handleCopy = async () => {
     if (!preview || preview.isBinary) return;
-    if (await copyText(preview.content)) {
+    if (await copyText(editing ? draft : preview.content)) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     }
@@ -87,9 +178,93 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({ folder, path }) => {
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {preview && !preview.truncated && !preview.isBinary && !editing && (
+            <>
+              {/\.html?$/i.test(path) && (
+                <button className="orca-btn-ghost h-7 px-2" onClick={() => showHtml((v) => !v)}>
+                  {interactive ? "源码" : "交互预览"}
+                </button>
+              )}
+              <button
+                className="orca-btn-ghost h-7 px-2"
+                disabled={saving || savedArtifact}
+                onClick={async () => {
+                  setSaving(true);
+                  report("");
+                  try {
+                    await invokeCmd("manage_artifacts", {
+                      input: {
+                        action: "create",
+                        title: path.split("/").pop() || path,
+                        content: preview.content,
+                        projectId: folder.projectId,
+                        kind: /\.html?$/i.test(path)
+                          ? "html"
+                          : /\.md$/i.test(path)
+                            ? "markdown"
+                            : /\.svg$/i.test(path)
+                              ? "svg"
+                              : "code",
+                      },
+                    });
+                    markSaved(true);
+                  } catch (e) {
+                    report(String(e));
+                  } finally {
+                    setSaving(false);
+                  }
+                }}
+              >
+                {savedArtifact ? "已存为产物" : "存为产物"}
+              </button>
+            </>
+          )}
+          {preview &&
+            !preview.truncated &&
+            !preview.isBinary &&
+            (editing ? (
+              <>
+                <button
+                  className="orca-btn-primary h-7 px-2"
+                  disabled={!dirty || saving || changed}
+                  onClick={save}
+                >
+                  保存{dirty ? " *" : ""}
+                </button>
+                <button
+                  className="orca-btn-ghost h-7 px-2"
+                  disabled={saving}
+                  onClick={() => {
+                    if (dirty && !discard) {
+                      askDiscard(true);
+                      return;
+                    }
+                    setEditing(false);
+                    report("");
+                    askDiscard(false);
+                    if (changed) void loadFile();
+                  }}
+                >
+                  {discard ? "放弃更改" : "退出编辑"}
+                </button>
+              </>
+            ) : (
+              <button
+                className="orca-btn-ghost h-7 px-2"
+                disabled={loading || changed}
+                onClick={() => {
+                  setDraft(preview.content);
+                  showHtml(false);
+                  setEditing(true);
+                }}
+              >
+                编辑
+              </button>
+            ))}
           <button
             type="button"
             onClick={() => void loadFile()}
+            disabled={dirty || saving}
             title="刷新"
             aria-label="刷新"
             className="orca-icon-btn h-6.5 w-6.5"
@@ -114,6 +289,16 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({ folder, path }) => {
         </div>
       </div>
 
+      {changed && (
+        <div className="bg-[var(--warning-bg)] px-3 py-2 text-xs text-[var(--warning-text)]">
+          磁盘文件已变更
+        </div>
+      )}
+      {editError && (
+        <div role="alert" className="bg-[var(--danger-bg)] px-3 py-2 text-xs text-[var(--danger)]">
+          {editError}
+        </div>
+      )}
       {error ? (
         <div className="border-b border-[var(--danger)]/30 bg-[var(--danger-bg)] px-4 py-2 text-[12.5px] text-[var(--danger)]">
           {error}
@@ -126,13 +311,29 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({ folder, path }) => {
         <div className="flex flex-1 items-center justify-center text-[13px] text-[var(--fg-3)]">
           二进制文件
         </div>
+      ) : interactive && preview ? (
+        <HtmlPreview content={preview.content} />
+      ) : editing && preview ? (
+        <React.Suspense fallback={<Loader2 className="animate-spin" />}>
+          <CodeEditor
+            initial={preview.content}
+            path={path}
+            onChange={(text) => {
+              setDraft(text);
+              askDiscard(false);
+            }}
+            save={() => void save()}
+          />
+        </React.Suspense>
       ) : preview ? (
         <div
           className="font-mono-code min-h-0 flex-1 overflow-auto py-3 text-[12.5px] leading-[1.65] text-[var(--fg)]"
-          onContextMenu={(event) => offerContextMenu(event, [
-            { label: "复制文件内容", run: () => void handleCopy() },
-            copyMenuItem("复制相对路径", path),
-          ])}
+          onContextMenu={(event) =>
+            offerContextMenu(event, [
+              { label: "复制文件内容", run: () => void handleCopy() },
+              copyMenuItem("复制相对路径", path),
+            ])
+          }
         >
           {lines.map((line, idx) => (
             <div key={idx} className="flex pr-4 hover:bg-[var(--surface-hover)]">

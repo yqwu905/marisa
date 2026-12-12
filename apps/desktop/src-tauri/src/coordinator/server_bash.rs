@@ -25,7 +25,19 @@ pub(super) enum ApprovalBashTarget {
     Changed,
 }
 
+fn invocation_options(p: &Value) -> Value {
+    let background = p["background"] == true;
+    let mut opts = json!({"background":background,"timeoutSec":p["timeoutSec"]});
+    if background {
+        for key in ["wakePattern", "wakeRegex", "wakeOnExit"] {
+            opts[key] = p[key].clone();
+        }
+    }
+    opts
+}
+
 struct Receipt {
+    options: Value,
     scope: BashScope,
     cwd: String,
     command: String,
@@ -34,6 +46,7 @@ struct Receipt {
 type ReceiptKey = (String, u64, String);
 
 struct Active {
+    background: bool,
     session: String,
     scope: BashScope,
     stop: CancellationToken,
@@ -47,9 +60,13 @@ pub(super) struct BashState {
 }
 
 impl BashState {
-    pub fn cancel_session(&mut self, id: &str) {
+    pub fn cancel_session(&mut self, id: &str, settled: bool) {
         self.receipts.retain(|(session, _, _), _| session != id);
-        for active in self.active.values().filter(|a| a.session == id) {
+        for active in self
+            .active
+            .values()
+            .filter(|a| a.session == id && !(a.background && settled))
+        {
             active.stop.cancel();
         }
     }
@@ -73,6 +90,7 @@ impl BashState {
                     request.tool_call_id.clone(),
                 ),
                 Receipt {
+                    options: invocation_options(&Value::Object(request.args.clone())),
                     scope,
                     cwd: request.cwd.clone(),
                     command: command.into(),
@@ -376,6 +394,8 @@ impl Core {
         let project = field(folder, "projectId")?;
         let host = folder["sshServerId"].as_str().unwrap_or("local");
         let id = field(folder, "id")?;
+        self.background.lock().stop_folder(id);
+        self.file_watches.lock().remove(id);
         let no_members = !self.db.list(Folders, Some(project))?.iter().any(|f| {
             f["sshServerId"].as_str().unwrap_or("local") == host && (!deleting || f["id"] != id)
         });
@@ -388,6 +408,7 @@ impl Core {
     }
 
     pub(super) fn invalidate_bash_project(&self, id: &str) {
+        self.file_watches.lock().retain(|_, w| w.project != id);
         self.bash.lock().invalidate(|s| s.project == id);
     }
 
@@ -429,11 +450,7 @@ impl Core {
         ))
     }
 
-    pub(super) async fn server_bash(
-        self: &Arc<Self>,
-        gen: &str,
-        p: &Value,
-    ) -> Result<ServerBashResult> {
+    pub(super) async fn server_bash(self: &Arc<Self>, gen: &str, p: &Value) -> Result<Value> {
         self.ensure_accepting_work()?;
         let permit = self.admit_work().await?;
         let session_id = field(p, "sessionId")?;
@@ -442,12 +459,20 @@ impl Core {
             !command.trim().is_empty() && !command.contains('\0'),
             "Invalid command"
         );
+        let background = p["background"] == true;
+        let limit = if background { 604800 } else { 300 };
         let seconds = match p.get("timeoutSec") {
-            None => 60,
+            None => {
+                if background {
+                    86400
+                } else {
+                    60
+                }
+            }
             Some(v) => v
                 .as_u64()
-                .filter(|s| (1..=300).contains(s))
-                .context("timeoutSec must be an integer between 1 and 300")?,
+                .filter(|s| (1..=limit).contains(s))
+                .with_context(|| format!("timeoutSec must be an integer between 1 and {limit}"))?,
         };
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
@@ -462,7 +487,7 @@ impl Core {
             .context("Missing approvedByUser")?;
         let stop = CancellationToken::new();
         let call = db::id();
-        let (target, remote, connection, authorized) = {
+        let (target, remote, connection, authorized, job_id) = {
             let aborting = self.aborting.lock();
             let deleting = self.deleting_container.lock();
             let _gate = self.input_gate.lock();
@@ -491,6 +516,7 @@ impl Core {
                 r.scope.node_host == target.node_host
                     && r.cwd == target.cwd
                     && r.command == command
+                    && r.options == invocation_options(p)
                     && r.fingerprint == fingerprint
             });
             ensure!(
@@ -523,9 +549,13 @@ impl Core {
             } else {
                 None
             };
+            let job_id = background
+                .then(|| self.begin_job(&session, None, "server_bash", command, p, stop.clone()))
+                .transpose()?;
             state.active.insert(
                 call.clone(),
                 Active {
+                    background,
                     session: session_id.into(),
                     scope: BashScope {
                         project: project.into(),
@@ -535,15 +565,18 @@ impl Core {
                     stop: stop.clone(),
                 },
             );
-            (target, remote, connection, authorized)
+            (target, remote, connection, authorized, job_id)
         };
         drop(permit);
-        let _cancel_on_drop = stop.clone().drop_guard();
+        let cancel_on_drop = stop.clone().drop_guard();
         let core = self.clone();
         let command = command.to_owned();
         let params = p.clone();
         let gen = gen.to_owned();
-        tokio::spawn(async move {
+        // Return only after the final target and policy recheck has succeeded.
+        let (tx, rx) = oneshot::channel::<()>();
+        let ready = Mutex::new(Some(tx));
+        let run = async move {
             // SSH setup can span policy updates. Validate immediately before exec.
             let authorize = || {
                 let aborting = core.aborting.lock();
@@ -577,6 +610,9 @@ impl Core {
                             && current.info.effective_approval_mode != ApprovalMode::Ask),
                     "Approval policy tightened; retry command"
                 );
+                if let Some(tx) = ready.lock().take() {
+                    let _ = tx.send(());
+                }
                 Ok((aborting, deleting, gate))
             };
             let result = async {
@@ -620,8 +656,37 @@ impl Core {
                 timed_out: output.timed_out,
                 duration_ms: started.elapsed().as_millis() as u64,
             })
-        })
-        .await?
+        };
+        if let Some(id) = job_id {
+            let notify = self.clone();
+            let job = id.clone();
+            let handle =
+                tokio::spawn(crate::bash::OBSERVER.scope(self.observer(&id), async move {
+                    let result: Result<ServerBashResult> = run.await;
+                    let status = match &result {
+                        Ok(v) if v.timed_out => "timed_out",
+                        Ok(v) if v.exit_code == Some(0) => "completed",
+                        Ok(v) => {
+                            notify.job_output(&job, format!("\nexit {:?}", v.exit_code).as_bytes());
+                            "failed"
+                        }
+                        Err(e) => {
+                            notify.job_output(&job, e.to_string().as_bytes());
+                            "failed"
+                        }
+                    };
+                    notify.finish_job(&job, status);
+                    result
+                }));
+            if rx.await.is_err() {
+                let result = handle.await??;
+                ensure!(!result.timed_out, "Timed out before dispatch");
+                bail!("Command was not started");
+            }
+            cancel_on_drop.disarm();
+            return Ok(json!({"jobId":id,"tool":"server_bash","state":"running"}));
+        }
+        Ok(json!(tokio::spawn(run).await??))
     }
 }
 
@@ -820,6 +885,61 @@ mod tests {
             }
         }
         assert!(core.approval_list().is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_survives_settlement_and_enforces_its_own_timeout() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let core = Core::new(
+            tmp.path().into(),
+            tmp.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let project = core
+            .db
+            .project(None, &json!({"name":"work"}), &ApprovalMode::Auto)?;
+        core.db.folder(None, &json!({"projectId":project["id"],"locationType":"local","alias":"work","path":tmp.path()}))?;
+        let session = core
+            .db
+            .session(&json!({"projectId":project["id"],"scope":"project"}), None)?;
+        let id = field(&session, "id")?;
+        let (agent, _rx) = crate::coordinator::tests::attach(&core, "local");
+        core.open(id).await?;
+        agent.notify("event.session",json!({"sessionId":id,"rootSessionId":id,"timestamp":"now","payload":{"kind":"status_changed","status":"running","turnId":1}})).await?;
+        let mut params = json!({"sessionId":id,"projectId":project["id"],"folderIdOrAlias":"work","turnId":1,"toolCallId":"running",
+            "command":"printf started; sleep 30"});
+        let target = agent
+            .request("host.server.bashTarget", params.clone())
+            .await?;
+        params["expectedTargetFingerprint"] = target["targetFingerprint"].clone();
+        params["evaluatedApprovalMode"] = json!("auto");
+        params["approvedByUser"] = json!(false);
+        params["background"] = json!(true);
+        params["timeoutSec"] = json!(604801);
+        params["wakeOnExit"] = json!(false);
+        assert!(agent
+            .request("host.server.bash", params.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("timeoutSec"));
+        params["timeoutSec"] = json!(600);
+        let job = agent.request("host.server.bash", params).await?;
+        let mut query = json!({"projectId":project["id"],"id":job["jobId"],"action":"read"});
+        agent.notify("event.session",json!({"sessionId":id,"rootSessionId":id,"timestamp":"now","payload":{"kind":"status_changed","status":"idle","turnId":1}})).await?;
+        for _ in 0..100 {
+            if core.jobs_action(&query, None).await?["output"] == "started" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let result = core.jobs_action(&query, None).await?;
+        assert_eq!(result["state"], "running");
+        assert_eq!(result["output"], "started");
+        query["action"] = json!("stop");
+        core.jobs_action(&query, None).await?;
         Ok(())
     }
 

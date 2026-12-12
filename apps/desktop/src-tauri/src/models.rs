@@ -380,6 +380,8 @@ pub enum SessionTitleSource {
 #[serde(rename_all = "camelCase")]
 pub struct AgentSessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<crate::roles::Role>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_revision: Option<u64>,
@@ -429,6 +431,8 @@ pub struct ForkSessionInput {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSessionInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_name: Option<String>,
     pub project_id: String,
     pub scope: CreateSessionInputScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -845,6 +849,8 @@ pub enum ChatMessageViewRole {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessageView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<PromptImage>,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<String>,
@@ -915,6 +921,8 @@ pub enum SessionEventPayload {
     },
     #[serde(rename = "message_end")]
     MessageEnd {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<PromptImage>,
         message_id: String,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1862,4 +1870,50 @@ pub struct SessionMcpConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugin_sources: Vec<PluginMcpSource>,
     pub config_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PromptImage {
+    pub r#type: String,
+    pub mime_type: String,
+    pub data: String,
+}
+
+pub fn validate_images(images: &[PromptImage]) -> anyhow::Result<()> {
+    use base64::Engine;
+    anyhow::ensure!(
+        images.len() <= 8 && images.iter().map(|i| i.data.len()).sum::<usize>() <= 10 * 1024 * 1024,
+        "最多 8 张图片，编码后不超过 10 MiB"
+    );
+    for img in images {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&img.data)?;
+        anyhow::ensure!(
+            img.r#type == "image"
+                && match img.mime_type.as_str() {
+                    "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                    "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+                    "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+                    "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+                    _ => false,
+                },
+            "invalid image"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn image_signatures_types_and_count_are_checked() {
+    let mut image = PromptImage {
+        r#type: "image".into(),
+        mime_type: "image/png".into(),
+        data: "iVBORw0KGgo=".into(),
+    };
+    assert!(validate_images(&[image.clone()]).is_ok());
+    assert!(validate_images(&vec![image.clone(); 9]).is_err());
+    image.mime_type = "image/jpeg".into();
+    assert!(validate_images(&[image.clone()]).is_err());
+    image.data = "bad".into();
+    assert!(validate_images(&[image]).is_err());
 }

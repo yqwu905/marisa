@@ -1,7 +1,13 @@
+mod artifacts;
+mod background;
+mod channels;
+mod editing;
 mod mcp_bridge;
 #[cfg(test)]
 mod notification_tests;
+mod repositories;
 mod scheduled_tasks;
+mod search;
 mod server_bash;
 #[cfg(test)]
 mod session_archive_tests;
@@ -424,8 +430,13 @@ const SSH_BROWSER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct Core {
     pub db: Db,
     pub memory: Memory,
+    server_memory: Memory,
     pub history: SessionStore,
     pub vault: Vault,
+    channels: Mutex<channels::Channels>,
+    background: Mutex<background::Registry>,
+    writes: Arc<Mutex<std::collections::VecDeque<Value>>>,
+    file_watches: Mutex<HashMap<String, editing::FolderWatch>>,
     terminals: Terminals,
     pub settings: Arc<Mutex<AppSettings>>,
     smart_approval_model_gen: AtomicU64,
@@ -652,8 +663,13 @@ impl Core {
             db,
             vault: Vault::new(&root)?,
             memory: Memory::new(&root)?,
+            server_memory: Memory::for_scope(&root, "servers")?,
             history,
             pending_timings: Default::default(),
+            channels: Mutex::default(),
+            background: Mutex::default(),
+            writes: Default::default(),
+            file_watches: Default::default(),
             terminals: Default::default(),
             settings: Arc::new(Mutex::new(settings)),
             smart_approval_model_gen: AtomicU64::new(1),
@@ -1343,6 +1359,7 @@ impl Core {
                                             .any(|b| b.uses_mcp_bridge && !b.closing));
                                 Arc::strong_count(n) == 1
                                     && !bridged_active
+                                    && !c.background.lock().active(&n.generation)
                                     && n.last_used.lock().elapsed().as_secs() >= timeout
                                     && !c
                                         .bindings
@@ -1823,6 +1840,9 @@ impl Core {
         self.server_state(id, json!({"status":"disconnected","lastError":null}))?;
         let _g = self.credentials_gate.lock();
         let removed = self.db.delete(Servers, id)?;
+        if removed {
+            self.server_memory.remove_project(id)?;
+        }
         self.vault.set(id, None)?;
         Ok(removed)
     }
@@ -1920,6 +1940,9 @@ impl Core {
     }
 
     pub(crate) async fn shutdown_services(&self) -> Result<()> {
+        self.channels.lock().stop_all();
+        self.background.lock().shutdown();
+        self.file_watches.lock().clear();
         {
             let _exclusive = self.transport_admission.write().await;
             let browsers = std::mem::take(&mut self.sftp_browsers.lock().browsers);
@@ -1963,6 +1986,7 @@ impl Core {
     fn release_binding_locked(&self, id: &str) -> Option<Binding> {
         let binding = self.bindings.lock().remove(id);
         self.pending_timings.lock().remove(id);
+        self.background.lock().disconnect(id);
         self.cancel_pending_locked(id, "Session closed or disconnected");
         binding
     }
@@ -1983,7 +2007,9 @@ impl Core {
         self.cancel_pending_locked(id, reason);
     }
     fn cancel_pending_locked(&self, id: &str, reason: &str) {
-        self.bash.lock().cancel_session(id);
+        self.bash
+            .lock()
+            .cancel_session(id, reason == "Session settled");
         self.mcp_bridge.lock().cancel_session(id);
         for (rid, question) in self
             .questions
@@ -2258,7 +2284,28 @@ impl Core {
             field(input, "projectId")?,
             input["folderId"].as_str(),
         )?;
-        self.db.session(input, parent)
+        let parent_role = parent
+            .map(|id| self.db.get(Sessions, id))
+            .transpose()?
+            .and_then(|s| s.get("role").cloned())
+            .map(serde_json::from_value)
+            .transpose()?;
+        let selected = input["roleName"]
+            .as_str()
+            .map(|name| crate::roles::load(&self.root, name))
+            .transpose()?;
+        let mut args = input.clone();
+        if let Some(model) = selected
+            .as_ref()
+            .and_then(|r| r.model.as_deref())
+            .filter(|m| *m != "inherit")
+        {
+            args["model"] = json!(model);
+        }
+        if let Some(role) = crate::roles::inherit(parent_role, selected) {
+            args["role"] = json!(role);
+        }
+        self.db.session(&args, parent)
     }
 
     fn recover_session_for_read(&self, row: Value) -> Result<Option<Value>> {
@@ -2640,6 +2687,17 @@ impl Core {
             }
             self.runtime_web_search_gen.load(Ordering::Acquire)
         });
+        if !s["role"].is_null() {
+            let capabilities = node.peer.request("runtime.ping", json!({})).await?;
+            ensure!(
+                capabilities["roles"] == true,
+                "Update marisa-agent to enforce role permissions"
+            );
+        }
+        let roles = crate::roles::catalog(&self.root);
+        if !roles.is_empty() && !read_only {
+            params["context"]["roles"] = json!(roles);
+        }
         let initial_side_context = if read_only {
             // Older agents accept the folder/project scope but expose native write tools.
             let capabilities = node.peer.request("runtime.ping", json!({})).await?;
@@ -2803,9 +2861,10 @@ impl Core {
         behavior: Option<&str>,
         expected: ExpectedRole,
     ) -> Result<bool> {
-        self.prompt_with_options(id, text, behavior, expected, &[], None)
+        self.prompt_with_options(id, text, behavior, expected, &[], None, vec![])
             .await
     }
+    #[allow(clippy::too_many_arguments)]
     pub async fn prompt_with_options(
         self: &Arc<Self>,
         id: &str,
@@ -2814,6 +2873,7 @@ impl Core {
         expected: ExpectedRole,
         references: &[PromptReference],
         skill: Option<&PromptSkillInvocation>,
+        images: Vec<PromptImage>,
     ) -> Result<bool> {
         self.ensure_accepting_work()?;
         let session = self.db.get(Sessions, id)?;
@@ -2840,18 +2900,25 @@ impl Core {
         } else {
             None
         };
-        let expanded = self
+        let mut expanded = self
             .expand_prompt(&session, text, references, skill)
             .await?;
+        expanded.images = images;
+        if expanded.text.trim().is_empty() && !expanded.images.is_empty() {
+            expanded.text = "请查看图片".into();
+        }
         ensure!(!expanded.text.trim().is_empty(), "prompt is empty");
         if subagent {
             // Kind and parent are immutable for a subagent. Its turn manager handles admission.
             return if let Some(mode) = behavior {
-                self.queue_subagent(id, &expanded.text, mode, active_turn)
+                self.queue_subagent(id, &expanded.text, mode, active_turn, &expanded.images)
                     .await
             } else {
                 Ok(self
-                    .resume_subagent(id, &json!({"prompt":expanded.text}))
+                    .resume_subagent(
+                        id,
+                        &json!({"prompt":expanded.text,"images":expanded.images}),
+                    )
                     .await?["status"]
                     != "error")
             };
@@ -2873,11 +2940,13 @@ impl Core {
         self: &Arc<Self>,
         id: &str,
         text: &str,
+        images: Vec<PromptImage>,
         mail: Option<&Value>,
         stop: &CancellationToken,
         permit: OwnedRwLockReadGuard<()>,
     ) -> Result<bool> {
         let prompt = ExpandedPrompt {
+            images,
             text: text.to_owned(),
             title_source: text.to_owned(),
         };
@@ -2925,6 +2994,12 @@ impl Core {
         let n = self
             .open_admitted(id, &expected, stop, Some(&turn_lock))
             .await?;
+        if !prompt.images.is_empty() {
+            ensure!(
+                n.peer.request("runtime.ping", json!({})).await?["images"] == true,
+                "Update marisa-agent to send images"
+            );
+        }
         ensure!(
             expected
                 .kind
@@ -3037,6 +3112,9 @@ impl Core {
             "session.teamMessage"
         } else {
             p["text"] = json!(prompt.text);
+            if !prompt.images.is_empty() {
+                p["images"] = json!(prompt.images);
+            }
             "session.prompt"
         };
         let r = n.peer.request(method, p).await;
@@ -4122,9 +4200,13 @@ impl Core {
             }
             let mut bindings = self.bindings.lock();
             let (record, turns) = self.db.set_session_archived(id, archived, &busy)?;
+            if archived {
+                self.channels.lock().stop_session(id);
+            }
             let mut pending = Vec::new();
             for turn in turns {
                 let sid = turn.session_id();
+                self.background.lock().stop_session(sid);
                 if let Some(binding) = bindings.get_mut(sid) {
                     pending.push(sid.to_owned());
                     binding.closing = true;
@@ -4281,6 +4363,8 @@ impl Core {
                 .collect::<Vec<_>>()
         };
         for child in &ids {
+            self.channels.lock().stop_session(child);
+            self.background.lock().stop_session(child);
             if let Some(turn) = self.turns.lock().get(child) {
                 turn.stop.cancel();
             }
@@ -6719,6 +6803,7 @@ impl Core {
                         | "host.task.list"
                         | "host.task.get"
                         | "host.memory.list"
+                        | "host.memory.search"
                         | "host.memory.read"
                 ),
                 "Side Chat is read-only"
@@ -6733,6 +6818,18 @@ impl Core {
                 | "host.schedule.create"
         ) {
             self.ensure_accepting_work()?;
+        }
+        if m == "event.fileWrite" {
+            ensure!(!read_only, "read only session");
+            let s = self.owned(gen, field(&p, "sessionId")?)?;
+            let folder = self.folder(field(&s, "folderId")?)?;
+            self.note_write(
+                &folder,
+                field(&p, "path")?,
+                s["id"].as_str(),
+                field(&p, "status")?,
+            );
+            return Ok(Value::Null);
         }
         if matches!(m, "event.session" | "event.jsonlAppend") {
             return self.incoming(gen, m, p);
@@ -6903,9 +7000,47 @@ impl Core {
             rows.into_iter().find(|v| v["id"] == key || v[alias] == key)
         };
         let r = match m {
+            "host.im.send" => {
+                let sid = field(&p, "sessionId")?;
+                let s = self.owned(gen, sid)?;
+                ensure!(
+                    s["projectId"] == project && s["sessionKind"] != "side_chat",
+                    "Invalid IM session"
+                );
+                self.im_send(&p, sid).await?
+            }
+            "host.artifact" => {
+                let sid = field(&p, "sessionId")?;
+                let s = self.owned(gen, sid)?;
+                ensure!(
+                    s["projectId"] == project && s["sessionKind"] != "side_chat",
+                    "Invalid session"
+                );
+                self.artifacts(&p)?
+            }
+            "host.background" => self.runtime_job(gen, &p).await?,
+            "host.web.fetch" => {
+                let s = self.owned(gen, field(&p, "sessionId")?)?;
+                ensure!(
+                    s["projectId"] == project && s["sessionKind"] != "side_chat",
+                    "invalid session"
+                );
+                let config = self.settings.lock().clone();
+                tokio::time::timeout(
+                    Duration::from_secs(30),
+                    crate::proxy::web_fetch(
+                        field(&p, "url")?,
+                        &config.default_upstream_proxy_mode,
+                        config.default_upstream_proxy_url.as_deref(),
+                        &crate::proxy::NetworkPolicy::from(&config),
+                    ),
+                )
+                .await
+                .context("web_fetch timed out")??
+            }
             "host.docs.read" => crate::app_docs::read(p.get("topic"))?,
             "host.server.bashTarget" => self.bash_target(gen, &p)?,
-            "host.server.bash" => json!(self.server_bash(gen, &p).await?),
+            "host.server.bash" => self.server_bash(gen, &p).await?,
             "host.server.list" => json!({"servers":self.db.public_servers(project)?}),
             "host.server.get" => {
                 json!({"server":find(self.db.public_servers(project)?,field(&p,"serverIdOrName")?,"name")})
@@ -6976,28 +7111,10 @@ impl Core {
                     json!({"task":self.task(Some(field(&t,"id")?),patch,Some(&sid))?})
                 }
             }
-            "host.memory.list" => json!({"files":self.memory.list(project)?}),
-            "host.memory.read" => {
-                json!({"path":field(&p,"path")?,"content":self.memory.read(project,field(&p,"path")?)?})
-            }
-            "host.memory.write" => {
-                let path = field(&p, "path")?;
-                let e = self.memory.write(project, path, field(&p, "content")?)?;
-                self.memory_event(project, path)?;
-                json!({"path":path,"sizeBytes":e.size_bytes})
-            }
-            "host.memory.edit" => {
-                let path = field(&p, "path")?;
-                let (replaced, size) = self.memory.edit(
-                    project,
-                    path,
-                    field(&p, "oldText")?,
-                    field(&p, "newText")?,
-                )?;
-                if replaced {
-                    self.memory_event(project, path)?
-                }
-                json!({"path":path,"sizeBytes":size,"replaced":replaced})
+            method @ ("host.memory.list" | "host.memory.search" | "host.memory.read"
+            | "host.memory.write" | "host.memory.edit") => {
+                p["action"] = json!(&method["host.memory.".len()..]);
+                self.scoped_memory(&p)?
             }
             method if method.starts_with("host.subagent.") => {
                 let parent = self.owned(gen, field(&p, "parentSessionId")?)?;
@@ -10552,7 +10669,8 @@ pub(super) mod tests {
                                 leaf,
                                 "Old turn instruction",
                                 mode,
-                                Some(first_turn.clone())
+                                Some(first_turn.clone()),
+                                &[]
                             )
                             .await?
                     );

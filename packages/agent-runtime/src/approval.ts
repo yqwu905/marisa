@@ -287,8 +287,13 @@ export class ApprovalPolicy {
 
   async check(call: ToolCall, signal?: AbortSignal): Promise<ToolCallEventResult | undefined> {
     const mcp = call.toolName.startsWith("mcp__");
-    const webSearch = call.toolName === WEB_SEARCH_TOOL_NAME;
-    if (!mcp && !webSearch && !["bash", "write", "edit", "server_bash"].includes(call.toolName)) return;
+    const webSearch = call.toolName === WEB_SEARCH_TOOL_NAME || call.toolName === "web_fetch";
+    if (
+      !mcp &&
+      !webSearch &&
+      !["bash", "write", "edit", "server_bash", "artifact", "im_send"].includes(call.toolName)
+    )
+      return;
     try {
       const hints = mcp ? this.getToolAnnotations?.(call.toolName) : undefined;
       this.prepared.delete(call.toolCallId);
@@ -319,9 +324,20 @@ export class ApprovalPolicy {
         if (mode === "auto") return prepare();
         let riskSummary: string | null = null;
         if (mode === "smart") {
-          riskSummary = mcp
-            ? (hints?.destructiveHint === true ? "MCP tool declares a destructive action." : null)
-            : webSearch ? null : obviousRisk(action, cwd, !!target && (target.nodeHost !== "local" || this.context.nodeHost !== "local")) ?? null;
+          riskSummary =
+            call.toolName === "im_send"
+              ? "Send a message through an external IM plugin."
+              : mcp
+                ? hints?.destructiveHint === true
+                  ? "MCP tool declares a destructive action."
+                  : null
+                : webSearch
+                  ? null
+                  : (obviousRisk(
+                      action,
+                      cwd,
+                      !!target && (target.nodeHost !== "local" || this.context.nodeHost !== "local")
+                    ) ?? null);
           if (!riskSummary) {
             const change = new AbortController();
             this.classifiers.add(change);

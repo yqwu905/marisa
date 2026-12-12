@@ -769,6 +769,7 @@ pub(crate) fn skill_frontmatter(markdown: &str) -> Option<(&str, &str)> {
 }
 
 pub(crate) struct ExpandedPrompt {
+    pub images: Vec<crate::models::PromptImage>,
     pub text: String,
     pub title_source: String,
 }
@@ -910,7 +911,11 @@ impl Core {
                 .collect::<Vec<_>>()
                 .join("\n\n")
         };
-        Ok(ExpandedPrompt { text, title_source })
+        Ok(ExpandedPrompt {
+            text,
+            title_source,
+            images: vec![],
+        })
     }
 
     fn validate_references(

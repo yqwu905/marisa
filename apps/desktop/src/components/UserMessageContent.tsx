@@ -16,7 +16,10 @@ import {
 } from "../lib/composer";
 import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
+import { ImageStrip } from "./ImageAttachments";
+
 interface UserMessageContentProps {
+  images?: import("@marisa/shared").PromptImage[];
   content: string;
   compact?: boolean;
   className?: string;
@@ -43,6 +46,7 @@ export function ReferenceKindIcon({
 
 export const UserMessageContent: React.FC<UserMessageContentProps> = ({
   content,
+  images,
   compact = false,
   className,
 }) => {
@@ -55,6 +59,7 @@ export const UserMessageContent: React.FC<UserMessageContentProps> = ({
       className="flex min-w-0 flex-col gap-1.5"
       onContextMenu={(event) => offerContextMenu(event, [copyMenuItem("复制消息", parsed.body || content)])}
     >
+      <ImageStrip images={images} />
       {hasDecorations && (
         <div className="flex flex-wrap items-center gap-1">
           {parsed.skill && (

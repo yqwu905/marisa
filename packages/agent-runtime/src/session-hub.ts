@@ -1,3 +1,6 @@
+import { BackgroundTasks } from "./background.js";
+import { permits } from "./role.js";
+import { fileWatch } from "./file-watch.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { realpathSync, statSync } from "node:fs";
@@ -32,6 +35,9 @@ import { Questions } from "./tools/ask-user-question.js";
 import { todoTool } from "./tools/todo.js";
 import { replayFromBranch } from "./tools/todo-state.js";
 import { marisaTools, registerTools } from "./tools/index.js";
+import { imSendTool } from "./tools/im.js";
+import { artifactTool } from "./tools/artifact.js";
+import { webFetchTool } from "./tools/web-fetch.js";
 import { webSearchTool } from "./tools/web-search.js";
 import {
   WORKSPACE_SKILL_SOURCES, discoverWorkspaceSkills, expandSkillPrompt, isLexicallyWithin,
@@ -88,6 +94,7 @@ function replayForkMainContext(entries: readonly FileEntry[]): string | null {
 }
 
 interface Live {
+  background: BackgroundTasks;
   pi: AgentSession;
   acceptingQueue: boolean;
   queuedTeamMail: Set<string>;
@@ -125,8 +132,13 @@ export class SessionHub {
   get activeSessions() { return this.sessions.size + this.opening.size; }
 
   get idle() {
-    return this.invocations === 0 && !this.codexLogin.active && !this.operations.size && !this.opening.size &&
-      [...this.sessions.values()].every(live => live.pi.isIdle);
+    return (
+      this.invocations === 0 &&
+      !this.codexLogin.active &&
+      !this.operations.size &&
+      !this.opening.size &&
+      [...this.sessions.values()].every((live) => live.pi.isIdle && !live.background.running)
+    );
   }
 
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
@@ -136,7 +148,31 @@ export class SessionHub {
       if (mode !== "local-sidecar") throw new RpcError(-32601, `${feature} requires a local sidecar`);
     };
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
-      "runtime.ping": () => ({ mode, version, activeSessions: this.activeSessions, marisaDocs: true, pluginMcp: mode === "local-sidecar", customModels: true, modelProxy: mode === "local-sidecar", agentTools: true, teamMail: true, serverBash: true, sideChat: true, contextUsage: true, turnIds: true, approvalRecheck: true, networkSettings: true, codexLogin: mode === "local-sidecar", sessionTitle: mode === "local-sidecar", mcp: mode === "local-sidecar", skillsConfig: mode === "local-sidecar", remoteMcpBridge: true, inlineSkills: true }),
+      "runtime.ping": () => ({
+        mode,
+        version,
+        activeSessions: this.activeSessions,
+        images: true,
+        roles: true,
+        marisaDocs: true,
+        pluginMcp: mode === "local-sidecar",
+        customModels: true,
+        modelProxy: mode === "local-sidecar",
+        agentTools: true,
+        teamMail: true,
+        serverBash: true,
+        sideChat: true,
+        contextUsage: true,
+        turnIds: true,
+        approvalRecheck: true,
+        networkSettings: true,
+        codexLogin: mode === "local-sidecar",
+        sessionTitle: mode === "local-sidecar",
+        mcp: mode === "local-sidecar",
+        skillsConfig: mode === "local-sidecar",
+        remoteMcpBridge: true,
+        inlineSkills: true,
+      }),
       "runtime.configureNetwork": p => {
         configureRuntimeNetwork(p);
         return { ok: true };
@@ -180,8 +216,9 @@ export class SessionHub {
       "session.open": p => this.open(p),
       "session.prompt": p => this.withSession(p.sessionId, live => this.prompt(live, p)),
       "session.teamMessage": p => this.withSession(p.sessionId, live => this.teamMessage(live, p)),
-      "session.steer": (p: QueueInput) => this.withSession(p.sessionId, async live => this.queue(live, p.text, "steer", p.turnId)),
-      "session.followUp": (p: QueueInput) => this.withSession(p.sessionId, async live => this.queue(live, p.text, "followUp", p.turnId)),
+      "session.steer": (p: QueueInput) => this.withSession(p.sessionId, async live => this.queue(live, p.text, "steer", p.turnId,p.images)),
+      "session.followUp": (p: QueueInput) => this.withSession(p.sessionId, async live => this.queue(live, p.text, "followUp", p.turnId,p.images)),
+      "session.backgroundStop": p => this.sessions.get(p.sessionId)?.background.stop(p.id) ?? {stopped: false},
       "session.abort": p => this.withSession(p.sessionId, async ({ pi }) => {
         if (pi.isIdle && !pi.agent.state.isStreaming &&
             !pi.agent.hasQueuedMessages() && pi.pendingMessageCount === 0) {
@@ -291,10 +328,18 @@ export class SessionHub {
       live = await started;
       if (!live) throw new RpcError(-32001, "Session open cancelled");
     }
-    if (!!p.readOnly !== !!live.params.readOnly || !!p.mcpBridge !== !!live.params.mcpBridge || p.cwd !== live.params.cwd || p.session.scope !== live.params.session.scope ||
-        p.session.nodeHost !== live.params.session.nodeHost || p.session.projectId !== live.params.session.projectId ||
-        p.session.folderId !== live.params.session.folderId || p.rootSessionId !== live.params.rootSessionId ||
-        !isDeepStrictEqual(p.proxyConfig ?? null, live.params.proxyConfig ?? null)) {
+    if (
+      !!p.readOnly !== !!live.params.readOnly ||
+      !!p.mcpBridge !== !!live.params.mcpBridge ||
+      p.cwd !== live.params.cwd ||
+      p.session.scope !== live.params.session.scope ||
+      p.session.nodeHost !== live.params.session.nodeHost ||
+      p.session.projectId !== live.params.session.projectId ||
+      p.session.folderId !== live.params.session.folderId ||
+      p.rootSessionId !== live.params.rootSessionId ||
+      !isDeepStrictEqual(p.session.role, live.params.session.role) ||
+      !isDeepStrictEqual(p.proxyConfig ?? null, live.params.proxyConfig ?? null)
+    ) {
       throw new RpcError(-32602, "Session binding changed. Close the session before reopening it.");
     }
     if (p.effectiveModel !== undefined || p.effectiveThinkingLevel !== undefined || p.mainSessionContext !== undefined || p.emitContextUpdates !== undefined) {
@@ -418,28 +463,51 @@ export class SessionHub {
         sessionId: session.id, rootSessionId, timestamp: new Date().toISOString(),
         payload: payload.kind === "status_changed" && turnId !== undefined ? { ...payload, turnId } : payload,
       });
+      const allowed = (name: string) => permits(session.role, name);
       const coordinator = session.scope === "project";
       const approval = new ApprovalPolicy(this.host, { projectId: session.projectId, sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost },
         modelClassifier(runtime, () => modelByName(runtime, params.smartApprovalModel) ?? pi?.model), currentTurn, session.approvalMode,
         name => pi?.getToolDefinition(name)?.annotations);
       const guarded = guardedTools(approval);
-      const nativeTools = coordinator ? [] : [
-        defineTool(createReadToolDefinition(cwd, { autoResizeImages: settings.getImageAutoResize() })),
-        ...(readOnly ? [] : [
-          guarded(createWriteToolDefinition(cwd)),
-          guarded(createEditToolDefinition(cwd)),
-          guarded(createBashToolDefinition(cwd, remote ? { spawnHook: bashProxyHook(proxyConfig) } : {
-            commandPrefix: settings.getShellCommandPrefix(), shellPath: settings.getShellPath(),
-          })),
-        ]),
-        defineTool(createGrepToolDefinition(cwd)),
-        defineTool(createFindToolDefinition(cwd)),
-        defineTool(createLsToolDefinition(cwd)),
-      ];
+      const background = new BackgroundTasks(this.host, session);
+      const canBackground = !readOnly && allowed("background");
+      const watchFile = fileWatch(cwd, (path, status) =>
+        this.host.emit("event.fileWrite", { sessionId: session.id, path, status })
+      );
+      const nativeTools = coordinator
+        ? []
+        : [
+            watchFile(
+              defineTool(
+                createReadToolDefinition(cwd, { autoResizeImages: settings.getImageAutoResize() })
+              )
+            ),
+            ...(readOnly
+              ? []
+              : [
+                  guarded(watchFile(createWriteToolDefinition(cwd))),
+                  guarded(watchFile(createEditToolDefinition(cwd))),
+                  guarded(
+                    createBashToolDefinition(cwd, {
+                      operations: background.shell(remote ? undefined : settings.getShellPath()),
+                      ...(remote
+                        ? { spawnHook: bashProxyHook(proxyConfig) }
+                        : { commandPrefix: settings.getShellCommandPrefix() }),
+                    })
+                  ),
+                ]),
+            defineTool(createGrepToolDefinition(cwd)),
+            defineTool(createFindToolDefinition(cwd)),
+            defineTool(createLsToolDefinition(cwd)),
+          ];
       const questions = new Questions();
       const initialTodos = replayFromBranch(entries);
       const inheritedMainContext = replayForkMainContext(manager.getBranch());
       const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn, guarded, readOnly)];
+      if (canBackground) tools.push(background.control());
+      if (!readOnly && !session.parentSessionId) tools.push(imSendTool(this.host, session, guarded));
+      if (!readOnly) tools.push(artifactTool(this.host, session, guarded));
+      if (!readOnly) tools.push(webFetchTool(this.host, session, guarded));
       if (!readOnly && params.webSearchProvider) tools.push(webSearchTool(params.webSearchProvider, guarded, webFetch));
       if (!readOnly) tools.push(questions.tool(this.host, {
         sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
@@ -454,7 +522,11 @@ export class SessionHub {
       const workspaceSkills = new Map<string, WorkspaceSkillRef>();
       const userSkills = new Map<string, SessionSkillEntry>();
       const remoteMcp = remote && !readOnly && params.mcpBridge === true;
-      const mcp = (!remote || remoteMcp) && !readOnly;
+      const mcp =
+        (!remote || remoteMcp) &&
+        !readOnly &&
+        (!session.role?.tools ||
+          session.role.tools.some((name) => isExtensionTool(name) && allowed(name)));
       const skillsConfig = params.skillsConfig ?? undefined;
       const inlinePromptTemplates = remote && Array.isArray(params.promptTemplates) ? params.promptTemplates : undefined;
       const globalAgents = remote ? params.globalAgentsContent?.replace(/^\uFEFF/, "") : undefined;
@@ -539,17 +611,25 @@ export class SessionHub {
           return { skills: [...merged.values()], diagnostics };
         },
         noExtensions: true, noThemes: true, noSkills: remote || !!skillsConfig, noPromptTemplates: remote,
-        extensionFactories: [...(mcp
-          ? (remoteMcp
-            ? remoteMcpExtensions(this.host, session.id, ensureTurn)
-            : mcpExtensions(this.agentDir, this.mcpShutdown.signal, params.mcpConfig, webFetch))
-          : []), extension => {
+        extensionFactories: [
+          ...(mcp
+            ? (remoteMcp
+                ? remoteMcpExtensions(this.host, session.id, ensureTurn)
+                : mcpExtensions(this.agentDir, this.mcpShutdown.signal, params.mcpConfig, webFetch)
+              ).map((factory) => background.mcp(factory, allowed))
+            : []),
+          extension => {
           const todos = todoTool(initialTodos, details => {
             extension.appendEntry("rpiv-todo-state", details);
             flush();
             emit({ kind: "todo_updated", tasks: details.tasks, nextId: details.nextId, action: details.action });
           });
-          registerTools(extension, readOnly ? tools : [...tools, todos]);
+          registerTools(
+            extension,
+            (readOnly ? tools : [...tools, todos])
+              .filter((t) => allowed(t.name))
+              .map((t) => (canBackground ? background.wrap(t) : t))
+          );
           extension.on("tool_execution_start", e => {
             if (e.toolName === "ask_user_question") questions.captureBounds(e.toolCallId, e.args);
           });
@@ -566,20 +646,41 @@ export class SessionHub {
             lastProjectedSideContext = params.mainSessionContext ?? "";
             return { systemPrompt: sideSystemPrompt(base) };
           });
-          extension.on("tool_call", (call, ctx) => approval.check(call, ctx.signal));
+          extension.on("tool_call", (call, ctx) =>
+            allowed(call.toolName)
+              ? approval.check(call, ctx.signal)
+              : { block: true, reason: "Tool disabled for this role" }
+          );
         }],
       });
       await loader.reload();
-      const names = [...tools.map(t => t.name), ...(readOnly ? [] : ["todo"])];
+      const names = [...tools.map((t) => t.name), ...(readOnly ? [] : ["todo"])].filter(allowed);
       ({ session: pi } = await createAgentSession({
-        cwd, agentDir: this.agentDir, settingsManager: settings, modelRuntime: runtime, sessionManager: manager,
-        resourceLoader: loader, noTools: coordinator || readOnly ? "builtin" : undefined, tools: mcp ? [...names, ...mcpToolPatterns] : names,
-        model, thinkingLevel: thinkingLevel(params.effectiveThinkingLevel !== undefined ? params.effectiveThinkingLevel : session.thinkingLevel) ?? customThinkingLevel(runtime, model),
+        cwd,
+        agentDir: this.agentDir,
+        settingsManager: settings,
+        modelRuntime: runtime,
+        sessionManager: manager,
+        resourceLoader: loader,
+        noTools: coordinator || readOnly || !!session.role ? "builtin" : undefined,
+        tools: mcp ? [...names, ...mcpToolPatterns] : names,
+        model,
+        thinkingLevel:
+          thinkingLevel(
+            params.effectiveThinkingLevel !== undefined
+              ? params.effectiveThinkingLevel
+              : session.thinkingLevel
+          ) ?? customThinkingLevel(runtime, model),
       }));
       await pi.bindExtensions({ mode: "rpc", onError: error => console.error(error.error) });
       // Reconcile historical tool lists with the current role after promotion or an app update.
-      if (session.sessionKind === "standard" || readOnly) {
-        pi.setActiveToolsByName([...names, ...(mcp ? ["tool_search", ...pi.getActiveToolNames().filter(isExtensionTool)] : [])]);
+      if (session.sessionKind === "standard" || readOnly || session.role) {
+        pi.setActiveToolsByName(
+          [
+            ...names,
+            ...(mcp ? ["tool_search", ...pi.getActiveToolNames().filter(isExtensionTool)] : []),
+          ].filter(allowed)
+        );
       }
       const agentSession = pi;
       const responseInputs = new WeakMap<object, string>();
@@ -602,7 +703,13 @@ export class SessionHub {
         return [{ ...head, content: sideSystemPrompt(sidePromptBase) }, ...projected.slice(1)];
       };
       const active = new Set(pi.getActiveToolNames());
-      if (names.some(name => !active.has(name)) || [...active].some(name => !names.includes(name) && !(mcp && isExtensionTool(name)))) throw new Error("Pi tool registration mismatch");
+      if (
+        names.some((name) => !active.has(name)) ||
+        [...active].some(
+          (name) => !allowed(name) || (!names.includes(name) && !(mcp && isExtensionTool(name)))
+        )
+      )
+        throw new Error("Pi tool registration mismatch");
       const translate = eventTranslator(emit, message => assistantEntryIds.get(message),
         (message, messageId, usage) => pendingTimings.set(message, { messageId, usage }),
         (message, messageId) => {
@@ -656,7 +763,26 @@ export class SessionHub {
         if (entry.type === "custom_message" && entry.customType === "marisa-team-message" &&
             isRecord(entry.details) && typeof entry.details.id === "string") recordedTeamMail.add(entry.details.id);
       }
-      const live = { pi, queuedTeamMail: new Set<string>(), recordedTeamMail, params, approval, questions, flush, emit, nextContext, emitContext, beginPrompt, reportPromptError, acceptingQueue: false, activeTurn: () => turnId, workspaceHandle, workspaceSkills, userSkills };
+      const live = {
+        pi,
+        background,
+        queuedTeamMail: new Set<string>(),
+        recordedTeamMail,
+        params,
+        approval,
+        questions,
+        flush,
+        emit,
+        nextContext,
+        emitContext,
+        beginPrompt,
+        reportPromptError,
+        acceptingQueue: false,
+        activeTurn: () => turnId,
+        workspaceHandle,
+        workspaceSkills,
+        userSkills,
+      };
       startPreTurn = () => {
         if (pendingSettlement) promptFinished?.();
         turnId = ++this.lastTurnId;
@@ -732,7 +858,7 @@ export class SessionHub {
     }
   }
 
-  private queue(live: Live, text: string, behavior: "steer" | "followUp", turnId?: number) {
+  private queue(live: Live, text: string, behavior: "steer" | "followUp", turnId?: number, images?: QueueInput["images"]) {
     if (typeof text !== "string" || !text.trim()) throw new RpcError(-32602, "Expected steering text");
     const { pi, acceptingQueue, activeTurn } = live;
     // AgentSession.steer awaits input handlers before inserting. Use the public
@@ -741,7 +867,11 @@ export class SessionHub {
       return { accepted: false };
     }
     text = expandSkillPrompt(text, live.workspaceHandle, live.workspaceSkills, live.userSkills);
-    pi.agent[behavior]({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+    pi.agent[behavior]({
+      role: "user",
+      content: [{ type: "text", text }, ...(images ?? [])],
+      timestamp: Date.now(),
+    });
     return { accepted: true };
   }
 
@@ -826,7 +956,7 @@ export class SessionHub {
     }
     this.updateApprovalModel(live, p.smartApprovalModel);
     if (p.streamingBehavior && live.params.session.scope === "subagent") {
-      return this.queue(live, p.text, p.streamingBehavior);
+      return this.queue(live, p.text, p.streamingBehavior, undefined, p.images);
     }
     const updateSettings = (live.pi.isIdle || p.streamingBehavior) &&
       (p.effectiveModel !== undefined || p.effectiveThinkingLevel !== undefined || p.customModelGateway !== undefined);
@@ -842,7 +972,7 @@ export class SessionHub {
       let accepted = false;
       const accept = () => { accepted = true; resolve({ accepted: true }); };
       let finish: ((error?: string) => void) | undefined;
-      void live.pi.prompt(promptText, { streamingBehavior: p.streamingBehavior, source: "rpc", preflightResult: disposition => {
+      void live.pi.prompt(promptText, { images: p.images, streamingBehavior: p.streamingBehavior, source: "rpc", preflightResult: disposition => {
         if (disposition === "started") finish = live.beginPrompt();
         accept();
       } })
@@ -894,6 +1024,7 @@ export class SessionHub {
 
   private async dispose(id: string, pi: AgentSession, workspaceHandle?: WorkspaceSkillHandle) {
     try {
+      await this.sessions.get(id)?.background.close();
       // Pi's synchronous dispose invalidates the runner but does not fire shutdown.
       // MCP handlers need that event to close their transports and reap stdio children.
       try { await pi.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }

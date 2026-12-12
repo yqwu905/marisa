@@ -657,6 +657,9 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
 async fn real_pi_opens_forked_jsonl() -> Result<()> {
     let (_dir, core, source) = setup()?;
     let id = field(&source, "id")?;
+    let model = crate::tests::offline_model(&core, 1)?;
+    core.db
+        .update::<AgentSessionRecord>(Sessions, id, json!({"model":model}), &["model"])?;
     let mut question = msg("q", "user");
     question["parentId"] = Value::Null;
     let mut answer = msg("a", "assistant");

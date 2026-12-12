@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Copy,
   FileText,
+  FilePen,
   Folder,
   FolderOpen,
   Loader2,
@@ -21,7 +22,7 @@ import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 interface FileTreePanelProps {
   folder: ProjectFolder | null;
   refreshNonce: number;
-  onPopoutFile: (folder: ProjectFolder, path: string) => void;
+  onPopoutFile: (folder: ProjectFolder, path: string, edit?: boolean) => void;
 }
 
 export function entryMatchesFileTreeFilter(
@@ -261,6 +262,17 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
               <span className="rounded bg-[var(--warning-bg)] px-1 py-0.5 text-[10px] text-[var(--warning-text)]">
                 已截断
               </span>
+            )}
+            {preview && !preview.isBinary && preview.sizeBytes <= 1024 * 1024 && (
+              <button
+                type="button"
+                onClick={() => onPopoutFile(folder, selectedFilePath, true)}
+                title="在编辑器中打开"
+                aria-label="在编辑器中打开"
+                className="orca-icon-btn h-6 w-6"
+              >
+                <FilePen className="h-3.5 w-3.5" />
+              </button>
             )}
             {preview && !preview.isBinary && (
               <button

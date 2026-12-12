@@ -16,7 +16,9 @@ mod model_settings;
 mod models;
 mod notifications;
 mod plugins;
+mod preview;
 mod proxy;
+mod roles;
 mod rpc_peer;
 mod session_store;
 mod sidecar;
@@ -34,6 +36,9 @@ use tauri::{Emitter, Manager};
 type Events = Arc<dyn Fn(&str, serde_json::Value) -> anyhow::Result<()> + Send + Sync>;
 pub fn run() {
     tauri::Builder::default()
+        .register_uri_scheme_protocol("marisa-preview", |_, _| {
+            preview::response(preview::BOOTSTRAP.as_bytes().to_vec())
+        })
         .manage(notifications::PendingNotificationClick::default())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -79,6 +84,17 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::manage_schedules,
+            commands::search_sessions,
+            commands::scoped_memory,
+            commands::git_operation,
+            commands::save_text_file,
+            commands::write_activity,
+            commands::watch_writes,
+            commands::manage_roles,
+            commands::background_jobs,
+            commands::manage_artifacts,
+            commands::im_channels,
             commands::open_external_url,
             commands::get_pending_notification_click,
             commands::ack_notification_click,

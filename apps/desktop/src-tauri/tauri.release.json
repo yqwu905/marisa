@@ -1,0 +1,4 @@
+{
+  "build": { "beforeBuildCommand": null },
+  "bundle": { "windows": { "nsis": { "compression": "zlib" } } }
+}

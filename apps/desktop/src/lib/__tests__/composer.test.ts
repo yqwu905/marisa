@@ -17,6 +17,8 @@ import {
   buildSlashOptions,
   detectComposerTrigger,
   MAX_PROMPT_REFERENCES,
+  isComposerDraftEmpty,
+  createEmptyComposerDraft,
   mergeRestoredComposerDraft,
   parseUserMessageDecorations,
   reconcileTrackedReferences,
@@ -657,4 +659,13 @@ describe("parseUserMessageDecorations and UserMessageContent", () => {
     expect(mentionApplied.nextText).toBe("Explain @src/App.tsx this");
     expect(detectComposerTrigger(mentionApplied.nextText, mentionApplied.nextCaret)).toBeNull();
   });
+});
+
+it("retains image-only drafts and merges failed submissions ahead of new images", () => {
+  const image = { type: "image" as const, mimeType: "image/png", data: "first" };
+  const first = { ...createEmptyComposerDraft(), images: [image] };
+  const second = { ...createEmptyComposerDraft(), images: [{ ...image, data: "next" }] };
+  expect(isComposerDraftEmpty(first)).toBe(false);
+  expect(mergeRestoredComposerDraft(undefined, first).images).toEqual([image]);
+  expect(mergeRestoredComposerDraft(second, first).images).toEqual([image, second.images[0]]);
 });

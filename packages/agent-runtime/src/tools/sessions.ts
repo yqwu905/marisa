@@ -17,7 +17,7 @@ export function sessionTools(host: HostClient, session: AgentSessionRecord) {
         includeSubagents: Type.Optional(Type.Boolean({ description: "Include subagent sessions (defaults to false, or true when scope is 'subagent')." })),
         includeArchived: Type.Optional(Type.Boolean({ description: "Include archived sessions and their children (defaults to false)." })),
         includeSideChats: Type.Optional(Type.Boolean({ description: "Include read-only side chat sessions (defaults to false)." })),
-        query: Type.Optional(nonEmpty("Case-insensitive substring filter matching session title or folder alias.")),
+        query: Type.Optional(nonEmpty("Case-insensitive substring filter matching session title, message content or folder alias.")),
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "Maximum number of sessions to return (default 50, max 200)." })),
       }, { additionalProperties: false }),
       ({ folderIdOrAlias, currentFolderOnly, scope, includeSubagents, includeSideChats, includeArchived = false, query, limit }, s) => {

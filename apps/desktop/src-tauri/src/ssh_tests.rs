@@ -1,7 +1,7 @@
 //! Loopback SSH server. It implements the setup commands and a tiny SFTP filesystem,
 //! Git tests execute generated Git and file-read commands against a temporary repository.
 use super::*;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use futures_util::FutureExt;
 use parking_lot::Mutex;
 use russh::{
@@ -67,6 +67,7 @@ struct Observed {
     next_file_read: Option<&'static str>,
     fail_next_listing: bool,
     link_stats: Vec<String>,
+    editor_files: HashMap<String, Vec<u8>>,
 }
 type Shared = Arc<Mutex<Observed>>;
 struct Sftp {
@@ -115,6 +116,11 @@ impl russh_sftp::server::Handler for Sftp {
         })
     }
     async fn stat(&mut self, id: u32, path: String) -> Result<sftp::Attrs, StatusCode> {
+        if let Some(data) = self.observed.lock().editor_files.get(&path) {
+            let mut attrs = attributes(0o100000);
+            attrs.size = Some(data.len() as u64);
+            return Ok(sftp::Attrs { id, attrs });
+        }
         if path == "/home/test/.marisa/bin/marisa-agent" {
             return if self.observed.lock().installed {
                 Ok(sftp::Attrs {
@@ -188,9 +194,19 @@ impl russh_sftp::server::Handler for Sftp {
         &mut self,
         id: u32,
         path: String,
-        _: sftp::OpenFlags,
+        flags: sftp::OpenFlags,
         _: sftp::FileAttributes,
     ) -> Result<sftp::Handle, StatusCode> {
+        if path.starts_with("/work/.marisa-") && flags.contains(sftp::OpenFlags::EXCLUDE) {
+            self.observed
+                .lock()
+                .editor_files
+                .insert(path.clone(), Vec::new());
+            return Ok(sftp::Handle { id, handle: path });
+        }
+        if path == "/work/test.txt" && flags.contains(sftp::OpenFlags::READ) {
+            return Ok(sftp::Handle { id, handle: path });
+        }
         if !path.starts_with("/home/test/.marisa/bin/marisa-agent.") {
             return Err(StatusCode::PermissionDenied);
         }
@@ -199,13 +215,51 @@ impl russh_sftp::server::Handler for Sftp {
         observed.temporary_upload = Some(path.clone());
         Ok(sftp::Handle { id, handle: path })
     }
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        len: u32,
+    ) -> Result<sftp::Data, StatusCode> {
+        let s = self.observed.lock();
+        let file = s.editor_files.get(&handle).ok_or(StatusCode::NoSuchFile)?;
+        if offset >= file.len() as u64 {
+            return Err(StatusCode::Eof);
+        }
+        let end = (offset as usize + len as usize).min(file.len());
+        Ok(sftp::Data {
+            id,
+            data: file[offset as usize..end].to_vec(),
+        })
+    }
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: sftp::FileAttributes,
+    ) -> Result<sftp::Status, StatusCode> {
+        if !self.observed.lock().editor_files.contains_key(&path)
+            || attrs.permissions != Some(0o755)
+        {
+            return Err(StatusCode::Failure);
+        }
+        Ok(ok(id))
+    }
     async fn write(
         &mut self,
         id: u32,
-        _: String,
+        handle: String,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<sftp::Status, StatusCode> {
+        if let Some(file) = self.observed.lock().editor_files.get_mut(&handle) {
+            if offset != file.len() as u64 {
+                return Err(StatusCode::Failure);
+            }
+            file.extend(data);
+            return Ok(ok(id));
+        }
         let stall = {
             let observed = self.observed.lock();
             observed.upload_started.cancel();
@@ -387,6 +441,19 @@ impl server::Handler for Host {
                 s.eof(id)?;
                 s.close(id)?;
                 return Ok(());
+            }
+            c if c.starts_with("mv -fT -- ") => {
+                let mut s = self.observed.lock();
+                let tmp = s
+                    .editor_files
+                    .keys()
+                    .find(|k| k.starts_with("/work/.marisa-"))
+                    .context("missing editor staging file")?
+                    .clone();
+                ensure!(c == format!("mv -fT -- {} '/work/test.txt'", ssh::quote(&tmp)));
+                let data = s.editor_files.remove(&tmp).unwrap();
+                s.editor_files.insert("/work/test.txt".to_owned(), data);
+                None
             }
             "uname -s" => Some("Linux\n"),
             "uname -m" => Some("aarch64\n"),
@@ -1913,4 +1980,105 @@ async fn caller_peer_disconnect_terminates_remote_command() -> Result<()> {
         run("password", SetupFault::BashPeerDisconnect),
     )
     .await?
+}
+
+#[tokio::test]
+async fn ssh_editor_and_git_use_the_bound_transport() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(15),Box::pin(async {
+        let tmp=tempfile::tempdir()?;
+        let core=coordinator::Core::new(tmp.path().into(),tmp.path().into(),Arc::new(|_,_|Ok(())))?;
+        let (host,state,server)=unproxied_ssh_server(&core).await?;
+        let node=core.node(&host,false).await?;
+        let remote=node.remote.as_deref().unwrap();
+        let folder:models::ProjectFolder=serde_json::from_value(
+            json!({"id":"f","projectId":"p","alias":"F","locationType":"ssh","sshServerId":host,"path":"/work","description":"","createdAt":"","updatedAt":""}),
+        )?;
+    {
+        state
+            .lock()
+            .editor_files
+            .insert("/work/test.txt".to_owned(), b"original".to_vec());
+        Box::pin(crate::files::replace_text(
+            &folder,
+            "test.txt",
+            "original",
+            "新文件",
+            Some(remote),
+        ))
+        .await?;
+        assert!(Box::pin(crate::files::replace_text(
+            &folder,
+            "test.txt",
+            "original",
+            "stale",
+            Some(remote)
+        ))
+        .await
+        .is_err());
+        let obs = state.lock();
+        assert_eq!(obs.editor_files.len(), 1);
+        assert_eq!(obs.editor_files["/work/test.txt"], "新文件".as_bytes());
+    }
+
+        #[cfg(unix)]
+        Box::pin(ssh_git_operations(remote,folder,tmp.path())).await?;
+        core.shutdown().await;
+        check_fixture_disconnect(server.await?)?;
+        Ok(())
+    })).await?
+}
+
+#[cfg(unix)]
+async fn ssh_git_operations(
+    remote: &ssh::Remote,
+    mut folder: models::ProjectFolder,
+    root: &std::path::Path,
+) -> Result<()> {
+    let dir = root.join("remote 'repo");
+    std::fs::create_dir(&dir)?;
+    let git = |args: &[&str]| -> Result<()> {
+        let result = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(())
+    };
+    git(&["init", "-q", "-b", "main"])?;
+    git(&["commit", "--allow-empty", "-qm", "seed"])?;
+    let name = "task's notes";
+    std::fs::write(dir.join(name), "test")?;
+    folder.path = dir.to_str().unwrap().into();
+    let repo = crate::git::Repository::new(&folder, Some(remote));
+    Box::pin(repo.operate(&json!({"action":"stage","path":name}))).await?;
+    assert!(repo
+        .summary()
+        .await?
+        .files
+        .iter()
+        .any(|entry| entry.path == name && entry.staged));
+    Box::pin(repo.operate(&json!({"action":"unstage","path":name}))).await?;
+    assert!(repo
+        .summary()
+        .await?
+        .files
+        .iter()
+        .any(|entry| entry.path == name && !entry.staged));
+    let tree = repo.new_tree("marisa/remote-test", true).await?;
+    assert!(repo.trees().await?.iter().any(|t| t["path"] == tree));
+    Box::pin(repo.operate(&json!({"action":"removeWorktree","path":tree}))).await?;
+
+    Ok(())
 }

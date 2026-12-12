@@ -357,8 +357,13 @@ pub(crate) struct OutputTail {
     truncated: bool,
 }
 
+// Scope the observer to one invocation on local, Windows and SSH transports.
+pub(crate) type Observer = std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>;
+tokio::task_local! { pub(crate) static OBSERVER: Observer; }
+
 impl OutputTail {
     pub fn push(&mut self, chunk: &[u8]) {
+        let _ = OBSERVER.try_with(|on_chunk| on_chunk(chunk));
         let excess = (self.bytes.len() + chunk.len()).saturating_sub(OUTPUT_LIMIT);
         self.truncated |= excess > 0;
         self.bytes.drain(..excess.min(self.bytes.len()));

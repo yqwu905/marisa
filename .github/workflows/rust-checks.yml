@@ -84,7 +84,11 @@ jobs:
 
       - name: Native Rust tests
         working-directory: apps/desktop/src-tauri
-        run: cargo test --locked
+        shell: bash
+        run: |
+          # Leave CPU time for the child processes and SSH fixture servers.
+          if [[ "$RUNNER_OS" == Windows ]]; then export RUST_TEST_THREADS=3; fi
+          cargo test --locked
 
   # Run Clippy in parallel on Apple Silicon. Time-sensitive process and SSH
   # tests still execute on native Intel hardware in the matrix above.

@@ -224,7 +224,7 @@ jobs:
       matrix:
         include:
           - platform: windows-x64
-            runner: windows-latest
+            runner: windows-2025
             agent: windows-x64
             assets: |
               apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
@@ -286,9 +286,15 @@ jobs:
           workspaces: apps/desktop/src-tauri -> target
 
       - name: Install dependencies and build shared contracts
+        shell: bash
         run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc &
+            fetch=$!
+          fi
           pnpm install --frozen-lockfile
           pnpm --filter @marisa/shared build
+          if [[ "$RUNNER_OS" == Windows ]]; then wait "$fetch"; fi
 
       - name: Compile local agent
         if: runner.os != 'Linux' && matrix.platform != 'macos-x64'
@@ -346,7 +352,9 @@ jobs:
         working-directory: apps/desktop
         run: |
           config=src-tauri/tauri.release.json
-          CARGO_BUILD_JOBS=5 pnpm tauri build --config "$config" --no-bundle -- --locked
+          # tauri-codegen 2.8 selects Brotli quality 2 instead of 9 with debug
+          # assertions. Scope this to the build-time asset encoder only.
+          pnpm tauri build --config "$config" --no-bundle -- --locked --config profile.release.package.tauri-codegen.debug-assertions=true
           # Each Tauri bundler patches the executable with its own bundle type.
           target=x86_64-pc-windows-msvc
           release=src-tauri/target/release

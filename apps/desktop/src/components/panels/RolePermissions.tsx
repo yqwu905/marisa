@@ -80,7 +80,7 @@ export default function RolePermissions({
   const [query, filter] = useState("");
   if (typeof model === "string")
     return (
-      <div role="alert" className="wb-error">
+      <div role="alert" className="pane-error">
         {model}
       </div>
     );
@@ -91,11 +91,11 @@ export default function RolePermissions({
   const name = query.trim();
   const add = name.startsWith("mcp__") && valid.test(name) && !extra.includes(name);
   return (
-    <section className="wb-stack wb-fill">
-      <div className="wb-row">
+    <section className="pane-stack pane-fill">
+      <div className="pane-row">
         <select
           aria-label="工具策略"
-          className="wb-input pr-7"
+          className="pane-input pr-7"
           value={allow ? "selected" : "all"}
           onChange={(e) => save(e.target.value === "selected" ? [] : null, deny)}
         >
@@ -105,14 +105,14 @@ export default function RolePermissions({
         <input
           type="search"
           aria-label="筛选工具"
-          className="wb-input wb-fill"
+          className="pane-input pane-fill"
           value={query}
           onChange={(e) => filter(e.target.value)}
           placeholder="工具名"
         />
         {add && (
           <button
-            className="wb-btn"
+            className="pane-btn"
             onClick={() => (allow ? save([...allow, name], deny) : save(null, [...deny, name]))}
           >
             <Plus size={14} />
@@ -120,9 +120,9 @@ export default function RolePermissions({
           </button>
         )}
       </div>
-      <div className="wb-fill overflow-auto wb-card">
-        <div className="wb-row wb-sub">
-          <span className="wb-fill">工具</span>
+      <div className="pane-fill overflow-auto pane-card">
+        <div className="pane-row pane-sub">
+          <span className="pane-fill">工具</span>
           {allow && <span className="w-12 text-center">允许</span>}
           <span className="w-12 text-center">禁用</span>
         </div>
@@ -131,10 +131,10 @@ export default function RolePermissions({
           return (
             filtered.length > 0 && (
               <div key={group}>
-                <div className="wb-sub my-2 border-b border-[var(--border)] pb-1">{group}</div>
+                <div className="pane-sub my-2 border-b border-[var(--border)] pb-1">{group}</div>
                 {filtered.map((n) => (
-                  <div key={n} className="wb-row rounded px-0 py-1 hover:bg-[var(--surface-hover)]">
-                    <span title={n} className="wb-fill truncate font-mono-code text-xs">
+                  <div key={n} className="pane-row rounded px-0 py-1 hover:bg-[var(--surface-hover)]">
+                    <span title={n} className="pane-fill truncate font-mono-code text-xs">
                       {n}
                     </span>
                     {allow && (

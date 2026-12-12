@@ -7,19 +7,22 @@ import { useAction, useQuery, Notice, type Context } from "./shared";
 const RolePermissions = lazy(() => import("./RolePermissions"));
 const template =
   "---\nname: reviewer\ndescription: 代码审查\ntools: [read, grep, find, ls, memory_search, memory_read, project_get, folder_list]\ndisallowedTools: [bash, write, edit]\n---\n审查代码，按严重程度列出问题、证据与建议。";
-export function Roles({ ctx, dirtyChanged }: { ctx: Context; dirtyChanged: (dirty: boolean) => void }) {
-  const [file, select] = useState<RoleFile | null>(null);
+export function Roles({ ctx }: { ctx: Context }) {
+  const [file, select] = useState<RoleFile | null>(ctx.drafts.role?.file ?? null);
   const [permissions, showPermissions] = useState(false);
-  const [source, setSource] = useState(template);
+  const [source, setSource] = useState(ctx.drafts.role?.source ?? template);
   const [next, confirm] = useState<{ file: RoleFile | null } | null>(null);
   const dirty = source !== (file?.content ?? template);
   useEffect(() => {
-    dirtyChanged(dirty);
-    return () => dirtyChanged(false);
-  }, [dirty, dirtyChanged]);
+    ctx.drafts.role = dirty ? { file, source } : undefined;
+  }, [ctx.drafts, dirty, source, file]);
   const [folderId, setFolder] = useState(ctx.folder?.id ?? "");
   const [remove, setRemove] = useState(false);
   const [isolate, setIsolate] = useState(false);
+  useEffect(() => {
+    setFolder(ctx.folder?.id ?? "");
+    setIsolate(false);
+  }, [ctx.project?.id]);
   const q = useQuery(() => invokeCmd("manage_roles", { input: { action: "list" } }), "roles");
   const action = useAction();
   const load = (f: RoleFile | null) => {
@@ -67,50 +70,50 @@ export function Roles({ ctx, dirtyChanged }: { ctx: Context; dirtyChanged: (dirt
       ctx.openSession(session.projectId, session.id);
     });
   return (
-    <div className="wb-stack h-full">
-      <div className="wb-row">
-        <span className="wb-fill font-mono-code text-xs">~/.marisa/agents/</span>
-        <button className="wb-btn" disabled={action.busy} onClick={() => choose(null)}>
+    <div className="pane-stack h-full">
+      <div className="pane-row">
+        <span className="pane-fill font-mono-code text-xs">~/.marisa/agents/</span>
+        <button className="pane-btn" disabled={action.busy} onClick={() => choose(null)}>
           <Plus size={15} />
           新建角色
         </button>
       </div>
       <Notice error={q.error || action.error} loading={q.loading} />
       {next && (
-        <div className="wb-row">
-          <span className="wb-fill">尚未保存</span>
-          <button className="wb-btn" onClick={() => confirm(null)}>
+        <div className="pane-row">
+          <span className="pane-fill">尚未保存</span>
+          <button className="pane-btn" onClick={() => confirm(null)}>
             取消
           </button>
-          <button className="wb-btn danger" onClick={() => load(next.file)}>
+          <button className="pane-btn danger" onClick={() => load(next.file)}>
             放弃更改
           </button>
         </div>
       )}
-      <div className="wb-split wb-fill">
-        <div className="wb-list overflow-auto">
+      <div className="pane-split pane-fill">
+        <div className="pane-list overflow-auto">
           {q.data?.map((f) => (
             <button
-              className="wb-card"
+              className="pane-card"
               key={f.name}
               aria-pressed={file?.name === f.name}
               disabled={action.busy}
               onClick={() => choose(f)}
             >
               <strong>{f.name}</strong>
-              <div className="wb-sub">{f.error || f.role?.description}</div>
+              <div className="pane-sub">{f.error || f.role?.description}</div>
             </button>
           ))}
         </div>
-        <fieldset className="wb-stack min-h-0" disabled={action.busy}>
-          <div className="wb-row flex-wrap">
-            <span className="wb-fill font-mono-code truncate">{name}.md</span>
-            <button className="wb-btn" onClick={() => showPermissions(!permissions)}>
+        <fieldset className="pane-stack min-h-0" disabled={action.busy}>
+          <div className="pane-row flex-wrap">
+            <span className="pane-fill font-mono-code truncate">{name}.md</span>
+            <button className="pane-btn" onClick={() => showPermissions(!permissions)}>
               {permissions ? "角色源码" : "工具权限"}
             </button>
             {file && (
               <button
-                className="wb-btn danger"
+                className="pane-btn danger"
                 title="删除角色"
                 onClick={() =>
                   remove
@@ -128,7 +131,7 @@ export function Roles({ ctx, dirtyChanged }: { ctx: Context; dirtyChanged: (dirt
                 {remove && "确认删除"}
               </button>
             )}
-            <button className="wb-btn" disabled={!name || source === file?.content} onClick={save}>
+            <button className="pane-btn" disabled={!name || source === file?.content} onClick={save}>
               <Save size={14} />
               保存
             </button>
@@ -139,7 +142,7 @@ export function Roles({ ctx, dirtyChanged }: { ctx: Context; dirtyChanged: (dirt
             </Suspense>
           ) : (
             <textarea
-              className="wb-input wb-fill font-mono-code resize-none"
+              className="pane-input pane-fill font-mono-code resize-none"
               spellCheck={false}
               aria-label="角色文件"
               value={source}
@@ -147,51 +150,57 @@ export function Roles({ ctx, dirtyChanged }: { ctx: Context; dirtyChanged: (dirt
             />
           )}
           {!permissions && !dirty && file?.role && (
-            <div className="wb-row flex-wrap max-h-24 overflow-auto">
-              {file.role.tools?.length === 0 && <span className="wb-tag">无工具</span>}
+            <div className="pane-row flex-wrap max-h-24 overflow-auto">
+              {file.role.tools?.length === 0 && <span className="pane-tag">无工具</span>}
               {[...new Set(file.role.tools ?? ["继承工具"])]
                 .filter((t) => !file.role?.disallowedTools?.includes(t))
                 .map((t) => (
-                  <span className="wb-tag" key={t}>
+                  <span className="pane-tag" key={t}>
                     {t}
                   </span>
                 ))}
               {[...new Set(file.role.disallowedTools)].map((t) => (
-                <span className="wb-tag line-through" key={"deny" + t}>
+                <span className="pane-tag line-through" key={"deny" + t}>
                   {t}
                 </span>
               ))}
             </div>
           )}
-          <div className="wb-row flex-wrap">
-            <select
-              aria-label="角色工作目录"
-              className="wb-input pr-7 wb-fill"
-              value={folderId}
-              onChange={(e) => setFolder(e.target.value)}
-            >
-              <option value="">项目协调器</option>
-              {ctx.folders.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.alias}
-                </option>
-              ))}
-            </select>
-            {folderId && (
-              <label className="wb-row">
-                <input type="checkbox" checked={isolate} onChange={(e) => setIsolate(e.target.checked)} />
-                独立工作树
-              </label>
-            )}
-            <button
-              className="wb-btn primary"
-              disabled={!file?.role || source !== file.content}
-              onClick={launch}
-            >
-              <Play size={14} />
-              新建会话
-            </button>
-          </div>
+          {ctx.project && (
+            <div className="pane-row flex-wrap">
+              <select
+                aria-label="角色工作目录"
+                className="pane-input pr-7 pane-fill"
+                value={folderId}
+                onChange={(e) => setFolder(e.target.value)}
+              >
+                <option value="">项目协调器</option>
+                {ctx.folders.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.alias}
+                  </option>
+                ))}
+              </select>
+              {folderId && (
+                <label className="pane-row">
+                  <input
+                    type="checkbox"
+                    checked={isolate}
+                    onChange={(e) => setIsolate(e.target.checked)}
+                  />
+                  独立工作树
+                </label>
+              )}
+              <button
+                className="pane-btn primary"
+                disabled={!file?.role || source !== file.content}
+                onClick={launch}
+              >
+                <Play size={14} />
+                新建会话
+              </button>
+            </div>
+          )}
         </fieldset>
       </div>
     </div>

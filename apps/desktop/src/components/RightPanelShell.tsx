@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import {
   ArrowUpRight,
+  UserRoundCog,
   Laptop,
   Maximize2,
   Plus,
@@ -33,10 +34,7 @@ import type {
   WorkspacePathSearchKind,
   WorkspacePathSearchResult,
 } from "@marisa/shared";
-import type {
-  ForkSessionRequest,
-  LiveStreamingSpeed,
-} from "../state/useMarisaStore";
+import type { ForkSessionRequest, LiveStreamingSpeed } from "../state/useMarisaStore";
 import type { ModelOption } from "../lib/modelOptions";
 import type { RightPanelId, TerminalInstance } from "../lib/rightPanel";
 import type { ComposerDraft } from "../lib/composer";
@@ -46,21 +44,69 @@ import { TaskBoardPanel } from "./TaskBoardPanel";
 import { MemoryPanel } from "./MemoryPanel";
 import { FileTreePanel } from "./FileTreePanel";
 import { TerminalDockPanel } from "./TerminalDockPanel";
+import { GitControls } from "./panels/Git";
 import { GitDiffPanel } from "./GitDiffPanel";
 import { SideChatPanel } from "./SideChatPanel";
 import { SubagentDetailPanel } from "./SubagentDetailPanel";
+
+import type { Context } from "./panels/shared";
+import { Topology } from "./panels/Topology";
+import { Activity } from "./panels/Activity";
+import { Background } from "./panels/Background";
+import { Artifacts } from "./panels/Artifacts";
+import { Schedules } from "./panels/Schedules";
+
+function ViewSwitch({
+  label,
+  options,
+  second,
+  change,
+}: {
+  label: string;
+  options: [string, string];
+  second: boolean;
+  change: (second: boolean) => void;
+}) {
+  return (
+    <div className="panel-switch flex" role="group" aria-label={label}>
+      {options.map((title, i) => (
+        <button
+          key={title}
+          type="button"
+          aria-pressed={second === (i === 1)}
+          onClick={() => {
+            if (second !== (i === 1)) change(i === 1);
+          }}
+        >
+          {title}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 const PANEL_TITLES: Record<RightPanelId, string> = {
   tasks: "任务",
   terminal: "终端",
   files: "文件目录",
-  diff: "Git Diff",
+  diff: "Git",
   sidechat: "Side Chat",
-  memory: "Memory",
+  memory: "记忆",
+  schedules: "定时任务",
+  artifacts: "产物",
   subagent: "子 Agent",
 };
 
 interface RightPanelShellProps {
+  ctx: Context;
+  agentView: "topology" | "list";
+  onAgentView: (mode: "topology" | "list") => void;
+  onManageRoles: () => void;
+  jobTarget: { id?: string } | null;
+  onTerminalView: (background: boolean) => void;
+  writes: boolean;
+  showWrites: (show: boolean) => void;
+  artifactTarget?: { id: string; version: number };
   visible: boolean;
   activePanel: RightPanelId;
   project: Project | null;
@@ -82,13 +128,6 @@ interface RightPanelShellProps {
 
   // Memory
   memoryFiles: MemoryFileEntry[];
-  onReadMemoryFile: (projectId: string, path: string) => Promise<string>;
-  onWriteMemoryFile: (
-    projectId: string,
-    path: string,
-    content: string
-  ) => Promise<void>;
-  onDeleteMemoryFile: (projectId: string, path: string) => Promise<void>;
 
   // Files
   filesRefreshNonce: number;
@@ -170,9 +209,7 @@ interface RightPanelShellProps {
   serverMap: ReadonlyMap<string, SshServer>;
   onSelectSubagent: (subSessionId: string) => void;
   onLoadSessionTodos: (sessionId: string) => Promise<void>;
-  onLoadSessionTokenStats: (
-    sessionId: string
-  ) => Promise<SessionTokenStats | null>;
+  onLoadSessionTokenStats: (sessionId: string) => Promise<SessionTokenStats | null>;
   onSendSubagentPrompt: (
     sessionId: string,
     text: string,
@@ -197,6 +234,15 @@ interface RightPanelShellProps {
 }
 
 export const RightPanelShell: React.FC<RightPanelShellProps> = ({
+  ctx,
+  agentView,
+  onAgentView,
+  onManageRoles,
+  jobTarget,
+  onTerminalView,
+  writes,
+  showWrites,
+  artifactTarget,
   visible,
   activePanel,
   project,
@@ -214,9 +260,6 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
   onLaunchTaskSession,
   onOpenFullTasksBoard,
   memoryFiles,
-  onReadMemoryFile,
-  onWriteMemoryFile,
-  onDeleteMemoryFile,
   filesRefreshNonce,
   onRefreshFiles,
   onPopoutFile,
@@ -274,10 +317,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
   onRespondQuestion,
   onRespondApproval,
 }) => {
-  const serverById = useMemo(
-    () => new Map(servers.map((s) => [s.id, s])),
-    [servers]
-  );
+  const serverById = useMemo(() => new Map(servers.map((s) => [s.id, s])), [servers]);
 
   const folderOptions = useMemo(
     () =>
@@ -286,10 +326,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
         return {
           value: f.id,
           label: f.alias,
-          title:
-            f.locationType === "ssh"
-              ? `${srv?.name ?? "SSH"} · ${f.path}`
-              : f.path,
+          title: f.locationType === "ssh" ? `${srv?.name ?? "SSH"} · ${f.path}` : f.path,
           icon:
             f.locationType === "ssh" ? (
               <Server className="h-3 w-3 shrink-0 text-[var(--info)]" />
@@ -301,25 +338,19 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
     [folders, serverById]
   );
 
+  const [dirtyArtifact, setDirtyArtifact] = useState(false);
+  const [dirtyMemory, setDirtyMemory] = useState(false);
+  const background = !!jobTarget;
+  const active = (id: RightPanelId) => visible && activePanel === id;
   const showFolderPicker =
-    (activePanel === "files" ||
-      activePanel === "diff" ||
-      activePanel === "terminal") &&
+    (activePanel === "files" || activePanel === "diff" || (activePanel === "terminal" && !background)) &&
     folders.length > 0 &&
     Boolean(targetFolder);
 
-  const [promotingSideChatIds, setPromotingSideChatIds] = useState<Set<string>>(
-    () => new Set()
-  );
+  const [promotingSideChatIds, setPromotingSideChatIds] = useState<Set<string>>(() => new Set());
   const activeSideChat =
-    (activeSideChatId
-      ? sideChats.find((s) => s.id === activeSideChatId)
-      : null) ??
-    sideChats[0] ??
-    null;
-  const promotingActiveSideChat = Boolean(
-    activeSideChat && promotingSideChatIds.has(activeSideChat.id)
-  );
+    (activeSideChatId ? sideChats.find((s) => s.id === activeSideChatId) : null) ?? sideChats[0] ?? null;
+  const promotingActiveSideChat = Boolean(activeSideChat && promotingSideChatIds.has(activeSideChat.id));
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col">
@@ -342,6 +373,14 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
             />
           )}
 
+          {activePanel === "subagent" && (
+            <ViewSwitch
+              label="子 Agent 视图"
+              options={["列表", "拓扑"]}
+              second={agentView === "topology"}
+              change={(tree) => onAgentView(tree ? "topology" : "list")}
+            />
+          )}
           {activePanel === "sidechat" && (
             <span className="shrink-0 rounded-[4px] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--fg-3)]">
               只读
@@ -350,6 +389,16 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {activePanel === "subagent" && (
+            <button
+              title="Agent 角色"
+              aria-label="Agent 角色"
+              onClick={onManageRoles}
+              className="orca-icon-btn h-6.5 w-6.5"
+            >
+              <UserRoundCog className="h-3.5 w-3.5" />
+            </button>
+          )}
           {activePanel === "tasks" && (
             <button
               type="button"
@@ -362,7 +411,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
             </button>
           )}
 
-          {activePanel === "terminal" && targetFolder && (
+          {activePanel === "terminal" && !background && targetFolder && (
             <button
               type="button"
               onClick={() => onCreateTerminal(targetFolder)}
@@ -374,7 +423,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
             </button>
           )}
 
-          {activePanel === "files" && targetFolder && (
+          {activePanel === "files" && !writes && targetFolder && (
             <button
               type="button"
               onClick={onRefreshFiles}
@@ -395,9 +444,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
                 aria-label="刷新"
                 className="orca-icon-btn h-6.5 w-6.5"
               >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${gitLoading ? "animate-spin" : ""}`}
-                />
+                <RefreshCw className={`h-3.5 w-3.5 ${gitLoading ? "animate-spin" : ""}`} />
               </button>
               <button
                 type="button"
@@ -453,9 +500,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      void onDeleteSideChat(activeSideChat.id).catch(() => {})
-                    }
+                    onClick={() => void onDeleteSideChat(activeSideChat.id).catch(() => {})}
                     title="删除"
                     aria-label="删除"
                     className="orca-icon-btn h-6.5 w-6.5 hover:text-[var(--danger)]"
@@ -479,14 +524,31 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
         </div>
       </div>
 
+      {activePanel === "files" && (
+        <div className="shrink-0 px-2.5 pt-2">
+          <ViewSwitch
+            label="文件视图"
+            options={["目录", "文件写入"]}
+            second={writes}
+            change={showWrites}
+          />
+        </div>
+      )}
+      {activePanel === "terminal" && (
+        <div className="shrink-0 px-2.5 pt-2">
+          <ViewSwitch
+            label="终端视图"
+            options={["终端", "后台任务"]}
+            second={background}
+            change={onTerminalView}
+          />
+        </div>
+      )}
+
       {/* Keep-Alive Panel Body */}
       <div className="relative min-h-0 flex-1">
         {/* Tasks */}
-        <div
-          className={
-            activePanel === "tasks" ? "flex h-full min-h-0 flex-col" : "hidden"
-          }
-        >
+        <div className={activePanel === "tasks" ? "flex h-full min-h-0 flex-col" : "hidden"}>
           {project ? (
             <TaskBoardPanel
               variant="drawer"
@@ -510,28 +572,48 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
         {/* Terminal (always stays mounted so PTYs persist when switching views or collapsing) */}
         <div
           className={
-            activePanel === "terminal"
-              ? "flex h-full min-h-0 flex-col"
-              : "hidden"
+            activePanel === "terminal" && !background ? "flex h-full min-h-0 flex-col" : "hidden"
           }
         >
           <TerminalDockPanel
             terminals={terminals}
             activeTerminalId={activeTerminalId}
             targetFolder={targetFolder}
-            visible={visible && activePanel === "terminal"}
+            visible={active("terminal") && !background}
             onSelectTerminal={onSelectTerminal}
             onCreateTerminal={onCreateTerminal}
             onCloseTerminal={onCloseTerminal}
           />
         </div>
 
+        {active("terminal") && background && project && (
+          <div className="pane panel-body">
+            <Background key={project.id} ctx={ctx} initial={jobTarget.id} />
+          </div>
+        )}
+        {active("files") && writes && project && (
+          <div className="pane panel-body">
+            <Activity key={project.id} ctx={ctx} onOpenFile={onPopoutFile} />
+          </div>
+        )}
+        {active("schedules") && project && (
+          <div className="pane panel-body">
+            <Schedules key={project.id} ctx={ctx} />
+          </div>
+        )}
+        {project && (active("artifacts") || dirtyArtifact) && (
+          <div className="pane panel-body" hidden={!active("artifacts")}>
+            <Artifacts
+              key={project.id}
+              ctx={ctx}
+              initial={artifactTarget}
+              dirtyChanged={setDirtyArtifact}
+            />
+          </div>
+        )}
+
         {/* File Tree */}
-        <div
-          className={
-            activePanel === "files" ? "flex h-full min-h-0 flex-col" : "hidden"
-          }
-        >
+        <div className={activePanel === "files" && !writes ? "flex h-full min-h-0 flex-col" : "hidden"}>
           <FileTreePanel
             folder={targetFolder}
             refreshNonce={filesRefreshNonce}
@@ -540,31 +622,35 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
         </div>
 
         {/* Git Diff */}
-        <div
-          className={
-            activePanel === "diff" ? "flex h-full min-h-0 flex-col" : "hidden"
-          }
-        >
-          <GitDiffPanel
-            folder={targetFolder}
+        <div className={activePanel === "diff" ? "flex h-full min-h-0 flex-col" : "hidden"}>
+          <GitControls
+            key={targetFolder?.id}
+            ctx={ctx}
+            folderId={targetFolder?.id ?? ""}
+            visible={active("diff")}
             summary={gitSummary}
-            summaryFolderKey={gitSummaryFolderKey}
-            loading={gitLoading}
-            error={gitError}
             refreshEpoch={gitRefreshEpoch}
-            onRefresh={onRefreshGit}
-            onPopoutFile={onPopoutFile}
-          />
+            refresh={onRefreshGit}
+          >
+            {(setStaged, busy) => (
+              <GitDiffPanel
+                setStaged={setStaged}
+                busy={busy}
+                folder={targetFolder}
+                summary={gitSummary}
+                summaryFolderKey={gitSummaryFolderKey}
+                loading={gitLoading}
+                error={gitError}
+                refreshEpoch={gitRefreshEpoch}
+                onRefresh={onRefreshGit}
+                onPopoutFile={onPopoutFile}
+              />
+            )}
+          </GitControls>
         </div>
 
         {/* Side Chat (/btw) */}
-        <div
-          className={
-            activePanel === "sidechat"
-              ? "flex h-full min-h-0 flex-col"
-              : "hidden"
-          }
-        >
+        <div className={activePanel === "sidechat" ? "flex h-full min-h-0 flex-col" : "hidden"}>
           <SideChatPanel
             mainSession={mainSession}
             projectSessions={projectSessions}
@@ -599,32 +685,22 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
           />
         </div>
 
-        {/* Memory */}
-        <div
-          className={
-            activePanel === "memory" ? "flex h-full min-h-0 flex-col" : "hidden"
-          }
-        >
-          {project ? (
-            <MemoryPanel
-              key={project.id}
-              projectId={project.id}
-              files={memoryFiles}
-              hideTitle
-              onReadFile={onReadMemoryFile}
-              onWriteFile={onWriteMemoryFile}
-              onDeleteFile={onDeleteMemoryFile}
-            />
-          ) : (
-            <div className="flex h-full items-center justify-center text-[12px] text-[var(--fg-3)]">
-              无项目
-            </div>
-          )}
-        </div>
+        {project && (active("memory") || dirtyMemory) && (
+          <div className="pane panel-body" hidden={!active("memory")}>
+            <MemoryPanel key={project.id} ctx={ctx} files={memoryFiles} dirtyChanged={setDirtyMemory} />
+          </div>
+        )}
 
-        {/* Subagent Detail */}
+        {active("subagent") && agentView === "topology" && (
+          <div className="pane panel-body">
+            <Topology key={mainSession?.id} ctx={ctx} />
+          </div>
+        )}
+        {active("subagent") && agentView === "list" && !selectedSubagentRun && (
+          <div className="pane-empty text-xs">暂无子 Agent</div>
+        )}
         {activePanel === "subagent" && selectedSubagentRun && (
-          <div className="flex h-full min-h-0 flex-col">
+          <div className={agentView === "list" ? "flex h-full min-h-0 flex-col" : "hidden"}>
             <SubagentDetailPanel
               runs={subagentRuns}
               selectedRun={selectedSubagentRun}

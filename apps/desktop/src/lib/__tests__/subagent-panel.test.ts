@@ -352,7 +352,7 @@ describe("SubagentFloatingWindow", () => {
   it("renders nothing when there are no subagents", () => {
     const html = renderToStaticMarkup(
       React.createElement(SubagentFloatingWindow, {
-        sessionId: "root-1",
+        session: makeSession("root-1", { scope: "project" }),
         runs: [],
         selectedSubagentId: null,
         folderMap,
@@ -399,7 +399,7 @@ describe("SubagentFloatingWindow", () => {
 
     const html = renderToStaticMarkup(
       React.createElement(SubagentFloatingWindow, {
-        sessionId: "root-1",
+        session: makeSession("root-1", { scope: "project" }),
         runs: [
           { run: runA, depth: 0, parentSessionId: "root-1" },
           { run: runB, depth: 1, parentSessionId: "sub-a" },
@@ -426,6 +426,7 @@ describe("SubagentFloatingWindow", () => {
       })
     );
 
+    expect(html).toContain('aria-label="切换到拓扑"');
     // Required 4 fields
     expect(html).toContain("修复前端布局");
     expect(html).toContain("运行中");

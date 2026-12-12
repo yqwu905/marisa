@@ -7,6 +7,8 @@ export type RightPanelId =
   | "diff"
   | "sidechat"
   | "memory"
+  | "schedules"
+  | "artifacts"
   | "subagent";
 
 export const RIGHT_PANEL_IDS: readonly RightPanelId[] = [
@@ -16,6 +18,8 @@ export const RIGHT_PANEL_IDS: readonly RightPanelId[] = [
   "diff",
   "sidechat",
   "memory",
+  "schedules",
+  "artifacts",
 ] as const;
 
 export type CenterPopoutTab =

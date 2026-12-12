@@ -1,7 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentSessionRecord, Project, ProjectFolder, SshServer } from "@marisa/shared";
 
+// Drafts live only for the lifetime of the window. Project-scoped keys prevent
+// restoring an unsaved document into another project's editor.
+export class PanelDrafts {
+  role?: { file: import("@marisa/shared").RoleFile | null; source: string };
+  memory = new Map<
+    string,
+    { server: string; path: string; body: string; saved: string | null; creating: boolean }
+  >();
+  artifacts = new Map<string, import("./Artifacts").ArtifactDraft>();
+}
+
 export interface Context {
+  drafts: PanelDrafts;
   project: Project | null;
   projects: Project[];
   session: AgentSessionRecord | null;
@@ -15,18 +27,21 @@ export interface Context {
 }
 
 export function useQuery<T>(fetchData: () => Promise<T>, key: string, delay = 0, poll = 0) {
-  const [data, set] = useState<T>();
+  const [result, set] = useState<{ key: string; data: T }>();
   const [error, report] = useState("");
   const [loading, setLoading] = useState(true);
   const request = useRef(0);
+  const currentKey = useRef(key);
+  currentKey.current = key;
   const latest = useRef(fetchData);
   latest.current = fetchData;
   const reload = useCallback(async () => {
     const n = ++request.current;
+    const requestedKey = currentKey.current;
     try {
       const result = await latest.current();
       if (request.current === n) {
-        set(result);
+        set({ key: requestedKey, data: result });
         report("");
       }
     } catch (e) {
@@ -52,7 +67,7 @@ export function useQuery<T>(fetchData: () => Promise<T>, key: string, delay = 0,
       clearTimeout(id);
     };
   }, [key, delay, poll, reload]);
-  return { data, error, loading, reload };
+  return { data: result?.key === key ? result.data : undefined, error, loading, reload };
 }
 
 export function useAction() {
@@ -87,13 +102,13 @@ export function Notice({
 }) {
   if (error)
     return (
-      <div role="alert" className="wb-error">
+      <div role="alert" className="pane-error">
         {error}
       </div>
     );
   if (!loading && !empty) return null;
   return (
-    <div role="status" className="wb-empty">
+    <div role="status" className="pane-empty">
       {loading ? "加载中…" : "暂无记录"}
     </div>
   );

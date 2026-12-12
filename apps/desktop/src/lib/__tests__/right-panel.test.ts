@@ -1,3 +1,6 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { RightPanelTriggerBar } from "../../components/RightPanelTriggerBar";
 import { describe, expect, it } from "vitest";
 import type { AgentSessionRecord, FileEntry, ProjectFolder } from "@marisa/shared";
 import {
@@ -472,6 +475,27 @@ describe("rightPanel helpers", () => {
     expect(nextTerminalLabel([list[1]], f1)).toBe("web #1");
   });
 
+  it("keeps Git, memory, schedules, artifacts and agents accessible without active runs", () => {
+    const html = renderToStaticMarkup(
+      createElement(RightPanelTriggerBar, {
+        open: true,
+        activePanel: "artifacts",
+        taskCount: 0,
+        terminalCount: 0,
+        gitDirtyCount: 0,
+        sideChatCount: 0,
+        sideChatRunning: false,
+        memoryCount: 0,
+        onSelectPanel: () => {},
+      })
+    );
+    for (const title of ["文件目录", "Git", "记忆", "定时任务", "产物", "子 Agent"]) {
+      expect(html).toContain(`aria-label="${title}"`);
+    }
+    expect(html).toContain('aria-label="产物" aria-pressed="true"');
+    expect(html).not.toContain("工作台");
+  });
+
   it("persists and restores right panel state safely", () => {
     const map = new Map<string, string>();
     const storage = {
@@ -493,6 +517,11 @@ describe("rightPanel helpers", () => {
       panel: "sidechat",
     });
 
+    for (const panel of ["schedules", "artifacts"] as const) {
+      writeStoredRightPanelState({ open: true, panel }, storage);
+      expect(readStoredRightPanelState(storage)).toEqual({ open: true, panel });
+    }
+    map.set(RIGHT_PANEL_STORAGE_KEYS.open, "false");
     map.set(RIGHT_PANEL_STORAGE_KEYS.active, "invalid-panel");
     expect(readStoredRightPanelState(storage)).toEqual({
       open: false,

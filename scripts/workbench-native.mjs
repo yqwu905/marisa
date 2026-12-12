@@ -99,22 +99,23 @@ try {
   await fill('[placeholder="项目名称"]', "Native");
   await click("创建");
   await wait("document.body.innerText.includes('Native')");
-  await click("工作台");
-  await wait("document.querySelector('.wb header')?.textContent.includes('Native')");
-  await click("Agent 角色", ".wb-nav");
+  await js(`document.querySelector('aside button[title="设置"]').click()`);
+  await click("Agent 角色", "nav[aria-label='设置分类']");
   const source =
     "---\nname: inspector\ndescription: Native tests\ntools: [read, grep]\n---\nReview files.";
   await fill('[aria-label="角色文件"]', source);
-  await click("保存", ".wb-content");
+  await click("保存", ".settings-module");
   await wait("document.body.innerText.includes('Native tests')");
   assert.equal(await readFile(join(home, ".marisa/agents/inspector.md"), "utf8"), source);
   await capture("role");
-  await click("产物", ".wb-nav");
+  await js(`document.querySelector('[aria-label="关闭设置标签页"]').click()`);
+  await wait(`!!document.querySelector('button[aria-label="产物"]:not([disabled])')`);
+  await js(`document.querySelector('button[aria-label="产物"]').click()`);
   await fill('[aria-label="产物名称"]', "并行测试报告");
   await wait("!!document.querySelector('.cm-content')");
   const html = [
     "<!doctype html><meta charset='utf-8'><title>工作树检查</title>",
-    "<style>body{background:#f5f6fa;color:#262936;padding:32px;font:14px system-ui}main{background:white;border:1px solid #e0e4eb;border-radius:12px;padding:24px}p{display:flex;align-items:center;gap:10px;margin:14px 0}i{background:#137754;width:9px;height:9px;border-radius:50%}small{letter-spacing:.12em;color:#506070}button{background:#0a65b2;color:white;border:0;padding:9px 18px;border-radius:6px;margin-top:12px}span{color:#146c4f;margin-left:16px}</style>",
+    "<style>body{background:#f5f6fa;color:#262936;padding:clamp(6px,4vw,32px);font:14px system-ui}main{background:white;border:1px solid #e0e4eb;border-radius:12px;padding:clamp(10px,5vw,24px)}p{display:flex;align-items:center;gap:10px;margin:14px 0}i{background:#137754;width:9px;height:9px;border-radius:50%}small{letter-spacing:.12em;color:#506070}button{background:#0a65b2;color:white;border:0;padding:9px 18px;border-radius:6px;margin-top:12px}span{color:#146c4f;margin-left:16px}</style>",
     "<main><small>ATLAS / BUILD 42</small><h2>并行任务检查</h2>",
     "<p><i></i>界面回归测试</p><p><i></i>工具权限测试</p><hr style='border:1px solid #eff2f5'>",
     "<button id='demo' onclick=\"this.textContent='已验证'\">验证</button><span id='safe'></span></main>",
@@ -124,9 +125,9 @@ try {
     "document.querySelector('.cm-content').focus();document.execCommand('insertText',false,arguments[0]);",
     html
   );
-  await click("保存 *", ".wb-content");
-  await wait("document.querySelector('.wb-list').innerText.includes('并行测试报告')");
-  await click("预览", ".wb-content");
+  await click("保存 *", "aside[aria-label=右面板]");
+  await wait("document.querySelector('.pane-list').innerText.includes('并行测试报告')");
+  await click("预览", "aside[aria-label=右面板]");
   await wait("document.querySelector('iframe')?.src.startsWith('marisa-preview:')");
   const frame = await api("POST", "/element", { using: "css selector", value: "iframe" });
   await api("POST", "/frame", { id: frame });
@@ -136,9 +137,11 @@ try {
   assert.equal(await js("return document.getElementById('demo').innerText"), "已验证");
   await api("POST", "/frame", { id: null });
   await delay(600);
-  assert.ok(await js("return document.querySelector('.wb header')?.textContent.includes('Native')"));
+  assert.ok(
+    await js("return document.querySelector('aside[aria-label=右面板]')?.innerText.includes('产物')")
+  );
   await capture("interactive");
-  await click("导出", ".wb-content");
+  await click("导出", "aside[aria-label=右面板]");
   const exported = join(home, "Downloads", "并行测试报告.html");
   await until(
     () =>

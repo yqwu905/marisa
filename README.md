@@ -12,9 +12,14 @@ Multi-host Pi Agent desktop workbench built with **Tauri v2**, **Rust (`russh` /
 - **Project Tasks & Shared Memory**: Human + Agent collaborative 2-level task board (read/create/update via tools, physical delete in UI) and centralized `~/.marisa/projects/<id>/memory/` (`MEMORY.md` + topic files) shared across local and SSH sessions.
 - **Model Auto-Approve & Low-Memory Workbench**: Three approval modes (`auto`, Codex-style `smart` LLM classifier with escalation cards, `ask`), plus a lazy-loaded CodeMirror editor and embedded local/SSH PTY terminal tabs.
 
-## Agent workbench
+## Agent tools
 
-Open **工作台** in the sidebar, or press `Ctrl/Cmd + Shift + F` to search conversations. The [workbench guide](docs/agent/workbench.md) covers role files and permissions, parallel Git worktrees, file monitoring, the team tree, background jobs, recurring schedules, memory search, image attachments and versioned artifacts with an interactive HTML sandbox. See the [comparison and verification matrix](docs/workbench-comparison.md) for design references and test coverage.
+- Search titles and messages from the left sidebar with `Ctrl/Cmd + Shift + F`. Switch to **项目目录** to filter the project tree.
+- Use the list and topology toggle in **子 Agent** at the top right. Select a node to open its details.
+- In the right panel, **Git** includes changes, branches and worktrees. **文件目录** includes file activity, **记忆** searches project and server notes, and **终端** includes background jobs. **定时任务** and **产物** have their own tabs.
+- Configure **Agent 角色** and **IM 通道** in global settings. Choose a project and session to route plugin messages.
+
+The [feature guide](docs/agent/workbench.md) covers tool permissions, isolated worktrees, wake conditions, recurring schedules and interactive HTML previews. See the [comparison and verification matrix](docs/workbench-comparison.md) for design references and test coverage.
 
 ## Plugins and Agent documentation
 

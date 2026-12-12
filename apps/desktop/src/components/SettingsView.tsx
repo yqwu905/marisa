@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowUpCircle,
+  MessagesSquare,
+  UserRoundCog,
   BookOpen,
   Check,
   CheckCircle2,
@@ -79,9 +81,15 @@ import {
   type WebHostDraft,
 } from "../lib/settingsDraft";
 
-export type SettingsTabId = "general" | "models" | "agents" | "skills" | "mcp" | "plugins" | "ssh";
+import type { Context as PanelContext } from "./panels/shared";
+import { ChannelSettings } from "./panels/Channels";
+import { Roles } from "./panels/Roles";
+
+export type SettingsTabId = "general" | "models" | "agents" | "skills" | "mcp" | "plugins" | "ssh" | "roles" | "channels";
 
 interface SettingsViewProps {
+  panelContext?: PanelContext;
+  sessionsByProject?: Record<string, PanelContext["sessions"]>;
   activeTab: SettingsTabId;
   onChangeTab: (tab: SettingsTabId) => void;
   settings: AppSettings;
@@ -133,6 +141,8 @@ interface SettingsViewProps {
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
+  panelContext,
+  sessionsByProject = {},
   activeTab,
   onChangeTab,
   settings,
@@ -390,6 +400,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     { id: "general", label: "通用", icon: <Settings className="h-4 w-4" /> },
     { id: "models", label: "模型配置", icon: <Sparkles className="h-4 w-4" /> },
     { id: "agents", label: "AGENTS.md", icon: <FileText className="h-4 w-4" /> },
+    { id: "roles", label: "Agent 角色", icon: <UserRoundCog className="h-4 w-4" /> },
+    { id: "channels", label: "IM 通道", icon: <MessagesSquare className="h-4 w-4" /> },
     { id: "plugins", label: "插件", icon: <Puzzle className="h-4 w-4" /> },
     { id: "skills", label: "Skills", icon: <BookOpen className="h-4 w-4" /> },
     { id: "mcp", label: "MCP", icon: <Plug className="h-4 w-4" /> },
@@ -401,7 +413,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* Left Settings Category Nav */}
       <nav
         aria-label="设置分类"
-        className="w-44 shrink-0 space-y-1 border-r border-[var(--border)] bg-[var(--bg-drawer)] p-3"
+        className="settings-categories w-44 shrink-0 space-y-1 overflow-auto border-r border-[var(--border)] bg-[var(--bg-drawer)] p-3"
       >
         {navItems.map((item) => {
           const active = activeTab === item.id;
@@ -1070,6 +1082,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
 
         <GlobalAgentsPanel active={activeTab === "agents"} />
+
+        {panelContext && activeTab === "roles" && (
+          <div className="pane settings-module" role="region" aria-label="Agent 角色">
+            <Roles ctx={panelContext} />
+          </div>
+        )}
+        {panelContext && activeTab === "channels" && (
+          <div className="pane settings-module" role="region" aria-label="IM 通道">
+            <ChannelSettings ctx={panelContext} sessionsByProject={sessionsByProject} />
+          </div>
+        )}
 
         {activeTab === "plugins" && <PluginsPanel revision={skillsRevision} />}
 

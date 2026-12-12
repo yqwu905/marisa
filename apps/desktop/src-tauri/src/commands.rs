@@ -406,19 +406,31 @@ pub async fn send_session_prompt(
 ) -> Reply<bool> {
     let role = expected_role(expected_session_kind, &request)?;
     let behavior = streaming_behavior.as_deref();
-    Ok(if references.is_none() && skill.is_none() {
-        c.prompt(&session_id, &text, behavior, role).await?
-    } else {
-        c.prompt_with_options(
-            &session_id,
-            &text,
-            behavior,
-            role,
-            references.as_deref().unwrap_or_default(),
-            skill.as_ref(),
-        )
-        .await?
-    })
+    let images: Vec<PromptImage> = serde_json::from_value(
+        request
+            .0
+            .get("images")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    )
+    .context("invalid images")?;
+    validate_images(&images)?;
+    Ok(
+        if references.is_none() && skill.is_none() && images.is_empty() {
+            c.prompt(&session_id, &text, behavior, role).await?
+        } else {
+            c.prompt_with_options(
+                &session_id,
+                &text,
+                behavior,
+                role,
+                references.as_deref().unwrap_or_default(),
+                skill.as_ref(),
+                images,
+            )
+            .await?
+        },
+    )
 }
 #[tauri::command]
 pub async fn abort_session(c: App<'_>, session_id: String) -> Reply<bool> {
@@ -721,10 +733,15 @@ pub async fn set_plugin_enabled(
     enabled: bool,
 ) -> Reply<crate::plugins::PluginsOverview> {
     let root = c.root.clone();
+    let _lock = c.plugin_channel_lock(&id).await;
+    let plugin = id.clone();
     let result =
         tokio::task::spawn_blocking(move || crate::plugins::set_enabled(&root, &id, enabled))
             .await
             .context("Plugin settings task failed")??;
+    if !enabled {
+        c.stop_plugin_channels(&plugin);
+    }
     c.emit_state_changed(StateChangeScope::Skills, None);
     c.emit_state_changed(StateChangeScope::Mcp, None);
     Ok(result)
@@ -865,4 +882,78 @@ pub async fn test_mcp_server(
     input: TestMcpServerInput,
 ) -> Reply<McpConnectionTestResult> {
     Ok(c.test_mcp_server(input).await?)
+}
+
+#[tauri::command]
+pub async fn manage_schedules(c: App<'_>, input: Value) -> Reply<Value> {
+    Ok(c.manage_schedules(&input)?)
+}
+
+#[tauri::command]
+pub async fn search_sessions(c: App<'_>, input: Value) -> Reply<Value> {
+    let core = c.0.clone();
+    Ok(
+        tokio::task::spawn_blocking(move || core.search_sessions(&input))
+            .await
+            .context("search failed")??,
+    )
+}
+
+#[tauri::command]
+pub async fn scoped_memory(c: App<'_>, input: Value) -> Reply<Value> {
+    let core = c.0.clone();
+    Ok(
+        tokio::task::spawn_blocking(move || core.scoped_memory(&input))
+            .await
+            .context("memory operation failed")??,
+    )
+}
+
+#[tauri::command]
+pub async fn git_operation(c: App<'_>, input: Value) -> Reply<Value> {
+    Ok(Box::pin(c.git_operation(&input)).await?)
+}
+
+#[tauri::command]
+pub async fn save_text_file(c: App<'_>, input: Value) -> Reply<bool> {
+    Box::pin(c.save_text(&input)).await?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn write_activity(c: App<'_>, project_id: String) -> Reply<Value> {
+    Ok(c.write_activity(&project_id))
+}
+
+#[tauri::command]
+pub async fn manage_roles(c: App<'_>, input: Value) -> Reply<Value> {
+    Ok(crate::roles::manage(&c.root, &input)?)
+}
+
+#[tauri::command]
+pub async fn background_jobs(c: App<'_>, input: Value) -> Reply<Value> {
+    Ok(c.jobs_action(&input, None).await?)
+}
+
+#[tauri::command]
+pub async fn manage_artifacts(c: App<'_>, input: Value) -> Reply<Value> {
+    let core = c.0.clone();
+    Ok(tokio::task::spawn_blocking(move || core.artifacts(&input))
+        .await
+        .context("artifact operation failed")??)
+}
+
+#[tauri::command]
+pub async fn im_channels(c: App<'_>, input: Value) -> Reply<Value> {
+    Ok(c.im_channels(&input).await?)
+}
+
+#[tauri::command]
+pub async fn watch_writes(c: App<'_>, input: Value) -> Reply<Value> {
+    let core = c.0.clone();
+    Ok(
+        tokio::task::spawn_blocking(move || core.watch_writes(&input))
+            .await
+            .context("folder watcher failed")??,
+    )
 }

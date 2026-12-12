@@ -327,6 +327,18 @@ async fn local_file_preview_respects_folder_and_binary_limits() -> Result<()> {
     Ok(())
 }
 
+// Sidecar fixtures must not depend on the developer's Pi logins or credentials.
+pub(crate) fn offline_model(core: &coordinator::Core, model_port: u16) -> Result<String> {
+    let provider = format!("marisa-custom-{}", uuid::Uuid::new_v4());
+    let model = format!("{provider}/test");
+    core.model_settings.save(serde_json::from_value(json!({"builtinProviders":{},"customProviders":[{
+        "id":provider,"name":"Offline","enabled":true,"baseUrl":format!("http://127.0.0.1:{model_port}/v1"),
+        "maxTokensField":"max_tokens","models":[{"id":"test","name":"Offline","enabled":true,"contextWindow":131072,
+        "maxTokens":4096,"modalities":["text","image"],"thinkingLevels":["off"],"defaultThinkingLevel":"off"}]
+    }]}))?)?;
+    Ok(model)
+}
+
 // Runs only when a local Pi runtime is supplied by the enclosing workspace.
 #[tokio::test]
 #[ignore = "requires built Marisa Pi runtime or a development Node installation"]
@@ -337,6 +349,7 @@ async fn workspace_sidecar_rpc_smoke() -> Result<()> {
         Path::new(".").into(),
         Arc::new(|_, _| Ok(())),
     )?;
+    let model = offline_model(&core, 1)?;
     let models = core.models().await?;
     assert!(!models.is_empty());
     let project = core
@@ -344,7 +357,7 @@ async fn workspace_sidecar_rpc_smoke() -> Result<()> {
         .project(None, &json!({"name":"smoke"}), &ApprovalMode::Ask)?;
     let folder=core.db.folder(None,&json!({"projectId":project["id"],"alias":"work","path":root.path(),"locationType":"local"}))?;
     let session = core.db.session(
-        &json!({"projectId":project["id"],"scope":"folder","folderId":folder["id"]}),
+        &json!({"projectId":project["id"],"scope":"folder","folderId":folder["id"],"model":model}),
         None,
     )?;
     let sid = session["id"].as_str().unwrap();

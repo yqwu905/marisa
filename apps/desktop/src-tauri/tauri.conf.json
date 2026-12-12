@@ -13,13 +13,14 @@
     "windows": [
       {
         "label": "main",
+        "dragDropEnabled": false,
         "title": "Marisa",
         "width": 1280,
         "height": 820
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; frame-src 'self' marisa-preview: http://marisa-preview.localhost https://marisa-preview.localhost; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'"
     }
   },
   "bundle": {

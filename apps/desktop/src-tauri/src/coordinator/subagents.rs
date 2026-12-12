@@ -119,6 +119,9 @@ impl Core {
             None => field(p, "prompt")?,
         };
         ensure!(!prompt.trim().is_empty(), "prompt is empty");
+        let images: Vec<PromptImage> =
+            serde_json::from_value(p.get("images").cloned().unwrap_or_else(|| json!([])))?;
+        validate_images(&images)?;
         let mut config = json!({});
         if existing.is_some() {
             for key in ["model", "thinkingLevel"] {
@@ -128,6 +131,35 @@ impl Core {
             }
         }
         let permit = self.admit_work().await?;
+        if existing.is_none() {
+            if let Some(name) = p["roleName"].as_str() {
+                crate::roles::load(&self.root, name)?;
+            }
+        }
+        let isolated = if existing.is_none() && p["isolation"] == "worktree" {
+            // Check all cheap preconditions before allocating a new checkout.
+            self.check_team_recipient(parent)?;
+            let chain = self.db.lineage(pid)?;
+            ensure!(
+                chain.len() <= db::MAX_SUBAGENT_DEPTH,
+                "Maximum subagent depth reached"
+            );
+            {
+                let aborting = self.aborting.lock();
+                ensure!(
+                    chain.iter().all(|sid| !aborting.contains_key(sid)),
+                    "Session aborting"
+                );
+                Self::check_container(
+                    &self.deleting_container.lock(),
+                    field(parent, "projectId")?,
+                    parent["folderId"].as_str(),
+                )?;
+            }
+            Some(self.isolated_folder(parent, p).await?)
+        } else {
+            None
+        };
         let (child, alias, turn_lock, stop, ready, rx, cleanup) = {
             let _session = match existing {
                 Some(id) => Some(self.lock_resuming_child(id).await?),
@@ -157,8 +189,10 @@ impl Core {
                 );
                 (child, alias)
             } else {
-                let key = p["folderIdOrAlias"]
-                    .as_str()
+                let key = isolated
+                    .as_ref()
+                    .and_then(|f| f["id"].as_str())
+                    .or_else(|| p["folderIdOrAlias"].as_str())
                     .or(parent["folderId"].as_str())
                     .context("project subagent requires folderIdOrAlias")?;
                 let project = field(parent, "projectId")?;
@@ -168,7 +202,7 @@ impl Core {
                     .into_iter()
                     .find(|f| f["id"] == key || f["alias"] == key)
                     .context("folder not found")?;
-                let child = self.reserve_session(&json!({"projectId":project,"scope":"subagent","folderId":folder["id"],
+                let child = self.reserve_session(&json!({"projectId":project,"scope":"subagent","folderId":folder["id"],"roleName":p["roleName"],
                     "model":p["model"].as_str().or(parent["model"].as_str()),
                     "thinkingLevel":p["thinkingLevel"].as_str().or(parent["thinkingLevel"].as_str()),
                     "title":p["title"].as_str().or(folder["alias"].as_str()),"linkedTaskId":parent["linkedTaskId"]}), Some(pid))?;
@@ -244,7 +278,7 @@ impl Core {
                     core.config_unless_cancelled(&id, config, &stop).await?;
                 }
                 let accepted = core
-                    .prompt_admitted(&id, &prompt, mail.as_ref(), &stop, permit)
+                    .prompt_admitted(&id, &prompt, images, mail.as_ref(), &stop, permit)
                     .await?;
                 if !accepted && mail.is_some() {
                     return Ok(None);
@@ -391,7 +425,7 @@ impl Core {
     }
 
     pub async fn steer_subagent(self: &Arc<Self>, id: &str, text: &str) -> Result<bool> {
-        self.queue_subagent(id, text, "steer", None).await
+        self.queue_subagent(id, text, "steer", None, &[]).await
     }
 
     pub(super) fn active_subagent_turn(&self, id: &str) -> Option<(String, u64)> {
@@ -408,6 +442,7 @@ impl Core {
         text: &str,
         mode: &str,
         expected_turn: Option<(String, u64)>,
+        images: &[PromptImage],
     ) -> Result<bool> {
         ensure!(!text.trim().is_empty(), "expected prompt text");
         let matches_expected_turn = || {
@@ -454,6 +489,18 @@ impl Core {
         }
         let node = self.live_node(id);
         let mut params = json!({"sessionId":id,"text":text});
+        if !images.is_empty() {
+            ensure!(
+                node.as_ref()
+                    .context("subagent disconnected")?
+                    .peer
+                    .request("runtime.ping", json!({}))
+                    .await?["images"]
+                    == true,
+                "Update marisa-agent to send images"
+            );
+            params["images"] = json!(images);
+        }
         if let Some((generation, turn_id)) = expected_turn.as_ref() {
             if node
                 .as_ref()

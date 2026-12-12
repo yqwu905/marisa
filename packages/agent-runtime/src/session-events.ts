@@ -117,10 +117,23 @@ export function eventTranslator(emit: (event: SessionEventPayload) => void,
             onAssistantMessageEnd?.(m, ids.assistant);
             if (usage) onUnpersistedUsage?.(m, ids.assistant, usage);
           }
-          emit({ kind: "message_end", messageId: ids[m.role], text: textOf(m.content), thinking: textOf(m.content, "thinking") || null,
+          const images =
+            m.role === "user" && Array.isArray(m.content)
+              ? m.content.filter((i) => i.type === "image")
+              : [];
+          emit({
+            kind: "message_end",
+            messageId: ids[m.role],
+            text: textOf(m.content),
+            thinking: textOf(m.content, "thinking") || null,
+            ...(images.length ? { images } : {}),
             ...(entryId ? { entryId } : {}),
-            ...(m.role === "assistant" && (m.usage || entryId) && Number.isSafeInteger(m.timestamp) && m.timestamp > 0
-              ? { assistantTimestampMs: m.timestamp } : {}),
+            ...(m.role === "assistant" &&
+            (m.usage || entryId) &&
+            Number.isSafeInteger(m.timestamp) &&
+            m.timestamp > 0
+              ? { assistantTimestampMs: m.timestamp }
+              : {}),
             ...(m.role === "assistant" && m.stopReason ? { stopReason: m.stopReason } : {}),
             ...(usage ? { usage } : {}),
           });

@@ -299,6 +299,7 @@ export type SessionStatus =
 export type SessionTitleSource = "default" | "auto" | "user";
 
 export interface AgentSessionRecord {
+  role?: import("./workbench.js").AgentRole;
   archivedAt?: string | null;
   archiveRevision?: number;
   sessionKind?: SessionKind;
@@ -327,6 +328,7 @@ export interface DeleteCascadeResult {
 }
 
 export interface CreateSessionInput {
+  roleName?: string;
   projectId: string;
   scope: "project" | "folder";
   folderId?: string | null;
@@ -407,9 +409,11 @@ export interface TodoItem {
 }
 export interface SessionTodoState { tasks: TodoItem[]; nextId: number }
 
-export type ScheduledTaskStatus = "pending" | "delivered" | "cancelled";
+export type ScheduledTaskStatus = "pending" | "paused" | "delivered" | "cancelled";
 
 export interface ScheduledTaskRecord {
+  intervalSeconds?: number | null;
+  cron?: string | null;
   id: string;
   sessionId: string;
   projectId: string;
@@ -643,7 +647,14 @@ export interface GlobalTokenStatsResponse {
   filterOptions: GlobalTokenStatsFilterOptions;
 }
 
+export interface PromptImage {
+  type: "image";
+  mimeType: string;
+  data: string;
+}
+
 export interface ChatMessageView {
+  images?: PromptImage[];
   id: string;
   /** Stable persisted JSONL entry ID when known (live-streamed messages may have an ephemeral `id`). */
   entryId?: string | null;
@@ -681,6 +692,7 @@ export type SessionEventPayload =
     }
   | {
       kind: "message_end";
+      images?: PromptImage[];
       messageId: string;
       text: string;
       thinking?: string | null;
@@ -1065,6 +1077,7 @@ export interface PluginInfo {
   enabled: boolean;
   skills: boolean;
   serverNames: string[];
+  imChannels?: string[];
   error: string | null;
 }
 

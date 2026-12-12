@@ -42,6 +42,8 @@ import {
   subscribeNotificationModalBlock,
 } from "./lib/notifications";
 import { useMarisaStore, type ForkSessionRequest } from "./state/useMarisaStore";
+import type { WorkbenchPage } from "./components/workbench/Workbench";
+const Workbench = React.lazy(() => import("./components/workbench/Workbench"));
 import { Sidebar, type SidebarSessionFilter } from "./components/Sidebar";
 import { SidebarResizeHandle } from "./components/SidebarResizeHandle";
 import { ChatPane } from "./components/ChatPane";
@@ -125,6 +127,46 @@ export const App: React.FC = () => {
   }, [webLoggingOut]);
 
   const store = useMarisaStore();
+  const [workbench, setWorkbench] = useState<{
+    page: WorkbenchPage;
+    query?: string;
+    jobId?: string;
+    artifact?: { id: string; version: number };
+  } | null>(null);
+  const [jump, setJump] = useState<{ projectId: string; id: string; messageId?: string } | null>(null);
+  useEffect(() => {
+    const shortcut = (e: KeyboardEvent) => {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === "f" &&
+        !document.querySelector("dialog[open]")
+      ) {
+        e.preventDefault();
+        setWorkbench({ page: "search" });
+      }
+    };
+    const openGit = () => setWorkbench({ page: "git" });
+    const openJob = (event: Event) => {
+      const jobId = (event as CustomEvent<string>).detail;
+      if (jobId) setWorkbench({ page: "background", jobId });
+    };
+    window.addEventListener("marisa:job", openJob);
+    const openArtifact = (event: Event) => {
+      const artifact = (event as CustomEvent<{ id: string; version: number }>).detail;
+      if (artifact?.id) setWorkbench({ page: "artifacts", artifact });
+    };
+    window.addEventListener("marisa:artifact", openArtifact);
+    window.addEventListener("marisa:git", openGit);
+    document.addEventListener("keydown", shortcut);
+    return () => {
+      document.removeEventListener("keydown", shortcut);
+      window.removeEventListener("marisa:git", openGit);
+      window.removeEventListener("marisa:job", openJob);
+      window.removeEventListener("marisa:artifact", openArtifact);
+    };
+  }, []);
+
   const [sidebarSessionFilter, setSidebarSessionFilter] = useState<SidebarSessionFilter>("all");
   const [rightPanelState, setRightPanelState] = useState<RightPanelVisibilityState>(
     () => readStoredRightPanelState()
@@ -719,6 +761,50 @@ export const App: React.FC = () => {
     setRightPanelState({ open: true, panel: "subagent" });
   };
 
+  useEffect(() => {
+    if (!jump || jump.projectId !== store.activeProjectId) return;
+    const all = activeProjectSessions;
+    const target = all.find((s) => s.id === jump.id);
+    if (!target) return;
+    let root = target;
+    while (root.parentSessionId) {
+      const parent = all.find((s) => s.id === root.parentSessionId);
+      if (!parent) return;
+      root = parent;
+    }
+    if (activeSession?.id !== root.id) {
+      store.selectProjectSession(jump.projectId, root.id);
+      return;
+    }
+    if (isSideChatSession(target)) {
+      setActiveSideChatByMain((prev) => ({ ...prev, [root.id]: target.id }));
+      setRightPanelState({ open: true, panel: "sidechat" });
+    } else if (target.scope === "subagent") {
+      handleSelectSubagent(target.id);
+    }
+    setJump(null);
+  }, [jump, activeSession?.id, store.activeProjectId, store.sessions]);
+  const [locate, setLocate] = useState<{ id: string; messageId: string } | null>(null);
+  useEffect(() => {
+    if (!locate) return;
+    let tries = 0;
+    const timer = setInterval(() => {
+      const node = Array.from(document.querySelectorAll<HTMLElement>("[data-chat-message]")).find(
+        (el) => el.dataset.chatMessage === locate.messageId && el.dataset.chatSession === locate.id
+      );
+      if (node) {
+        node.scrollIntoView({ block: "center" });
+        node.animate([{ backgroundColor: "var(--warning-bg)" }, { backgroundColor: "transparent" }], {
+          duration: 2400,
+        });
+      }
+      if (node || ++tries > 50) {
+        clearInterval(timer);
+        setLocate(null);
+      }
+    }, 100);
+    return () => clearInterval(timer);
+  }, [locate]);
   const recentSessions = useMemo(() => {
     const all = Object.values(store.sessionsByProject).flat();
     const list = (all.length > 0 ? all : store.sessions).filter(
@@ -852,13 +938,18 @@ export const App: React.FC = () => {
     }
   };
 
-  const openPopoutFile = (folder: ProjectFolder, path: string) => {
+  const openPopoutFile = (folder: ProjectFolder, path: string, edit = false) => {
     const id = makeFilePopoutId(folder.id, path);
-    setPopoutTabs((prev) =>
-      prev.some((t) => t.id === id)
-        ? prev
-        : [...prev, { id, kind: "file", folder, path }]
-    );
+    setPopoutTabs((prev) => {
+      if (!prev.some((t) => t.id === id)) {
+        return [...prev, { id, kind: "file", folder, path, editRequest: edit ? 1 : 0 }];
+      }
+      return edit
+        ? prev.map((t) => t.id === id && t.kind === "file"
+            ? { ...t, editRequest: (t.editRequest ?? 0) + 1 }
+            : t)
+        : prev;
+    });
     setActiveTabId(id);
   };
 
@@ -879,7 +970,19 @@ export const App: React.FC = () => {
     setActiveTabId(id);
   };
 
+  const [dirtyFiles, setDirtyFiles] = useState<Set<string>>(new Set());
+  const [confirmClose, setConfirmClose] = useState("");
   const closePopoutTab = (tabId: string) => {
+    if (dirtyFiles.has(tabId) && confirmClose !== tabId) {
+      setConfirmClose(tabId);
+      return;
+    }
+    setConfirmClose("");
+    setDirtyFiles((prev) => {
+      const next = new Set(prev);
+      next.delete(tabId);
+      return next;
+    });
     setPopoutTabs((prev) => prev.filter((t) => t.id !== tabId));
     if (activeTabId === tabId) {
       setActiveTabId("chat");
@@ -980,6 +1083,7 @@ export const App: React.FC = () => {
     targetSideChatId?: string | null,
     streamingBehavior?: "steer" | "followUp",
     options?: {
+      images?: import("@marisa/shared").PromptImage[];
       references?: PromptReference[];
       skill?: PromptSkillInvocation | null;
     }
@@ -998,6 +1102,7 @@ export const App: React.FC = () => {
       await store.sendPrompt(sid, text, streamingBehavior, {
         expectedSessionKind: "side_chat",
         expectedParentSessionId: activeSession.id,
+        ...(options?.images?.length ? { images: options.images } : {}),
         ...(options?.references && options.references.length > 0
           ? { references: options.references }
           : {}),
@@ -1016,7 +1121,8 @@ export const App: React.FC = () => {
 
   const handleSendBtwFromMainChat = async (
     promptText: string,
-    trackedRefs?: TrackedPromptReference[]
+    trackedRefs?: TrackedPromptReference[],
+    images?: import("@marisa/shared").PromptImage[]
   ): Promise<boolean> => {
     if (!activeSession) return false;
     if (
@@ -1035,6 +1141,7 @@ export const App: React.FC = () => {
         await store.sendPrompt(rec.id, promptText, undefined, {
           expectedSessionKind: "side_chat",
           expectedParentSessionId: mainId,
+          ...(images?.length ? { images } : {}),
           ...(references && references.length > 0 ? { references } : {}),
         });
       } catch (err) {
@@ -1047,6 +1154,7 @@ export const App: React.FC = () => {
         }
         restoreSideChatDraft(sideChatDraftKey(mainId, rec.id), {
           text: promptText,
+          images,
           references: trackedRefs ?? [],
           activeSkill: null,
         });
@@ -1297,8 +1405,43 @@ export const App: React.FC = () => {
     <SessionDisplayStatus.Provider value={displayStatus}>
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
       <div className="flex min-h-0 flex-1 overflow-hidden">
+        {workbench && (
+          <Suspense fallback={null}>
+            <Workbench
+              key={activeProject?.id}
+              initial={workbench.page}
+              jobId={workbench.jobId}
+              artifact={workbench.artifact}
+              query={workbench.query ?? ""}
+              close={() => setWorkbench(null)}
+              ctx={{
+                createSession: store.createSession,
+                project: activeProject,
+                projects: store.projects,
+                session: activeSession,
+                sessions: activeProjectSessions,
+                folders: activeProjectFolders,
+                servers: store.servers,
+                folder: targetFolder,
+                refresh: async () => {
+                  if (activeProject) await store.refreshProjectData(activeProject.id);
+                  setFilesRefreshNonce((n) => n + 1);
+                  if (targetFolder) void loadGitSummary(targetFolder);
+                },
+                openSession: (projectId, id, messageId) => {
+                  setWorkbench(null);
+                  setActiveTabId("chat");
+                  if (projectId !== store.activeProjectId) store.setActiveProjectId(projectId);
+                  setJump({ projectId, id, messageId });
+                  setLocate(messageId ? { id, messageId } : null);
+                },
+              }}
+            />
+          </Suspense>
+        )}
         {/* Left Sidebar */}
         <Sidebar
+          onOpenWorkbench={(query) => setWorkbench({ page: query === undefined ? "topology" : "search", query })}
           width={sidebarLayout.widths.left}
           projects={store.projects}
           activeProjectId={store.activeProjectId}
@@ -1571,13 +1714,25 @@ export const App: React.FC = () => {
                       <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
                     )}
                     <span className="font-mono-code truncate text-[12px]">
-                      {label}
+                      {dirtyFiles.has(tab.id) ? "● " : ""}{label}
                     </span>
+                    {confirmClose === tab.id && (
+                      <button
+                        className="shrink-0 text-xs text-[var(--danger)]"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          closePopoutTab(tab.id);
+                        }}
+                      >
+                        放弃
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        closePopoutTab(tab.id);
+                        if (confirmClose === tab.id) setConfirmClose("");
+                        else closePopoutTab(tab.id);
                       }}
                       aria-label="关闭标签页"
                       className="rounded p-0.5 text-[var(--fg-4)] hover:bg-[var(--surface-2)] hover:text-[var(--fg)]"
@@ -1821,7 +1976,24 @@ export const App: React.FC = () => {
                       }
                     >
                       {tab.kind === "file" ? (
-                        <LazyFileViewerTab folder={tab.folder} path={tab.path} />
+                        <LazyFileViewerTab
+                          folder={tab.folder}
+                          path={tab.path}
+                          active={visible}
+                          editRequest={tab.editRequest}
+                          onDirty={(dirty) => {
+                            setConfirmClose("");
+                            setDirtyFiles((prev) => {
+                              const next = new Set(prev);
+                              if (dirty) next.add(tab.id);
+                              else next.delete(tab.id);
+                              return next;
+                            });
+                          }}
+                          onSaved={() => {
+                            if (targetFolder?.id === tab.folder.id) void loadGitSummary(targetFolder);
+                          }}
+                        />
                       ) : (
                         <LazyGitDiffTab
                           folder={tab.folder}

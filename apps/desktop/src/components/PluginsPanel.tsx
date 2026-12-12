@@ -53,7 +53,7 @@ export function PluginsPanel({ revision }: { revision: number }) {
               <h4 className="text-[13px] font-medium">{plugin.name} <span className="text-[var(--fg-3)]">{plugin.version}</span></h4>
               {plugin.description && <p className="text-[12px] text-[var(--fg-2)]">{plugin.description}</p>}
               <p className="font-mono-code text-[12px] text-[var(--fg-3)]">
-                {[plugin.id, ...(plugin.skills ? ["Skills"] : []), ...plugin.serverNames.map(n => "MCP · " + n)].join(" / ")}
+                {[plugin.id, ...(plugin.skills ? ["Skills"] : []), ...plugin.serverNames.map(n => "MCP · " + n),...(plugin.imChannels??[]).map(n=>"IM · "+n)].join(" / ")}
               </p>
               {plugin.error && <p role="alert" className="text-[12px] text-[var(--danger)]">{plugin.error}</p>}
             </div>

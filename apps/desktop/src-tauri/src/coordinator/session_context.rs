@@ -331,7 +331,16 @@ impl Core {
                         .as_str()
                         .and_then(|fid| folder_aliases.get(fid))
                         .is_some_and(|a| a.to_lowercase().contains(q));
-                    if !title_match && !folder_match {
+                    if !title_match
+                        && !folder_match
+                        && !s["id"].as_str().is_some_and(|id| {
+                            self.history
+                                .find_message(id, |text| {
+                                    text.to_lowercase().contains(q).then(String::new)
+                                })
+                                .is_ok_and(|hit| hit.is_some())
+                        })
+                    {
                         return false;
                     }
                 }

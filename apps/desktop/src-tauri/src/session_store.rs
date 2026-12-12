@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 mod context_estimate;
+mod search;
 pub(crate) use context_estimate::{matches_model, unsigned_assistant_reply_model};
 
 #[derive(Default)]
@@ -46,6 +47,7 @@ impl HistoryEntries {
 }
 
 pub struct SessionStore {
+    search_cache: Mutex<search::SearchCache>,
     dir: PathBuf,
     // Cache physical line counts by file length. Multiple app instances can append to
     // the same history, so validate the byte length before reusing a count.
@@ -58,6 +60,7 @@ impl SessionStore {
         Ok(Self {
             dir,
             line_counts: Mutex::new(HashMap::new()),
+            search_cache: Mutex::default(),
         })
     }
     fn path(&self, id: &str) -> Result<PathBuf> {
@@ -109,6 +112,7 @@ impl SessionStore {
         if let Ok(n) = previous {
             counts.insert(path, (len + data.len() as u64, n + lines.len()));
         }
+        self.search_cache.lock().forget(id);
         Ok(entries)
     }
     pub(super) fn recorded_team_mail(&self, id: &str) -> Result<HashSet<String>> {
@@ -311,6 +315,7 @@ impl SessionStore {
 
     pub fn remove(&self, id: &str) -> Result<()> {
         let mut counts = self.line_counts.lock();
+        self.search_cache.lock().forget(id);
         let path = self.path(id)?;
         counts.remove(&path);
         if let Err(e) = fs::remove_file(path) {
@@ -651,6 +656,13 @@ fn parse_until(
                 None
             },
             role,
+            images: body
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["type"] == "image")
+                .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                .collect(),
             content: content(body, "text"),
             thinking: (!thinking.is_empty()).then_some(thinking),
             tool_calls: (!ts.is_empty()).then_some(ts),

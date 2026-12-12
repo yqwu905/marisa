@@ -1760,6 +1760,77 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       );
       return true as TauriCommandMap[K]["result"];
     }
+    case "search_sessions": {
+      const { query, projectId, offset = 0 } = (args as TauriCommandMap["search_sessions"]["args"]).input;
+      const matches = (s: string) => s.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
+      const hits = mockState.sessions
+        .filter((s) => !projectId || s.projectId === projectId)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .flatMap(({ id, projectId, title, updatedAt }) => {
+          const message = matches(title)
+            ? undefined
+            : [...(mockState.messages[id] ?? [])].reverse().find((m) => matches(m.content));
+          if (!message && !matches(title)) return [];
+          return [
+            {
+              sessionId: id,
+              projectId,
+              title,
+              updatedAt,
+              snippet: message?.content ?? title,
+              messageId: message?.id,
+            },
+          ];
+        });
+      return hits.slice(offset, offset + 50) as TauriCommandMap[K]["result"];
+    }
+    case "scoped_memory": {
+      const p = (args as TauriCommandMap["scoped_memory"]["args"]).input;
+      const key = p.serverId ? "server/" + p.serverId : p.projectId;
+      const memory = (mockState.memory[key] ??= {});
+      const path = p.path ?? "";
+      if (p.action === "search") {
+        const query = p.query?.trim().toLocaleLowerCase() ?? "";
+        const hits = Object.entries(memory).flatMap(([path, content]) => {
+          const result = path.toLocaleLowerCase().includes(query) ? [{ path, line: 0, snippet: "" }] : [];
+          if (query)
+            content.split("\n").forEach((snippet, n) => {
+              if (snippet.toLocaleLowerCase().includes(query))
+                result.push({ path, line: n + 1, snippet });
+            });
+          return result;
+        });
+        return { hits: hits.slice(0, 200) } as TauriCommandMap[K]["result"];
+      }
+      const content = memory[path] ?? null;
+      if (p.action === "read") return { content } as TauriCommandMap[K]["result"];
+      if (p.expected !== content) throw new Error("记忆文件已变更");
+      if (p.action === "delete") delete memory[path];
+      else memory[path] = p.content ?? "";
+      return { deleted: p.action === "delete" } as TauriCommandMap[K]["result"];
+    }
+    case "write_activity":
+      return [] as TauriCommandMap[K]["result"];
+    case "manage_roles":
+    case "im_channels":
+    case "manage_schedules":
+    case "background_jobs":
+    case "watch_writes":
+    case "manage_artifacts":
+    case "save_text_file":
+    case "git_operation": {
+      const { action, enabled } = a.input as { action?: string; enabled?: boolean };
+      if (command === "manage_artifacts" && action === "list") {
+        return { items: [] } as TauriCommandMap[K]["result"];
+      }
+      if (command === "git_operation" && action === "inspect") {
+        return { branches: ["main"], remotes: [], worktrees: [] } as TauriCommandMap[K]["result"];
+      }
+      if (action === "list" || (command === "watch_writes" && enabled === undefined)) {
+        return [] as TauriCommandMap[K]["result"];
+      }
+      throw new Error("请使用桌面应用或 Web Host");
+    }
     case "list_memory_files": {
       const projectId = String(a.projectId);
       const dir = mockState.memory[projectId] ?? {};
@@ -2136,7 +2207,8 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       if (remainingText.trim()) {
         parts.push(remainingText.trim());
       }
-      if (parts.length === 0) {
+      const images = Array.isArray(a.images) ? (a.images as ChatMessageView["images"]) : undefined;
+      if (parts.length === 0 && !images?.length) {
         throw new Error("prompt is empty");
       }
       if (session) {
@@ -2164,6 +2236,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         id: `msg-${Date.now()}-${list.length}-u`,
         role: "user",
         content: parts.join("\n\n") || text,
+        ...(images?.length ? { images } : {}),
         timestamp: nowIso(),
       });
       const inputTokens = Math.max(120, text.length * 4 + list.length * 180);

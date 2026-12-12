@@ -12,5 +12,8 @@
     "build:desktop": "pnpm --filter @marisa/desktop build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test"
+  },
+  "devDependencies": {
+    "playwright": "1.61.1"
   }
 }

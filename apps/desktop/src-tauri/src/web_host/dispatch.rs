@@ -25,11 +25,24 @@ pub async fn invoke(
     let c = App(&host.core);
     macro_rules! call {
         ($name:ident $(, $key:literal)*) => {
-            json!(commands::$name(c, $(arg(args, $key)?),*).await.map_err(|e| e.0)?)
+            // The largest SSH/Git future would otherwise inflate the stack of
+            // every request in this match, including simple read-only commands.
+            json!(Box::pin(commands::$name(c, $(arg(args, $key)?),*)).await.map_err(|e| e.0)?)
         };
     }
 
     let data = match command {
+        "manage_schedules" => call!(manage_schedules, "input"),
+        "search_sessions" => call!(search_sessions, "input"),
+        "scoped_memory" => call!(scoped_memory, "input"),
+        "git_operation" => call!(git_operation, "input"),
+        "save_text_file" => call!(save_text_file, "input"),
+        "write_activity" => call!(write_activity, "projectId"),
+        "watch_writes" => call!(watch_writes, "input"),
+        "manage_roles" => call!(manage_roles, "input"),
+        "background_jobs" => call!(background_jobs, "input"),
+        "manage_artifacts" => call!(manage_artifacts, "input"),
+        "im_channels" => call!(im_channels, "input"),
         "read_global_agents" => call!(read_global_agents),
         "save_global_agents" => call!(save_global_agents, "content", "expectedContent"),
         "get_plugins" => call!(get_plugins),

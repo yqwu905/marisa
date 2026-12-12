@@ -853,9 +853,146 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Fetch public, textual pages only. Resolve once per hop and pin the direct
+/// connection to the validated address. Never forward auth or browser state.
+pub async fn web_fetch(
+    raw: &str,
+    mode: &ProxyMode,
+    upstream: Option<&str>,
+    policy: &NetworkPolicy,
+) -> Result<Value> {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    ensure!(raw.len() <= 8192, "URL too long");
+    let mut url = Url::parse(raw)?;
+    for _ in 0..=5 {
+        ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none(),
+            "expected public HTTP(S) URL without credentials"
+        );
+        let host = url
+            .host_str()
+            .context("missing host")?
+            .trim_matches(['[', ']']);
+        let addr =
+            public_address(host, url.port_or_known_default().context("invalid port")?).await?;
+        let client = upstream_client(mode, upstream, policy)?
+            .resolve(host, addr)
+            .build()?;
+        let mut res = client
+            .get(url.clone())
+            .header(
+                "accept",
+                "text/html,text/plain,application/json,text/markdown,application/xhtml+xml",
+            )
+            .header("user-agent", "Marisa/1.0")
+            .send()
+            .await?;
+        if res.status().is_redirection() {
+            let next = url.join(
+                res.headers()
+                    .get("location")
+                    .context("missing redirect location")?
+                    .to_str()?,
+            )?;
+            ensure!(
+                next.host_str() == url.host_str()
+                    && (next.origin() == url.origin()
+                        || (url.scheme() == "http"
+                            && next.scheme() == "https"
+                            && next.port().is_none())),
+                "cross-origin redirect requires a new request: {next}"
+            );
+            url = next;
+            continue;
+        }
+        res.error_for_status_ref()?;
+        let mime = res
+            .headers()
+            .get("content-type")
+            .context("missing Content-Type")?
+            .to_str()?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        ensure!(
+            mime.starts_with("text/")
+                || matches!(
+                    mime.as_str(),
+                    "application/json" | "application/xml" | "application/xhtml+xml"
+                )
+                || mime.ends_with("+json"),
+            "unsupported media type: {mime}"
+        );
+        let mut body = vec![];
+        let mut truncated = false;
+        while let Some(chunk) = res.chunk().await? {
+            let n = chunk.len().min(LIMIT - body.len());
+            body.extend_from_slice(&chunk[..n]);
+            if n < chunk.len() {
+                truncated = true;
+                break;
+            }
+        }
+        return Ok(
+            serde_json::json!({"url":url.as_str(),"mime":mime,"text":String::from_utf8_lossy(&body),"truncated":truncated}),
+        );
+    }
+    anyhow::bail!("too many redirects")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn web_fetch_checks_each_target_and_bounds_text() -> Result<()> {
+        let policy = NetworkPolicy::default();
+        for raw in [
+            "file:///etc/hosts",
+            "http://127.0.0.1/",
+            "http://[::1]/",
+            "https://u:p@1.1.1.1",
+        ] {
+            assert!(web_fetch(raw, &ProxyMode::Direct, None, &policy)
+                .await
+                .is_err());
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let serve = tokio::spawn(async move {
+            for reply in [
+                "302 Found\r\nLocation: /doc",
+                "200 OK\r\nContent-Type: text/html; charset=utf-8",
+                "302 Found\r\nLocation: http://127.0.0.1/",
+                "200 OK\r\nContent-Type: image/png",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                let size = stream.read(&mut request).await.unwrap();
+                assert!(request[..size].starts_with(b"GET "));
+                stream.write_all(format!("HTTP/1.1 {reply}\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello").as_bytes()).await.unwrap();
+            }
+        });
+        let get = || {
+            web_fetch(
+                "http://1.1.1.1/",
+                &ProxyMode::Custom,
+                Some(&endpoint),
+                &policy,
+            )
+        };
+        let result = get().await?;
+        assert_eq!(result["text"], "hello");
+        assert_eq!(result["url"], "http://1.1.1.1/doc");
+        assert!(get().await.is_err());
+        assert!(get().await.is_err());
+        serve.await?;
+        Ok(())
+    }
+
     use tempfile::tempdir;
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},

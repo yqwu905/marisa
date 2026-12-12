@@ -50,6 +50,15 @@ export const ScheduleTaskToolCallPill: React.FC<{
   const task = details?.task;
   const tasks = Array.isArray(details?.tasks) ? details.tasks : null;
 
+  const cron = task?.cron ?? toolCall.args?.cron;
+  const seconds = task?.intervalSeconds ?? toolCall.args?.intervalSeconds;
+  const recurrence =
+    typeof cron === "string"
+      ? cron
+      : typeof seconds === "number"
+        ? "每 " + formatDelaySeconds(seconds).slice(1)
+        : null;
+
   const timeBadge = useMemo(() => {
     const targetIso =
       typeof task?.runAt === "string"
@@ -89,6 +98,8 @@ export const ScheduleTaskToolCallPill: React.FC<{
       ? "运行中"
       : toolCall.isError
       ? "失败"
+      : action === "pause" ? "已暂停"
+      : action === "resume" ? "已恢复"
       : action === "cancel" && details?.cancelled
       ? "已取消"
       : action === "list" && tasks
@@ -115,6 +126,9 @@ export const ScheduleTaskToolCallPill: React.FC<{
             <Clock className="h-3 w-3 text-[var(--fg-3)]" />
             schedule_task{action ? ` · ${action}` : ""}
           </span>
+          {recurrence && (
+            <span className="font-mono-code shrink-0 rounded-[4px] bg-[var(--info-bg)] px-1.5 py-0.5 text-[10.5px] text-[var(--info)]">{recurrence}</span>
+          )}
           {timeBadge && (
             <span className="font-mono-code shrink-0 rounded-[4px] border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[10.5px] text-[var(--fg-2)]">
               {timeBadge}

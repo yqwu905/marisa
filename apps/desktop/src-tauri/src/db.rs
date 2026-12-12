@@ -139,6 +139,15 @@ impl Db {
  project TEXT GENERATED ALWAYS AS (doc->>'projectId') REFERENCES projects(id) ON DELETE CASCADE,
  folder TEXT GENERATED ALWAYS AS (doc->>'folderId') REFERENCES folders(id) ON DELETE CASCADE,
  parent TEXT GENERATED ALWAYS AS (doc->>'parentSessionId') REFERENCES sessions(id) ON DELETE CASCADE);
+ CREATE TABLE IF NOT EXISTS artifact_versions(
+ project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+ id TEXT NOT NULL, version INTEGER NOT NULL, session TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+ title TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, created TEXT NOT NULL,
+ PRIMARY KEY(project,id,version));
+ CREATE TABLE IF NOT EXISTS im_receipts(
+ recipient TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ channel TEXT NOT NULL,sender TEXT NOT NULL,external_id TEXT NOT NULL,
+ PRIMARY KEY(recipient,channel,sender,external_id));
  CREATE TABLE IF NOT EXISTS agent_mailbox(
  id TEXT NOT NULL UNIQUE, recipient TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, message TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS agent_mailbox_recipient ON agent_mailbox(recipient);
@@ -171,6 +180,12 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
  CREATE TRIGGER IF NOT EXISTS unlink_task AFTER DELETE ON tasks BEGIN UPDATE sessions SET doc=json_set(doc,'$.linkedTaskId',NULL) WHERE doc->>'linkedTaskId'=old.id; END;
  UPDATE servers SET doc=json_set(doc,'$.status','disconnected') WHERE doc->>'status'!='disconnected';
  "#)?;
+        if !tx.column_exists(None, "scheduled_tasks", "interval_seconds")? {
+            tx.execute_batch(
+                "ALTER TABLE scheduled_tasks ADD COLUMN interval_seconds INTEGER;
+                              ALTER TABLE scheduled_tasks ADD COLUMN cron TEXT;",
+            )?;
+        }
         tx.commit()?;
         if let Err(e) = crate::token_usage::init(&c) {
             log::warn!("Could not initialize token usage index: {e:#}");
@@ -1150,6 +1165,9 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
             "nodeHost": host,
             "createdAt": now(),
         });
+        if !input["role"].is_null() {
+            v["role"] = input["role"].clone();
+        }
         if let Some(source) = title_source {
             v["titleSource"] = serde_json::to_value(source)?;
         }

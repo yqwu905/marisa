@@ -1517,3 +1517,102 @@ async fn plugins_skills_and_mcp_settings_are_available_over_web_ipc() -> Result<
     f.host.shutdown().await;
     Ok(())
 }
+
+/// Run the packaged frontend in Chromium against a disposable Web Host with a
+/// real local runtime. The Node test supplies a loopback model and a bare remote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires pnpm build:desktop, Playwright, Chromium, Git and the Node runtime"]
+async fn workbench_browser_smoke() -> Result<()> {
+    let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dist")
+        .canonicalize()?;
+    let assets = Assets::new(
+        Arc::new(move |name: &str| {
+            let path = dist.join(name).canonicalize().ok()?;
+            if !path.starts_with(&dist) {
+                return None;
+            }
+            let mime = match path.extension()?.to_str()? {
+                "html" => "text/html",
+                "js" => "text/javascript",
+                "css" => "text/css",
+                "svg" => "image/svg+xml",
+                "woff2" => "font/woff2",
+                "woff" => "font/woff",
+                "png" => "image/png",
+                _ => "application/octet-stream",
+            };
+            Some(Asset {
+                mime: mime.into(),
+                bytes: Bytes::from(std::fs::read(path).ok()?),
+            })
+        }),
+        None,
+    )?;
+    let tmp = tempfile::tempdir()?;
+    let hub = EventHub::new();
+    let core = Core::new(
+        tmp.path().join("app"),
+        tmp.path().into(),
+        hub.events(Arc::new(|_, _| Ok(()))),
+    )?;
+    let model_port = free_port();
+    core.update_settings(&json!({"defaultUpstreamProxyMode":"custom",
+        "defaultUpstreamProxyUrl":format!("http://127.0.0.1:{model_port}"),"proxyNoProxy":"127.0.0.1,localhost"}))?;
+    let model = crate::tests::offline_model(&core, model_port)?;
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo)?;
+    let project = core.db.project(
+        None,
+        &json!({"name":"Atlas","defaultModel":model}),
+        &crate::models::ApprovalMode::Auto,
+    )?;
+    let pid = &project["id"];
+    let folder = core.save_folder(
+        None,
+        &json!({"projectId":pid,"alias":"source","locationType":"local","path":repo}),
+    )?;
+    let session=core.db.session(&json!({"projectId":pid,"scope":"folder","folderId":folder["id"],"title":"Smoke main","model":model}),None)?;
+    let sid = crate::db::field(&session, "id")?;
+    let child=core.db.session(&json!({"projectId":pid,"scope":"subagent","folderId":folder["id"],"title":"Smoke child","model":model}),Some(sid))?;
+    core.history.append(crate::db::field(&child,"id")?,&[json!({"type":"message","id":"hit","timestamp":"2026-01-01T12:00:00Z","message":{"role":"user","content":"Nebula 子任务证据"}}).to_string()])?;
+    let server = crate::db::id();
+    core.db.server(&server,false,&json!({"name":"Example","host":"example.invalid","username":"fixture","authMethod":"key","defaultApprovalMode":"ask"}),false,&core.settings.lock())?;
+    core.save_folder(None,&json!({"projectId":pid,"alias":"z-remote","locationType":"ssh","sshServerId":server,"path":"/srv/source"}))?;
+    for source in [Value::Null, json!(server)] {
+        core.scoped_memory(&json!({"projectId":pid,"serverId":source,"action":"write","path":"demo.md","content":if source.is_null(){"Project note\nAlpha 范围"}else{"Server note\nBeta 范围"}}))?;
+    }
+    let base = core.root.join("plugins/loopback");
+    std::fs::create_dir_all(&base)?;
+    for file in ["plugin.json", "adapter.mjs"] {
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../examples/plugins/loopback")
+                .join(file),
+            base.join(file),
+        )?;
+    }
+    crate::plugins::set_enabled(&core.root, "loopback", true)?;
+    let host = WebHostManager::with_credential_key(
+        core.clone(),
+        hub,
+        assets,
+        format!("ui-{}", crate::db::id()),
+    );
+    let status = host.configure(config(true, free_port(), None)).await?;
+    let run = tokio::process::Command::new("node")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../scripts/workbench-smoke.cjs"
+        ))
+        .env("MARISA_TEST_URL", &status.urls[0])
+        .env("MARISA_TEST_DIR", tmp.path())
+        .env("MARISA_TEST_PORT", model_port.to_string())
+        .kill_on_drop(true)
+        .status()
+        .await;
+    host.shutdown().await;
+    core.shutdown().await;
+    ensure!(run?.success(), "workbench UI verification failed");
+    Ok(())
+}

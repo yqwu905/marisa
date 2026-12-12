@@ -619,6 +619,7 @@ describe("session archive UI rendering", () => {
   });
   const sessions = [idle, running, unread, coordinating, child, archived];
   const props: Omit<React.ComponentProps<typeof Sidebar>, "sessionFilter"> = {
+    onOpenWorkbench: () => {},
     projects: [project, otherProject],
     activeProjectId: project.id,
     sidebarProjectMode: "single",

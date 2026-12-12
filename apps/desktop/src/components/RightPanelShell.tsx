@@ -93,7 +93,7 @@ interface RightPanelShellProps {
   // Files
   filesRefreshNonce: number;
   onRefreshFiles: () => void;
-  onPopoutFile: (folder: ProjectFolder, path: string) => void;
+  onPopoutFile: (folder: ProjectFolder, path: string, edit?: boolean) => void;
 
   // Git Diff
   gitSummary: GitDiffSummary | null;
@@ -132,6 +132,7 @@ interface RightPanelShellProps {
     targetSideChatId?: string | null,
     streamingBehavior?: "steer" | "followUp",
     options?: {
+      images?: import("@marisa/shared").PromptImage[];
       references?: PromptReference[];
       skill?: PromptSkillInvocation | null;
     }
@@ -177,6 +178,7 @@ interface RightPanelShellProps {
     text: string,
     streamingBehavior?: "steer" | "followUp",
     options?: {
+      images?: import("@marisa/shared").PromptImage[];
       references?: PromptReference[];
       skill?: PromptSkillInvocation | null;
     }

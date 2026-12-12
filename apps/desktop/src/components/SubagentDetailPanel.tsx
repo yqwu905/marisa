@@ -1,3 +1,4 @@
+import { WebFetchCard, ArtifactCard, BackgroundCard } from "./WorkbenchToolCard";
 import { SessionDisplayStatus } from "../lib/sessionActivity";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -112,6 +113,7 @@ export interface SubagentDetailPanelProps {
     text: string,
     streamingBehavior?: "steer" | "followUp",
     options?: {
+      images?: import("@marisa/shared").PromptImage[];
       references?: PromptReference[];
       skill?: PromptSkillInvocation | null;
     }
@@ -349,8 +351,9 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   );
 
   const handleSubmit = async (streamingBehavior?: "steer" | "followUp") => {
+    if (composerRef.current?.readingImages()) return;
     const targetSubId = subId;
-    const trimmed = currentDraft.text.trim();
+    const trimmed = currentDraft.text.trim() || (currentDraft.images?.length ? "请查看图片" : "");
     if (!trimmed || busyAction || isClosed) return;
     if (isActive && !canSteer) return;
     const submittedRefs = reconcileTrackedReferences(trimmed, currentDraft.references);
@@ -359,6 +362,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
     const promptSkill = toPromptSkillInvocation(submittedSkill);
     const failedDraft: ComposerDraft = {
       text: trimmed,
+      images: currentDraft.images,
       references: submittedRefs,
       activeSkill: submittedSkill,
     };
@@ -366,6 +370,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
     setSessionDraft(targetSubId, EMPTY_COMPOSER_DRAFT);
     try {
       await onSendPrompt(targetSubId, trimmed, streamingBehavior, {
+        ...(currentDraft.images?.length ? { images: currentDraft.images } : {}),
         ...(promptRefs.length > 0 ? { references: promptRefs } : {}),
         ...(promptSkill ? { skill: promptSkill } : {}),
       });
@@ -531,10 +536,16 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
 
               if (msg.role === "user") {
                 return (
-                  <div key={msg.id} className="flex justify-end">
+                  <div
+                    key={msg.id}
+                    data-chat-session={subId}
+                    data-chat-message={msg.id}
+                    className="flex justify-end"
+                  >
                     <div className="min-w-0 max-w-[90%] rounded-[11px] border border-[var(--border-card)] bg-[var(--user-bubble)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--fg)]">
                       <UserMessageContent
                         content={msg.content}
+                        images={msg.images}
                         compact
                         className="text-[12.5px]"
                       />
@@ -546,7 +557,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
               if (msg.role === "system") {
                 return (
                   <div
-                    key={msg.id}
+                    key={msg.id} data-chat-session={subId} data-chat-message={msg.id}
                     className="min-w-0 rounded-[8px] border border-[var(--danger)]/30 bg-[var(--danger-bg)] px-2.5 py-2 text-[12px] text-[var(--danger)]"
                   >
                     <LightweightMarkdown
@@ -559,7 +570,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
               }
 
               return (
-                <div key={msg.id} className="flex min-w-0 flex-col gap-2">
+                <div key={msg.id} data-chat-session={subId} data-chat-message={msg.id} className="flex min-w-0 flex-col gap-2">
                   {msg.thinking && (
                     <div>
                       <button
@@ -615,6 +626,19 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
                               onSelectSubagent={onSelectSubagent}
                             />
                           );
+                        }
+                        if (
+                          tc.details?.jobId &&
+                          tc.details.tool === tc.toolName &&
+                          tc.details.state === "running"
+                        ) {
+                          return <BackgroundCard key={tc.toolCallId} toolCall={tc} />;
+                        }
+                        if (tc.toolName === "web_fetch") {
+                          return <WebFetchCard key={tc.toolCallId} toolCall={tc} />;
+                        }
+                        if (tc.toolName === "artifact") {
+                          return <ArtifactCard key={tc.toolCallId} toolCall={tc} />;
                         }
                         if (tc.toolName === "schedule_task") {
                           return (
@@ -965,7 +989,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
                 <>
                   <button
                     type="button"
-                    disabled={busyAction || !canSteer || !input.trim()}
+                    disabled={busyAction || !canSteer || (!input.trim() && !currentDraft.images?.length)}
                     onClick={() => void handleSubmit("steer")}
                     className="orca-btn-ghost h-7 px-2 text-[11.5px]"
                   >
@@ -974,7 +998,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={busyAction || !canSteer || !input.trim()}
+                    disabled={busyAction || !canSteer || (!input.trim() && !currentDraft.images?.length)}
                     onClick={() => void handleSubmit("followUp")}
                     className="orca-btn-ghost h-7 px-2 text-[11.5px]"
                   >
@@ -984,7 +1008,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
               ) : !isClosed ? (
                 <button
                   type="button"
-                  disabled={busyAction || !input.trim()}
+                  disabled={busyAction || (!input.trim() && !currentDraft.images?.length)}
                   onClick={() => void handleSubmit()}
                   title="追问"
                   aria-label="追问"

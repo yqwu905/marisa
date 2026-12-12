@@ -34,6 +34,7 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
   let approval: any;
   const inputTurns: number[] = [];
   const commands: HostCallbackRpcMethods["host.server.bash"]["params"][] = [];
+  const jobs: HostCallbackRpcMethods["host.background"]["params"][] = [];
   const send = (frame: object) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
   const frames = createInterface({ input: child.stdout, crlfDelay: Infinity });
   frames.on("line", line => {
@@ -44,6 +45,9 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
     } else if (f.method === "event.session") {
       events.push(f.params);
       if (f.params.payload.kind === "agent_end") completed();
+    } else if (f.method === "host.background") {
+      jobs.push(f.params);
+      send({ id: f.id, result: { id: "job-1" } });
     } else if (f.method === "host.server.bashTarget") {
       send({ id: f.id, result: { nodeHost: "ssh-1", serverName: "Build", folderAlias: "source", cwd: "/srv/work", effectiveApprovalMode: "ask", targetFingerprint: "build-v1" } });
     } else if (f.method === "host.server.bash") {
@@ -72,7 +76,7 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
   });
   let counter = 0;
   return {
-    events, lines, batches, inputTurns, commands, get approval() { return approval; }, get stderr() { return stderr; }, settled, exited, child,
+    events, lines, batches, inputTurns, commands, jobs, get approval() { return approval; }, get stderr() { return stderr; }, settled, exited, child,
     call<K extends keyof RuntimeRpcMethods>(method: K, params: RuntimeRpcMethods[K]["params"]): Promise<RuntimeRpcMethods[K]["result"]> {
       const id = "host-" + ++counter;
       return new Promise((resolve, reject) => {
@@ -1284,13 +1288,28 @@ it("forwards a large inline image through the LLM gateway intact", async () => {
       } }),
     ];
     await rt.call("session.open", p);
-    await rt.call("session.prompt", { sessionId: "s", text: "Describe the image." });
+    const attachment = {
+      type: "image" as const,
+      mimeType: "image/png",
+      data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    };
+    await rt.call("session.prompt", {
+      sessionId: "s",
+      text: "Describe the image.",
+      images: [attachment],
+    });
     await vi.waitFor(() => expect(receivedBody).toBeDefined(), { timeout: 4000 });
     const request = JSON.parse(receivedBody!);
     const image = request.messages.flatMap((message: { content: { type: string }[] }) => message.content)
       .find((block: { type: string }) => block.type === "image");
     expect(image?.source?.data?.length).toBe(imageData.length);
     expect(image.source.data === imageData).toBe(true);
+    expect(request.messages.at(-1).content).toContainEqual(
+      expect.objectContaining({
+        type: "image",
+        source: expect.objectContaining({ data: attachment.data }),
+      })
+    );
     await rt.settled;
     await rt.end();
   } finally {
@@ -1468,8 +1487,22 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     expect(snapshots()).toHaveLength(sameSizeCount + 1);
     expect(snapshots().at(-1)!.inputSignature).not.toBe(initial.inputSignature);
     await rt.call("session.open", p);
-    const allowed = [...(project ? [] : ["read", "grep", "find", "ls"]), "server_list", "server_get", "project_get", "folder_list",
-      "folder_get", "session_list", "session_read", "task_list", "task_get", "memory_list", "memory_read", "marisa_docs"].sort();
+    const allowed = [
+      ...(project ? [] : ["read", "grep", "find", "ls"]),
+      "server_list",
+      "server_get",
+      "project_get",
+      "folder_list",
+      "folder_get",
+      "session_list",
+      "session_read",
+      "task_list",
+      "task_get",
+      "memory_list",
+      "memory_search",
+      "memory_read",
+      "marisa_docs",
+    ].sort();
     for (let turn = 1; turn <= 2; turn++) {
       const previousCount = snapshots().length;
       await rt.call("session.prompt", { sessionId: "s", text: "question " + turn,
@@ -1539,6 +1572,36 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     await vi.waitFor(() => expect(requests).toHaveLength(4));
     expect(requests[3].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "schedule_task", "todo", "memory_edit"]));
     expect(JSON.stringify(requests[3].system)).toContain("User: inherited main secret");
+    const role = {
+      name: "review",
+      description: "Read only",
+      instructions: "Inspect in review mode",
+      tools: ["read", "project_get", "write"],
+      disallowedTools: ["write"],
+    };
+    const scoped = {
+      ...p,
+      readOnly: false,
+      mainSessionContext: null,
+      session: {
+        ...p.session,
+        id: "review",
+        role,
+        sessionKind: "standard" as const,
+        parentSessionId: null,
+      },
+    };
+    await rt.call("session.open", scoped);
+    await expect(
+      rt.call("session.open", { ...scoped, session: { ...scoped.session, role: undefined } })
+    ).rejects.toThrow("binding changed");
+    await rt.call("session.prompt", { sessionId: "review", text: "check permissions" });
+    await vi.waitFor(() => expect(requests).toHaveLength(5));
+    expect(requests[4].tools.map((t: { name: string }) => t.name).sort()).toEqual(
+      project ? ["project_get"] : ["project_get", "read"]
+    );
+    expect(JSON.stringify(requests[4].system)).toContain(role.instructions);
+
   } finally {
     await rt.end();
     gateway.closeAllConnections();
@@ -1863,10 +1926,13 @@ it("activates user and plugin MCP tools, discovers deferred tools and isolates r
     let text = "";
     for await (const chunk of req) text += chunk;
     requests.push(JSON.parse(text));
-    const actions: ToolUse[] = [
-      {name:"tool_search",input:{query:"mcp__fixture__search_codemode"}},
-      {name:"mcp__fixture__search_codemode",input:{}},
-      {name:"tool_search",input:{query:"mcp__fixture__search_deferred"}},
+    const actions: (ToolUse | undefined)[] = [
+      { name: "tool_search", input: { query: "mcp__fixture__search_codemode" } },
+      { name: "mcp__fixture__search_codemode", input: {} },
+      { name: "tool_search", input: { query: "mcp__fixture__search_deferred" } },
+      undefined,
+      undefined,
+      { name: "mcp__fixture__lookup", input: { marisaBackground: { wakePattern: "ok" } } },
     ];
     res.writeHead(200,{"content-type":"text/event-stream"}).end(anthropicStream(actions[requests.length-1]));
   });
@@ -1902,6 +1968,37 @@ it("activates user and plugin MCP tools, discovers deferred tools and isolates r
     expect(requests[4].tools.map(t=>t.name).filter(n=>n.startsWith("mcp__")||n==="tool_search")).toEqual([]);
     expect(requests[4].tools.map(t => t.name)).not.toContain("web_search");
     expect(await readFile(record,"utf8")).toBe(previous);
+    await rt.call("session.close", { sessionId: "side" });
+    const role = {
+      name: "lookup",
+      description: "MCP lookup",
+      instructions: "Use lookup only.",
+      tools: ["mcp__fixture__lookup", "mcp__global__lookup", "background"],
+      disallowedTools: ["mcp__global__lookup"],
+    };
+    await rt.call("session.open", {
+      ...p,
+      readOnly: false,
+      session: { ...p.session, id: "limited", role, sessionKind: "standard", parentSessionId: null },
+    });
+    await rt.call("session.prompt", { sessionId: "limited", text: "Use the fixture lookup" });
+    await vi.waitFor(() => expect(requests.length).toBe(7), { timeout: 5000 });
+    expect(requests[5].tools.map((t) => t.name).sort()).toEqual(["background", "mcp__fixture__lookup"]);
+    expect(rt.approval.toolName).toBe("mcp__fixture__lookup");
+    await vi.waitFor(() =>
+      expect(rt.jobs).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            action: "start",
+            sessionId: "limited",
+            tool: "mcp__fixture__lookup",
+            wakePattern: "ok",
+          }),
+          expect.objectContaining({ action: "finish", id: "job-1", state: "completed" }),
+        ])
+      )
+    );
+
   } finally {
     await rt.end();
     server.closeAllConnections();

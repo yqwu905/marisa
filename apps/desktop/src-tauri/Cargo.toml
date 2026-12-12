@@ -45,6 +45,8 @@ base64 = "0.22"
 ring = "0.17"
 regex = "1"
 log = "0.4"
+cron = "0.15"
+notify = "8.2.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

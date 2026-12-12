@@ -6,6 +6,7 @@ Marisa 在一个项目中管理本地和 SSH 文件夹。项目协调会话可�
 
 | topic | 适用问题 |
 | --- | --- |
+| [workbench](workbench.md) | 如何搜索、配置角色权限、并行使用工作树、编辑与预览、设置后台唤醒和周期任务？ |
 | [configuration](configuration.md) | 在哪里设置模型、审批、网络、Web Host、SSH 和全局 Agent 指令？ |
 | [plugins](plugins.md) | 如何创建、安装、验证、更新和移除一个插件？清单有哪些字段？ |
 | [skills](skills.md) | 如何编写 SKILL.md、附带参考资料、调用技能、排查同名覆盖？ |

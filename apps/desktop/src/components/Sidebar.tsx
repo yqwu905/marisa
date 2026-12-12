@@ -20,6 +20,7 @@ import {
   Pencil,
   Plus,
   Search,
+  PanelsTopLeft,
   Server,
   Settings,
   ShieldAlert,
@@ -60,6 +61,7 @@ const SESSION_FILTERS = [
 export type SidebarSessionFilter = (typeof SESSION_FILTERS)[number]["id"];
 
 interface SidebarProps {
+  onOpenWorkbench: (query?: string) => void;
   width?: number;
   projects: Project[];
   activeProjectId: string | null;
@@ -173,6 +175,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   recappingTitleBySession,
   pendingQuestions,
   pendingApprovals,
+  onOpenWorkbench,
   onSelectSession,
   onCreateProjectSession,
   onCreateFolderSession,
@@ -941,7 +944,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Compact Search */}
       <div className="px-2.5 pb-2">
         <div className="flex h-8 items-center gap-2 rounded-[7px] bg-[var(--sidebar-input)] px-2.5 text-[12px] text-[var(--fg-3)]">
-          <Search className="h-3.5 w-3.5 shrink-0" />
+          <button title="会话全文搜索" onClick={() => onOpenWorkbench(query)}>
+            <Search className="h-3.5 w-3.5 shrink-0" />
+          </button>
           <input
             type="text"
             value={query}
@@ -949,6 +954,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               const next = e.target.value;
               if (next.trim().toLowerCase() !== normalizedQuery) disclosure.resetSearch();
               setQuery(next);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) onOpenWorkbench(query);
             }}
             placeholder="搜索"
             aria-label="搜索项目与会话"
@@ -959,6 +967,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Primary Nav */}
       <div className="space-y-0.5 px-2.5 pb-2">
+        <button
+          type="button"
+          onClick={() => onOpenWorkbench()}
+          className="flex h-8 w-full items-center gap-2 rounded-[7px] px-2 text-[12.5px] text-[var(--fg-2)] hover:bg-[var(--sidebar-hover)]"
+        >
+          <PanelsTopLeft className="h-4 w-4 text-[var(--fg-3)]" />
+          工作台
+        </button>
         <button
           type="button"
           onClick={onOpenTasksBoard}

@@ -35,7 +35,10 @@ pub struct Memory {
 }
 impl Memory {
     pub fn new(root: &Path) -> Result<Self> {
-        let p = root.join("projects");
+        Self::for_scope(root, "projects")
+    }
+    pub fn for_scope(root: &Path, scope: &str) -> Result<Self> {
+        let p = root.join(scope);
         private_dir(&p)?;
         Ok(Self {
             projects: p,
@@ -101,6 +104,30 @@ impl Memory {
             Err(e) => Err(e.into()),
         }
     }
+    // The compare and write share the same gate as agent writes and edits.
+    pub fn update_checked(
+        &self,
+        project: &str,
+        s: &str,
+        expected: Option<&str>,
+        content: Option<&str>,
+    ) -> Result<()> {
+        let _g = self.gate.lock();
+        let d = self.dir(project)?;
+        let p = markdown(s)?;
+        let current = match d.read_to_string(p) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(current.as_deref() == expected, "记忆文件已存在或已更新");
+        if let Some(text) = content {
+            write(&d, p, text)?;
+        } else {
+            d.remove_file(p)?;
+        }
+        Ok(())
+    }
     pub fn write(&self, project: &str, s: &str, text: &str) -> Result<MemoryFileEntry> {
         let _g = self.gate.lock();
         write(&self.dir(project)?, markdown(s)?, text)
@@ -132,7 +159,7 @@ impl Memory {
 fn entry(dir: &Dir, p: &Path) -> Result<MemoryFileEntry> {
     let m = dir.metadata(p)?;
     Ok(MemoryFileEntry {
-        path: p.to_string_lossy().into_owned(),
+        path: p.to_string_lossy().replace('\\', "/"),
         size_bytes: m.len(),
         updated_at: chrono::DateTime::<chrono::Utc>::from(m.modified()?.into_std()).to_rfc3339(),
     })

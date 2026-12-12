@@ -433,6 +433,10 @@ pub async fn send_session_prompt(
     )
 }
 #[tauri::command]
+pub async fn browser_action(c: App<'_>, session_id: String, input: Value) -> Reply<Value> {
+    Ok(c.browser_action(&session_id, input).await?)
+}
+#[tauri::command]
 pub async fn abort_session(c: App<'_>, session_id: String) -> Reply<bool> {
     Ok(c.abort(&session_id).await?)
 }

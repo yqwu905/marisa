@@ -5,6 +5,7 @@ import {
   Package,
   Bot,
   FolderTree,
+  Globe,
   GitBranch,
   ListChecks,
   MessageSquareText,
@@ -109,6 +110,7 @@ export const RightPanelTriggerBar: React.FC<RightPanelTriggerBarProps> = ({
         ) : undefined,
     },
     { id: "schedules", title: "定时任务", icon: <CalendarClock className="h-3.5 w-3.5" /> },
+    { id: "browser", title: "浏览器", icon: <Globe className="h-3.5 w-3.5" /> },
     { id: "artifacts", title: "产物", icon: <Package className="h-3.5 w-3.5" /> },
     {
       id: "subagent",

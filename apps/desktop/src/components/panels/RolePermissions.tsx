@@ -9,7 +9,7 @@ const groups = [
     "协作",
     ["subagent", "todo", "ask_user_question", "im_send", "artifact", "session_list", "session_read"],
   ],
-  ["网络", ["web_search", "web_fetch"]],
+  ["网络", ["web_search", "web_fetch", "browser"]],
   ["记忆", ["memory_search", "memory_list", "memory_read", "memory_write", "memory_edit"]],
   [
     "项目",

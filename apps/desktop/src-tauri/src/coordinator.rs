@@ -3216,6 +3216,17 @@ impl Core {
             .find(|n| n.generation == gen)
             .cloned()
     }
+    pub async fn browser_action(self: &Arc<Self>, id: &str, input: Value) -> Result<Value> {
+        let node = match self.live_node(id) {
+            Some(node) => node,
+            None if input["action"] == "navigate" => self.open(id).await?,
+            None => return Ok(json!({"url": "", "title": ""})),
+        };
+        node.peer
+            .request("session.browser", json!({"sessionId": id, "input": input}))
+            .await
+    }
+
     pub async fn abort(&self, id: &str) -> Result<bool> {
         let ids;
         let _gates = {

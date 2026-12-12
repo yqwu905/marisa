@@ -1,3 +1,4 @@
+import { BrowserPanel } from "./panels/BrowserPanel";
 import React, { useMemo, useState } from "react";
 import {
   ArrowUpRight,
@@ -94,6 +95,7 @@ const PANEL_TITLES: Record<RightPanelId, string> = {
   memory: "记忆",
   schedules: "定时任务",
   artifacts: "产物",
+  browser: "浏览器",
   subagent: "子 Agent",
 };
 
@@ -596,6 +598,9 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
             <Activity key={project.id} ctx={ctx} onOpenFile={onPopoutFile} />
           </div>
         )}
+        {active("browser") && (mainSession ? (
+          <BrowserPanel key={mainSession.id} sessionId={mainSession.id} />
+        ) : <div className="pane panel-body">请选择会话</div>)}
         {active("schedules") && project && (
           <div className="pane panel-body">
             <Schedules key={project.id} ctx={ctx} />

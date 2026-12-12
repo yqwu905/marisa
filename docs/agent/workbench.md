@@ -6,6 +6,7 @@
 | --- | --- |
 | 左侧栏 | 在搜索框输入标题或消息正文，或按 `Ctrl / Cmd + Shift + F` 聚焦搜索框。切到「项目目录」可筛选目录树，按 Esc 退出搜索。 |
 | 聊天区右上角「子 Agent」 | 点击标题栏的图标切换列表和拓扑，点子节点查看详情。右面板「子 Agent」还可按团队筛选拓扑。 |
+| 右面板「浏览器」 | 输入网址，点击网页、滚动或输入文字。当前会话的 Agent 可用 `browser` 操作同一页面。 |
 | 右面板「Git」 | 在「更改」「分支」「工作树」之间切换。 |
 | 右面板「文件目录」 | 在「目录」打开文件，在「文件写入」查看事件、启停监听或点文件名查看内容。 |
 | 右面板「记忆」 | 选择项目或服务器，检索并编辑记忆。 |
@@ -76,6 +77,8 @@ disallowedTools: [write, edit, bash, server_bash]
 
 - `web_fetch` 读取公开 HTTP(S) 文本、HTML、JSON 或 XML。`url` 必填，`maxChars` 默认 20,000，上限 60,000。卡片显示地址、标题和截断信息。网页内容按外部数据处理，HTML 提取会跳过脚本和样式等元素。
 - 请求由桌面主机发起，沿用网络配置。每跳核查公开地址，直连固定解析结果。允许同源重定向和同主机 HTTP 升级 HTTPS，跨站重定向须另行请求。单次超时 30 秒，响应读取上限 2 MiB。配置上游代理时由该代理执行最终连接。
+- `browser` 在会话所在主机上运行 Playwright。主机需安装 Chromium、Chrome 或 Edge，也可通过 `MARISA_BROWSER_PATH` 指定可执行文件。SSH 会话使用远端浏览器。切换面板会保留页面，关闭浏览器或结束运行时会话会清除临时登录状态。
+- 使用 `navigate` 和 `url` 打开 HTTP(S) 页面，使用 `snapshot` 读取无障碍树或 `screenshot` 查看截图。用 `selector` 定位元素执行 `click`、`wait`，配合 `value` 执行 `fill`、`select` 或 `press`。例如 `{"action":"fill","selector":"input[name=q]","value":"Marisa"}`。还可执行 `back`、`forward`、`reload` 和 `close`。网页内容视为外部数据。工具受角色权限和会话审批模式控制。
 - 在聊天框粘贴截图、拖入图片或点击图片按钮。可预览、删除、只发图片或附带文字。支持 PNG、JPEG、GIF、WebP，单次最多 8 张，Base64 总长上限 10 MiB。请选择支持图片输入的模型。附件随消息进入会话历史。
 
 ## 周期性任务

@@ -36,6 +36,7 @@ import { replayFromBranch } from "./tools/todo-state.js";
 import { marisaTools, registerTools } from "./tools/index.js";
 import { imSendTool } from "./tools/im.js";
 import { artifactTool } from "./tools/artifact.js";
+import { SessionBrowser, browserTool } from "./tools/browser.js";
 import { webFetchTool } from "./tools/web-fetch.js";
 import { webSearchTool } from "./tools/web-search.js";
 import {
@@ -93,6 +94,7 @@ function replayForkMainContext(entries: readonly FileEntry[]): string | null {
 }
 
 interface Live {
+  browser: SessionBrowser;
   background: BackgroundTasks;
   pi: AgentSession;
   acceptingQueue: boolean;
@@ -181,6 +183,7 @@ export class SessionHub {
       },
       "runtime.listModels": async () => ({ models: await this.models() }),
       "runtime.generateSessionTitle": p => this.generateTitle(p),
+      "session.browser": async p => (await this.get(p.sessionId)).browser.display(p.input),
       "session.open": p => this.open(p),
       "session.prompt": p => this.withSession(p.sessionId, live => this.prompt(live, p)),
       "session.teamMessage": p => this.withSession(p.sessionId, live => this.teamMessage(live, p)),
@@ -467,6 +470,8 @@ export class SessionHub {
       if (canBackground) tools.push(background.control());
       if (!readOnly && !session.parentSessionId) tools.push(imSendTool(this.host, session, guarded));
       if (!readOnly) tools.push(artifactTool(this.host, session, guarded));
+      const browser = new SessionBrowser(proxyConfig?.fetchProxyUrl);
+      if (!readOnly) tools.push(browserTool(browser, guarded));
       if (!readOnly) tools.push(webFetchTool(this.host, session, guarded));
       if (!readOnly && params.webSearchProvider) tools.push(webSearchTool(params.webSearchProvider, guarded, webFetch));
       if (!readOnly) tools.push(questions.tool(this.host, {
@@ -681,6 +686,7 @@ export class SessionHub {
             isRecord(entry.details) && typeof entry.details.id === "string") recordedTeamMail.add(entry.details.id);
       }
       const live = {
+        browser,
         pi,
         background,
         queuedTeamMail: new Set<string>(),
@@ -928,6 +934,7 @@ export class SessionHub {
 
   private async dispose(id: string, pi: AgentSession, workspaceHandle?: WorkspaceSkillHandle) {
     try {
+      await this.sessions.get(id)?.browser.dispose();
       await this.sessions.get(id)?.background.close();
       // Pi's synchronous dispose invalidates the runner but does not fire shutdown.
       // MCP handlers need that event to close their transports and reap stdio children.

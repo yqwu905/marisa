@@ -291,7 +291,7 @@ export class ApprovalPolicy {
     if (
       !mcp &&
       !webSearch &&
-      !["bash", "write", "edit", "server_bash", "artifact", "im_send"].includes(call.toolName)
+      !["bash", "write", "edit", "server_bash", "artifact", "im_send", "browser"].includes(call.toolName)
     )
       return;
     try {

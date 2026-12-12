@@ -2,6 +2,7 @@ mod artifacts;
 mod background;
 mod channels;
 mod editing;
+mod mcp_bridge;
 #[cfg(test)]
 mod notification_tests;
 mod repositories;
@@ -82,6 +83,8 @@ pub struct Node {
     read_only: bool,
     supports_session_title: bool,
     supports_context_usage: bool,
+    supports_remote_mcp_bridge: bool,
+    supports_inline_skills: bool,
     last_used: Mutex<Instant>,
     exited: Option<watch::Receiver<bool>>,
     generation: String,
@@ -141,6 +144,7 @@ struct Binding {
     retiring: bool,
     retire_error: bool,
     read_only: bool,
+    uses_mcp_bridge: bool,
     supports_context_usage: bool,
     generation: String,
     project: String,
@@ -471,6 +475,7 @@ pub struct Core {
     questions: Mutex<HashMap<String, PendingQuestion>>,
     pausing: Mutex<HashMap<String, Option<SessionStreamEvent>>>,
     bash: Mutex<server_bash::BashState>,
+    mcp_bridge: Mutex<mcp_bridge::McpBridgeState>,
     approvals: Mutex<HashMap<String, PendingApproval>>,
     aborting: Mutex<HashMap<String, usize>>,
     turns: Mutex<HashMap<String, Turn>>,
@@ -697,6 +702,7 @@ impl Core {
             questions: Default::default(),
             pausing: Default::default(),
             bash: Default::default(),
+            mcp_bridge: Default::default(),
             approvals: Default::default(),
             aborting: Default::default(),
             turns: Default::default(),
@@ -1026,77 +1032,92 @@ impl Core {
         }
         let generation = db::id();
         let handler = self.handler(generation.clone(), read_only);
-        let (peer, remote, remote_channel, exited, supports_session_title, supports_context_usage) =
-            if host == "local" {
-                let (peer, exited, caps) =
-                    sidecar::spawn(&self.root, &self.resources, handler, |started_exit| {
-                        let mut list = self.local_sidecar_exits.lock();
-                        list.retain(|rx| !*rx.borrow());
-                        list.push(started_exit);
-                    })
-                    .await?;
-                (
-                    peer,
-                    None,
-                    None,
-                    Some(exited),
-                    caps.session_title,
-                    caps.context_usage,
-                )
-            } else if let Some(primary) = primary {
-                let remote = primary.remote.as_ref().context("Missing SSH connection")?;
-                let (peer, channel, supports_context_usage) =
-                    remote.start_side_chat_agent(handler, stop).await?;
-                (
-                    peer,
-                    Some(remote.clone()),
-                    Some(channel),
-                    None,
-                    false,
-                    supports_context_usage,
-                )
-            } else {
-                let s: SshServer = serde_json::from_value(self.db.get(Servers, host)?)?;
-                let secret = self.vault.read(host)?;
-                self.server_state(host, json!({"status":"connecting","lastError":null}))?;
-                let r = Remote::connect(
-                    &s,
-                    secret,
-                    &self.root,
-                    &self.resources,
-                    self.settings.clone(),
-                    handler,
-                    force,
-                    stop,
-                    |_| {
-                        let _ = self.server_state(host, json!({"status":"deploying"}));
-                    },
-                )
-                .await;
-                let r = match r {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let state = if stop.is_cancelled() {
-                            json!({"status":"disconnected"})
-                        } else {
-                            json!({"status":"error","lastError":e.to_string()})
-                        };
-                        self.server_state(host, state)?;
-                        return Err(e);
-                    }
-                };
-                self.close_sftp_browser(host).await;
-                self.server_state(host,json!({"status":"connected","os":r.os,"arch":r.arch,"deployedAgentVersion":r.version,"lastError":null}))?;
-                let supports_context_usage = r.context_usage;
-                (
-                    r.peer.clone(),
-                    Some(Arc::new(r)),
-                    None,
-                    None,
-                    false,
-                    supports_context_usage,
-                )
+        let (
+            peer,
+            remote,
+            remote_channel,
+            exited,
+            supports_session_title,
+            supports_context_usage,
+            supports_remote_mcp_bridge,
+            supports_inline_skills,
+        ) = if host == "local" {
+            let (peer, exited, caps) =
+                sidecar::spawn(&self.root, &self.resources, handler, |started_exit| {
+                    let mut list = self.local_sidecar_exits.lock();
+                    list.retain(|rx| !*rx.borrow());
+                    list.push(started_exit);
+                })
+                .await?;
+            (
+                peer,
+                None,
+                None,
+                Some(exited),
+                caps.session_title,
+                caps.context_usage,
+                caps.remote_mcp_bridge,
+                false,
+            )
+        } else if let Some(primary) = primary {
+            let remote = primary.remote.as_ref().context("Missing SSH connection")?;
+            let (peer, channel, caps) = remote.start_side_chat_agent(handler, stop).await?;
+            (
+                peer,
+                Some(remote.clone()),
+                Some(channel),
+                None,
+                false,
+                caps.context_usage,
+                caps.remote_mcp_bridge,
+                caps.inline_skills,
+            )
+        } else {
+            let s: SshServer = serde_json::from_value(self.db.get(Servers, host)?)?;
+            let secret = self.vault.read(host)?;
+            self.server_state(host, json!({"status":"connecting","lastError":null}))?;
+            let r = Remote::connect(
+                &s,
+                secret,
+                &self.root,
+                &self.resources,
+                self.settings.clone(),
+                handler,
+                force,
+                stop,
+                |_| {
+                    let _ = self.server_state(host, json!({"status":"deploying"}));
+                },
+            )
+            .await;
+            let r = match r {
+                Ok(v) => v,
+                Err(e) => {
+                    let state = if stop.is_cancelled() {
+                        json!({"status":"disconnected"})
+                    } else {
+                        json!({"status":"error","lastError":e.to_string()})
+                    };
+                    self.server_state(host, state)?;
+                    return Err(e);
+                }
             };
+            self.close_sftp_browser(host).await;
+            self.server_state(host,json!({"status":"connected","os":r.os,"arch":r.arch,"deployedAgentVersion":r.version,"lastError":null}))?;
+            let supports_context_usage = r.context_usage;
+            let supports_remote_mcp_bridge = r.remote_mcp_bridge;
+            let supports_inline_skills = r.inline_skills;
+            (
+                r.peer.clone(),
+                Some(Arc::new(r)),
+                None,
+                None,
+                false,
+                supports_context_usage,
+                supports_remote_mcp_bridge,
+                supports_inline_skills,
+            )
+        };
         let n = Arc::new(Node {
             peer,
             remote,
@@ -1106,6 +1127,8 @@ impl Core {
             read_only,
             supports_session_title,
             supports_context_usage,
+            supports_remote_mcp_bridge,
+            supports_inline_skills,
             last_used: Mutex::new(Instant::now()),
             local_model_gateway: OnceCell::new(),
             local_fetch_proxy: OnceCell::new(),
@@ -1328,7 +1351,14 @@ impl Core {
                             .lock()
                             .get(&("local".into(), read_only))
                             .is_some_and(|n| {
+                                let bridged_active = !read_only
+                                    && (c.mcp_bridge.lock().has_active()
+                                        || c.bindings
+                                            .lock()
+                                            .values()
+                                            .any(|b| b.uses_mcp_bridge && !b.closing));
                                 Arc::strong_count(n) == 1
+                                    && !bridged_active
                                     && !c.background.lock().active(&n.generation)
                                     && n.last_used.lock().elapsed().as_secs() >= timeout
                                     && !c
@@ -1980,6 +2010,7 @@ impl Core {
         self.bash
             .lock()
             .cancel_session(id, reason == "Session settled");
+        self.mcp_bridge.lock().cancel_session(id);
         for (rid, question) in self
             .questions
             .lock()
@@ -2449,10 +2480,8 @@ impl Core {
         let read_only = s["sessionKind"] == "side_chat";
         let lifecycle = self.lock(format!("node/{host}"));
         let runtime_global_agents_gen = self.runtime_global_agents_gen.load(Ordering::Acquire);
-        let runtime_skills_gen =
-            (host == "local").then(|| self.runtime_skills_gen.load(Ordering::Acquire));
-        let runtime_mcp_gen =
-            (host == "local" && !read_only).then(|| self.runtime_mcp_gen.load(Ordering::Acquire));
+        let skills_gen = self.runtime_skills_gen.load(Ordering::Acquire);
+        let mcp_gen = self.runtime_mcp_gen.load(Ordering::Acquire);
         let mut refresh_turn = turn.cloned();
         let (node, _connected, contents) = loop {
             self.close_archived_binding(id).await?;
@@ -2612,6 +2641,11 @@ impl Core {
             "customModelGateway": custom_gateway,
             "effectiveModel": model, "effectiveThinkingLevel": thinking,
         });
+        let uses_mcp_bridge = host != "local" && !read_only && node.supports_remote_mcp_bridge;
+        let runtime_skills_gen =
+            (host == "local" || node.supports_inline_skills).then_some(skills_gen);
+        let runtime_mcp_gen =
+            (!read_only && (host == "local" || node.supports_remote_mcp_bridge)).then_some(mcp_gen);
         if host == "local" {
             let plugins = crate::plugins::contributions(&self.root);
             params["skillsConfig"] = json!(self
@@ -2631,6 +2665,19 @@ impl Core {
                 }
                 Err(error) => log::warn!("Could not load global AGENTS.md: {error:#}"),
                 _ => {}
+            }
+            if node.supports_inline_skills {
+                let plugins = crate::plugins::contributions(&self.root);
+                let mut skills_config = self
+                    .skills_settings
+                    .session_skills_config(plugins.skill_dirs)?;
+                skills_config.inline = Some(true);
+                params["skillsConfig"] = json!(skills_config);
+                params["promptTemplates"] =
+                    json!(self.skills_settings.session_prompt_templates()?);
+            }
+            if uses_mcp_bridge {
+                params["mcpBridge"] = json!(true);
             }
         }
         let runtime_web_search_gen = (!read_only).then(|| {
@@ -2679,6 +2726,7 @@ impl Core {
                 retiring: false,
                 retire_error: false,
                 read_only,
+                uses_mcp_bridge,
                 supports_context_usage: node.supports_context_usage,
                 generation: node.generation.clone(),
                 project: project.into(),
@@ -6786,6 +6834,16 @@ impl Core {
         if matches!(m, "event.session" | "event.jsonlAppend") {
             return self.incoming(gen, m, p);
         }
+        if matches!(
+            m,
+            "host.mcp.listTools"
+                | "host.mcp.callTool"
+                | "host.mcp.listResources"
+                | "host.mcp.listResourceTemplates"
+                | "host.mcp.readResource"
+        ) {
+            return self.handle_host_mcp(gen, m, &p).await;
+        }
         if m == "host.question.request" {
             let mut q: AskUserQuestionRequest = serde_json::from_value(p["request"].clone())?;
             let s = self.owned(gen, &q.session_id)?;
@@ -7329,6 +7387,8 @@ pub(super) mod tests {
                 read_only,
                 supports_session_title: false,
                 supports_context_usage: false,
+                supports_remote_mcp_bridge: false,
+                supports_inline_skills: false,
                 remote_channel: None,
                 last_used: Mutex::new(Instant::now()),
                 exited: None,
@@ -8054,6 +8114,8 @@ pub(super) mod tests {
                     read_only: true,
                     supports_session_title: false,
                     supports_context_usage: false,
+                    supports_remote_mcp_bridge: false,
+                    supports_inline_skills: false,
                     remote: None,
                     remote_channel: None,
                     last_used: Mutex::new(Instant::now()),

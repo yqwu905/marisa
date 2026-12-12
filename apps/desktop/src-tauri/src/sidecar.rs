@@ -21,6 +21,7 @@ impl Drop for CloseOnDrop {
 pub struct SidecarCapabilities {
     pub session_title: bool,
     pub context_usage: bool,
+    pub remote_mcp_bridge: bool,
 }
 
 pub async fn spawn(
@@ -174,6 +175,7 @@ async fn start(
                 let capabilities = SidecarCapabilities {
                     session_title: r["sessionTitle"] == true,
                     context_usage: r["contextUsage"] == true,
+                    remote_mcp_bridge: r["remoteMcpBridge"] == true,
                 };
                 return Ok((guard.0.take().unwrap(), exited, capabilities));
             }

@@ -18,7 +18,8 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { MessageTokenUsage, RuntimeRpcMethods, SessionContextUsage, SessionEventPayload, SessionSkillEntry } from "@marisa/shared";
 import { ApprovalPolicy, guardedTools, modelClassifier } from "./approval.js";
 import { HostClient } from "./host-client.js";
-import { isExtensionTool, mcpExtensions, mcpToolPatterns, testMcpConnection } from "./mcp.js";
+import { isExtensionTool, LocalMcpBridge, mcpExtensions, mcpToolPatterns, testMcpConnection } from "./mcp.js";
+import { remoteMcpExtensions } from "./remote-mcp.js";
 import { configureRuntimeNetwork, runtimeFetch } from "./net.js";
 import { CodexLogin } from "./codex-login.js";
 import { contextInputs, measureContextUsage, modelContextWindow, modelId, recordContextInputs } from "./context-usage.js";
@@ -124,6 +125,7 @@ export class SessionHub {
   private stopped = false;
   private mcpShutdown = new AbortController();
   private mcpTests = new Set<Promise<unknown>>();
+  private mcpBridge: LocalMcpBridge;
   private invocations = 0;
   private lastTurnId = 0;
   private host: HostClient;
@@ -141,6 +143,10 @@ export class SessionHub {
 
   constructor(private mode: Mode, transport: RpcTransport, private agentDir = getAgentDir()) {
     this.host = new HostClient(transport);
+    this.mcpBridge = new LocalMcpBridge(this.agentDir, () => this.runtime(), this.mcpShutdown.signal);
+    const requireLocalSidecar = (feature: string) => {
+      if (mode !== "local-sidecar") throw new RpcError(-32601, `${feature} requires a local sidecar`);
+    };
     const handlers: { [K in keyof Methods]: (p: Methods[K]["params"]) => Methods[K]["result"] | Promise<Methods[K]["result"]> } = {
       "runtime.ping": () => ({
         mode,
@@ -164,6 +170,8 @@ export class SessionHub {
         sessionTitle: mode === "local-sidecar",
         mcp: mode === "local-sidecar",
         skillsConfig: mode === "local-sidecar",
+        remoteMcpBridge: true,
+        inlineSkills: true,
       }),
       "runtime.configureNetwork": p => {
         configureRuntimeNetwork(p);
@@ -174,6 +182,30 @@ export class SessionHub {
         const test = testMcpConnection(p, this.agentDir, () => this.runtime(), this.mcpShutdown.signal, runtimeFetch(p.fetchProxyUrl));
         this.mcpTests.add(test);
         return test.finally(() => this.mcpTests.delete(test));
+      },
+      "runtime.mcp.listTools": p => {
+        requireLocalSidecar("MCP bridge");
+        return this.mcpBridge.listTools(p);
+      },
+      "runtime.mcp.callTool": p => {
+        requireLocalSidecar("MCP bridge");
+        return this.mcpBridge.callTool(p);
+      },
+      "runtime.mcp.listResources": p => {
+        requireLocalSidecar("MCP bridge");
+        return this.mcpBridge.listResources(p);
+      },
+      "runtime.mcp.listResourceTemplates": p => {
+        requireLocalSidecar("MCP bridge");
+        return this.mcpBridge.listResourceTemplates(p);
+      },
+      "runtime.mcp.readResource": p => {
+        requireLocalSidecar("MCP bridge");
+        return this.mcpBridge.readResource(p);
+      },
+      "runtime.mcp.cancel": p => {
+        requireLocalSidecar("MCP bridge");
+        return this.mcpBridge.cancel(p.requestId);
       },
       "runtime.codexLogin": p => {
         if (mode !== "local-sidecar") throw new RpcError(-32601, "Sign-in is available on the desktop only");
@@ -298,6 +330,7 @@ export class SessionHub {
     }
     if (
       !!p.readOnly !== !!live.params.readOnly ||
+      !!p.mcpBridge !== !!live.params.mcpBridge ||
       p.cwd !== live.params.cwd ||
       p.session.scope !== live.params.session.scope ||
       p.session.nodeHost !== live.params.session.nodeHost ||
@@ -415,9 +448,16 @@ export class SessionHub {
         needsHeader = false;
       };
       let turnId: number | undefined;
+      let turnPrestarted = false;
+      let startPreTurn: (() => number) | undefined;
       const currentTurn = () => {
         if (turnId === undefined) throw new Error("Session turn has settled");
         return turnId;
+      };
+      const ensureTurn = () => {
+        if (turnId !== undefined) return turnId;
+        if (!startPreTurn) throw new Error("Session turn has settled");
+        return startPreTurn();
       };
       const emit = (payload: SessionEventPayload) => this.host.emit("event.session", {
         sessionId: session.id, rootSessionId, timestamp: new Date().toISOString(),
@@ -481,18 +521,38 @@ export class SessionHub {
       };
       const workspaceSkills = new Map<string, WorkspaceSkillRef>();
       const userSkills = new Map<string, SessionSkillEntry>();
+      const remoteMcp = remote && !readOnly && params.mcpBridge === true;
       const mcp =
-        !remote &&
+        (!remote || remoteMcp) &&
         !readOnly &&
         (!session.role?.tools ||
           session.role.tools.some((name) => isExtensionTool(name) && allowed(name)));
-      const skillsConfig = !remote ? params.skillsConfig : undefined;
+      const skillsConfig = params.skillsConfig ?? undefined;
+      const inlinePromptTemplates = remote && Array.isArray(params.promptTemplates) ? params.promptTemplates : undefined;
       const globalAgents = remote ? params.globalAgentsContent?.replace(/^\uFEFF/, "") : undefined;
       const loader = new DefaultResourceLoader({
         cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
         additionalSkillPaths: [],
         agentsFilesOverride: globalAgents ? ({ agentsFiles }) => ({
           agentsFiles: [{ path: "Marisa global AGENTS.md", content: globalAgents }, ...agentsFiles],
+        }) : undefined,
+        promptsOverride: inlinePromptTemplates ? () => ({
+          prompts: inlinePromptTemplates
+            .filter(t => typeof t.name === "string" && t.name.trim().length > 0 && typeof t.content === "string")
+            .map(t => ({
+              name: t.name,
+              description: typeof t.description === "string" ? t.description : "",
+              ...(typeof t.argumentHint === "string" && t.argumentHint ? { argumentHint: t.argumentHint } : {}),
+              content: t.content,
+              filePath: typeof t.filePath === "string" ? t.filePath : `inline:${t.name}.md`,
+              sourceInfo: {
+                path: typeof t.filePath === "string" ? t.filePath : `inline:${t.name}.md`,
+                source: "inline",
+                scope: "user" as const,
+                origin: "top-level" as const,
+              },
+            })),
+          diagnostics: [],
         }) : undefined,
         skillsOverride: ({ skills, diagnostics }) => {
           workspaceSkills.clear();
@@ -507,7 +567,23 @@ export class SessionHub {
           }
           if (skillsConfig) {
             for (const entry of skillsConfig.skills) {
-              if (merged.has(entry.name) || typeof entry.body !== "string" || typeof entry.sourceRoot !== "string"
+              if (merged.has(entry.name) || typeof entry.name !== "string" || !entry.name.trim()
+                || typeof entry.body !== "string" || typeof entry.description !== "string"
+                || typeof entry.filePath !== "string" || typeof entry.baseDir !== "string") continue;
+              const isInline = remote || skillsConfig.inline === true || entry.inline === true;
+              if (isInline) {
+                userSkills.set(entry.name, { ...entry, inline: true });
+                merged.set(entry.name, {
+                  name: entry.name,
+                  description: entry.description,
+                  disableModelInvocation: entry.disableModelInvocation === true,
+                  filePath: entry.filePath,
+                  baseDir: entry.baseDir,
+                  sourceInfo: { path: entry.filePath, source: "inline", scope: "user", origin: "top-level", baseDir: entry.baseDir },
+                });
+                continue;
+              }
+              if (typeof entry.sourceRoot !== "string"
                 || !isAbsolute(entry.sourceRoot) || !isAbsolute(entry.baseDir) || !isAbsolute(entry.filePath)
                 || !isLexicallyWithin(entry.sourceRoot, entry.baseDir) || !isLexicallyWithin(entry.baseDir, entry.filePath)) continue;
               try {
@@ -535,7 +611,14 @@ export class SessionHub {
           return { skills: [...merged.values()], diagnostics };
         },
         noExtensions: true, noThemes: true, noSkills: remote || !!skillsConfig, noPromptTemplates: remote,
-        extensionFactories: [...(mcp ? mcpExtensions(this.agentDir, this.mcpShutdown.signal, params.mcpConfig, webFetch).map(factory=>background.mcp(factory,allowed)) : []), extension => {
+        extensionFactories: [
+          ...(mcp
+            ? (remoteMcp
+                ? remoteMcpExtensions(this.host, session.id, ensureTurn)
+                : mcpExtensions(this.agentDir, this.mcpShutdown.signal, params.mcpConfig, webFetch)
+              ).map((factory) => background.mcp(factory, allowed))
+            : []),
+          extension => {
           const todos = todoTool(initialTodos, details => {
             extension.appendEntry("rpiv-todo-state", details);
             flush();
@@ -700,10 +783,23 @@ export class SessionHub {
         workspaceSkills,
         userSkills,
       };
+      startPreTurn = () => {
+        if (pendingSettlement) promptFinished?.();
+        turnId = ++this.lastTurnId;
+        turnPrestarted = true;
+        live.acceptingQueue = true;
+        translate({ type: "agent_start" });
+        return turnId;
+      };
       pi.subscribe(event => {
         // Pi drains its queues before agent_end and may run post-turn handlers
         // before isIdle changes. Input arriving in that interval needs a resume.
         if (event.type === "agent_start") {
+          if (turnPrestarted && turnId !== undefined) {
+            turnPrestarted = false;
+            live.acceptingQueue = true;
+            return;
+          }
           if (pendingSettlement) promptFinished?.();
           turnId = ++this.lastTurnId;
           live.acceptingQueue = true;
@@ -971,7 +1067,7 @@ export class SessionHub {
   async shutdown() {
     this.stopped = true;
     this.mcpShutdown.abort();
-    await Promise.allSettled([this.codexLogin.shutdown(), ...this.mcpTests,
+    await Promise.allSettled([this.codexLogin.shutdown(), this.mcpBridge.close(), ...this.mcpTests,
       ...[...this.sessions.keys(), ...this.opening.keys()].map(id => this.close(id)),
     ]);
     await (await this.localModels)?.settleCredentialWrites();

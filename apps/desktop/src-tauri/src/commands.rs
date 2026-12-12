@@ -528,6 +528,18 @@ pub async fn list_directory(
     Ok(files::list(&f, relative_path.as_deref().unwrap_or(""), r.as_deref()).await?)
 }
 #[tauri::command]
+pub async fn read_media_chunk(
+    c: App<'_>,
+    folder_id: String,
+    relative_path: String,
+    offset: u64,
+    size_bytes: u64,
+) -> Reply<String> {
+    let f = c.folder(&folder_id)?;
+    let r = c.remote(&f).await?;
+    Ok(files::media_chunk(&f, &relative_path, offset, size_bytes, r.as_deref()).await?)
+}
+#[tauri::command]
 pub async fn read_file_preview(
     c: App<'_>,
     folder_id: String,

@@ -306,6 +306,10 @@ export interface TauriCommandMap {
 
   // On-demand Read-only File Preview & Composer Autocomplete
   list_directory: { args: { folderId: string; relativePath?: string }; result: FileEntry[] };
+  read_media_chunk: {
+    args: { folderId: string; relativePath: string; offset: number; sizeBytes: number };
+    result: string;
+  };
   read_file_preview: {
     args: { folderId: string; relativePath: string; maxBytes?: number };
     result: FileContentPreview;

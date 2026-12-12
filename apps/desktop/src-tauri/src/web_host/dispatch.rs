@@ -150,6 +150,13 @@ pub async fn invoke(
         "list_pending_approvals" => call!(list_pending_approvals),
         "respond_approval" => call!(respond_approval, "decision"),
         "list_directory" => call!(list_directory, "folderId", "relativePath"),
+        "read_media_chunk" => call!(
+            read_media_chunk,
+            "folderId",
+            "relativePath",
+            "offset",
+            "sizeBytes"
+        ),
         "read_file_preview" => call!(read_file_preview, "folderId", "relativePath", "maxBytes"),
         "search_project_paths" => call!(
             search_project_paths,

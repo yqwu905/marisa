@@ -185,6 +185,7 @@ pub fn run() {
             commands::respond_approval,
             commands::list_directory,
             commands::read_file_preview,
+            commands::read_media_chunk,
             commands::search_project_paths,
             commands::list_skills,
             commands::open_terminal,

@@ -5,7 +5,8 @@ import { invokeCmd } from "../lib/tauri";
 import { copyText } from "../lib/browserCompat";
 import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
-import { HtmlPreview } from "./HtmlPreview";
+import { FilePreview } from "./FilePreview";
+import { previewKind, readPreview, textPreviewKind } from "../lib/filePreview";
 const CodeEditor = React.lazy(() => import("./CodeEditor"));
 
 interface FileViewerTabProps {
@@ -30,7 +31,7 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const reqSeqRef = useRef(0);
-  const [interactive, showHtml] = useState(false);
+  const [showSource, setShowSource] = useState(false);
   const [savedArtifact, markSaved] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
@@ -50,7 +51,6 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({
     opened.current = editRequest;
     if (editing || changed || preview.isBinary || preview.truncated) return;
     setDraft(preview.content);
-    showHtml(false);
     setEditing(true);
   }, [active, preview, loading, editRequest, editing, changed]);
   useEffect(() => {
@@ -108,15 +108,11 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({
     setError(null);
     setCopied(false);
     try {
-      const res = await invokeCmd("read_file_preview", {
-        folderId: folder.id,
-        relativePath: path,
-        maxBytes: 1024 * 1024,
-      });
+      const res = await readPreview(folder.id, path);
       if (seq !== reqSeqRef.current) return;
       setChanged(false);
       report("");
-      showHtml(false);
+      setShowSource(false);
       markSaved(false);
       setEditing(false);
       askDiscard(false);
@@ -180,9 +176,9 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({
         <div className="flex shrink-0 items-center gap-1.5">
           {preview && !preview.truncated && !preview.isBinary && !editing && (
             <>
-              {/\.html?$/i.test(path) && (
-                <button className="orca-btn-ghost h-7 px-2" onClick={() => showHtml((v) => !v)}>
-                  {interactive ? "源码" : "交互预览"}
+              {previewKind(preview) && (
+                <button className="orca-btn-ghost h-7 px-2" onClick={() => setShowSource((v) => !v)}>
+                  {showSource ? "预览" : "源码"}
                 </button>
               )}
               <button
@@ -198,13 +194,7 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({
                         title: path.split("/").pop() || path,
                         content: preview.content,
                         projectId: folder.projectId,
-                        kind: /\.html?$/i.test(path)
-                          ? "html"
-                          : /\.md$/i.test(path)
-                            ? "markdown"
-                            : /\.svg$/i.test(path)
-                              ? "svg"
-                              : "code",
+                        kind: textPreviewKind(path) ?? "code",
                       },
                     });
                     markSaved(true);
@@ -254,7 +244,6 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({
                 disabled={loading || changed}
                 onClick={() => {
                   setDraft(preview.content);
-                  showHtml(false);
                   setEditing(true);
                 }}
               >
@@ -307,12 +296,12 @@ const FileViewerTab: React.FC<FileViewerTabProps> = ({
         <div className="flex flex-1 items-center justify-center text-[var(--fg-3)]">
           <Loader2 className="h-5 w-5 animate-spin" />
         </div>
+      ) : preview && !editing && !showSource && previewKind(preview) ? (
+        <FilePreview folderId={folder.id} preview={preview} active={active} />
       ) : preview?.isBinary ? (
         <div className="flex flex-1 items-center justify-center text-[13px] text-[var(--fg-3)]">
           二进制文件
         </div>
-      ) : interactive && preview ? (
-        <HtmlPreview content={preview.content} />
       ) : editing && preview ? (
         <React.Suspense fallback={<Loader2 className="animate-spin" />}>
           <CodeEditor

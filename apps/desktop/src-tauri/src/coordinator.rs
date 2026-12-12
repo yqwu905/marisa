@@ -2198,10 +2198,11 @@ impl Core {
         }))
     }
 
-    /// Loopback forward proxy the local runtime uses for its own HTTP (web search, MCP
-    /// servers). Rust owns proxy resolution, so a direct connection never leaves the box
-    /// when the desktop is configured to reach the network through a proxy. Built once per
-    /// node so `session.open` keeps a stable `proxyConfig` across reopens.
+    /// Loopback forward proxy the local runtime uses for its own HTTP (`web_fetch`,
+    /// `web_search`, MCP servers). Rust owns proxy resolution, so a direct connection
+    /// never leaves the box when the desktop is configured to reach the network through
+    /// a proxy. Built once per node so `session.open` keeps a stable `proxyConfig`
+    /// across reopens.
     async fn local_fetch_proxy(&self, node: &Node) -> Result<Option<String>> {
         let url = node
             .local_fetch_proxy
@@ -2395,7 +2396,6 @@ impl Core {
         self.terminals.has(id)
     }
 
-    #[cfg(test)]
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Arc<Node>> {
         let _permit = self.admit_work().await?;
         let _tree = self.policy_tree(id)?.read_owned().await;
@@ -7877,6 +7877,29 @@ pub(super) mod tests {
             serde_json::from_value::<AppSettings>(persisted)?.web_search_provider,
             None
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_sessions_receive_fetch_proxy_url_in_direct_mode() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        core.settings.lock().default_upstream_proxy_mode = ProxyMode::Direct;
+        let session = project_session(&core)?;
+        let id = field(&session, "id")?;
+        let (_peer, mut calls) = attach(&core, "local");
+        core.open(id).await?;
+        let (method, open) = calls.try_recv()?;
+        assert_eq!(method, "session.open");
+        let proxy_url = open["proxyConfig"]["fetchProxyUrl"]
+            .as_str()
+            .context("expected fetchProxyUrl in ProxyMode::Direct")?;
+        let parsed = reqwest::Url::parse(proxy_url)?;
+        assert_eq!(parsed.scheme(), "http");
+        assert_eq!(parsed.username(), "marisa");
+        assert!(!parsed.password().unwrap_or_default().is_empty());
+        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+        assert!(parsed.port().is_some());
         Ok(())
     }
 

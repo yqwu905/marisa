@@ -1465,4 +1465,47 @@ mod tests {
         upstream.await??;
         Ok(())
     }
+    #[tokio::test]
+    async fn forward_proxy_blocks_loopback_and_rfc1918_in_all_proxy_modes() -> Result<()> {
+        let tmp = tempdir()?;
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_url = format!("http://{}", upstream.local_addr()?);
+        let modes = [
+            (ProxyMode::Direct, None),
+            (ProxyMode::System, None),
+            (ProxyMode::Custom, Some(upstream_url.as_str())),
+        ];
+        for (mode, custom_url) in modes {
+            let proxy = Proxy::new(&mode, custom_url, tmp.path(), Default::default())?;
+            let credential = base64::engine::general_purpose::STANDARD
+                .encode(format!("marisa:{}", proxy.forward_password));
+            let addr = serve(proxy, false).await?;
+            for request in [
+                "GET http://127.0.0.1:80/secret",
+                "GET http://localhost:80/secret",
+                "GET http://10.0.0.1:80/internal",
+                "GET http://192.168.1.1:80/router",
+                "CONNECT 127.0.0.1:443",
+                "CONNECT 10.0.0.1:443",
+                "CONNECT 192.168.1.1:443",
+            ] {
+                let mut socket = BufReader::new(TcpStream::connect(addr).await?);
+                socket
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "{request} HTTP/1.1\r\nHost: blocked.test\r\nProxy-Authorization: Basic {credential}\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+                let response = headers(&mut socket).await?.to_ascii_lowercase();
+                assert!(
+                    response.starts_with("http/1.1 502"),
+                    "expected 502 for {request} in {mode:?}, got: {response}"
+                );
+            }
+        }
+        Ok(())
+    }
 }

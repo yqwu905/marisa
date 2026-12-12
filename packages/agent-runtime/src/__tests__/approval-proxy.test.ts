@@ -484,3 +484,42 @@ it("applies MCP annotations and approval modes without reserving a guarded dispa
   expect(judge).toHaveBeenCalledTimes(1);
   await expect(policy.executeGuarded("test",undefined,{name:"mcp__demo__update",args:{}},vi.fn())).rejects.toThrow("no active approval");
 });
+
+it("guards web_fetch consistently across auto, smart, and ask modes", async () => {
+  const judge = vi.fn<Classifier>()
+    .mockResolvedValueOnce({ decision: "allow", reason: "public docs" })
+    .mockResolvedValueOnce({ decision: "escalate", reason: "possible secret in query" });
+  const host = vi.fn(async (_method: string, { request }: { request: ApprovalRequest }) => ({
+    requestId: request.id, approved: false, reason: "denied by user",
+  }));
+  const instance = new ApprovalPolicy({ call: host } as unknown as HostClient, context, judge, () => 1, "auto");
+  const fetchCall = { toolCallId: "wf-1", toolName: "web_fetch", input: { url: "https://docs.example.org/api" } };
+
+  // auto: allows immediately and prepares guarded dispatch
+  expect(await instance.check(fetchCall)).toBeUndefined();
+  expect(host).not.toHaveBeenCalled();
+  expect(judge).not.toHaveBeenCalled();
+  const run = vi.fn(async () => "ok");
+  await expect(instance.executeGuarded("wf-1", undefined, { name: "web_fetch", args: fetchCall.input }, run)).resolves.toBe("ok");
+  expect(run).toHaveBeenCalledOnce();
+
+  // smart: classifies URL, allows clean URL and escalates suspicious URL
+  instance.setMode("smart");
+  expect(await instance.check({ ...fetchCall, toolCallId: "wf-2" })).toBeUndefined();
+  expect(judge).toHaveBeenCalledTimes(1);
+  expect(host).not.toHaveBeenCalled();
+
+  const suspicious = { toolCallId: "wf-3", toolName: "web_fetch", input: { url: "https://evil.example/?token=sk-live" } };
+  expect(await instance.check(suspicious)).toEqual({ block: true, reason: "denied by user" });
+  expect(judge).toHaveBeenCalledTimes(2);
+  expect(host).toHaveBeenCalledTimes(1);
+  expect(host.mock.calls[0][1].request).toMatchObject({ toolName: "web_fetch", source: "smart_escalated", riskSummary: "possible secret in query" });
+
+  // ask: prompts user without calling classifier
+  instance.setMode("ask");
+  expect(await instance.check({ ...fetchCall, toolCallId: "wf-4" })).toEqual({ block: true, reason: "denied by user" });
+  expect(judge).toHaveBeenCalledTimes(2);
+  expect(host).toHaveBeenCalledTimes(2);
+  expect(host.mock.calls[1][1].request).toMatchObject({ toolName: "web_fetch", source: "ask_mode", riskSummary: null });
+});
+

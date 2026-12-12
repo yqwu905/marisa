@@ -2395,7 +2395,6 @@ impl Core {
         self.terminals.has(id)
     }
 
-    #[cfg(test)]
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Arc<Node>> {
         let _permit = self.admit_work().await?;
         let _tree = self.policy_tree(id)?.read_owned().await;

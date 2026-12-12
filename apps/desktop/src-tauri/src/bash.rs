@@ -501,6 +501,9 @@ exit 7"#,
         };
         for (abort, wait_for_child) in [(false, true), (true, true), (false, false), (true, false)]
         {
+            // Cancellation may land while the shell still holds its marker open.
+            let started = format!("started-{abort}-{wait_for_child}");
+            let marker = root.path().join(&started);
             let stop = CancellationToken::new();
             let timeout = if abort {
                 Duration::from_secs(10)
@@ -517,21 +520,21 @@ exit 7"#,
                     "[Console]::Write('ready'); \
                      $child = Start-Process -FilePath (Get-Process -Id $PID).Path -NoNewWindow -PassThru \
                      -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep {sleep_secs}; Set-Content survived yes'; \
-                     Set-Content started $child.Id; {wait}"
+                     Set-Content {started} $child.Id; {wait}"
                 )
             } else if wait_for_child {
                 format!(
-                    "printf ready; (sleep {sleep_secs}; touch survived) & echo $! > started; wait"
+                    "printf ready; (sleep {sleep_secs}; touch survived) & echo $! > {started}; wait"
                 )
             } else {
                 // Bash exits immediately while the background descendant keeps stdout open.
-                format!("printf ready; (sleep {sleep_secs}; touch survived) & echo $! > started")
+                format!("printf ready; (sleep {sleep_secs}; touch survived) & echo $! > {started}")
             };
             let run = exec_local(&script, dir, Instant::now() + timeout, &stop, || Ok(()));
             let cancel = async {
                 if abort {
                     tokio::time::timeout(Duration::from_secs(wait_started_secs), async {
-                        while !root.path().join("started").exists() {
+                        while !marker.exists() {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                     })
@@ -552,7 +555,7 @@ exit 7"#,
                 );
                 assert_eq!(output.output, "ready");
             }
-            std::fs::remove_file(root.path().join("started"))?;
+            assert!(marker.is_file());
         }
         tokio::time::sleep(Duration::from_millis(settle_ms)).await;
         assert!(!root.path().join("survived").exists());

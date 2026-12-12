@@ -2,6 +2,7 @@ import type {
   ArtifactInput, ArtifactResult, ChannelInput, ChannelView, FileWrite, GitInput, GitResult,
   JobInput, JobRecord, MemoryHit, MemoryInput, RoleFile, ScheduleInput, SessionHit,
 } from "./workbench.js";
+import type { BrowserInput, BrowserFrame } from "./rpc.js";
 import type { ScheduledTaskRecord } from "./models.js";
 import type {
   AgentSessionRecord,
@@ -275,6 +276,7 @@ export interface TauriCommandMap {
     };
     result: boolean;
   };
+  browser_action: { args: { sessionId: string; input: BrowserInput }; result: BrowserFrame };
   abort_session: { args: { sessionId: string }; result: boolean };
   rename_session: {
     args: { sessionId: string; title: string };

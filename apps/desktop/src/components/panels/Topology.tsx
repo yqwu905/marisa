@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { SessionDisplayStatus } from "../../lib/sessionActivity";
+import { useContext, useState } from "react";
 import type { AgentSessionRecord } from "@marisa/shared";
 import { Bot, ChevronDown, ChevronRight, Network } from "lucide-react";
 import { subagentStatusMeta } from "../../lib/subagents";
@@ -16,7 +17,16 @@ export function teamForest(sessions: AgentSessionRecord[]) {
   return edges;
 }
 
-export function Topology({ ctx }: { ctx: Context }) {
+export function Topology({
+  ctx,
+  compact = false,
+  selectedId,
+}: {
+  ctx: Pick<Context, "sessions" | "session" | "folders" | "servers" | "openSession">;
+  compact?: boolean;
+  selectedId?: string | null;
+}) {
+  const displayStatus = useContext(SessionDisplayStatus);
   const edges = teamForest(ctx.sessions);
   const [filter, setFilter] = useState(
     (edges.get("") ?? []).find((s) => s.id === ctx.session?.id)?.id ?? ""
@@ -26,23 +36,24 @@ export function Topology({ ctx }: { ctx: Context }) {
   const visible = roots.filter((s) => !filter || s.id === filter);
   const renderNode = (s: AgentSessionRecord): React.ReactNode => {
     const children = edges.get(s.id) ?? [];
-    const status = subagentStatusMeta(s.status);
+    const status = subagentStatusMeta(displayStatus(s));
     const folder = ctx.folders.find((f) => f.id === s.folderId);
     const Icon = s.scope === "project" ? Network : Bot;
     return (
       <li key={s.id}>
-        <div className="wb-row">
+        <div className="pane-row">
           <button
-            className="wb-card"
-            aria-current={ctx.session?.id === s.id}
+            className="pane-card"
+            aria-current={(selectedId ?? ctx.session?.id) === s.id}
+            disabled={compact && ctx.session?.id === s.id}
             onClick={() => ctx.openSession(s.projectId, s.id)}
           >
-            <div className="wb-row">
+            <div className="pane-row">
               <Icon size={15} />
-              <strong className="wb-fill truncate">{s.title}</strong>
+              <strong className="pane-fill truncate">{s.title}</strong>
               <span className={"rounded px-1.5 text-xs " + status.badgeClass}>{status.label}</span>
             </div>
-            <div className="wb-sub mt-1 truncate">
+            <div className="pane-sub mt-1 truncate">
               {ctx.servers.find((server) => server.id === s.nodeHost)?.name ?? "本地"} ·{" "}
               {folder?.alias ?? "协调器"} · {s.role?.name && s.role.name + " · "}
               {s.model?.split("/").slice(1).join("/") || s.model || "默认模型"}
@@ -50,7 +61,8 @@ export function Topology({ ctx }: { ctx: Context }) {
           </button>
           {!!children.length && (
             <button
-              className="wb-btn"
+              className="pane-btn"
+              aria-label={`${collapsed.has(s.id) ? "展开" : "折叠"} ${s.title}`}
               aria-expanded={!collapsed.has(s.id)}
               onClick={() => {
                 const next = new Set(collapsed);
@@ -68,27 +80,29 @@ export function Topology({ ctx }: { ctx: Context }) {
     );
   };
   return (
-    <div className="wb-stack h-full">
-      <div className="wb-row">
-        <select
-          className="wb-input pr-7 wb-fill"
-          aria-label="团队"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        >
-          <option value="">全部团队</option>
-          {roots.map((s) => (
-            <option value={s.id} key={s.id}>
-              {s.title}
-            </option>
-          ))}
-        </select>
-        <button className="wb-btn" onClick={() => toggle(new Set())}>
-          全部展开
-        </button>
-      </div>
+    <div className="pane-stack h-full" aria-label="协作拓扑" role="region">
+      {!compact && (
+        <div className="pane-row">
+          <select
+            className="pane-input pr-7 pane-fill"
+            aria-label="团队"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          >
+            <option value="">全部团队</option>
+            {roots.map((s) => (
+              <option value={s.id} key={s.id}>
+                {s.title}
+              </option>
+            ))}
+          </select>
+          <button className="pane-btn" onClick={() => toggle(new Set())}>
+            全部展开
+          </button>
+        </div>
+      )}
       <Notice empty={!visible.length} />
-      <ol className="wb-tree wb-stack">{visible.map(renderNode)}</ol>
+      <ol className="pane-tree pane-stack">{visible.map(renderNode)}</ol>
     </div>
   );
 }

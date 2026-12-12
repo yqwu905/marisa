@@ -42,8 +42,8 @@ import {
   subscribeNotificationModalBlock,
 } from "./lib/notifications";
 import { useMarisaStore, type ForkSessionRequest } from "./state/useMarisaStore";
-import type { WorkbenchPage } from "./components/workbench/Workbench";
-const Workbench = React.lazy(() => import("./components/workbench/Workbench"));
+import { PanelDrafts, type Context as PanelContext } from "./components/panels/shared";
+import "./components/panels/panels.css";
 import { Sidebar, type SidebarSessionFilter } from "./components/Sidebar";
 import { SidebarResizeHandle } from "./components/SidebarResizeHandle";
 import { ChatPane } from "./components/ChatPane";
@@ -127,45 +127,31 @@ export const App: React.FC = () => {
   }, [webLoggingOut]);
 
   const store = useMarisaStore();
-  const [workbench, setWorkbench] = useState<{
-    page: WorkbenchPage;
-    query?: string;
-    jobId?: string;
-    artifact?: { id: string; version: number };
-  } | null>(null);
+  const [agentView, setAgentView] = useState<"list" | "topology">("list");
+  const [writes, showWrites] = useState(false);
+  const [jobTarget, setJobTarget] = useState<{ id?: string } | null>(null);
+  const [artifactTarget, setArtifactTarget] = useState<{ projectId: string; id: string; version: number }>();
   const [jump, setJump] = useState<{ projectId: string; id: string; messageId?: string } | null>(null);
   useEffect(() => {
-    const shortcut = (e: KeyboardEvent) => {
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        e.shiftKey &&
-        e.key.toLowerCase() === "f" &&
-        !document.querySelector("dialog[open]")
-      ) {
-        e.preventDefault();
-        setWorkbench({ page: "search" });
-      }
-    };
-    const openGit = () => setWorkbench({ page: "git" });
     const openJob = (event: Event) => {
-      const jobId = (event as CustomEvent<string>).detail;
-      if (jobId) setWorkbench({ page: "background", jobId });
+      const id = (event as CustomEvent<string>).detail;
+      if (!id) return;
+      setJobTarget({ id });
+      setRightPanelState({ open: true, panel: "terminal" });
     };
     window.addEventListener("marisa:job", openJob);
     const openArtifact = (event: Event) => {
       const artifact = (event as CustomEvent<{ id: string; version: number }>).detail;
-      if (artifact?.id) setWorkbench({ page: "artifacts", artifact });
+      if (!artifact?.id || !store.activeProjectId) return;
+      setArtifactTarget({ ...artifact, projectId: store.activeProjectId });
+      setRightPanelState({ open: true, panel: "artifacts" });
     };
     window.addEventListener("marisa:artifact", openArtifact);
-    window.addEventListener("marisa:git", openGit);
-    document.addEventListener("keydown", shortcut);
     return () => {
-      document.removeEventListener("keydown", shortcut);
-      window.removeEventListener("marisa:git", openGit);
       window.removeEventListener("marisa:job", openJob);
       window.removeEventListener("marisa:artifact", openArtifact);
     };
-  }, []);
+  }, [store.activeProjectId]);
 
   const [sidebarSessionFilter, setSidebarSessionFilter] = useState<SidebarSessionFilter>("all");
   const [rightPanelState, setRightPanelState] = useState<RightPanelVisibilityState>(
@@ -725,16 +711,17 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     setSelectedSubagentId(null);
-    setRightPanelState((curr) =>
-      curr.panel === "subagent" ? { ...curr, panel: "tasks" } : curr
-    );
   }, [activeSession?.id]);
 
   useEffect(() => {
-    if (activeSessionSubagents.length === 0) {
-      setRightPanelState((curr) =>
-        curr.panel === "subagent" ? { ...curr, panel: "tasks" } : curr
-      );
+    setArtifactTarget(undefined);
+    showWrites(false);
+    setJobTarget(null);
+    setAgentView("list");
+  }, [activeProject?.id]);
+
+  useEffect(() => {
+    if (!activeSessionSubagents.length) {
       if (selectedSubagentId !== null) setSelectedSubagentId(null);
       return;
     }
@@ -750,6 +737,7 @@ export const App: React.FC = () => {
 
   const handleSelectSubagent = (subSessionId: string) => {
     uiNavGenRef.current += 1;
+    setAgentView("list");
     setSelectedSubagentId(subSessionId);
     if (
       activeTabId === "tasks" ||
@@ -923,6 +911,7 @@ export const App: React.FC = () => {
 
   const handleSelectRightPanel = (panel: RightPanelId) => {
     uiNavGenRef.current += 1;
+    if (panel === "artifacts") setArtifactTarget(undefined);
     const next = toggleRightPanelState(rightPanelState, panel, activeTabId);
     setRightPanelState({ open: next.open, panel: next.panel });
     if (next.switchToChat) {
@@ -930,7 +919,7 @@ export const App: React.FC = () => {
     }
     if (
       next.open &&
-      next.panel === "terminal" &&
+      next.panel === "terminal" && !jobTarget &&
       targetFolder &&
       !terminals.some((t) => t.folder.id === targetFolder.id)
     ) {
@@ -1040,6 +1029,8 @@ export const App: React.FC = () => {
     ) {
       setActiveTabId("chat");
     }
+    if (panel === "terminal") setJobTarget(null);
+    if (panel === "files") showWrites(false);
     setRightPanelState({ open: true, panel });
     if (panel === "terminal") {
       const existing = terminals.find((t) => t.folder.id === folder.id);
@@ -1390,6 +1381,29 @@ export const App: React.FC = () => {
 
   const sidebarLayout = useSidebarWidths(showRightDrawer);
 
+  const [panelDrafts] = useState(() => new PanelDrafts());
+  const panelContext: PanelContext = {
+    drafts: panelDrafts,
+    createSession: store.createSession,
+    project: activeProject,
+    projects: store.projects,
+    session: activeSession,
+    sessions: activeProjectSessions,
+    folders: activeProjectFolders,
+    servers: store.servers,
+    folder: targetFolder,
+    refresh: async () => {
+      if (activeProject) await store.refreshProjectData(activeProject.id);
+      setFilesRefreshNonce((n) => n + 1);
+    },
+    openSession: (projectId, id, messageId) => {
+      setActiveTabId("chat");
+      if (projectId !== store.activeProjectId) store.setActiveProjectId(projectId);
+      setJump({ projectId, id, messageId });
+      setLocate(messageId ? { id, messageId } : null);
+    },
+  };
+
   const modalProject =
     projectModalState?.mode === "edit"
       ? store.projects.find(
@@ -1405,43 +1419,9 @@ export const App: React.FC = () => {
     <SessionDisplayStatus.Provider value={displayStatus}>
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {workbench && (
-          <Suspense fallback={null}>
-            <Workbench
-              key={activeProject?.id}
-              initial={workbench.page}
-              jobId={workbench.jobId}
-              artifact={workbench.artifact}
-              query={workbench.query ?? ""}
-              close={() => setWorkbench(null)}
-              ctx={{
-                createSession: store.createSession,
-                project: activeProject,
-                projects: store.projects,
-                session: activeSession,
-                sessions: activeProjectSessions,
-                folders: activeProjectFolders,
-                servers: store.servers,
-                folder: targetFolder,
-                refresh: async () => {
-                  if (activeProject) await store.refreshProjectData(activeProject.id);
-                  setFilesRefreshNonce((n) => n + 1);
-                  if (targetFolder) void loadGitSummary(targetFolder);
-                },
-                openSession: (projectId, id, messageId) => {
-                  setWorkbench(null);
-                  setActiveTabId("chat");
-                  if (projectId !== store.activeProjectId) store.setActiveProjectId(projectId);
-                  setJump({ projectId, id, messageId });
-                  setLocate(messageId ? { id, messageId } : null);
-                },
-              }}
-            />
-          </Suspense>
-        )}
         {/* Left Sidebar */}
         <Sidebar
-          onOpenWorkbench={(query) => setWorkbench({ page: query === undefined ? "topology" : "search", query })}
+          onSearchResult={panelContext.openSession}
           width={sidebarLayout.widths.left}
           projects={store.projects}
           activeProjectId={store.activeProjectId}
@@ -1903,6 +1883,8 @@ export const App: React.FC = () => {
               {showSettings && store.settings && (
                 <div className="flex min-h-0 min-w-0 flex-1">
                   <SettingsView
+                    panelContext={panelContext}
+                    sessionsByProject={store.sessionsByProject}
                     activeTab={settingsSubTab}
                     onChangeTab={setSettingsSubTab}
                     settings={store.settings}
@@ -2007,7 +1989,7 @@ export const App: React.FC = () => {
               })}
             </div>
 
-            {/* Right Resizable Panel (T3 Code workbench shell; kept mounted for terminal PTY persistence) */}
+            {/* Keep the right panel mounted to preserve terminal sessions. */}
             {showRightDrawer && (
               <SidebarResizeHandle
                 side="right"
@@ -2032,107 +2014,118 @@ export const App: React.FC = () => {
               aria-label="右面板"
             >
               <RightPanelShell
+                ctx={panelContext}
+                agentView={agentView}
+                onAgentView={setAgentView}
+                onManageRoles={() => openSettings("roles")}
+                jobTarget={jobTarget}
+                onTerminalView={(background) => {
+                  setJobTarget(background ? {} : null);
+                  if (!background && targetFolder && !terminals.some((t) => t.folder.id === targetFolder.id)) {
+                    createTerminalInstance(targetFolder);
+                  }
+                }}
+                writes={writes}
+                showWrites={showWrites}
+                artifactTarget={artifactTarget?.projectId === activeProject?.id ? artifactTarget : undefined}
                 visible={showRightDrawer}
                 activePanel={rightPanelState.panel}
-              project={activeProject}
-              folders={activeProjectFolders}
-              servers={store.servers}
-              targetFolder={targetFolder}
-              onSelectFolder={setManualFolderId}
-              onClose={() => {
-                uiNavGenRef.current += 1;
-                setRightPanelState((prev) => ({ ...prev, open: false }));
-              }}
-              tasks={activeProjectTasks}
-              focusedTaskId={focusedTaskId}
-              onSelectTask={setFocusedTaskId}
-              onCreateTask={store.createTask}
-              onUpdateTask={store.updateTask}
-              onDeleteTask={store.deleteTask}
-              onLaunchTaskSession={(t, fid) =>
-                void handleLaunchTaskSession(t, fid)
-              }
-              onOpenFullTasksBoard={() => setActiveTabId("tasks")}
-              memoryFiles={store.memoryFiles}
-              onReadMemoryFile={store.readMemoryFile}
-              onWriteMemoryFile={store.writeMemoryFile}
-              onDeleteMemoryFile={store.deleteMemoryFile}
-              filesRefreshNonce={filesRefreshNonce}
-              onRefreshFiles={() => setFilesRefreshNonce((n) => n + 1)}
-              onPopoutFile={openPopoutFile}
-              gitSummary={currentGitSummary}
-              gitSummaryFolderKey={gitState.folderKey}
-              gitLoading={currentGitLoading}
-              gitError={currentGitError}
-              gitRefreshEpoch={gitRefreshEpoch}
-              onRefreshGit={() => {
-                if (targetFolder) {
-                  void loadGitSummary(targetFolder);
+                project={activeProject}
+                folders={activeProjectFolders}
+                servers={store.servers}
+                targetFolder={targetFolder}
+                onSelectFolder={setManualFolderId}
+                onClose={() => {
+                  uiNavGenRef.current += 1;
+                  setRightPanelState((prev) => ({ ...prev, open: false }));
+                }}
+                tasks={activeProjectTasks}
+                focusedTaskId={focusedTaskId}
+                onSelectTask={setFocusedTaskId}
+                onCreateTask={store.createTask}
+                onUpdateTask={store.updateTask}
+                onDeleteTask={store.deleteTask}
+                onLaunchTaskSession={(t, fid) =>
+                  void handleLaunchTaskSession(t, fid)
                 }
-              }}
-              onPopoutDiff={(folder) => openPopoutDiff(folder)}
-              terminals={terminals}
-              activeTerminalId={activeTerminalId}
-              onSelectTerminal={(termId) => {
-                const chosen = terminals.find((t) => t.id === termId);
-                if (chosen) {
-                  setActiveTerminalByFolder((prev) => ({
+                onOpenFullTasksBoard={() => setActiveTabId("tasks")}
+                memoryFiles={store.memoryFiles}
+                filesRefreshNonce={filesRefreshNonce}
+                onRefreshFiles={() => setFilesRefreshNonce((n) => n + 1)}
+                onPopoutFile={openPopoutFile}
+                gitSummary={currentGitSummary}
+                gitSummaryFolderKey={gitState.folderKey}
+                gitLoading={currentGitLoading}
+                gitError={currentGitError}
+                gitRefreshEpoch={gitRefreshEpoch}
+                onRefreshGit={() => {
+                  if (targetFolder) {
+                    void loadGitSummary(targetFolder);
+                  }
+                }}
+                onPopoutDiff={(folder) => openPopoutDiff(folder)}
+                terminals={terminals}
+                activeTerminalId={activeTerminalId}
+                onSelectTerminal={(termId) => {
+                  const chosen = terminals.find((t) => t.id === termId);
+                  if (chosen) {
+                    setActiveTerminalByFolder((prev) => ({
+                      ...prev,
+                      [chosen.folder.id]: termId,
+                    }));
+                  }
+                }}
+                onCreateTerminal={createTerminalInstance}
+                onCloseTerminal={closeTerminalInstance}
+                mainSession={activeSession}
+                projectSessions={activeProjectSessions}
+                sideChats={activeSideChats}
+                activeSideChatId={activeSideChatId}
+                sideChatDraftsByKey={sideChatDraftsByKey}
+                onChangeSideChatDraft={setSideChatDraft}
+                onTransferSideChatDraft={transferSideChatDraft}
+                onRestoreSideChatDraft={restoreSideChatDraft}
+                messagesBySession={store.messagesBySession}
+                liveSpeedBySession={store.liveSpeedBySession}
+                streamingMessageIdBySession={store.streamingMessageIdBySession}
+                models={store.models}
+                modelCatalog={store.modelCatalog}
+                onSelectSideChat={(sid) => {
+                  if (!activeSession) return;
+                  uiNavGenRef.current += 1;
+                  setActiveSideChatByMain((prev) => ({
                     ...prev,
-                    [chosen.folder.id]: termId,
+                    [activeSession.id]: sid,
                   }));
-                }
-              }}
-              onCreateTerminal={createTerminalInstance}
-              onCloseTerminal={closeTerminalInstance}
-              mainSession={activeSession}
-              projectSessions={activeProjectSessions}
-              sideChats={activeSideChats}
-              activeSideChatId={activeSideChatId}
-              sideChatDraftsByKey={sideChatDraftsByKey}
-              onChangeSideChatDraft={setSideChatDraft}
-              onTransferSideChatDraft={transferSideChatDraft}
-              onRestoreSideChatDraft={restoreSideChatDraft}
-              messagesBySession={store.messagesBySession}
-              liveSpeedBySession={store.liveSpeedBySession}
-              streamingMessageIdBySession={store.streamingMessageIdBySession}
-              models={store.models}
-              modelCatalog={store.modelCatalog}
-              onSelectSideChat={(sid) => {
-                if (!activeSession) return;
-                uiNavGenRef.current += 1;
-                setActiveSideChatByMain((prev) => ({
-                  ...prev,
-                  [activeSession.id]: sid,
-                }));
-              }}
-              onCreateSideChat={() => handleCreateSideChat()}
-              onSendSidePrompt={handleSendSidePrompt}
-              onSearchPaths={store.searchProjectPaths}
-              onListSkills={store.listSkills}
-              onAbortSideChat={store.abortSession}
-              onUpdateSideChatConfig={store.updateSessionConfig}
-              onDeleteSideChat={handleDeleteSideChat}
-              onPromoteSideChat={handlePromoteSideChat}
-              onLoadSessionMessages={store.loadSessionMessages}
-              onForkSession={handleForkSession}
-              subagentRuns={activeSessionSubagents}
-              selectedSubagentRun={selectedSubagentRun}
-              todosBySession={store.todosBySession}
-              sessionStatsBySession={store.sessionStatsBySession}
-              contextUsageBySession={store.contextUsageBySession}
-              pendingQuestions={store.pendingQuestions}
-              pendingApprovals={store.pendingApprovals}
-              folderMap={activeFolderMap}
-              serverMap={serverMap}
-              onSelectSubagent={handleSelectSubagent}
-              onLoadSessionTodos={store.loadSessionTodos}
-              onLoadSessionTokenStats={store.loadSessionTokenStats}
-              onSendSubagentPrompt={store.sendPrompt}
-              onPauseSubagent={store.pauseSubagent}
-              onResumeSubagent={store.resumeSubagent}
-              onRespondQuestion={store.respondQuestion}
-              onRespondApproval={store.respondApproval}
-            />
+                }}
+                onCreateSideChat={() => handleCreateSideChat()}
+                onSendSidePrompt={handleSendSidePrompt}
+                onSearchPaths={store.searchProjectPaths}
+                onListSkills={store.listSkills}
+                onAbortSideChat={store.abortSession}
+                onUpdateSideChatConfig={store.updateSessionConfig}
+                onDeleteSideChat={handleDeleteSideChat}
+                onPromoteSideChat={handlePromoteSideChat}
+                onLoadSessionMessages={store.loadSessionMessages}
+                onForkSession={handleForkSession}
+                subagentRuns={activeSessionSubagents}
+                selectedSubagentRun={selectedSubagentRun}
+                todosBySession={store.todosBySession}
+                sessionStatsBySession={store.sessionStatsBySession}
+                contextUsageBySession={store.contextUsageBySession}
+                pendingQuestions={store.pendingQuestions}
+                pendingApprovals={store.pendingApprovals}
+                folderMap={activeFolderMap}
+                serverMap={serverMap}
+                onSelectSubagent={handleSelectSubagent}
+                onLoadSessionTodos={store.loadSessionTodos}
+                onLoadSessionTokenStats={store.loadSessionTokenStats}
+                onSendSubagentPrompt={store.sendPrompt}
+                onPauseSubagent={store.pauseSubagent}
+                onResumeSubagent={store.resumeSubagent}
+                onRespondQuestion={store.respondQuestion}
+                onRespondApproval={store.respondApproval}
+              />
             </aside>
           </div>
         </main>

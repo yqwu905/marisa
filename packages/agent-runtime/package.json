@@ -19,6 +19,7 @@
     "@earendil-works/pi-mcp": "^1.8.0",
     "@marisa/shared": "workspace:*",
     "htmlparser2": "^12.0.0",
+    "playwright-core": "1.61.1",
     "typebox": "^1.1.38",
     "undici": "^8.12.4"
   },

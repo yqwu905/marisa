@@ -1550,7 +1550,7 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
       session: { ...p.session, sessionKind: "standard", parentSessionId: null } });
     await rt.call("session.prompt", { sessionId: "s", text: "promoted" });
     await vi.waitFor(() => expect(requests).toHaveLength(3));
-    expect(requests[2].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "schedule_task", "todo", "memory_edit"]));
+    expect(requests[2].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "schedule_task", "todo", "memory_edit", "browser"]));
     expect(JSON.stringify(requests[2].system)).not.toContain("parent snapshot");
     await rt.call("session.close", { sessionId: "s" });
 
@@ -1570,7 +1570,7 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     });
     await rt.call("session.prompt", { sessionId: "forked-side", text: "follow up" });
     await vi.waitFor(() => expect(requests).toHaveLength(4));
-    expect(requests[3].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "schedule_task", "todo", "memory_edit"]));
+    expect(requests[3].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "schedule_task", "todo", "memory_edit", "browser"]));
     expect(JSON.stringify(requests[3].system)).toContain("User: inherited main secret");
     const role = {
       name: "review",

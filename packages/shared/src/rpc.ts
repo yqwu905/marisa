@@ -140,7 +140,26 @@ export interface SessionInitContext {
 /**
  * Control Plane -> Agent Runtime requests (Rust calls Sidecar or Remote marisa-agent)
  */
+export type BrowserInput =
+  | { action: "preview" | "back" | "forward" | "reload" | "close" }
+  | { action: "navigate"; url: string }
+  // Coordinates are fractions of the displayed frame.
+  | { action: "pointer"; x: number; y: number }
+  | { action: "wheel"; delta: number }
+  | { action: "key"; key: string }
+  | { action: "insert"; text: string };
+
+export interface BrowserFrame {
+  url: string;
+  title: string;
+  jpeg?: string;
+}
+
 export interface RuntimeRpcMethods {
+  "session.browser": {
+    params: { sessionId: string; input: BrowserInput };
+    result: BrowserFrame;
+  };
   "runtime.ping": {
     params: Record<string, never>;
     result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; webFetch?: boolean };

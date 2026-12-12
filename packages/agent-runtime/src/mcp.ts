@@ -45,7 +45,7 @@ function globalServerConfig(name: string, raw: unknown, agentDir: string) {
   return config;
 }
 
-export function redirectSafeFetch(base: McpFetch = fetch): McpFetch {
+export function redirectSafeFetch(base: McpFetch = fetch, { preservePost = false } = {}): McpFetch {
   return async (input, init = {}) => {
     let url = new URL(input);
     const initialOrigin = url.origin;
@@ -63,10 +63,11 @@ export function redirectSafeFetch(base: McpFetch = fetch): McpFetch {
       const next = new URL(location, url);
       if (next.protocol !== "http:" && next.protocol !== "https:") throw new Error("Invalid MCP HTTP redirect scheme");
       if (next.origin !== initialOrigin || next.origin !== url.origin) {
-        throw new Error("Refused cross-origin MCP redirect");
+        // Locations can contain credentials or signed query strings. Report only origins.
+        throw new Error(`Refused cross-origin MCP redirect (HTTP ${status}, ${url.origin} → ${next.origin}). Check the proxy or network sign-in.`);
       }
       const method = request.method?.toUpperCase() ?? "GET";
-      if ((status === 303 && method !== "HEAD") || ((status === 301 || status === 302) && method === "POST")) {
+      if ((status === 303 && method !== "HEAD") || (!preservePost && (status === 301 || status === 302) && method === "POST")) {
         request.method = "GET";
         delete request.body;
         for (const key of ["content-length", "content-type", "content-encoding", "content-language", "content-location"]) headers.delete(key);

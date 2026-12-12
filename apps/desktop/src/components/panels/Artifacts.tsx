@@ -35,6 +35,7 @@ type Item = {
   id?: string;
   version?: number;
 };
+export type ArtifactDraft = { original: Item; draft: Item; history: ArtifactSummary[] };
 const blank: Item = { title: "", kind: "html", content: "" };
 function fileName(item: Item) {
   const base = item.title.trim().replace(/[\\/:*?"<>|]/g, "_") || "artifact";
@@ -66,7 +67,7 @@ function Preview({ item }: { item: Item }) {
       />
     );
   return (
-    <div className="wb-card wb-fill overflow-auto select-text">
+    <div className="pane-card pane-fill overflow-auto select-text">
       {item.kind === "markdown" ? (
         <LightweightMarkdown content={item.content} />
       ) : (
@@ -86,13 +87,14 @@ export function Artifacts({
 }) {
   const projectId = ctx.project!.id;
   const q = useQuery(async () => (await request({ action: "list", projectId })).items ?? [], projectId);
-  const [original, setOriginal] = useState<Item>(blank);
-  const [draft, set] = useState<Item>(blank);
+  const restored = ctx.drafts.artifacts.get(projectId);
+  const [original, setOriginal] = useState<Item>(restored?.original ?? blank);
+  const [draft, set] = useState<Item>(restored?.draft ?? blank);
   const [preview, show] = useState(false);
   const [query, filter] = useState("");
   const [confirm, ask] = useState(false);
   const [revision, reset] = useState(0);
-  const [history, setHistory] = useState<ArtifactSummary[]>([]);
+  const [history, setHistory] = useState<ArtifactSummary[]>(restored?.history ?? []);
   const [switchTo, plan] = useState<(() => void) | null>(null);
   const a = useAction();
   const picker = useRef<HTMLInputElement>(null);
@@ -104,6 +106,10 @@ export function Artifacts({
     dirtyChanged?.(dirty);
     return () => dirtyChanged?.(false);
   }, [dirty, dirtyChanged]);
+  useEffect(() => {
+    if (dirty) ctx.drafts.artifacts.set(projectId, { original, draft, history });
+    else ctx.drafts.artifacts.delete(projectId);
+  }, [ctx.drafts, projectId, dirty, original, draft, history]);
   const choose = (fn: () => void) => {
     if (dirty) plan(() => fn);
     else fn();
@@ -152,14 +158,14 @@ export function Artifacts({
     });
   const shown = q.data?.filter((i) => i.title.toLowerCase().includes(query.trim().toLowerCase()));
   return (
-    <div className="wb-split h-full">
-      <div className="wb-stack min-h-0">
-        <div className="wb-row flex-wrap">
-          <button className="wb-btn" disabled={a.busy} onClick={() => choose(() => select(blank))}>
+    <div className="pane-split artifacts-split h-full">
+      <div className="pane-stack min-h-0">
+        <div className="pane-row flex-wrap">
+          <button className="pane-btn" disabled={a.busy} onClick={() => choose(() => select(blank))}>
             <Plus size={14} />
             新建
           </button>
-          <button className="wb-btn" disabled={a.busy} onClick={() => picker.current?.click()}>
+          <button className="pane-btn" disabled={a.busy} onClick={() => picker.current?.click()}>
             <Upload size={14} />
             导入
           </button>
@@ -200,13 +206,13 @@ export function Artifacts({
           />
         </div>
         <input
-          className="wb-input"
+          className="pane-input"
           placeholder="搜索产物"
           aria-label="搜索产物"
           value={query}
           onChange={(e) => filter(e.target.value)}
         />
-        <div className="wb-list overflow-auto">
+        <div className="pane-list overflow-auto">
           <Notice {...q} empty={!shown?.length} />
           {shown?.map((item) => (
             <button
@@ -214,7 +220,7 @@ export function Artifacts({
               key={item.id}
               onClick={() => open(item.id)}
               aria-pressed={item.id === draft.id}
-              className="wb-card"
+              className="pane-card"
             >
               <div className="truncate">{item.title}</div>
               <small>
@@ -224,10 +230,10 @@ export function Artifacts({
           ))}
         </div>
       </div>
-      <section className="wb-stack min-h-0">
-        <div className="wb-row flex-wrap">
+      <section className="pane-stack min-h-0">
+        <div className="pane-row flex-wrap">
           <input
-            className="wb-input wb-fill"
+            className="pane-input pane-fill artifact-name"
             placeholder="产物名称"
             aria-label="产物名称"
             value={draft.title}
@@ -235,7 +241,7 @@ export function Artifacts({
             onChange={(e) => set({ ...draft, title: e.target.value })}
           />
           <select
-            className="wb-input pr-7"
+            className="pane-input pr-7"
             aria-label="产物类型"
             value={draft.kind}
             disabled={old || draft.kind === "image" || a.busy}
@@ -250,7 +256,7 @@ export function Artifacts({
           {draft.id && (
             <select
               aria-label="产物版本"
-              className="wb-input pr-7"
+              className="pane-input pr-7"
               value={draft.version}
               disabled={a.busy}
               onChange={(e) => open(draft.id!, Number(e.target.value))}
@@ -263,14 +269,14 @@ export function Artifacts({
             </select>
           )}
         </div>
-        <div className="wb-row flex-wrap">
+        <div className="pane-row flex-wrap">
           {draft.kind !== "image" && (
-            <button className="wb-btn" onClick={() => show(!preview)}>
+            <button className="pane-btn" onClick={() => show(!preview)}>
               {preview ? "源码" : "预览"}
             </button>
           )}
           <button
-            className="wb-btn primary"
+            className="pane-btn primary"
             disabled={!draft.title.trim() || a.busy || (!dirty && !old)}
             onClick={save}
           >
@@ -285,13 +291,13 @@ export function Artifacts({
               "保存"
             )}
           </button>
-          <button className="wb-btn" onClick={() => download(draft)} disabled={!draft.content}>
+          <button className="pane-btn" onClick={() => download(draft)} disabled={!draft.content}>
             <Download size={14} />
             导出
           </button>
-          <span className="wb-fill" />
+          <span className="pane-fill" />
           {draft.id && !old && (
-            <button className="wb-btn danger" disabled={a.busy} onClick={() => ask(!confirm)}>
+            <button className="pane-btn danger" disabled={a.busy} onClick={() => ask(!confirm)}>
               <Trash2 size={13} />
               删除
             </button>
@@ -299,7 +305,7 @@ export function Artifacts({
         </div>
         {draft.sessionId && (
           <button
-            className="wb-sub text-left truncate hover:underline"
+            className="pane-sub text-left truncate hover:underline"
             onClick={() => choose(() => ctx.openSession(projectId, draft.sessionId!))}
           >
             {ctx.sessions.find((s) => s.id === draft.sessionId)?.title ?? draft.sessionId} ·{" "}
@@ -308,13 +314,13 @@ export function Artifacts({
           </button>
         )}
         {switchTo && (
-          <div className="wb-row">
-            <span className="wb-fill">尚未保存</span>
-            <button className="wb-btn" onClick={() => plan(null)}>
+          <div className="pane-row">
+            <span className="pane-fill">尚未保存</span>
+            <button className="pane-btn" onClick={() => plan(null)}>
               取消
             </button>
             <button
-              className="wb-btn danger"
+              className="pane-btn danger"
               onClick={() => {
                 plan(null);
                 switchTo();
@@ -325,13 +331,13 @@ export function Artifacts({
           </div>
         )}
         {confirm && (
-          <div className="wb-row">
-            <span className="wb-fill">删除所有版本？</span>
-            <button className="wb-btn" onClick={() => ask(false)}>
+          <div className="pane-row">
+            <span className="pane-fill">删除所有版本？</span>
+            <button className="pane-btn" onClick={() => ask(false)}>
               取消
             </button>
             <button
-              className="wb-btn danger"
+              className="pane-btn danger"
               disabled={a.busy}
               onClick={() =>
                 a.run(async () => {
@@ -349,7 +355,7 @@ export function Artifacts({
         {preview ? (
           <Preview item={draft} />
         ) : old ? (
-          <pre className="wb-fill wb-card overflow-auto whitespace-pre-wrap select-text">
+          <pre className="pane-fill pane-card overflow-auto whitespace-pre-wrap select-text">
             {draft.content}
           </pre>
         ) : (

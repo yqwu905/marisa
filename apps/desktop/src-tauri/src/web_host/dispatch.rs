@@ -124,6 +124,7 @@ pub async fn invoke(
         )
         .await
         .map_err(|e| e.0)?),
+        "browser_action" => call!(browser_action, "sessionId", "input"),
         "abort_session" => call!(abort_session, "sessionId"),
         "rename_session" => call!(rename_session, "sessionId", "title"),
         "recap_session_title" => call!(recap_session_title, "sessionId", "hint"),

@@ -1,232 +1,243 @@
-import React, { useEffect, useState } from "react";
-import { FilePlus2, Save, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { FilePlus2, Save, Trash2, RefreshCw } from "lucide-react";
 import type { MemoryFileEntry } from "@marisa/shared";
+import { invokeCmd } from "../lib/tauri";
 import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
+import { type Context, Notice, useAction, useQuery } from "./panels/shared";
+import { Highlight } from "./panels/SessionSearch";
 
-interface MemoryPanelProps {
-  projectId: string;
-  files: MemoryFileEntry[];
-  hideTitle?: boolean;
-  onReadFile: (projectId: string, path: string) => Promise<string>;
-  onWriteFile: (projectId: string, path: string, content: string) => Promise<void>;
-  onDeleteFile: (projectId: string, path: string) => Promise<void>;
-}
-
-export const MemoryPanel: React.FC<MemoryPanelProps> = ({
-  projectId,
+export function MemoryPanel({
+  ctx,
   files,
-  hideTitle = false,
-  onReadFile,
-  onWriteFile,
-  onDeleteFile,
-}) => {
-  const [selectedPath, setSelectedPath] = useState<string>("MEMORY.md");
-  const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
-  const [loadedPath, setLoadedPath] = useState<string | null>(null);
-  const [loadingDoc, setLoadingDoc] = useState(false);
-  const [content, setContent] = useState("");
-  const [savedContent, setSavedContent] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [newFileName, setNewFileName] = useState("");
-  const [creating, setCreating] = useState(false);
-
-  const sortedFiles = React.useMemo(() => {
-    const copy = [...files];
-    copy.sort((a, b) => {
-      if (a.path === "MEMORY.md") return -1;
-      if (b.path === "MEMORY.md") return 1;
-      return a.path.localeCompare(b.path);
-    });
-    return copy;
-  }, [files]);
-
-  useEffect(() => {
-    setSelectedPath("MEMORY.md");
-    setLoadedProjectId(null);
-    setLoadedPath(null);
-    setContent("");
-    setSavedContent("");
+  dirtyChanged,
+}: {
+  ctx: Context;
+  files: MemoryFileEntry[];
+  dirtyChanged: (v: boolean) => void;
+}) {
+  const projectId = ctx.project!.id;
+  const restored = ctx.drafts.memory.get(projectId);
+  const [q, setQ] = useState("");
+  const [server, setServer] = useState(restored?.server ?? "");
+  const [path, setPath] = useState(restored?.path ?? "");
+  const [body, setBody] = useState(restored?.body ?? "");
+  const [saved, setSaved] = useState<string | null>(restored?.saved ?? null);
+  const [creating, setCreating] = useState(restored?.creating ?? false);
+  const [remove, setRemove] = useState(false);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const scope = { projectId, serverId: server || undefined };
+  const action = useAction();
+  const result = useQuery(
+    () => invokeCmd("scoped_memory", { input: { ...scope, action: "search", query: q } }),
+    JSON.stringify([projectId, server, q, server ? null : files]),
+    180
+  );
+  const clear = () => {
+    setPath("");
+    setBody("");
     setCreating(false);
-    setNewFileName("");
-  }, [projectId]);
-
-  useEffect(() => {
-    let active = true;
-    const target = sortedFiles.some((f) => f.path === selectedPath)
-      ? selectedPath
-      : sortedFiles[0]?.path ?? "MEMORY.md";
-    if (target !== selectedPath) {
-      setSelectedPath(target);
-      return;
-    }
-    setLoadingDoc(true);
-    setLoadedProjectId(null);
-    setLoadedPath(null);
-    void onReadFile(projectId, target)
-      .then((txt) => {
-        if (!active) return;
-        setContent(txt);
-        setSavedContent(txt);
-        setLoadedProjectId(projectId);
-        setLoadedPath(target);
-      })
-      .finally(() => {
-        if (active) setLoadingDoc(false);
+    setSaved(null);
+    setRemove(false);
+  };
+  const load = (file: string, line: number, deleting = false) =>
+    action.run(async () => {
+      const { content } = await invokeCmd("scoped_memory", {
+        input: { ...scope, action: "read", path: file },
       });
-    return () => {
-      active = false;
-    };
-  }, [onReadFile, projectId, selectedPath, sortedFiles]);
-
-  const docReadyForSave =
-    !loadingDoc && loadedProjectId === projectId && loadedPath === selectedPath;
-  const dirty = docReadyForSave && content !== savedContent;
-
-  const handleSave = async () => {
-    if (!docReadyForSave) return;
-    setSaving(true);
-    try {
-      await onWriteFile(projectId, selectedPath, content);
-      setSavedContent(content);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    let name = newFileName.trim();
-    if (!name) return;
-    if (!name.endsWith(".md")) name += ".md";
-    await onWriteFile(projectId, name, `# ${name.replace(/\.md$/, "")}\n\n`);
-    setNewFileName("");
-    setCreating(false);
-    setSelectedPath(name);
-  };
-
+      if (content == null) throw Error("文件不存在");
+      clear();
+      setPath(file);
+      setRemove(deleting);
+      setBody(content);
+      setSaved(content);
+      if (line)
+        requestAnimationFrame(() => {
+          const lines = content.split("\n");
+          const start = lines.slice(0, line - 1).reduce((n, l) => n + l.length + 1, 0);
+          editor.current?.focus();
+          editor.current?.setSelectionRange(start, start + (lines[line - 1]?.length ?? 0));
+        });
+    });
+  const dirty = body !== (saved ?? "") || (creating && path !== "");
+  const hits = result.data?.hits ?? [];
+  const openedScope = useRef<string | null>(null);
+  useEffect(() => {
+    if (!result.data || result.loading || q || action.busy || openedScope.current === server) return;
+    openedScope.current = server;
+    const first = hits.find((h) => h.path === "MEMORY.md") ?? hits[0];
+    if (first && !path && !creating) void load(first.path, 0);
+  }, [result.data, server, action.busy]);
+  useEffect(() => {
+    if (dirty) ctx.drafts.memory.set(projectId, { path, server, saved, creating, body });
+    else ctx.drafts.memory.delete(projectId);
+  }, [ctx.drafts, projectId, dirty, server, path, saved, creating, body]);
+  const filename = path.trim() && !path.trim().endsWith(".md") ? path.trim() + ".md" : path.trim();
+  useEffect(() => {
+    dirtyChanged(dirty);
+    return () => dirtyChanged(false);
+  }, [dirty, dirtyChanged]);
   return (
-    <div className="flex h-full flex-col bg-[var(--bg-drawer)]">
-      {!hideTitle && (
-        <div className="flex items-center justify-between border-b border-[var(--border)] px-3 py-2">
-          <span className="text-[12px] font-medium text-[var(--fg-2)]">Memory</span>
-          <button
-            type="button"
-            onClick={() => setCreating((v) => !v)}
-            className="orca-icon-btn h-6.5 gap-1 px-2 text-[11.5px]"
-          >
-            <FilePlus2 className="h-3.5 w-3.5" />
-            新建
-          </button>
-        </div>
-      )}
-
-      {creating && (
-        <form
-          onSubmit={(e) => void handleCreate(e)}
-          className="flex items-center gap-1.5 border-b border-[var(--border)] bg-[var(--surface)] p-2.5"
+    <div className="pane-stack h-full">
+      <div className="pane-row">
+        <select
+          className="pane-input pr-7 pane-fill"
+          value={server}
+          aria-label="记忆范围"
+          disabled={action.busy || dirty}
+          onChange={(e) => {
+            clear();
+            setServer(e.target.value);
+          }}
         >
-          <input
-            type="text"
-            value={newFileName}
-            onChange={(e) => setNewFileName(e.target.value)}
-            placeholder="architecture.md"
-            className="orca-input font-mono-code h-7 flex-1 px-2 text-[12px]"
-          />
-          <button type="submit" className="orca-btn-primary h-7 px-2.5 text-[11.5px]">
-            创建
-          </button>
-        </form>
-      )}
-
-      {/* Memory file chips */}
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border)] p-2.5">
-        {sortedFiles.length === 0 ? (
-          <button
-            type="button"
-            onClick={() =>
-              void onWriteFile(projectId, "MEMORY.md", "# Project Memory\n\n")
-            }
-            className="orca-btn-ghost font-mono-code h-7 px-2.5 text-[11.5px]"
-          >
-            MEMORY.md
-          </button>
-        ) : (
-          sortedFiles.map((f) => {
-            const active = f.path === selectedPath;
-            return (
-              <div
-                key={f.path}
-                className={`font-mono-code inline-flex items-center gap-1.5 rounded-[6px] border px-2 py-0.5 text-[11.5px] transition ${
-                  active
-                    ? "border-[var(--border-strong)] bg-[var(--surface-2)] font-medium text-[var(--fg)]"
-                    : "border-[var(--border)] bg-[var(--surface)] text-[var(--fg-3)] hover:text-[var(--fg)]"
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => setSelectedPath(f.path)}
-                  onContextMenu={(event) => offerContextMenu(event, [
-                    { label: "打开记忆文件", run: () => setSelectedPath(f.path) },
-                    copyMenuItem("复制相对路径", f.path),
-                    ...(f.path !== "MEMORY.md" ? [{
-                      label: "删除记忆文件", danger: true, run: () => void onDeleteFile(projectId, f.path),
-                    }] : []),
-                  ])}
-                >
-                  {f.path}
-                </button>
-                {f.path !== "MEMORY.md" && (
-                  <button
-                    type="button"
-                    onClick={() => void onDeleteFile(projectId, f.path)}
-                    title="删除"
-                    className="text-[var(--fg-4)] hover:text-[var(--danger)]"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
-                )}
-              </div>
-            );
-          })
-        )}
-        {hideTitle && (
-          <button
-            type="button"
-            onClick={() => setCreating((v) => !v)}
-            title="新建 Memory"
-            aria-label="新建 Memory"
-            className="orca-icon-btn ml-auto h-6 w-6"
-          >
-            <FilePlus2 className="h-3.5 w-3.5" />
-          </button>
-        )}
+          <option value="">项目记忆</option>
+          {ctx.servers
+            .filter((s) => ctx.folders.some((f) => f.sshServerId === s.id))
+            .map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+        </select>
+        <button
+          className="orca-icon-btn h-7 w-7"
+          title="刷新记忆"
+          aria-label="刷新记忆"
+          onClick={result.reload}
+        >
+          <RefreshCw size={14} />
+        </button>
+        <button
+          className="pane-btn"
+          disabled={action.busy || dirty}
+          onClick={() => {
+            clear();
+            if (!hits.length && !q) setPath("MEMORY.md");
+            setCreating(true);
+          }}
+        >
+          <FilePlus2 size={15} />
+          新建
+        </button>
       </div>
-
-      {/* Editor */}
-      <div className="flex min-h-0 flex-1 flex-col p-2.5">
-        <div className="mb-2 flex items-center justify-between text-[11.5px] text-[var(--fg-3)]">
-          <span className="font-mono-code truncate">
-            {selectedPath}
-            {loadingDoc ? " …" : ""}
-          </span>
-          <button
-            type="button"
-            disabled={!dirty || saving || !docReadyForSave}
-            onClick={() => void handleSave()}
-            className="orca-btn-primary h-7 px-2.5 text-[11.5px]"
-          >
-            <Save className="h-3.5 w-3.5" />
-            {saving ? "保存中" : dirty ? "保存" : "已保存"}
-          </button>
+      <input
+        className="pane-input w-full"
+        type="search"
+        placeholder="搜索记忆"
+        aria-label="搜索记忆"
+        value={q}
+        onChange={(e) => setQ(e.target.value)}
+      />
+      <Notice error={result.error || action.error} />
+      <div className="pane-split pane-fill memory-split">
+        <div className="pane-list overflow-auto">
+          <Notice loading={result.loading} empty={!result.data?.hits?.length} />
+          {hits.map((h) => (
+            <button
+              disabled={action.busy || dirty}
+              key={h.path + ":" + h.line}
+              className="pane-card shrink-0"
+              aria-pressed={h.path === path && !creating}
+              onContextMenu={(event) =>
+                offerContextMenu(event, [
+                  { label: "打开记忆文件", run: () => void load(h.path, h.line) },
+                  copyMenuItem("复制相对路径", h.path),
+                  ...(h.path !== "MEMORY.md"
+                    ? [
+                        {
+                          label: "删除记忆文件",
+                          danger: true,
+                          run: () => void load(h.path, h.line, true),
+                        },
+                      ]
+                    : []),
+                ])
+              }
+              onClick={() => load(h.path, h.line)}
+            >
+              <span className="font-medium">
+                {h.path}
+                {h.line ? ":" + h.line : ""}
+              </span>
+              {h.snippet && (
+                <div className="pane-sub line-clamp-3">
+                  <Highlight text={h.snippet} query={q} />
+                </div>
+              )}
+            </button>
+          ))}
         </div>
-        <textarea
-          value={content}
-          disabled={loadingDoc}
-          onChange={(e) => setContent(e.target.value)}
-          placeholder="Markdown"
-          className="orca-input font-mono-code flex-1 resize-none p-2.5 text-[12px] leading-relaxed disabled:opacity-50"
-        />
+        {(path || creating) && (
+          <div className="pane-stack min-h-0">
+            <div className="pane-row flex-wrap">
+              <input
+                className="pane-fill pane-input memory-path"
+                readOnly={!creating}
+                aria-label="记忆文件"
+                placeholder="topic.md"
+                value={path}
+                onChange={(e) => setPath(e.target.value)}
+              />
+              {!creating && path !== "MEMORY.md" && (
+                <button
+                  className="pane-btn danger"
+                  disabled={action.busy}
+                  title="删除记忆"
+                  onClick={() =>
+                    remove
+                      ? action.run(async () => {
+                          await invokeCmd("scoped_memory", {
+                            input: { ...scope, action: "delete", path, expected: saved },
+                          });
+                          clear();
+                          await result.reload();
+                        })
+                      : setRemove(true)
+                  }
+                >
+                  <Trash2 size={14} />
+                  {remove && "确认删除"}
+                </button>
+              )}
+              <button className="pane-btn" disabled={action.busy} onClick={clear}>
+                取消
+              </button>
+              <button
+                className="pane-btn primary"
+                disabled={!filename || (!creating && !dirty) || action.busy}
+                onClick={() =>
+                  action.run(async () => {
+                    await invokeCmd("scoped_memory", {
+                      input: {
+                        ...scope,
+                        action: "write",
+                        path: filename,
+                        expected: saved,
+                        content: body,
+                      },
+                    });
+                    setPath(filename);
+                    setSaved(body);
+                    setCreating(false);
+                    setRemove(false);
+                    await result.reload();
+                  })
+                }
+              >
+                <Save size={14} />
+                保存
+              </button>
+            </div>
+            <textarea
+              aria-label="记忆正文"
+              ref={editor}
+              disabled={action.busy}
+              className="pane-fill pane-input font-mono-code resize-none"
+              value={body}
+              onChange={(e) => setBody(e.target.value)}
+            />
+          </div>
+        )}
       </div>
     </div>
   );
-};
+}

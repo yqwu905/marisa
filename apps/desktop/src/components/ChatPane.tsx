@@ -1355,7 +1355,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         />
 
         <SubagentFloatingWindow
-          sessionId={session.id}
+          session={session}
           runs={subagentRuns}
           selectedSubagentId={selectedSubagentId}
           folderMap={folderMap}

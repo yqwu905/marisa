@@ -78,6 +78,8 @@ try {
     "build", "--compile", "--no-compile-autoload-bunfig", "--no-compile-autoload-dotenv",
     // The Bun binary uses Bun's own proxy option; undici is only loaded by Node.
     "--external", "undici",
+    // Playwright loads this optional adapter only for WebDriver BiDi.
+    "--external", "chromium-bidi",
     "--target=" + target, entry, "--outfile", join(bin, output),
   ], { cwd: root, stdio: "inherit" });
 } finally {

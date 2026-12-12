@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags:
       - "v*"
   workflow_dispatch:
@@ -23,12 +24,19 @@ permissions:
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
   metadata:
     name: Validate release tag
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     outputs:
+      prebuild: ${{ steps.version.outputs.prebuild }}
+      tree: ${{ steps.version.outputs.tree }}
+      run: ${{ steps.lookup.outputs.run }}
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
@@ -37,13 +45,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Verify package versions
         id: version
         shell: bash
         env:
+          PREBUILD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          echo "prebuild=$PREBUILD" >> "$GITHUB_OUTPUT"
+          if [[ "$PREBUILD" == true ]]; then
+            TAG=$(node scripts/prepare-daily-release.mjs)
+            git add -u
+          fi
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
           node --input-type=module <<'JS'
           import { appendFileSync, readFileSync } from "node:fs";
 
@@ -72,14 +89,41 @@ jobs:
           JS
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      - name: Find verified installers for this exact source tree
+        id: lookup
+        if: steps.version.outputs.prebuild != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/find-release-build.sh
+
+      - name: Snapshot versioned sources
+        if: steps.lookup.outputs.run == ''
+        run: git archive --format=tar -o source.tar "${{ steps.version.outputs.tree }}"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.lookup.outputs.run == ''
+        with:
+          name: release-source
+          path: source.tar
+          retention-days: 2
+
+  rust:
+    needs: metadata
+    if: needs.metadata.outputs.run == ''
+    uses: ./.github/workflows/rust-checks.yml
+    with:
+      release-source: true
+
   linux-agents:
+    if: needs.metadata.outputs.run == ''
     name: Build Linux SSH agents
     needs: metadata
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          ref: ${{ needs.metadata.outputs.commit }}
+          name: release-source
+      - run: tar -xf source.tar
 
       - uses: pnpm/action-setup@v4
 
@@ -99,17 +143,20 @@ jobs:
 
       - name: Compile Linux x64 and arm64 agents
         run: |
-          node packages/agent-runtime/scripts/build-binary.mjs --target=bun-linux-x64
+          node packages/agent-runtime/scripts/build-binary.mjs --target=bun-linux-x64 &
+          x64=$!
           node packages/agent-runtime/scripts/build-binary.mjs --target=bun-linux-arm64
+          wait "$x64"
 
       - uses: actions/upload-artifact@v4
         with:
           name: linux-agent-binaries
+          compression-level: 0
           path: |
             packages/agent-runtime/bin/marisa-agent-linux-x64
             packages/agent-runtime/bin/marisa-agent-linux-arm64
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ needs.metadata.outputs.prebuild == 'true' && 2 || 7 }}
 
   desktop:
     name: Build ${{ matrix.platform }}
@@ -144,9 +191,10 @@ jobs:
             assets: apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          ref: ${{ needs.metadata.outputs.commit }}
+          name: release-source
+      - run: tar -xf source.tar
 
       - name: Install Tauri Linux dependencies
         if: runner.os == 'Linux'
@@ -167,25 +215,16 @@ jobs:
           bun-version: "1.3.14"
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
 
       - uses: swatinem/rust-cache@v2
         with:
+          shared-key: installers
           workspaces: apps/desktop/src-tauri -> target
 
-      - name: Install dependencies and build frontend
+      - name: Install dependencies and build shared contracts
         run: |
           pnpm install --frozen-lockfile
           pnpm --filter @marisa/shared build
-          pnpm --filter @marisa/desktop build
-
-      - name: Run Rust checks
-        working-directory: apps/desktop/src-tauri
-        run: |
-          cargo fmt --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
 
       - uses: actions/download-artifact@v4
         with:
@@ -249,36 +288,45 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: installers-${{ matrix.platform }}
+          name: installers-${{ needs.metadata.outputs.tree }}-${{ matrix.platform }}
           path: ${{ matrix.assets }}
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: ${{ needs.metadata.outputs.prebuild == 'true' && 2 || 7 }}
 
   publish:
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')) &&
+      needs.metadata.result == 'success' &&
+      (needs.metadata.outputs.run != '' || (needs.desktop.result == 'success' && needs.rust.result == 'success'))
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [metadata, desktop]
+    needs: [metadata, desktop, rust]
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: installers-*
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.metadata.outputs.run || github.run_id }}
+          pattern: installers-${{ needs.metadata.outputs.tree }}-*
           path: release-assets
 
       - name: Verify installers and generate SHA256SUMS
         working-directory: release-assets
         shell: bash
         run: |
+          prefix=installers-${{ needs.metadata.outputs.tree }}
           shopt -s nullglob
           installers=(
-            installers-windows-x64/nsis/*-setup.exe
-            installers-windows-x64/msi/*.msi
-            installers-linux-x64/deb/*.deb
-            installers-linux-x64/appimage/*.AppImage
-            installers-macos-arm64/*_aarch64.dmg
-            installers-macos-x64/*_x64.dmg
+            "$prefix"-windows-x64/nsis/*-setup.exe
+            "$prefix"-windows-x64/msi/*.msi
+            "$prefix"-linux-x64/deb/*.deb
+            "$prefix"-linux-x64/appimage/*.AppImage
+            "$prefix"-macos-arm64/*_aarch64.dmg
+            "$prefix"-macos-x64/*_x64.dmg
           )
           test "${#installers[@]}" -eq 6
           mkdir publish

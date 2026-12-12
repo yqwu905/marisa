@@ -1,0 +1,73 @@
+name: Rust checks
+
+on:
+  workflow_call:
+    inputs:
+      release-source:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust Check & Test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows x64
+            runner: windows-latest
+          - platform: Linux x64
+            runner: ubuntu-22.04
+          - platform: macOS arm64
+            runner: macos-15
+          - platform: macOS x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        if: ${{ !inputs.release-source }}
+
+      - uses: actions/download-artifact@v4
+        if: inputs.release-source
+        with:
+          name: release-source
+      - if: inputs.release-source
+        run: tar -xf source.tar
+
+      - name: Install Tauri Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          shared-key: checks
+          workspaces: apps/desktop/src-tauri -> target
+
+      - name: Install and build frontend assets
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @marisa/shared build
+          pnpm --filter @marisa/desktop build
+
+      - name: Rust format, clippy, and unit tests
+        working-directory: apps/desktop/src-tauri
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked

@@ -74,11 +74,13 @@ try {
     ? target.replace("bun-", "marisa-agent-")
     : "marisa-agent";
   const output = outputBase + exeSuffix;
+  // Rosetta and older Intel Macs lack the AVX instructions used by Bun's default x64 runtime.
+  const compileTarget = target === "bun-darwin-x64" ? "bun-darwin-x64-baseline" : target;
   execFileSync("bun", [
     "build", "--compile", "--no-compile-autoload-bunfig", "--no-compile-autoload-dotenv",
     // The Bun binary uses Bun's own proxy option; undici is only loaded by Node.
     "--external", "undici",
-    "--target=" + target, entry, "--outfile", join(bin, output),
+    "--target=" + compileTarget, entry, "--outfile", join(bin, output),
   ], { cwd: root, stdio: "inherit" });
 } finally {
   rmSync(stage, { recursive: true, force: true });

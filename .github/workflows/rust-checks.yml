@@ -32,9 +32,7 @@ jobs:
           - platform: macOS arm64
             runner: macos-15
           - platform: macOS x64
-            # Exercise x64 tests through Rosetta for release and natively in CI.
-            runner: ${{ inputs.release-source && 'macos-15' || 'macos-15-intel' }}
-            target: ${{ inputs.release-source && 'x86_64-apple-darwin' || '' }}
+            runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -62,13 +60,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
           components: clippy, rustfmt
 
       - uses: swatinem/rust-cache@v2
         if: ${{ !inputs.cold }}
         with:
-          shared-key: checks-v2-${{ matrix.target || runner.arch }}
+          shared-key: checks-v2-${{ runner.arch }}
           workspaces: apps/desktop/src-tauri -> target
 
       - name: Install and build frontend assets
@@ -77,9 +74,39 @@ jobs:
           pnpm --filter @marisa/shared build
           pnpm --filter @marisa/desktop build
 
-      - name: Rust format, clippy, and unit tests
+      - name: Rust format
         working-directory: apps/desktop/src-tauri
-        run: |
-          cargo fmt --check
-          cargo clippy --locked --all-targets ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -- -D warnings
-          cargo test --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+        run: cargo fmt --check
+
+      - name: Clippy
+        if: ${{ !inputs.release-source || matrix.platform != 'macOS x64' }}
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Native Rust tests
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked
+
+  # Run Clippy in parallel on Apple Silicon. Time-sensitive process and SSH
+  # tests still execute on native Intel hardware in the matrix above.
+  intel-clippy:
+    if: inputs.release-source
+    runs-on: macos-15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-source
+      - run: tar -xf source.tar
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+        if: ${{ !inputs.cold }}
+        with:
+          shared-key: intel-clippy
+          workspaces: apps/desktop/src-tauri -> target
+      - working-directory: apps/desktop/src-tauri
+        run: cargo clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings

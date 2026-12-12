@@ -173,8 +173,7 @@ jobs:
       # Keep optimized release builds, with less LLVM work on hosted runners.
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
       CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
-      LDAI_COMP: gzip
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.platform == 'windows-x64' && '16' || '64' }}
     name: Build ${{ matrix.platform }}
     needs: [metadata, shared-assets]
     strategy:
@@ -184,7 +183,6 @@ jobs:
           - platform: windows-x64
             runner: windows-latest
             agent: windows-x64
-            bundles: nsis,msi
             assets: |
               apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
               apps/desktop/src-tauri/target/release/bundle/msi/*.msi
@@ -278,7 +276,27 @@ jobs:
           export MARISA_TEST_BINARY="$(node -p 'require("node:path").resolve(process.argv[1])' "$agent")"
           pnpm --filter @marisa/agent-runtime test src/__tests__/sessions.test.ts -t "starts and cancels ChatGPT OAuth|forwards a large inline image"
 
+      - name: Build NSIS and MSI in parallel
+        if: runner.os == 'Windows'
+        shell: bash
+        working-directory: apps/desktop
+        run: |
+          config=src-tauri/tauri.release.json
+          pnpm tauri build --config "$config" --no-bundle -- --locked
+          # Each Tauri bundler patches the executable with its own bundle type.
+          target=x86_64-pc-windows-msvc
+          release=src-tauri/target/release
+          msi=src-tauri/target/$target/release
+          mkdir -p "$msi"
+          cp "$release/marisa-desktop.exe" "$msi/"
+          pnpm tauri bundle --config "$config" --bundles msi --target "$target" &
+          wix=$!
+          pnpm tauri bundle --config "$config" --bundles nsis
+          wait "$wix"
+          mv "$msi/bundle/msi" "$release/bundle/"
+
       - name: Build Tauri installers
+        if: runner.os != 'Windows'
         shell: bash
         working-directory: apps/desktop
         env:

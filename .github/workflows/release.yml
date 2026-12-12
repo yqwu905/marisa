@@ -34,6 +34,8 @@ jobs:
       actions: read
       contents: read
     outputs:
+      # Put [cold-build] in a main commit message to benchmark without Actions caches.
+      cold: ${{ steps.version.outputs.cold }}
       prebuild: ${{ steps.version.outputs.prebuild }}
       tree: ${{ steps.version.outputs.tree }}
       run: ${{ steps.lookup.outputs.run }}
@@ -52,9 +54,11 @@ jobs:
         id: version
         shell: bash
         env:
+          COLD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[cold-build]') }}
           PREBUILD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          echo "cold=${COLD:-false}" >> "$GITHUB_OUTPUT"
           echo "prebuild=$PREBUILD" >> "$GITHUB_OUTPUT"
           if [[ "$PREBUILD" == true ]]; then
             TAG=$(node scripts/prepare-daily-release.mjs)
@@ -113,10 +117,11 @@ jobs:
     uses: ./.github/workflows/rust-checks.yml
     with:
       release-source: true
+      cold: ${{ needs.metadata.outputs.cold == 'true' }}
 
-  linux-agents:
+  shared-assets:
     if: needs.metadata.outputs.run == ''
-    name: Build Linux SSH agents
+    name: Build frontend and Linux SSH agents
     needs: metadata
     runs-on: ubuntu-22.04
     steps:
@@ -130,10 +135,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: pnpm
+          cache: ${{ needs.metadata.outputs.cold != 'true' && 'pnpm' || '' }}
 
       - uses: oven-sh/setup-bun@v2
         with:
+          no-cache: ${{ needs.metadata.outputs.cold == 'true' }}
           bun-version: "1.3.14"
 
       - name: Install dependencies and build shared contracts
@@ -141,26 +147,36 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter @marisa/shared build
 
-      - name: Compile Linux x64 and arm64 agents
+      - name: Build frontend and compile both Linux agents
         run: |
+          pnpm --filter @marisa/desktop build &
+          frontend=$!
           node packages/agent-runtime/scripts/build-binary.mjs --target=bun-linux-x64 &
           x64=$!
           node packages/agent-runtime/scripts/build-binary.mjs --target=bun-linux-arm64
           wait "$x64"
+          wait "$frontend"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-agent-binaries
+          name: shared-assets
           compression-level: 0
           path: |
+            apps/desktop/dist/
             packages/agent-runtime/bin/marisa-agent-linux-x64
             packages/agent-runtime/bin/marisa-agent-linux-arm64
           if-no-files-found: error
           retention-days: ${{ needs.metadata.outputs.prebuild == 'true' && 2 || 7 }}
 
   desktop:
+    env:
+      # Keep optimized release builds, with less LLVM work on hosted runners.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+      LDAI_COMP: gzip
     name: Build ${{ matrix.platform }}
-    needs: [metadata, linux-agents]
+    needs: [metadata, shared-assets]
     strategy:
       fail-fast: false
       matrix:
@@ -181,14 +197,17 @@ jobs:
               apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
           - platform: macos-arm64
             runner: macos-15
+            arch: arm64
             agent: darwin-arm64
             bundles: dmg
             assets: apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
           - platform: macos-x64
-            runner: macos-15-intel
+            runner: macos-15
+            target: x86_64-apple-darwin
+            arch: x86_64
             agent: darwin-x64
             bundles: dmg
-            assets: apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
+            assets: apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/download-artifact@v4
@@ -207,18 +226,22 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: pnpm
+          cache: ${{ needs.metadata.outputs.cold != 'true' && 'pnpm' || '' }}
 
       - uses: oven-sh/setup-bun@v2
         if: runner.os != 'Linux'
         with:
+          no-cache: ${{ needs.metadata.outputs.cold == 'true' }}
           bun-version: "1.3.14"
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: swatinem/rust-cache@v2
+        if: needs.metadata.outputs.cold != 'true'
         with:
-          shared-key: installers
+          shared-key: installers-v2-${{ matrix.platform }}
           workspaces: apps/desktop/src-tauri -> target
 
       - name: Install dependencies and build shared contracts
@@ -228,8 +251,13 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: linux-agent-binaries
-          path: packages/agent-runtime/bin
+          name: shared-assets
+      - name: Check frontend and Linux agents
+        shell: bash
+        run: |
+          test -s apps/desktop/dist/index.html
+          test -s packages/agent-runtime/bin/marisa-agent-linux-x64
+          test -s packages/agent-runtime/bin/marisa-agent-linux-arm64
 
       - name: Compile local agent
         if: runner.os != 'Linux'
@@ -251,7 +279,14 @@ jobs:
           pnpm --filter @marisa/agent-runtime test src/__tests__/sessions.test.ts -t "starts and cancels ChatGPT OAuth|forwards a large inline image"
 
       - name: Build Tauri installers
-        run: pnpm --filter @marisa/desktop tauri build --bundles ${{ matrix.bundles }} -- --locked
+        shell: bash
+        working-directory: apps/desktop
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          args=()
+          if [[ -n "$TARGET" ]]; then args+=(--target "$TARGET"); fi
+          pnpm tauri build --config src-tauri/tauri.release.json "${args[@]}" --bundles ${{ matrix.bundles }} -- --locked
 
       - name: Verify packaged Linux agents
         if: runner.os == 'Linux'
@@ -279,9 +314,12 @@ jobs:
           VERSION: ${{ needs.metadata.outputs.version }}
         run: |
           mount="$RUNNER_TEMP/marisa-dmg"
-          hdiutil attach apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg -mountpoint "$mount" -nobrowse -readonly
+          hdiutil attach ${{ matrix.assets }} -mountpoint "$mount" -nobrowse -readonly
           trap 'hdiutil detach "$mount"' EXIT
-          agents="$mount/Marisa.app/Contents/Resources/agents"
+          contents="$mount/Marisa.app/Contents"
+          agents="$contents/Resources/agents"
+          lipo "$contents/MacOS/marisa-desktop" -verify_arch ${{ matrix.arch }}
+          lipo "$agents/marisa-agent-$AGENT" -verify_arch ${{ matrix.arch }}
           test "$("$agents/marisa-agent-$AGENT" --version)" = "$VERSION"
           test -x "$agents/marisa-agent-linux-x64"
           test -x "$agents/marisa-agent-linux-arm64"

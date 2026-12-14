@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "welink",
+  "name": "WeLink IM",
+  "version": "1.0.0",
+  "description": "通过 WeLink AI 网关与 Marisa 会话双向收发消息",
+  "imChannels": {
+    "assistant": { "command": "node", "args": ["adapter.mjs"] }
+  }
+}

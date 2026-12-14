@@ -148,6 +148,9 @@ impl Db {
  recipient TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
  channel TEXT NOT NULL,sender TEXT NOT NULL,external_id TEXT NOT NULL,
  PRIMARY KEY(recipient,channel,sender,external_id));
+ CREATE TABLE IF NOT EXISTS im_navigation_receipts(
+ channel TEXT NOT NULL,sender TEXT NOT NULL,external_id TEXT NOT NULL,
+ PRIMARY KEY(channel,sender,external_id)) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS agent_mailbox(
  id TEXT NOT NULL UNIQUE, recipient TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, message TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS agent_mailbox_recipient ON agent_mailbox(recipient);
@@ -362,7 +365,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
     fn read(c: &Connection, t: Table, id: &str) -> Result<Value> {
         Self::read_optional(c, t, id)?.ok_or_else(|| anyhow!("{} record not found", t.name()))
     }
-    fn read_optional(c: &Connection, t: Table, id: &str) -> Result<Option<Value>> {
+    pub(crate) fn read_optional(c: &Connection, t: Table, id: &str) -> Result<Option<Value>> {
         let Some(s): Option<String> = c
             .query_row(
                 &format!("SELECT doc FROM {} WHERE id=?1", t.name()),
@@ -1081,11 +1084,22 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
     pub fn session(&self, input: &Value, parent: Option<&str>) -> Result<Value> {
         let mut connection = self.0.lock();
         let c = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session = Self::session_in(&c, input, parent)?;
+        c.commit()?;
+        Ok(session)
+    }
+
+    // IM creates the session and acknowledges its external message in one transaction.
+    pub(crate) fn session_in(
+        c: &rusqlite::Transaction<'_>,
+        input: &Value,
+        parent: Option<&str>,
+    ) -> Result<Value> {
         let project = field(input, "projectId")?;
-        let p = Self::read(&c, Projects, project)?;
+        let p = Self::read(c, Projects, project)?;
         let folder = input["folderId"]
             .as_str()
-            .map(|id| Self::read(&c, Folders, id))
+            .map(|id| Self::read(c, Folders, id))
             .transpose()?;
         let scope = field(input, "scope")?;
         let side_chat = input["sessionKind"] == "side_chat";
@@ -1104,7 +1118,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
             ensure!(f["projectId"] == project, "foreign folder");
         }
         let requested = if let Some(id) = parent {
-            let parent = Self::read(&c, Sessions, id)?;
+            let parent = Self::read(c, Sessions, id)?;
             ensure!(parent["projectId"] == project, "foreign parent session");
             ensure!(
                 parent["sessionKind"] != "side_chat",
@@ -1119,7 +1133,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
                 );
             }
             ensure!(
-                Self::lineage_in(&c, id)?.len() <= MAX_SUBAGENT_DEPTH,
+                Self::lineage_in(c, id)?.len() <= MAX_SUBAGENT_DEPTH,
                 "maximum subagent depth is {MAX_SUBAGENT_DEPTH}"
             );
             parent["approvalMode"].clone()
@@ -1132,7 +1146,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         };
         if let Some(id) = input["linkedTaskId"].as_str() {
             ensure!(
-                Self::read(&c, Tasks, id)?["projectId"] == project,
+                Self::read(c, Tasks, id)?["projectId"] == project,
                 "foreign task"
             );
         }
@@ -1166,7 +1180,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
             "title": title,
             "model": if side_chat { input["model"].as_str() } else { input["model"].as_str().or(p["defaultModel"].as_str()) },
             "thinkingLevel": input["thinkingLevel"],
-            "approvalMode": Self::approval_mode(&c, host, &requested)?,
+            "approvalMode": Self::approval_mode(c, host, &requested)?,
             "status": "idle",
             "nodeHost": host,
             "createdAt": now(),
@@ -1183,9 +1197,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         if parent.is_none() {
             v["requestedApprovalMode"] = requested;
         }
-        let session = save_checked::<AgentSessionRecord>(&c, Sessions, v)?;
-        c.commit()?;
-        Ok(session)
+        save_checked::<AgentSessionRecord>(c, Sessions, v)
     }
     // Publish the independent session and its inherited usage boundary together.
     // An immediate transaction also serializes automatic title allocation across hosts.

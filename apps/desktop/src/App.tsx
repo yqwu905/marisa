@@ -1885,6 +1885,7 @@ export const App: React.FC = () => {
                   <SettingsView
                     panelContext={panelContext}
                     sessionsByProject={store.sessionsByProject}
+                    foldersByProject={store.foldersByProject}
                     activeTab={settingsSubTab}
                     onChangeTab={setSettingsSubTab}
                     settings={store.settings}

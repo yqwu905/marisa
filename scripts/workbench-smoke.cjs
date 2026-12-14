@@ -737,6 +737,40 @@ async function test() {
     console.log(
       "PASS message navigation, light and narrow layout across sidebar, settings and right panels"
     );
+    await enter("IM 通道");
+    await field("通道范围").selectOption("project");
+    await field("通道项目").waitFor();
+    assert.equal(await field("绑定会话").count(), 0);
+    await field("通道范围").selectOption("global");
+    assert.equal(await field("通道项目").count(), 0);
+    assert.equal(await field("绑定会话").count(), 0);
+    await field("允许的联系人").fill("alice");
+    await click("连接");
+    const im = async (text, expected) => {
+      await field("IM 消息").fill(text);
+      await click("发送");
+      await panel.getByText(expected).first().waitFor();
+    };
+    await im("/projects", "1. Atlas");
+    await im("/project 1", "已选择项目 Atlas");
+    await im("/servers", "本机 · source");
+    await im("/server source", "已选择 本机 · source");
+    await im("/new IM smoke", "已新建并切换到 IM smoke");
+    await button("Atlas · source · IM smoke").waitFor();
+    await im("IM smoke delivery", "收到 · alice");
+    await verify(
+      () => requests.some((r) => JSON.stringify(r.messages).includes("IM smoke delivery")),
+      "IM delivery to the newly created folder session",
+      18000
+    );
+    assert.ok(!requests.some((r) => JSON.stringify(r.messages).includes("/new IM smoke")));
+    await im("/session Smoke main", "已切换到 Smoke main");
+    await button("Atlas · source · Smoke main").waitFor();
+    await shot("im-navigation");
+    await click("断开");
+    await panel.getByText("已断开").waitFor();
+    await close();
+    console.log("PASS IM navigation, session creation, delivery and switching");
     assert.deepEqual(errors, []);
   } catch (e) {
     console.error((await page.locator("body").innerText()).slice(-680), errors);

@@ -90,6 +90,7 @@ export type SettingsTabId = "general" | "models" | "agents" | "skills" | "mcp" |
 interface SettingsViewProps {
   panelContext?: PanelContext;
   sessionsByProject?: Record<string, PanelContext["sessions"]>;
+  foldersByProject?: Record<string, PanelContext["folders"]>;
   activeTab: SettingsTabId;
   onChangeTab: (tab: SettingsTabId) => void;
   settings: AppSettings;
@@ -143,6 +144,7 @@ interface SettingsViewProps {
 export const SettingsView: React.FC<SettingsViewProps> = ({
   panelContext,
   sessionsByProject = {},
+  foldersByProject = {},
   activeTab,
   onChangeTab,
   settings,
@@ -1090,7 +1092,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
         {panelContext && activeTab === "channels" && (
           <div className="pane settings-module" role="region" aria-label="IM 通道">
-            <ChannelSettings ctx={panelContext} sessionsByProject={sessionsByProject} />
+            <ChannelSettings
+              ctx={panelContext}
+              sessionsByProject={sessionsByProject}
+              foldersByProject={foldersByProject}
+            />
           </div>
         )}
 

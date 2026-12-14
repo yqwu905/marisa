@@ -18,7 +18,7 @@ Multi-host Pi Agent desktop workbench built with **Tauri v2**, **Rust (`russh` /
 - Use the list and topology toggle in **子 Agent** at the top right. Select a node to open its details.
 - In the right panel, **Git** includes changes, branches and worktrees. **文件目录** includes file activity, **记忆** searches project and server notes, and **终端** includes background jobs. **定时任务** and **产物** have their own tabs.
 - Open **浏览器** in the right panel to share a Playwright page with the current Agent. Install Chromium, Chrome or Edge on the session host, or set `MARISA_BROWSER_PATH` to its executable.
-- Configure **Agent 角色** and **IM 通道** in global settings. Choose a project and session to route plugin messages.
+- Configure **Agent 角色** and **IM 通道** in global settings. Keep a fixed session or let allowed contacts [choose projects, hosts and sessions from IM](docs/agent/plugins.md#在-im-里选择会话) and create sessions with `/new`.
 
 The [feature guide](docs/agent/workbench.md) covers tool permissions, isolated worktrees, wake conditions, recurring schedules and interactive HTML previews. See the [comparison and verification matrix](docs/workbench-comparison.md) for design references and test coverage.
 

@@ -59,7 +59,9 @@ Project sessions run on the local sidecar. Folder and subagent sessions run in t
 | `web_fetch` | `host.web.fetch` fetches public textual HTTP(S) responses through the desktop network policy. The runtime extracts the title and page text. |
 | `background` | `host.background` tracks a session's detached commands and tool calls. `session.backgroundStop` aborts a runtime-owned job. Rust observes host command output directly. Pattern and exit wakes use the mailbox. |
 | `artifact` | `host.artifact` lists, reads, versions or deletes project deliverables. Updates and deletes check the latest version inside the transaction. |
-| `im_send` | `host.im.send` hands a message to the connected local plugin only for its bound root session and an allowed recipient. See [IM protocol](agent/plugins.md). |
+| `im_send` | `host.im.send` checks that the recipient is allowed and the calling root session is the fixed target or that contact’s current selection. The host handles navigation commands before mailbox delivery. See [IM protocol](agent/plugins.md). |
+
+Desktop and Web Host expose `im_channels`. The `start` action requires a channel and an allowlist of senders. Mode `fixed` (default) requires `projectId` and `sessionId`, `project` requires only `projectId`, and `global` takes neither. An unfiltered `list` returns all channels and their per-contact `routes`. The adapter continues to use protocol v1.
 
 See the [workbench manual](agent/workbench.md) and [typed workbench inputs](../packages/shared/src/workbench.ts) for parameters and limits. `runtime.ping` advertises `roles` and `images`. The desktop resolves role files before opening a session. Role restrictions apply before tool registration and during tool-call dispatch. Session metadata stores the effective role. `session.prompt` carries optional `images` with `type`, `mimeType` and Base64 `data`. Native file tools emit `event.fileWrite`. The host keeps these notifications and manual editor saves in the same bounded log as optional local filesystem events.
 

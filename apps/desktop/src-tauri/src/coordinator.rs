@@ -4427,6 +4427,7 @@ impl Core {
             }
         }
         if deleted && matches!(table, Projects) {
+            self.channels.lock().remove_project(id);
             if let Err(error) = self.memory.remove_project(id) {
                 log::warn!("Could not remove deleted project memory {id}: {error}");
             }

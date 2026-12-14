@@ -135,6 +135,7 @@ struct UnconfirmedExit {
 
 struct Binding {
     owner: Weak<Core>,
+    runtime_project_prompt_gen: u64,
     runtime_global_agents_gen: u64,
     runtime_skills_gen: Option<u64>,
     runtime_mcp_gen: Option<u64>,
@@ -444,6 +445,7 @@ pub struct Core {
     pub model_settings: Arc<ModelSettings>,
     pub skills_settings: Arc<SkillsSettings>,
     pub mcp_settings: Arc<McpSettings>,
+    project_prompt_gens: Mutex<HashMap<String, u64>>,
     runtime_global_agents_gen: AtomicU64,
     runtime_skills_gen: AtomicU64,
     runtime_mcp_gen: AtomicU64,
@@ -656,6 +658,7 @@ impl Core {
                 skills_settings.agent_dir.join("mcp.json"),
             )),
             skills_settings,
+            project_prompt_gens: Mutex::new(HashMap::new()),
             runtime_global_agents_gen: AtomicU64::new(1),
             runtime_skills_gen: AtomicU64::new(1),
             runtime_mcp_gen: AtomicU64::new(1),
@@ -770,7 +773,27 @@ impl Core {
         .context("Settings task failed")?
     }
 
+    pub(crate) fn project_prompt_changed(&self, project: &str) {
+        *self
+            .project_prompt_gens
+            .lock()
+            .entry(project.into())
+            .or_default() += 1;
+        self.retire_stale_extensions();
+    }
+
+    fn project_prompt_gen(&self, project: &str) -> u64 {
+        self.project_prompt_gens
+            .lock()
+            .get(project)
+            .copied()
+            .unwrap_or_default()
+    }
+
     fn extensions_stale(&self, binding: &Binding) -> bool {
+        if binding.runtime_project_prompt_gen != self.project_prompt_gen(&binding.project) {
+            return true;
+        }
         binding.runtime_global_agents_gen != self.runtime_global_agents_gen.load(Ordering::Acquire)
             || binding
                 .runtime_skills_gen
@@ -2426,7 +2449,6 @@ impl Core {
         self.terminals.has(id)
     }
 
-    #[cfg(test)]
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Arc<Node>> {
         let _permit = self.admit_work().await?;
         let _tree = self.policy_tree(id)?.read_owned().await;
@@ -2624,6 +2646,7 @@ impl Core {
                 );
             }
         }
+        let runtime_project_prompt_gen = self.project_prompt_gen(project);
         let project_record = self.db.get(Projects, project)?;
         let (model, thinking) = self.effective_settings(&s, &project_record)?;
         let custom_gateway = stop
@@ -2717,6 +2740,7 @@ impl Core {
             id.into(),
             Binding {
                 owner: Arc::downgrade(self),
+                runtime_project_prompt_gen,
                 runtime_global_agents_gen,
                 runtime_mcp_gen,
                 runtime_web_search_gen,
@@ -3264,6 +3288,17 @@ impl Core {
             .find(|n| n.generation == gen)
             .cloned()
     }
+    pub async fn browser_action(self: &Arc<Self>, id: &str, input: Value) -> Result<Value> {
+        let node = match self.live_node(id) {
+            Some(node) => node,
+            None if input["action"] == "navigate" => self.open(id).await?,
+            None => return Ok(json!({"url": "", "title": ""})),
+        };
+        node.peer
+            .request("session.browser", json!({"sessionId": id, "input": input}))
+            .await
+    }
+
     pub async fn abort(&self, id: &str) -> Result<bool> {
         let ids;
         let _gates = {
@@ -7747,6 +7782,47 @@ pub(super) mod tests {
         );
         core.open(active_id).await?;
         assert_eq!(calls.try_recv()?.0, "session.open");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_prompt_refreshes_only_its_own_sessions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let session = remote_child_fixture(&core)?;
+        let project = field(&session, "projectId")?;
+        let id = field(&session, "id")?;
+        let other = core
+            .db
+            .project(None, &json!({"name":"Other"}), &ApprovalMode::Auto)?;
+        let other_session = core
+            .db
+            .session(&json!({"scope":"project","projectId":other["id"]}), None)?;
+        let other_id = field(&other_session, "id")?;
+        let (_node, mut calls) = attach(&core, "local");
+        core.open(other_id).await?;
+        assert_eq!(calls.try_recv()?.0, "session.open");
+        core.open(id).await?;
+        assert_eq!(calls.try_recv()?.0, "session.open");
+        for prompt in ["Project instructions", ""] {
+            core.db.project(
+                Some(project),
+                &json!({"systemPrompt":prompt}),
+                &ApprovalMode::Auto,
+            )?;
+            core.project_prompt_changed(project);
+            let close = tokio::time::timeout(Duration::from_secs(2), calls.recv()).await?;
+            assert_eq!(
+                close,
+                Some(("session.close".into(), json!({"sessionId":id})))
+            );
+            core.open(id).await?;
+            let (method, open) = calls.try_recv()?;
+            assert_eq!(method, "session.open");
+            assert_eq!(open["context"]["project"]["systemPrompt"], prompt);
+            core.open(other_id).await?;
+            assert!(calls.try_recv().is_err());
+        }
         Ok(())
     }
 

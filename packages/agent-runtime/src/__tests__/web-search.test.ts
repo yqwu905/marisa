@@ -90,3 +90,24 @@ it("searches through the fetch supplied by the session", async () => {
   expect(calls).toHaveLength(1);
   expect(result.content[0]).toEqual({ type: "text", text: expect.stringContaining(url) });
 });
+
+it.each([301, 302, 307, 308])("preserves search POSTs on same-origin HTTP %i redirects", async status => {
+  const target = server({ content: [{ type: "text", text: "found" }] });
+  const result = await searchWeb("exa", query, undefined, async (input, init) => {
+    if (new URL(input).pathname === "/mcp") return new Response(null, { status, headers: { location: "/canonical" } });
+    expect(init?.method).toBe("POST");
+    expect(new Headers(init?.headers).get("content-type")).toContain("application/json");
+    return target.fetchMcp(input, init);
+  });
+  expect(result.text).toBe("found");
+  expect(target.calls[0].url).toBe("https://mcp.exa.ai/canonical");
+});
+
+it.each(["exa", "you", "parallel"] as const)("reports only origins when %s is redirected to a login page", async provider => {
+  const location = "https://user:password@login.example.org/private?token=secret";
+  const fetchMcp = vi.fn(async () => new Response(null, { status: 302, headers: { location } }));
+  await expect(searchWeb(provider, query, undefined, fetchMcp)).rejects.toThrow(
+    /could not connect: Refused cross-origin MCP redirect \(HTTP 302, https:\/\/[a-z.]+ → https:\/\/login.example.org\). Check the proxy or network sign-in\.$/,
+  );
+  expect(fetchMcp).toHaveBeenCalledTimes(1);
+});

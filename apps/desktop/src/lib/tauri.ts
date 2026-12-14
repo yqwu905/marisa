@@ -529,7 +529,7 @@ const mockState: {
   updateState: {
     revision: 0,
     status: "idle",
-    currentVersion: "0.7.2",
+    currentVersion: "0.7.3",
     repository: "yqwu905/marisa",
     lastCheckedAt: null,
     release: null,
@@ -1596,6 +1596,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const input = a.input as Record<string, unknown>;
       const proj: Project = {
         id: `proj-${Date.now()}`,
+        systemPrompt: String(input.systemPrompt ?? ""),
         name: String(input.name ?? "Untitled"),
         description: String(input.description ?? ""),
         defaultModel: (input.defaultModel as string | null) ?? null,

@@ -4,10 +4,10 @@ import { fileWatch } from "./file-watch.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, toNamespacedPath } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, toNamespacedPath } from "node:path";
 import { stat } from "node:fs/promises";
 import {
-  calculateContextTokens, createAgentSession, createBashToolDefinition, createEditToolDefinition, createFindToolDefinition,
+  calculateContextTokens, createAgentSession, createEditToolDefinition, createFindToolDefinition,
   createGrepToolDefinition, createLsToolDefinition, createReadToolDefinition, createWriteToolDefinition,
   DefaultResourceLoader, defineTool, getAgentDir, ModelRuntime, type Skill,
   SessionManager, SettingsManager, type AgentSession, type AgentSessionEvent, type FileEntry, type ToolDefinition,
@@ -37,6 +37,7 @@ import { replayFromBranch } from "./tools/todo-state.js";
 import { marisaTools, registerTools } from "./tools/index.js";
 import { imSendTool } from "./tools/im.js";
 import { artifactTool } from "./tools/artifact.js";
+import { SessionBrowser, browserTool } from "./tools/browser.js";
 import { webFetchTool } from "./tools/web-fetch.js";
 import { webSearchTool } from "./tools/web-search.js";
 import {
@@ -94,6 +95,7 @@ function replayForkMainContext(entries: readonly FileEntry[]): string | null {
 }
 
 interface Live {
+  browser: SessionBrowser;
   background: BackgroundTasks;
   pi: AgentSession;
   acceptingQueue: boolean;
@@ -213,6 +215,7 @@ export class SessionHub {
       },
       "runtime.listModels": async () => ({ models: await this.models() }),
       "runtime.generateSessionTitle": p => this.generateTitle(p),
+      "session.browser": async p => (await this.get(p.sessionId)).browser.display(p.input),
       "session.open": p => this.open(p),
       "session.prompt": p => this.withSession(p.sessionId, live => this.prompt(live, p)),
       "session.teamMessage": p => this.withSession(p.sessionId, live => this.teamMessage(live, p)),
@@ -488,12 +491,12 @@ export class SessionHub {
                   guarded(watchFile(createWriteToolDefinition(cwd))),
                   guarded(watchFile(createEditToolDefinition(cwd))),
                   guarded(
-                    createBashToolDefinition(cwd, {
-                      operations: background.shell(remote ? undefined : settings.getShellPath()),
-                      ...(remote
+                    background.shellTool(
+                      cwd,
+                      remote
                         ? { spawnHook: bashProxyHook(proxyConfig) }
-                        : { commandPrefix: settings.getShellCommandPrefix() }),
-                    })
+                        : { shellPath: settings.getShellPath(), commandPrefix: settings.getShellCommandPrefix() }
+                    )
                   ),
                 ]),
             defineTool(createGrepToolDefinition(cwd)),
@@ -507,6 +510,8 @@ export class SessionHub {
       if (canBackground) tools.push(background.control());
       if (!readOnly && !session.parentSessionId) tools.push(imSendTool(this.host, session, guarded));
       if (!readOnly) tools.push(artifactTool(this.host, session, guarded));
+      const browser = new SessionBrowser(proxyConfig?.fetchProxyUrl);
+      if (!readOnly) tools.push(browserTool(browser, guarded));
       if (!readOnly) tools.push(webFetchTool(this.host, session, guarded));
       if (!readOnly && params.webSearchProvider) tools.push(webSearchTool(params.webSearchProvider, guarded, webFetch));
       if (!readOnly) tools.push(questions.tool(this.host, {
@@ -530,12 +535,20 @@ export class SessionHub {
       const skillsConfig = params.skillsConfig ?? undefined;
       const inlinePromptTemplates = remote && Array.isArray(params.promptTemplates) ? params.promptTemplates : undefined;
       const globalAgents = remote ? params.globalAgentsContent?.replace(/^\uFEFF/, "") : undefined;
+      const projectPrompt = context.project.systemPrompt;
       const loader = new DefaultResourceLoader({
         cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
         additionalSkillPaths: [],
-        agentsFilesOverride: globalAgents ? ({ agentsFiles }) => ({
-          agentsFiles: [{ path: "Marisa global AGENTS.md", content: globalAgents }, ...agentsFiles],
-        }) : undefined,
+        agentsFilesOverride: ({ agentsFiles }) => {
+          const files = [...agentsFiles];
+          // Pi puts its user-level context first when one exists.
+          if (projectPrompt?.trim()) {
+            const hasGlobal = files.length && dirname(files[0].path) === resolve(this.agentDir);
+            files.splice(hasGlobal ? 1 : 0, 0, { path: "Marisa project instructions", content: projectPrompt });
+          }
+          if (globalAgents) files.unshift({ path: "Marisa global AGENTS.md", content: globalAgents });
+          return { agentsFiles: files };
+        },
         promptsOverride: inlinePromptTemplates ? () => ({
           prompts: inlinePromptTemplates
             .filter(t => typeof t.name === "string" && t.name.trim().length > 0 && typeof t.content === "string")
@@ -764,6 +777,7 @@ export class SessionHub {
             isRecord(entry.details) && typeof entry.details.id === "string") recordedTeamMail.add(entry.details.id);
       }
       const live = {
+        browser,
         pi,
         background,
         queuedTeamMail: new Set<string>(),
@@ -1024,6 +1038,7 @@ export class SessionHub {
 
   private async dispose(id: string, pi: AgentSession, workspaceHandle?: WorkspaceSkillHandle) {
     try {
+      await this.sessions.get(id)?.browser.dispose();
       await this.sessions.get(id)?.background.close();
       // Pi's synchronous dispose invalidates the runner but does not fire shutdown.
       // MCP handlers need that event to close their transports and reap stdio children.

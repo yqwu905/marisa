@@ -3,7 +3,8 @@ import {
   ChevronDown,
   ChevronRight,
   FileText,
-  GitBranch,
+  Minus,
+  Plus,
   Loader2,
   RefreshCw,
 } from "lucide-react";
@@ -63,6 +64,8 @@ export function gitStatusBadge(status: GitFileStatus): {
 }
 
 interface GitDiffPanelProps {
+  setStaged: (path: string, staged: boolean) => void;
+  busy: boolean;
   folder: ProjectFolder | null;
   summary: GitDiffSummary | null;
   summaryFolderKey: string;
@@ -74,6 +77,8 @@ interface GitDiffPanelProps {
 }
 
 export const GitDiffPanel: React.FC<GitDiffPanelProps> = ({
+  setStaged,
+  busy,
   folder,
   summary,
   summaryFolderKey,
@@ -233,17 +238,10 @@ export const GitDiffPanel: React.FC<GitDiffPanelProps> = ({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-drawer)]">
-      {/* Branch & Aggregate Diff Strip */}
+      {/* Aggregate diff */}
       <div className="font-mono-code flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg)] px-2.5 text-[11px]">
         <div className="flex min-w-0 items-center gap-1.5 text-[var(--fg-2)]">
-          <button className="orca-icon-btn h-6 w-6" title="管理 Git" onClick={()=>window.dispatchEvent(new Event("marisa:git"))}>
-          <GitBranch className="h-3 w-3 shrink-0 text-[var(--fg-3)]" />
-          </button>
-          <span className="truncate font-medium text-[var(--fg)]">
-            {matchingSummary?.isGitRepo
-              ? matchingSummary.branch ?? matchingSummary.headShortSha ?? "HEAD"
-              : "Git"}
-          </span>
+          <span>更改</span>
           {matchingSummary?.isGitRepo && (
             <span className="shrink-0 text-[var(--fg-3)]">
               · {matchingSummary.files.length}
@@ -310,6 +308,12 @@ export const GitDiffPanel: React.FC<GitDiffPanelProps> = ({
               <div key={entry.path} className="bg-[var(--bg)]">
                 <div
                   onClick={() => toggleFile(entry)}
+                  onKeyDown={(e) => {
+                    if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                      e.preventDefault();
+                      toggleFile(entry);
+                    }
+                  }}
                   tabIndex={0}
                   onContextMenu={(event) => offerContextMenu(event, [
                     { label: isOpen ? "折叠差异" : "展开差异", run: () => toggleFile(entry) },
@@ -367,6 +371,27 @@ export const GitDiffPanel: React.FC<GitDiffPanelProps> = ({
                         )}
                       </span>
                     )}
+                    {([false, true] as const).map((stage) => {
+                      if (!(stage ? entry.unstaged : entry.staged)) return null;
+                      const label = stage ? "暂存" : "取消暂存";
+                      const Icon = stage ? Plus : Minus;
+                      return (
+                        <button
+                          key={label}
+                          type="button"
+                          aria-label={label}
+                          title={label}
+                          disabled={busy}
+                          className="orca-icon-btn h-5 w-5"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setStaged(entry.path, stage);
+                          }}
+                        >
+                          <Icon size={14} />
+                        </button>
+                      );
+                    })}
                     {entry.status !== "deleted" && (
                       <button
                         type="button"

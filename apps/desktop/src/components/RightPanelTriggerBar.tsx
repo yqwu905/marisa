@@ -1,8 +1,11 @@
 import React from "react";
 import {
   BookOpen,
+  CalendarClock,
+  Package,
   Bot,
   FolderTree,
+  Globe,
   GitBranch,
   ListChecks,
   MessageSquareText,
@@ -74,7 +77,7 @@ export const RightPanelTriggerBar: React.FC<RightPanelTriggerBarProps> = ({
     },
     {
       id: "diff",
-      title: "Git Diff",
+      title: "Git",
       icon: <GitBranch className="h-3.5 w-3.5 shrink-0" />,
       badge:
         gitDirtyCount > 0 ? (
@@ -97,7 +100,7 @@ export const RightPanelTriggerBar: React.FC<RightPanelTriggerBarProps> = ({
     },
     {
       id: "memory",
-      title: "Memory",
+      title: "记忆",
       icon: <BookOpen className="h-3.5 w-3.5 shrink-0" />,
       badge:
         memoryCount > 0 ? (
@@ -106,27 +109,26 @@ export const RightPanelTriggerBar: React.FC<RightPanelTriggerBarProps> = ({
           </span>
         ) : undefined,
     },
-    ...(subagentCount > 0
-      ? [
-          {
-            id: "subagent" as const,
-            title: "子 Agent",
-            icon: <Bot className="h-3.5 w-3.5 shrink-0" />,
-            badge: subagentRunning ? (
-              <span className="h-1.5 w-1.5 rounded-full bg-[var(--working)] animate-pulse" />
-            ) : (
-              <span className="font-mono-code rounded-full bg-[var(--surface-2)] px-1 text-[10px] leading-[15px] text-[var(--fg-3)]">
-                {subagentCount}
-              </span>
-            ),
-          },
-        ]
-      : []),
+    { id: "schedules", title: "定时任务", icon: <CalendarClock className="h-3.5 w-3.5" /> },
+    { id: "browser", title: "浏览器", icon: <Globe className="h-3.5 w-3.5" /> },
+    { id: "artifacts", title: "产物", icon: <Package className="h-3.5 w-3.5" /> },
+    {
+      id: "subagent",
+      title: "子 Agent",
+      icon: <Bot className="h-3.5 w-3.5 shrink-0" />,
+      badge: subagentRunning ? (
+        <span className="h-1.5 w-1.5 rounded-full bg-[var(--working)] animate-pulse" />
+      ) : subagentCount > 0 ? (
+        <span className="font-mono-code rounded-full bg-[var(--surface-2)] px-1 text-[10px] leading-[15px] text-[var(--fg-3)]">
+          {subagentCount}
+        </span>
+      ) : undefined,
+    },
   ];
 
   return (
     <div
-      className="flex shrink-0 items-center gap-0.5 border-l border-[var(--border)] px-1.5"
+      className="panel-tools flex shrink-0 items-center gap-0.5 border-l border-[var(--border)] px-1.5"
       role="toolbar"
       aria-label="右面板工具"
     >

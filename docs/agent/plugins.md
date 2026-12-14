@@ -94,7 +94,7 @@ if __name__ == "__main__":
 
 ## 接入 IM 通道
 
-[回环插件](../../examples/plugins/loopback/) 展示完整的本地适配器。将 `loopback` 目录复制到 `~/.marisa/plugins/`，确保桌面主机能调用 Node.js。启用插件，打开「工作台 → IM 通道」，选择主会话并填写联系人 `demo-user`，点击「连接」。在面板输入一条测试消息，回环适配器将这条消息作为入站事件返回。已配置的会话会被唤醒。
+[回环插件](../../examples/plugins/loopback/) 展示完整的本地适配器。将 `loopback` 目录复制到 `~/.marisa/plugins/`，确保桌面主机能调用 Node.js。启用插件，打开「全局设置 → IM 通道」，选择项目、主会话并填写联系人 `demo-user`，点击「连接」。在面板输入一条测试消息，回环适配器将这条消息作为入站事件返回。已配置的会话会被唤醒。
 
 ```json
 {

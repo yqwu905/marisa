@@ -1,7 +1,11 @@
 import { StringDecoder } from "node:string_decoder";
 import {
+  createBashToolDefinition,
   createLocalBashOperations,
+  createLocalPowerShellOperations,
+  createPowerShellToolDefinition,
   type BashOperations,
+  type BashToolOptions,
   type ExtensionFactory,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -60,9 +64,10 @@ export class BackgroundTasks {
     for (const { controller } of this.jobs.values()) controller.abort();
     await Promise.allSettled([...this.jobs.values()].map((job) => job.done));
   }
-  shell(shellPath?: string): BashOperations {
-    const original = createLocalBashOperations({ shellPath });
-    return {
+  shellTool(cwd: string, options: BashToolOptions): ReturnType<typeof createBashToolDefinition> {
+    const windows = this.session.nodeHost === "local" && process.platform === "win32";
+    const original = windows ? createLocalPowerShellOperations() : createLocalBashOperations(options);
+    const operations: BashOperations = {
       exec: (cmd, cwd, options) => {
         const pipe = options.signal && this.pipes.get(options.signal);
         return original.exec(
@@ -80,6 +85,11 @@ export class BackgroundTasks {
         );
       },
     };
+    if (windows) {
+      // Roles, approval receipts and background jobs use the stable tool ID.
+      return { ...createPowerShellToolDefinition(cwd, { ...options, operations }), name: "bash" };
+    }
+    return createBashToolDefinition(cwd, { ...options, operations });
   }
   control() {
     return tool(

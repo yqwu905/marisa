@@ -19,6 +19,9 @@ import { invokeCmd } from "../lib/tauri";
 import { copyText } from "../lib/browserCompat";
 import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
+import { FilePreview } from "./FilePreview";
+import { previewKind, readPreview } from "../lib/filePreview";
+
 interface FileTreePanelProps {
   folder: ProjectFolder | null;
   refreshNonce: number;
@@ -60,6 +63,7 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
   const [treeError, setTreeError] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState("");
 
+  const [showSource, setShowSource] = useState(false);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [preview, setPreview] = useState<FileContentPreview | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
@@ -141,17 +145,14 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
     async (filePath: string) => {
       if (!folder) return;
       const seq = ++fileReqSeqRef.current;
+      setShowSource(false);
       setSelectedFilePath(filePath);
       setPreview(null);
       setFileError(null);
       setCopied(false);
       setLoadingFile(true);
       try {
-        const res = await invokeCmd("read_file_preview", {
-          folderId: folder.id,
-          relativePath: filePath,
-          maxBytes: 256 * 1024,
-        });
+        const res = await readPreview(folder.id, filePath);
         if (seq !== fileReqSeqRef.current) return;
         setPreview(res);
       } catch (e) {
@@ -263,6 +264,15 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
                 已截断
               </span>
             )}
+            {preview && !preview.isBinary && previewKind(preview) && (
+              <button
+                type="button"
+                className="orca-btn-ghost h-6 px-1"
+                onClick={() => setShowSource((value) => !value)}
+              >
+                {showSource ? "预览" : "源码"}
+              </button>
+            )}
             {preview && !preview.isBinary && preview.sizeBytes <= 1024 * 1024 && (
               <button
                 type="button"
@@ -313,6 +323,8 @@ export const FileTreePanel: React.FC<FileTreePanelProps> = ({
           <div className="flex flex-1 items-center justify-center text-[var(--fg-3)]">
             <Loader2 className="h-4 w-4 animate-spin" />
           </div>
+        ) : preview && !showSource && previewKind(preview) ? (
+          <FilePreview folderId={folder.id} preview={preview} />
         ) : preview?.isBinary ? (
           <div className="flex flex-1 items-center justify-center text-[12px] text-[var(--fg-3)]">
             二进制文件

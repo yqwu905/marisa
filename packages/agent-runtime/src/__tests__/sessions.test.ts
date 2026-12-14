@@ -385,6 +385,7 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     }
     const p = openParams("subagent");
     p.cwd = cwd;
+    p.context.project.systemPrompt = "Project instructions.";
     p.globalAgentsContent = "Marisa global instructions.";
     p.session.model = "anthropic/" + model;
     p.session.approvalMode = "ask";
@@ -410,7 +411,9 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     const system = JSON.stringify(requests[0].body.system);
     expect(system).toContain("Marisa global instructions.");
     expect(system).toContain("SSH workspace instructions.");
-    expect(system.indexOf("Marisa global instructions.")).toBeLessThan(system.indexOf("SSH workspace instructions."));
+    expect(system).toContain("Project instructions.");
+    expect(system.indexOf("Marisa global instructions.")).toBeLessThan(system.indexOf("Project instructions."));
+    expect(system.indexOf("Project instructions.")).toBeLessThan(system.indexOf("SSH workspace instructions."));
     expect(system).toContain("Include intent in every tool call");
     expect(system).toContain("<available_skills>");
     for (const source of ["pi", "agents", "claude"]) {
@@ -1193,6 +1196,7 @@ it.each([".pi", ".agents", ".claude"])("loads %s workspace skills and ignores pr
     const p = openParams("folder");
     p.cwd = cwd;
     p.session.nodeHost = "local";
+    p.context.project.systemPrompt = "Project context fixture body.";
     const userDir = join(agentDir, "skills");
     await mkdir(userDir);
     const user = (name: string) => ({ name, description: "User skill " + name, baseDir: userDir, sourceRoot: userDir, body: "User body.",
@@ -1223,6 +1227,9 @@ it.each([".pi", ".agents", ".claude"])("loads %s workspace skills and ignores pr
     await rt.settled;
     expect(body).toContain("Folder context fixture body.");
     expect(body).toContain("Global context fixture body.");
+    expect(body).toContain("Project context fixture body.");
+    expect(body.indexOf("Global context fixture body.")).toBeLessThan(body.indexOf("Project context fixture body."));
+    expect(body.indexOf("Project context fixture body.")).toBeLessThan(body.indexOf("Folder context fixture body."));
     expect(body).toContain("Folder skill fixture body.");
     expect(body).not.toContain("User skill folder-fixture");
     if (p.skillsConfig) {
@@ -1550,7 +1557,7 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
       session: { ...p.session, sessionKind: "standard", parentSessionId: null } });
     await rt.call("session.prompt", { sessionId: "s", text: "promoted" });
     await vi.waitFor(() => expect(requests).toHaveLength(3));
-    expect(requests[2].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "schedule_task", "todo", "memory_edit"]));
+    expect(requests[2].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "schedule_task", "todo", "memory_edit", "browser"]));
     expect(JSON.stringify(requests[2].system)).not.toContain("parent snapshot");
     await rt.call("session.close", { sessionId: "s" });
 
@@ -1570,7 +1577,7 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     });
     await rt.call("session.prompt", { sessionId: "forked-side", text: "follow up" });
     await vi.waitFor(() => expect(requests).toHaveLength(4));
-    expect(requests[3].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "schedule_task", "todo", "memory_edit"]));
+    expect(requests[3].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "schedule_task", "todo", "memory_edit", "browser"]));
     expect(JSON.stringify(requests[3].system)).toContain("User: inherited main secret");
     const role = {
       name: "review",

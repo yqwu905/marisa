@@ -1,3 +1,4 @@
+import { SessionSearch } from "./panels/SessionSearch";
 import { SessionDisplayStatus } from "../lib/sessionActivity";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -20,7 +21,7 @@ import {
   Pencil,
   Plus,
   Search,
-  PanelsTopLeft,
+  X,
   Server,
   Settings,
   ShieldAlert,
@@ -61,7 +62,7 @@ const SESSION_FILTERS = [
 export type SidebarSessionFilter = (typeof SESSION_FILTERS)[number]["id"];
 
 interface SidebarProps {
-  onOpenWorkbench: (query?: string) => void;
+  onSearchResult: (projectId: string, id: string, messageId?: string) => void;
   width?: number;
   projects: Project[];
   activeProjectId: string | null;
@@ -175,7 +176,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   recappingTitleBySession,
   pendingQuestions,
   pendingApprovals,
-  onOpenWorkbench,
+  onSearchResult,
   onSelectSession,
   onCreateProjectSession,
   onCreateFolderSession,
@@ -186,6 +187,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenTerminal,
 }) => {
   const [query, setQuery] = useState("");
+  const searchInput = useRef<HTMLInputElement>(null);
+  const [fullText, setFullText] = useState(false);
+  const searchSessions = () => {
+    setFullText(true);
+    searchInput.current?.focus();
+    searchInput.current?.select();
+  };
+  const clearSearch = () => {
+    setQuery("");
+    setFullText(false);
+    disclosure.resetSearch();
+  };
+  useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey &&
+          event.key.toLowerCase() === "f" && !document.querySelector("dialog[open]")) {
+        event.preventDefault();
+        searchSessions();
+      }
+    };
+    document.addEventListener("keydown", shortcut);
+    return () => document.removeEventListener("keydown", shortcut);
+  }, []);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const renameInputRef = useRef<HTMLInputElement | null>(null);
@@ -897,7 +921,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         .filter((tree) => tree !== null);
 
   return (
-    <aside
+    <aside aria-label="项目与会话"
       style={{ width }}
       className="flex h-full min-w-0 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--sidebar)] select-none"
     >
@@ -944,192 +968,207 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Compact Search */}
       <div className="px-2.5 pb-2">
         <div className="flex h-8 items-center gap-2 rounded-[7px] bg-[var(--sidebar-input)] px-2.5 text-[12px] text-[var(--fg-3)]">
-          <button title="会话全文搜索" onClick={() => onOpenWorkbench(query)}>
+          <button type="button" className="shrink-0 hover:text-[var(--fg)]" title="会话全文搜索" aria-label="会话全文搜索" aria-pressed={fullText} onClick={searchSessions}>
             <Search className="h-3.5 w-3.5 shrink-0" />
           </button>
           <input
             type="text"
+            ref={searchInput}
             value={query}
             onChange={(e) => {
               const next = e.target.value;
               if (next.trim().toLowerCase() !== normalizedQuery) disclosure.resetSearch();
+              if (!query.trim() || !next.trim()) setFullText(!!next.trim());
               setQuery(next);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.nativeEvent.isComposing) onOpenWorkbench(query);
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Enter") setFullText(true);
+              if (e.key === "Escape") clearSearch();
             }}
-            placeholder="搜索"
+            placeholder={fullText ? "搜索标题与消息" : "搜索项目与会话"}
             aria-label="搜索项目与会话"
             className="w-full min-w-0 bg-transparent text-[12px] text-[var(--fg)] placeholder-[var(--fg-3)] outline-none"
           />
-        </div>
-      </div>
-
-      {/* Primary Nav */}
-      <div className="space-y-0.5 px-2.5 pb-2">
-        <button
-          type="button"
-          onClick={() => onOpenWorkbench()}
-          className="flex h-8 w-full items-center gap-2 rounded-[7px] px-2 text-[12.5px] text-[var(--fg-2)] hover:bg-[var(--sidebar-hover)]"
-        >
-          <PanelsTopLeft className="h-4 w-4 text-[var(--fg-3)]" />
-          工作台
-        </button>
-        <button
-          type="button"
-          onClick={onOpenTasksBoard}
-          className={`flex h-8 w-full items-center justify-between rounded-[7px] px-2 text-[12.5px] transition ${
-            tasksBoardActive
-              ? "bg-[var(--sidebar-active)] font-medium text-[var(--fg)]"
-              : "text-[var(--fg-2)] hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
-          }`}
-        >
-          <span className="inline-flex items-center gap-2">
-            <Columns3 className="h-4 w-4 text-[var(--fg-3)]" />
-            <span>任务</span>
-          </span>
-          {activeProjectTaskCount > 0 && (
-            <span className="font-mono-code text-[11px] text-[var(--fg-3)]">
-              {activeProjectTaskCount}
-            </span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenTokenStats}
-          className={`flex h-8 w-full items-center justify-between rounded-[7px] px-2 text-[12.5px] transition ${
-            tokenStatsActive
-              ? "bg-[var(--sidebar-active)] font-medium text-[var(--fg)]"
-              : "text-[var(--fg-2)] hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
-          }`}
-        >
-          <span className="inline-flex items-center gap-2">
-            <BarChart3 className="h-4 w-4 text-[var(--fg-3)]" />
-            <span>Token 统计</span>
-          </span>
-        </button>
-      </div>
-
-      <div className="mx-2.5 border-t border-[var(--border)]" />
-
-      {/* Projects Section Header */}
-      <div className="flex items-center justify-between px-3 pt-2.5 pb-1.5">
-        <span className="text-[11px] font-medium text-[var(--fg-3)]">项目</span>
-        <div className="flex items-center gap-0.5">
-          <button
-            type="button"
-            onClick={onToggleSidebarProjectMode}
-            title={sidebarProjectMode === "all" ? "全部项目" : "单项目切换"}
-            className="orca-icon-btn h-6 gap-1 px-1.5 text-[11px]"
-          >
-            <LayoutList className="h-3.5 w-3.5" />
-            <span>{sidebarProjectMode === "all" ? "全部" : "单项"}</span>
-          </button>
-          <button
-            type="button"
-            onClick={onOpenNewProject}
-            title="新建项目"
-            className="orca-icon-btn h-6 w-6"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </div>
-
-      <div className="px-2.5 pb-2">
-        <div
-          role="group"
-          aria-label="会话筛选"
-          className="grid grid-cols-3 gap-0.5 rounded-[7px] bg-[var(--sidebar-input)] p-0.5"
-        >
-          {SESSION_FILTERS.map(({ id, label }) => (
-            <button
-              key={id}
-              type="button"
-              aria-pressed={sessionFilter === id}
-              onClick={() => onSessionFilterChange(id)}
-              className={`h-7 rounded-[5px] text-[11.5px] font-medium transition ${
-                sessionFilter === id
-                  ? "bg-[var(--sidebar-card)] text-[var(--fg)] shadow-[var(--shadow-card)]"
-                  : "text-[var(--fg-3)] hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
-              }`}
-            >
-              {label}
+          {(query || fullText) && (
+            <button aria-label="清除搜索" onClick={clearSearch} className="orca-icon-btn h-5 w-5 shrink-0">
+              <X size={13} />
             </button>
-          ))}
+          )}
         </div>
-      </div>
-
-      <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-2.5 pb-3">
-        {projects.length === 0 && (
-          <button
-            type="button"
-            onClick={onOpenNewProject}
-            className="flex w-full items-center justify-center gap-2 rounded-[8px] border border-dashed border-[var(--border-strong)] py-2.5 text-[12.5px] font-medium text-[var(--fg-2)] transition hover:text-[var(--fg)]"
-          >
-            <FolderPlus className="h-4 w-4" />
-            新建项目
-          </button>
-        )}
-        {!showProjectHeaders && projects.length > 0 && (
-          <div className="flex items-center gap-1.5">
-            {activeProject && !archivedOnly && (
-              <ProjectDisclosure
-                name={activeProject.name}
-                expanded={!disclosure.collapsed.has(`project:${activeProject.id}`)}
-                onToggle={() => disclosure.toggle(`project:${activeProject.id}`)}
-              />
-            )}
-            <select
-              value={activeProjectId ?? ""}
-              onChange={(e) => onSelectProject(e.target.value)}
-              aria-label="选择项目"
-              className="orca-input h-8 min-w-0 flex-1 bg-[var(--sidebar-card)] pl-2.5 pr-7 text-[12.5px] font-medium"
-            >
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-            {activeProject && (
-              <button
-                type="button"
-                onClick={() => onOpenEditProject(activeProject.id)}
-                title="编辑项目"
-                className="orca-icon-btn h-8 w-8 shrink-0 border border-[var(--border)] bg-[var(--sidebar-card)]"
-              >
-                <Edit3 className="h-3.5 w-3.5" />
-              </button>
-            )}
+        {(query || fullText) && (
+          <div className="panel-switch mt-2 flex" role="group" aria-label="搜索方式">
+            <button aria-pressed={!fullText} onClick={() => setFullText(false)}>项目目录</button>
+            <button aria-pressed={fullText} onClick={searchSessions}>会话全文</button>
           </div>
         )}
-        {archivedOnly ? (
-          archivedItems.length > 0 ? (
-            <div className="space-y-0.5">{archivedItems.map(renderArchivedSessionRow)}</div>
-          ) : (
-            <div className="px-2 py-1 text-[11.5px] text-[var(--fg-3)]">
-              {normalizedQuery ? "无匹配会话" : "暂无归档会话"}
+      </div>
+      {fullText ? (
+        <SessionSearch query={query.trim()} projects={projects} openSession={(projectId, id, messageId) => {
+          clearSearch();
+          onSearchResult(projectId, id, messageId);
+        }} />
+      ) : (
+        <>
+          {/* Primary Nav */}
+          <div className="space-y-0.5 px-2.5 pb-2">
+            <button
+              type="button"
+              onClick={onOpenTasksBoard}
+              className={`flex h-8 w-full items-center justify-between rounded-[7px] px-2 text-[12.5px] transition ${
+                tasksBoardActive
+                  ? "bg-[var(--sidebar-active)] font-medium text-[var(--fg)]"
+                  : "text-[var(--fg-2)] hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
+              }`}
+            >
+              <span className="inline-flex items-center gap-2">
+                <Columns3 className="h-4 w-4 text-[var(--fg-3)]" />
+                <span>任务</span>
+              </span>
+              {activeProjectTaskCount > 0 && (
+                <span className="font-mono-code text-[11px] text-[var(--fg-3)]">
+                  {activeProjectTaskCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenTokenStats}
+              className={`flex h-8 w-full items-center justify-between rounded-[7px] px-2 text-[12.5px] transition ${
+                tokenStatsActive
+                  ? "bg-[var(--sidebar-active)] font-medium text-[var(--fg)]"
+                  : "text-[var(--fg-2)] hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
+              }`}
+            >
+              <span className="inline-flex items-center gap-2">
+                <BarChart3 className="h-4 w-4 text-[var(--fg-3)]" />
+                <span>Token 统计</span>
+              </span>
+            </button>
+          </div>
+
+          <div className="mx-2.5 border-t border-[var(--border)]" />
+
+          {/* Projects Section Header */}
+          <div className="flex items-center justify-between px-3 pt-2.5 pb-1.5">
+            <span className="text-[11px] font-medium text-[var(--fg-3)]">项目</span>
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={onToggleSidebarProjectMode}
+                title={sidebarProjectMode === "all" ? "全部项目" : "单项目切换"}
+                className="orca-icon-btn h-6 gap-1 px-1.5 text-[11px]"
+              >
+                <LayoutList className="h-3.5 w-3.5" />
+                <span>{sidebarProjectMode === "all" ? "全部" : "单项"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenNewProject}
+                title="新建项目"
+                className="orca-icon-btn h-6 w-6"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
             </div>
-          )
-        ) : (
-          <div className="space-y-3">
-            {projectTrees.map((tree, idx) => (
-              <React.Fragment key={tree.key}>
-                {idx > 0 && <div className="border-t border-[var(--border)]" />}
-                {tree}
-              </React.Fragment>
-            ))}
-            {activeOnly && projectTrees.length === 0 && (
-              <div className="px-2 py-1 text-[11.5px] text-[var(--fg-3)]">
-                {normalizedQuery ? "无匹配会话" : "暂无活跃会话"}
+          </div>
+
+          <div className="px-2.5 pb-2">
+            <div
+              role="group"
+              aria-label="会话筛选"
+              className="grid grid-cols-3 gap-0.5 rounded-[7px] bg-[var(--sidebar-input)] p-0.5"
+            >
+              {SESSION_FILTERS.map(({ id, label }) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={sessionFilter === id}
+                  onClick={() => onSessionFilterChange(id)}
+                  className={`h-7 rounded-[5px] text-[11.5px] font-medium transition ${
+                    sessionFilter === id
+                      ? "bg-[var(--sidebar-card)] text-[var(--fg)] shadow-[var(--shadow-card)]"
+                      : "text-[var(--fg-3)] hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-2.5 pb-3">
+            {projects.length === 0 && (
+              <button
+                type="button"
+                onClick={onOpenNewProject}
+                className="flex w-full items-center justify-center gap-2 rounded-[8px] border border-dashed border-[var(--border-strong)] py-2.5 text-[12.5px] font-medium text-[var(--fg-2)] transition hover:text-[var(--fg)]"
+              >
+                <FolderPlus className="h-4 w-4" />
+                新建项目
+              </button>
+            )}
+            {!showProjectHeaders && projects.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                {activeProject && !archivedOnly && (
+                  <ProjectDisclosure
+                    name={activeProject.name}
+                    expanded={!disclosure.collapsed.has(`project:${activeProject.id}`)}
+                    onToggle={() => disclosure.toggle(`project:${activeProject.id}`)}
+                  />
+                )}
+                <select
+                  value={activeProjectId ?? ""}
+                  onChange={(e) => onSelectProject(e.target.value)}
+                  aria-label="选择项目"
+                  className="orca-input h-8 min-w-0 flex-1 bg-[var(--sidebar-card)] pl-2.5 pr-7 text-[12.5px] font-medium"
+                >
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                {activeProject && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenEditProject(activeProject.id)}
+                    title="编辑项目"
+                    className="orca-icon-btn h-8 w-8 shrink-0 border border-[var(--border)] bg-[var(--sidebar-card)]"
+                  >
+                    <Edit3 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
+            {archivedOnly ? (
+              archivedItems.length > 0 ? (
+                <div className="space-y-0.5">{archivedItems.map(renderArchivedSessionRow)}</div>
+              ) : (
+                <div className="px-2 py-1 text-[11.5px] text-[var(--fg-3)]">
+                  {normalizedQuery ? "无匹配会话" : "暂无归档会话"}
+                </div>
+              )
+            ) : (
+              <div className="space-y-3">
+                {projectTrees.map((tree, idx) => (
+                  <React.Fragment key={tree.key}>
+                    {idx > 0 && <div className="border-t border-[var(--border)]" />}
+                    {tree}
+                  </React.Fragment>
+                ))}
+                {activeOnly && projectTrees.length === 0 && (
+                  <div className="px-2 py-1 text-[11.5px] text-[var(--fg-3)]">
+                    {normalizedQuery ? "无匹配会话" : "暂无活跃会话"}
+                  </div>
+                )}
               </div>
             )}
           </div>
-        )}
-      </div>
 
+        </>
+      )}
       {/* Sidebar Footer */}
       <div className="flex h-10 shrink-0 items-center justify-between border-t border-[var(--border)] px-2.5">
         <div className="flex items-center gap-1">

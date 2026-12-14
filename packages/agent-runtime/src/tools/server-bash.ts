@@ -12,11 +12,11 @@ export function serverBashTool(
   guarded: ReturnType<typeof guardedTools>
 ) {
   const string = Type.String({ minLength: 1 });
-  const description =
-    "Run a one-off bash command on a project server or in a project folder. Specify a server ID/name or folder ID/alias.";
+  const shell = process.platform === "win32" ? "PowerShell for local targets and Bash for SSH targets" : "Bash";
+  const description = `Run a one-off shell command on a project server or in a project folder. Use ${shell}. Specify a server ID/name or folder ID/alias.`;
   return guarded({
     name: "server_bash",
-    label: "Server bash",
+    label: "Server shell",
     description,
     promptSnippet: description,
     parameters: Type.Object(

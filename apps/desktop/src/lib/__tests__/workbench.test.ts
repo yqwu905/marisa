@@ -2,8 +2,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
 import type { AgentSessionRecord, ChatToolCallView } from "@marisa/shared";
-import { readPermissions } from "../../components/workbench/RolePermissions";
-import { teamForest } from "../../components/workbench/Topology";
+import { readPermissions } from "../../components/panels/RolePermissions";
+import { teamForest } from "../../components/panels/Topology";
 import { WebFetchCard, ArtifactCard } from "../../components/WorkbenchToolCard";
 import { invokeCmd } from "../tauri";
 

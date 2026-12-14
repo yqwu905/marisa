@@ -28,9 +28,9 @@ export function Schedules({ ctx }: { ctx: Context }) {
   const tasks =
     result.data?.filter((t) => history || t.status === "pending" || t.status === "paused") ?? [];
   return (
-    <div className="wb-stack">
+    <div className="pane-stack">
       <form
-        className="wb-stack wb-card"
+        className="pane-stack pane-card"
         onSubmit={(e) => {
           e.preventDefault();
           void action.run(async () => {
@@ -49,10 +49,10 @@ export function Schedules({ ctx }: { ctx: Context }) {
           });
         }}
       >
-        <div className="wb-row flex-wrap">
+        <div className="pane-row flex-wrap">
           <CalendarClock size={16} />
           <select
-            className="wb-input pr-7 wb-fill"
+            className="pane-input pr-7 pane-fill min-w-24"
             aria-label="目标会话"
             required
             value={sessionId}
@@ -65,7 +65,7 @@ export function Schedules({ ctx }: { ctx: Context }) {
             ))}
           </select>
           <select
-            className="wb-input pr-7"
+            className="pane-input pr-7"
             aria-label="重复方式"
             value={mode}
             onChange={(e) => setMode(e.target.value)}
@@ -74,28 +74,30 @@ export function Schedules({ ctx }: { ctx: Context }) {
             <option value="interval">固定间隔</option>
             <option value="cron">Cron</option>
           </select>
+        </div>
+        <div className="pane-row">
           {mode === "once" ? (
             <input
               type="datetime-local"
               required
               aria-label="执行时间"
-              className="wb-input"
+              className="pane-input pane-fill"
               value={time}
               onChange={(e) => setTime(e.target.value)}
             />
           ) : mode === "cron" ? (
             <input
-              className="wb-input w-36 font-mono-code"
+              className="pane-input pane-fill font-mono-code"
               required
               aria-label="Cron 表达式"
               value={cron}
               onChange={(e) => setCron(e.target.value)}
             />
           ) : (
-            <label className="wb-row">
+            <label className="pane-row">
               每
               <input
-                className="wb-input w-24"
+                className="pane-input w-24"
                 type="number"
                 required
                 min={1}
@@ -107,39 +109,39 @@ export function Schedules({ ctx }: { ctx: Context }) {
             </label>
           )}
         </div>
-        <div className="wb-row">
+        <div className="pane-row">
           <textarea
             rows={2}
-            className="wb-fill wb-input"
+            className="pane-fill pane-input"
             placeholder="唤醒消息"
             aria-label="唤醒消息"
             maxLength={16000}
             value={message}
             onChange={(e) => setMessage(e.target.value)}
           />
-          <button className="wb-btn primary" disabled={!message.trim() || !sessionId || action.busy}>
+          <button className="pane-btn primary" disabled={!message.trim() || !sessionId || action.busy}>
             <Plus size={14} />
             创建
           </button>
         </div>
       </form>
-      <div className="wb-row">
-        <b className="wb-fill">定时任务 · {tasks.length}</b>
-        <label className="wb-row">
+      <div className="pane-row">
+        <b className="pane-fill">定时任务 · {tasks.length}</b>
+        <label className="pane-row">
           <input type="checkbox" checked={history} onChange={(e) => setHistory(e.target.checked)} />
           显示历史
         </label>
-        <button className="wb-btn" onClick={result.reload} title="刷新">
+        <button className="pane-btn" onClick={result.reload} title="刷新">
           <RefreshCw size={14} />
         </button>
       </div>
       <Notice error={action.error || result.error} loading={result.loading} empty={!tasks.length} />
       {tasks.map((t) => (
-        <div className="wb-card" key={t.id}>
-          <div className="wb-row flex-wrap">
-            <span className="wb-tag">{status[t.status]}</span>
+        <div className="pane-card" key={t.id}>
+          <div className="pane-row flex-wrap">
+            <span className="pane-tag">{status[t.status]}</span>
             <button
-              className="wb-fill truncate text-left hover:underline"
+              className="pane-fill truncate text-left hover:underline"
               onClick={() => ctx.openSession(projectId, t.sessionId)}
             >
               {ctx.sessions.find((s) => s.id === t.sessionId)?.title ?? t.sessionId}
@@ -150,7 +152,7 @@ export function Schedules({ ctx }: { ctx: Context }) {
             {(t.cron || t.intervalSeconds) && (t.status === "pending" || t.status === "paused") && (
               <button
                 disabled={action.busy}
-                className="wb-btn"
+                className="pane-btn"
                 onClick={() =>
                   action.run(async () => {
                     await invokeCmd("manage_schedules", {
@@ -170,7 +172,7 @@ export function Schedules({ ctx }: { ctx: Context }) {
             {(t.status === "pending" || t.status === "paused") && (
               <button
                 disabled={action.busy}
-                className="wb-btn"
+                className="pane-btn"
                 onClick={() =>
                   action.run(async () => {
                     await invokeCmd("manage_schedules", {

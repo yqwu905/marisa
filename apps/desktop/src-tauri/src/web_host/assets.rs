@@ -356,7 +356,7 @@ fn content_security_policy(html: &str, host: Option<&str>, dev: bool) -> String 
             script.push_str(&format!(" 'sha256-{}'", STANDARD.encode(hash)));
         }
     }
-    format!("default-src 'self'; connect-src {connect}; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src {script}")
+    format!("default-src 'self'; connect-src {connect}; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src {script}")
 }
 
 #[cfg(test)]

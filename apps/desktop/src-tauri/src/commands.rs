@@ -226,6 +226,9 @@ pub async fn create_project(c: App<'_>, input: ProjectInput) -> Reply<Project> {
 pub async fn update_project(c: App<'_>, id: String, input: Value) -> Reply<Project> {
     let result: Project =
         take(c.db.project(Some(&id), &input, &c.settings.lock().default_approval_mode)?)?;
+    if input.get("systemPrompt").is_some() {
+        c.project_prompt_changed(&id);
+    }
     c.emit_state_changed(StateChangeScope::Projects, Some(id));
     Ok(result)
 }
@@ -433,6 +436,10 @@ pub async fn send_session_prompt(
     )
 }
 #[tauri::command]
+pub async fn browser_action(c: App<'_>, session_id: String, input: Value) -> Reply<Value> {
+    Ok(c.browser_action(&session_id, input).await?)
+}
+#[tauri::command]
 pub async fn abort_session(c: App<'_>, session_id: String) -> Reply<bool> {
     Ok(c.abort(&session_id).await?)
 }
@@ -522,6 +529,18 @@ pub async fn list_directory(
     let f = c.folder(&folder_id)?;
     let r = c.remote(&f).await?;
     Ok(files::list(&f, relative_path.as_deref().unwrap_or(""), r.as_deref()).await?)
+}
+#[tauri::command]
+pub async fn read_media_chunk(
+    c: App<'_>,
+    folder_id: String,
+    relative_path: String,
+    offset: u64,
+    size_bytes: u64,
+) -> Reply<String> {
+    let f = c.folder(&folder_id)?;
+    let r = c.remote(&f).await?;
+    Ok(files::media_chunk(&f, &relative_path, offset, size_bytes, r.as_deref()).await?)
 }
 #[tauri::command]
 pub async fn read_file_preview(

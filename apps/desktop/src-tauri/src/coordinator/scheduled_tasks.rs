@@ -1180,6 +1180,7 @@ mod tests {
                 runtime_skills_gen: None,
                 runtime_mcp_gen: None,
                 runtime_web_search_gen: None,
+                runtime_project_prompt_gen: 0,
                 runtime_global_agents_gen: 1,
                 live_messages: LiveMessages::default(),
                 history_digest: HistoryDigest::new(""),

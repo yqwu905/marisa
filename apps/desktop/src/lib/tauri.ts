@@ -529,7 +529,7 @@ const mockState: {
   updateState: {
     revision: 0,
     status: "idle",
-    currentVersion: "0.7.3",
+    currentVersion: "0.7.4",
     repository: "yqwu905/marisa",
     lastCheckedAt: null,
     release: null,

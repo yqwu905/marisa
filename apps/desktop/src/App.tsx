@@ -2203,14 +2203,14 @@ export const App: React.FC = () => {
             </>
           )}
           {webMode ? (
-            <span>v{store.updateState?.currentVersion ?? webAuth.version ?? "0.7.3"}</span>
+            <span>v{store.updateState?.currentVersion ?? webAuth.version ?? "0.7.4"}</span>
           ) : (
             <button
               type="button"
               onClick={() => setUpdateModalOpen(true)}
               className="transition hover:text-[var(--fg)]"
             >
-              v{store.updateState?.currentVersion ?? "0.7.3"}
+              v{store.updateState?.currentVersion ?? "0.7.4"}
             </button>
           )}
         </div>
@@ -2308,7 +2308,7 @@ export const App: React.FC = () => {
             ({
               revision: 0,
               status: "idle",
-              currentVersion: "0.7.3",
+              currentVersion: "0.7.4",
               repository: "yqwu905/marisa",
               lastCheckedAt: null,
               release: null,

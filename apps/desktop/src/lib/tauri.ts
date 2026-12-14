@@ -1596,6 +1596,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const input = a.input as Record<string, unknown>;
       const proj: Project = {
         id: `proj-${Date.now()}`,
+        systemPrompt: String(input.systemPrompt ?? ""),
         name: String(input.name ?? "Untitled"),
         description: String(input.description ?? ""),
         defaultModel: (input.defaultModel as string | null) ?? null,

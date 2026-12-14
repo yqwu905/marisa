@@ -4,7 +4,7 @@ import { fileWatch } from "./file-watch.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, toNamespacedPath } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, toNamespacedPath } from "node:path";
 import { stat } from "node:fs/promises";
 import {
   calculateContextTokens, createAgentSession, createEditToolDefinition, createFindToolDefinition,
@@ -493,12 +493,20 @@ export class SessionHub {
           session.role.tools.some((name) => isExtensionTool(name) && allowed(name)));
       const skillsConfig = !remote ? params.skillsConfig : undefined;
       const globalAgents = remote ? params.globalAgentsContent?.replace(/^\uFEFF/, "") : undefined;
+      const projectPrompt = context.project.systemPrompt;
       const loader = new DefaultResourceLoader({
         cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
         additionalSkillPaths: [],
-        agentsFilesOverride: globalAgents ? ({ agentsFiles }) => ({
-          agentsFiles: [{ path: "Marisa global AGENTS.md", content: globalAgents }, ...agentsFiles],
-        }) : undefined,
+        agentsFilesOverride: ({ agentsFiles }) => {
+          const files = [...agentsFiles];
+          // Pi puts its user-level context first when one exists.
+          if (projectPrompt?.trim()) {
+            const hasGlobal = files.length && dirname(files[0].path) === resolve(this.agentDir);
+            files.splice(hasGlobal ? 1 : 0, 0, { path: "Marisa project instructions", content: projectPrompt });
+          }
+          if (globalAgents) files.unshift({ path: "Marisa global AGENTS.md", content: globalAgents });
+          return { agentsFiles: files };
+        },
         skillsOverride: ({ skills, diagnostics }) => {
           workspaceSkills.clear();
           userSkills.clear();

@@ -698,7 +698,13 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         let v = patch(
             v,
             p,
-            &["name", "description", "defaultModel", "defaultApprovalMode"],
+            &[
+                "name",
+                "description",
+                "systemPrompt",
+                "defaultModel",
+                "defaultApprovalMode",
+            ],
         )?;
         ensure!(!field(&v, "name")?.trim().is_empty(), "empty project name");
         save_checked::<Project>(&c, Projects, v)

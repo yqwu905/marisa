@@ -147,6 +147,7 @@ export interface Project {
   id: string;
   name: string;
   description: string;
+  systemPrompt?: string;
   defaultModel: string | null;
   defaultApprovalMode: ApprovalMode;
   createdAt: string;
@@ -156,6 +157,7 @@ export interface Project {
 export interface ProjectInput {
   name: string;
   description?: string;
+  systemPrompt?: string;
   defaultModel?: string | null;
   defaultApprovalMode?: ApprovalMode;
 }

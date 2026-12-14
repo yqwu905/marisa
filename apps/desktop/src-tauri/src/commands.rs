@@ -226,6 +226,9 @@ pub async fn create_project(c: App<'_>, input: ProjectInput) -> Reply<Project> {
 pub async fn update_project(c: App<'_>, id: String, input: Value) -> Reply<Project> {
     let result: Project =
         take(c.db.project(Some(&id), &input, &c.settings.lock().default_approval_mode)?)?;
+    if input.get("systemPrompt").is_some() {
+        c.project_prompt_changed(&id);
+    }
     c.emit_state_changed(StateChangeScope::Projects, Some(id));
     Ok(result)
 }

@@ -5,6 +5,8 @@ type NetworkConfig = RuntimeRpcMethods["runtime.configureNetwork"]["params"];
 type Dispatcher = { close(): Promise<void> };
 const bun = typeof (globalThis as { Bun?: unknown }).Bun === "object";
 const DISPATCHER_LIMIT = 16;
+const loopbackHosts = ["localhost", "127.0.0.1", "[::1]"];
+export const LOOPBACK_BYPASS = loopbackHosts.join(",");
 const dispatchers = new Map<string, Promise<Dispatcher>>();
 let configuration: NetworkConfig | undefined;
 let nativeFetch: typeof fetch | undefined;
@@ -42,7 +44,7 @@ async function fetchWithNetwork(input: Parameters<typeof fetch>[0], init?: Reque
   const base = nativeFetch ?? globalThis.fetch;
   const verifySsl = configuration?.verifySsl ?? true;
   const url = new URL(input instanceof Request ? input.url : input);
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  const loopback = loopbackHosts.includes(url.hostname);
   const proxy = loopback ? undefined : proxyOverride || configuration?.fetchProxyUrl || undefined;
   if (!configuration && !proxy) return base(input, init);
   if (bun) {
@@ -78,8 +80,7 @@ export function runtimeProxyEnv(): Record<string, string> | undefined {
   if (!configuration) return undefined;
   const proxy = configuration.fetchProxyUrl;
   if (!proxy) return undefined;
-  const bypass = "localhost,127.0.0.1,[::1]";
-  return { http_proxy: proxy, https_proxy: proxy, no_proxy: bypass };
+  return { http_proxy: proxy, https_proxy: proxy, no_proxy: LOOPBACK_BYPASS };
 }
 
 export function runtimeFetch(proxyUrl?: string | null): McpFetch {

@@ -91,11 +91,12 @@ xvfb-run --auto-servernum dbus-run-session -- node scripts/workbench-native.mjs
 
 ### 发布验证 · 打包版内置浏览器
 
-[发布流程](../.github/workflows/release.yml) 在 Windows 上静默安装 NSIS 包，用安装目录中的 Agent 和本机测试页检查 `browser` 工具与右面板的 `session.browser` 是否共享页面。各平台构建时都会检查 Playwright 的 `package.json` 和 `browsers.json` 是否已打入单文件。
+[发布流程](../.github/workflows/release.yml) 在 Windows 上静默安装 NSIS 包，用安装目录中的 Agent 连接要求 Basic 鉴权的本机测试代理。测试检查 `browser` 工具和右面板的 `session.browser` 能否通过代理访问两个测试域名、共享页面并返回快照和截图。另用回环地址验证本机直连，检查网页返回 401 时收不到代理凭据。各平台构建时都会检查 Playwright 的 `package.json` 和 `browsers.json` 是否已打入单文件。
 
 - [ ] 在安装了 Edge 或 Chrome 的 Windows x64 机器上安装发布包。保持 `MARISA_BROWSER_PATH` 未设置，确认机器上没有构建目录和手工补装的 Playwright。
 - [ ] 从安装目录启动 Marisa，新建本地会话，让 Agent 调用 `browser(action="navigate", url="https://example.com/")`，核对返回的网址和标题。再调用 `snapshot` 和 `screenshot`，确认快照包含页面标题，截图显示页面内容。
 - [ ] 在同一会话的右面板「浏览器」中确认页面一致。输入另一个网址并回车，再让 Agent 调用 `snapshot`，检查新网址和内容。
+- [ ] 在使用系统代理的环境中，分别打开命中直连规则的内网 HTTPS 页面和经过上游代理的公网 HTTPS 页面。核对两次导航的网址和标题，确认没有 407 或 `ERR_INVALID_AUTH_CREDENTIALS`。在启用代理的 SSH 会话中重复验证。
 
 ## 使用边界
 

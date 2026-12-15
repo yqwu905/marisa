@@ -286,12 +286,18 @@ function anthropicStream(tool?: ToolUse | ToolUse[], text = "done", inputTokens 
   return events.map(([type, data]) => "event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n").join("");
 }
 
-it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser between the agent and panel", async () => {
+it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser through an authenticated proxy between the agent and panel", async () => {
   const home = await mkdtemp(join(tmpdir(), "marisa-packaged-browser-"));
   const actions: ToolUse[] = [];
+  const originAuth: boolean[] = [];
   const server = createServer(async (req, res) => {
+    if (req.url === "/private.js") {
+      originAuth.push(!!req.headers.authorization);
+      res.writeHead(401, { "WWW-Authenticate": 'Basic realm="website"' }).end();
+      return;
+    }
     if (req.method === "GET") {
-      res.writeHead(200, { "content-type": "text/html" }).end("<title>Fixture</title><h1>Marisa browser</h1>");
+      res.writeHead(200, { "content-type": "text/html" }).end('<title>Loopback</title><script src="/private.js"></script>');
       return;
     }
     for await (const _ of req) { /* drain the model request */ }
@@ -300,7 +306,22 @@ it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser between th
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const baseUrl = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
-  const url = baseUrl + "/page";
+  // A loopback page alone skips the desktop forwarder's 407 challenge.
+  const url = "http://browser.example.test/page";
+  const panelUrl = "http://panel.example.test/panel";
+  const expectedAuth = "Basic " + Buffer.from("marisa:fixture@pw").toString("base64");
+  const authenticated = new Set<string>();
+  const proxy = createServer((req, res) => {
+    if (req.url !== url && req.url !== panelUrl) return res.writeHead(404).end();
+    if (req.headers["proxy-authorization"] !== expectedAuth) {
+      return res.writeHead(407, { "Proxy-Authenticate": 'Basic realm="marisa"' }).end();
+    }
+    authenticated.add(req.url);
+    res.writeHead(200, { "content-type": "text/html" }).end("<title>Fixture</title><h1>Marisa browser</h1>");
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  const fetchProxyUrl = "http://marisa:fixture%40pw@127.0.0.1:" + (proxy.address() as AddressInfo).port;
   actions.push(
     { name: "browser", input: { action: "navigate", url } },
     { name: "browser", input: { action: "snapshot" } },
@@ -320,6 +341,7 @@ it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser between th
     const p = openParams("project");
     p.session.model = "anthropic/" + model;
     p.session.approvalMode = "auto";
+    p.proxyConfig = { fetchProxyUrl, httpProxyUrl: null, proxyBashEnabled: false, llmGatewayUrl: null, llmGatewayToken: null };
     const { sessionId } = await rt.call("session.open", p);
     await rt.call("session.prompt", { sessionId, text: "Inspect the fixture" });
     await rt.settled;
@@ -334,11 +356,15 @@ it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser between th
     ]);
     const preview = await rt.call("session.browser", { sessionId, input: { action: "preview" } });
     expect(preview).toMatchObject({ url, title: "Fixture", jpeg: expect.stringMatching(/^\/9j\//) });
-    const panelUrl = baseUrl + "/panel";
     const frame = await rt.call("session.browser", { sessionId, input: { action: "navigate", url: panelUrl } });
     expect(frame).toMatchObject({ url: panelUrl, title: "Fixture", jpeg: expect.stringMatching(/^\/9j\//) });
+    expect(authenticated).toEqual(new Set([url, panelUrl]));
+    const direct = await rt.call("session.browser", { sessionId, input: { action: "navigate", url: baseUrl + "/local" } });
+    expect(direct.title).toBe("Loopback");
+    expect(originAuth).toEqual([false]);
   } finally {
     await rt.end();
+    proxy.close();
     server.close();
     await rm(home, { recursive: true, force: true });
   }

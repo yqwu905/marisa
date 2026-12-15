@@ -1,5 +1,5 @@
 diff --git a/lib/coreBundle.js b/lib/coreBundle.js
-index 7d8468fd89fd4d292eade471c36e757c23cbec44..1a19ef0cabe05fbadf41915a80e689edc330adb7 100644
+index 7d8468fd89fd4d292eade471c36e757c23cbec44..98b5d94b091eb1ad984bccd274401c3b41859028 100644
 --- a/lib/coreBundle.js
 +++ b/lib/coreBundle.js
 @@ -10716,7 +10716,7 @@ var init_package = __esm({
@@ -19,3 +19,24 @@ index 7d8468fd89fd4d292eade471c36e757c23cbec44..1a19ef0cabe05fbadf41915a80e689ed
 +    registry = new Registry(require("../browsers.json"));
    }
  });
+@@ -35734,7 +35734,9 @@ var init_crNetworkManager = __esm({
+       }
+       _onAuthRequired(sessionInfo, event) {
+-        let response2 = "Default";
++        let response2 = this._credentials?.proxyOnly ? "CancelAuth" : "Default";
+-        const shouldProvideCredentials = this._shouldProvideCredentials(event.request.url);
++        const shouldProvideCredentials = this._credentials?.proxyOnly
++          ? event.authChallenge.source === "Proxy" && this._shouldProvideCredentials(event.authChallenge.origin)
++          : this._shouldProvideCredentials(event.request.url);
+         if (this._attemptedAuthentications.has(event.requestId)) {
+           response2 = "CancelAuth";
+         } else if (shouldProvideCredentials) {
+@@ -50601,7 +50603,7 @@ authenticateProxyViaCredentials() {
+           return;
+         const { username, password } = proxy;
+         if (username)
+-          this._options.httpCredentials = { username, password: password || "" };
++          this._options.httpCredentials = { username, password: password || "", origin: proxy.server, proxyOnly: true };
+       }
+       async addInitScript(progress2, source11) {
+         return await progress2.race(this._internalAddInitScript(source11));

@@ -1,9 +1,9 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { BrowserFrame, BrowserInput } from "@marisa/shared";
-import type { Browser, Page } from "playwright-core";
+import type { Browser, LaunchOptions, Page } from "playwright-core";
 import { Type, type Static } from "typebox";
-import { runtimeProxyEnv } from "../net.js";
+import { LOOPBACK_BYPASS, runtimeProxyEnv } from "../net.js";
 import type { guardedTools } from "../approval.js";
 
 const parameters = Type.Object({
@@ -28,6 +28,15 @@ export function browserUrl(raw?: string) {
   return url.href;
 }
 
+// Playwright strips userinfo from proxy.server before Chromium answers a 407.
+export function proxySettings(raw?: string | null): LaunchOptions["proxy"] {
+  if (!raw) return undefined;
+  const url = new URL(raw);
+  const server = url.origin;
+  if (!url.username) return { server };
+  return { server, username: decodeURIComponent(url.username), password: decodeURIComponent(url.password) };
+}
+
 async function launch(proxyUrl?: string | null) {
   const playwright = await import("playwright-core");
   const chromium = playwright.chromium ?? playwright.default?.chromium;
@@ -44,10 +53,11 @@ async function launch(proxyUrl?: string | null) {
   ];
   const executablePath = candidates.find(path => path && existsSync(path));
   if (!executablePath) throw new Error("未找到 Chromium、Chrome 或 Edge，请设置 MARISA_BROWSER_PATH");
-  const server = proxyUrl || runtimeProxyEnv()?.http_proxy;
+  const proxy = proxySettings(proxyUrl || runtimeProxyEnv()?.http_proxy);
   return chromium.launch({
     executablePath, chromiumSandbox: true, timeout: 15000,
-    proxy: server ? { server } : undefined,
+    // The desktop forwarder applies system and user bypass rules for all other hosts.
+    proxy: proxy && { ...proxy, bypass: LOOPBACK_BYPASS },
   });
 }
 

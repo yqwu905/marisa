@@ -71,7 +71,7 @@ pnpm exec playwright install chromium
 
 浏览器测试在临时项目内启动实际 Web Host、Pi 运行时和 Chromium。用本机脚本化模型响应驱动工具调用，检查返回模型的消息与磁盘结果。Git 推拉使用临时裸仓库，网页样本由回环代理返回，IM 使用 [loopback](../examples/plugins/loopback)。SSH 用例在本机 SSH/SFTP 测试服务器上运行。验证重点是工具、存储、权限和界面行为。
 
-可在 Linux x64 构建独立 Agent 后复跑集成测试。构建脚本使用 Bun。
+可在 Linux x64 构建独立 Agent 后复跑集成测试。发布流程使用 Bun 1.4.5。构建 Windows Agent 需要 Bun 1.4 或更高版本，以包含 [Chromium 调试管道修复](https://github.com/oven-sh/bun/pull/31829)。
 
 ```bash
 pnpm build:agent-bin
@@ -88,6 +88,15 @@ Linux 原生窗口另用 [WebKitWebDriver 脚本](../scripts/workbench-native.mj
 (cd apps/desktop/src-tauri && cargo build --locked --features custom-protocol)
 xvfb-run --auto-servernum dbus-run-session -- node scripts/workbench-native.mjs
 ```
+
+### 发布验证 · 打包版内置浏览器
+
+[发布流程](../.github/workflows/release.yml) 在 Windows 上静默安装 NSIS 包，用安装目录中的 Agent 连接要求 Basic 鉴权的本机测试代理。测试检查 `browser` 工具和右面板的 `session.browser` 能否通过代理访问两个测试域名、共享页面并返回快照和截图。另用回环地址验证本机直连，检查网页返回 401 时收不到代理凭据。各平台构建时都会检查 Playwright 的 `package.json` 和 `browsers.json` 是否已打入单文件。
+
+- [ ] 在安装了 Edge 或 Chrome 的 Windows x64 机器上安装发布包。保持 `MARISA_BROWSER_PATH` 未设置，确认机器上没有构建目录和手工补装的 Playwright。
+- [ ] 从安装目录启动 Marisa，新建本地会话，让 Agent 调用 `browser(action="navigate", url="https://example.com/")`，核对返回的网址和标题。再调用 `snapshot` 和 `screenshot`，确认快照包含页面标题，截图显示页面内容。
+- [ ] 在同一会话的右面板「浏览器」中确认页面一致。输入另一个网址并回车，再让 Agent 调用 `snapshot`，检查新网址和内容。
+- [ ] 在使用系统代理的环境中，分别打开命中直连规则的内网 HTTPS 页面和经过上游代理的公网 HTTPS 页面。核对两次导航的网址和标题，确认没有 407 或 `ERR_INVALID_AUTH_CREDENTIALS`。在启用代理的 SSH 会话中重复验证。
 
 ## 使用边界
 

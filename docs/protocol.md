@@ -21,9 +21,11 @@ When Rust Core connects to an SSH server with `proxyEnabled: true`:
 1. Rust opens an SSH `tcpip-forward` listener bound on remote `127.0.0.1:0` (ephemeral port `P_proxy`) routed to Rust's embedded HTTP/CONNECT forward proxy (which connects directly or chains to `upstreamProxyUrl` / system proxy).
 2. Rust opens a second SSH `tcpip-forward` listener bound on remote `127.0.0.1:0` (ephemeral port `P_gateway`) routed to Rust's embedded **Local LLM Auth Gateway**, with a random per-connection 256-bit hex token `T_conn`.
 3. Rust passes `RemoteProxyConfig` in `session.open`:
-   - `httpProxyUrl`: `"http://127.0.0.1:<P_proxy>"`
+   - `httpProxyUrl` uses the authenticated forward URL when Bash proxying is enabled and is `null` otherwise.
    - `proxyBashEnabled`: boolean (if `true`, Agent Runtime injects `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` via `createBashTool` `spawnHook`).
-   - `fetchProxyUrl`: `"http://marisa:<T_forward>@127.0.0.1:<P_proxy>"`. Outbound HTTP the runtime issues itself — `web_fetch`, `web_search`, and streamable-HTTP MCP servers — goes through this loopback forward proxy. The runtime never resolves proxies on its own: Bun passes it as `fetch`'s `proxy` option and Node installs an undici dispatcher. Local sidecar sessions always receive `fetchProxyUrl` backed by Rust's `Proxy::forward` (including in `direct` mode), so Rust's `public_address` check blocks private, loopback, and link-local destinations across `direct`, `system`, and `custom` modes. `web_fetch` fails closed when `fetchProxyUrl` is absent.
+   - `fetchProxyUrl` is `"http://marisa:<T_forward>@127.0.0.1:<P_proxy>"`. Local sidecar sessions also receive an authenticated loopback URL backed by Rust's `Proxy::forward`, including in direct mode, so Rust's `public_address` check blocks private, loopback, and link-local destinations across `direct`, `system`, and `custom` modes. The desktop forwarder applies `proxyNoProxy` and selects the direct, system or custom upstream route.
+     - For `web_fetch`, `web_search`, and streamable-HTTP MCP, Bun passes this URL to `fetch` and Node installs an undici dispatcher. `web_fetch` fails closed when `fetchProxyUrl` is absent.
+     - The built-in browser skips loopback destinations. It passes the proxy server and decoded credentials to Playwright separately. The Chromium patch restricts credentials to proxy authentication challenges from this forwarder (407). Website login challenges (401) are cancelled.
    - `llmGatewayUrl`: `"http://127.0.0.1:<P_gateway>"`
    - `llmGatewayToken`: `"<T_conn>"`
 4. In `remote-agent` mode:

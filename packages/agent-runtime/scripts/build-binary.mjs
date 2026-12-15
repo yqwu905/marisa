@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +23,15 @@ if (!Object.hasOwn(releases, target)) throw new Error("Unsupported Bun target: "
 const [triple, archiveExt, rgDigest, fdDigest] = releases[target];
 const isWindowsTarget = target.startsWith("bun-windows-");
 const exeSuffix = isWindowsTarget ? ".exe" : "";
+
+// Bun 1.3 leaves writes to Chromium's debugging pipe pending on Windows (oven-sh/bun#31829).
+if (isWindowsTarget) {
+  const version = execFileSync("bun", ["--version"], { encoding: "utf8" }).trim();
+  const [major, minor] = version.split(".").map(Number);
+  if (major < 1 || (major === 1 && minor < 4)) {
+    throw new Error(`Windows agents require Bun 1.4 or newer for Playwright, found ${version}`);
+  }
+}
 
 const bin = join(root, "bin");
 mkdirSync(bin, { recursive: true });
@@ -74,14 +83,28 @@ try {
     ? target.replace("bun-", "marisa-agent-")
     : "marisa-agent";
   const output = outputBase + exeSuffix;
+  const metafile = join(stage, "bundle.json");
   execFileSync("bun", [
     "build", "--compile", "--no-compile-autoload-bunfig", "--no-compile-autoload-dotenv",
     // The Bun binary uses Bun's own proxy option; undici is only loaded by Node.
     "--external", "undici",
     // Playwright loads this optional adapter only for WebDriver BiDi.
     "--external", "chromium-bidi",
-    "--target=" + target, entry, "--outfile", join(bin, output),
+    "--target=" + target, "--metafile=" + metafile, entry, "--outfile", join(stage, output),
   ], { cwd: root, stdio: "inherit" });
+
+  // The pnpm patch makes Playwright's two startup requires static. A test on
+  // the build host can otherwise silently read both files from node_modules.
+  const { outputs } = JSON.parse(readFileSync(metafile, "utf8"));
+  const bundled = Object.values(outputs).flatMap(file => Object.entries(file.inputs ?? {}))
+    .filter(([, info]) => info.bytesInOutput > 0)
+    .map(([path]) => path.replaceAll("\\", "/"));
+  for (const name of ["package.json", "browsers.json"]) {
+    if (!bundled.some(path => path.endsWith("/playwright-core/" + name))) {
+      throw new Error("Missing bundled playwright-core/" + name + ". Check the playwright-core pnpm patch.");
+    }
+  }
+  renameSync(join(stage, output), join(bin, output));
 } finally {
   rmSync(stage, { recursive: true, force: true });
 }

@@ -471,7 +471,7 @@ export class SessionHub {
       if (!session.parentSessionId) tools.push(imSendTool(this.host, session, guarded));
       tools.push(artifactTool(this.host, session, guarded));
       const browser = new SessionBrowser(proxyConfig?.fetchProxyUrl);
-      tools.push(browserTool(browser, guarded));
+      tools.push(browserTool(browser, guarded, { cwd: params.cwd, canRead: allowed("read") }));
       if (params.webSearchProvider) tools.push(webSearchTool(params.webSearchProvider, guarded, webFetch));
       tools.push(webFetchTool(guarded, webFetchTransport));
       tools.push(questions.tool(this.host, {

@@ -317,15 +317,22 @@ it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser through an
       return res.writeHead(407, { "Proxy-Authenticate": 'Basic realm="marisa"' }).end();
     }
     authenticated.add(req.url);
-    res.writeHead(200, { "content-type": "text/html" }).end("<title>Fixture</title><h1>Marisa browser</h1>");
+    res.writeHead(200, { "content-type": "text/html" }).end(`<title>Fixture</title><h1>Marisa browser</h1>
+      <button style="position:fixed;top:0;left:0;width:100px;height:50px" onclick="this.textContent='Clicked'">Click</button>
+      <input type="file" hidden><p>${"test ".repeat(3400)}end of snapshot</p>`);
   });
   proxy.listen(0, "127.0.0.1");
   await once(proxy, "listening");
   const fetchProxyUrl = "http://marisa:fixture%40pw@127.0.0.1:" + (proxy.address() as AddressInfo).port;
+  const upload = join(home, "fixture.txt");
+  await writeFile(upload, "uploaded fixture");
   actions.push(
     { name: "browser", input: { action: "navigate", url } },
     { name: "browser", input: { action: "snapshot" } },
     { name: "browser", input: { action: "screenshot" } },
+    { name: "browser", input: { action: "click", x: 25, y: 15 } },
+    { name: "browser", input: { action: "upload", selector: "input[type=file]", files: [upload] } },
+    { name: "browser", input: { action: "evaluate", expression: "document.querySelector('input').files[0].text()" } },
   );
   await writeFile(join(home, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl } } }));
   await writeFile(join(home, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
@@ -349,10 +356,13 @@ it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser through an
     for (const result of results) expect(result.isError, result.content[0]?.text).toBe(false);
     expect(results).toMatchObject([
       { toolName: "browser", details: { url, title: "Fixture" } },
-      { toolName: "browser", content: [{ text: expect.stringContaining("Marisa browser") }] },
+      { toolName: "browser", content: [{ text: expect.stringContaining("end of snapshot") }] },
       { toolName: "browser", content: [
         { type: "text" }, { type: "image", mimeType: "image/jpeg", data: expect.stringMatching(/^\/9j\//) },
       ] },
+      { toolName: "browser", content: [{ text: expect.stringContaining("Clicked") }] },
+      { toolName: "browser", details: { url, title: "Fixture" } },
+      { toolName: "browser", content: [{ text: expect.stringContaining("uploaded fixture") }] },
     ]);
     const preview = await rt.call("session.browser", { sessionId, input: { action: "preview" } });
     expect(preview).toMatchObject({ url, title: "Fixture", jpeg: expect.stringMatching(/^\/9j\//) });

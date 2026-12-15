@@ -91,7 +91,7 @@ xvfb-run --auto-servernum dbus-run-session -- node scripts/workbench-native.mjs
 
 ### 发布验证 · 打包版内置浏览器
 
-[发布流程](../.github/workflows/release.yml) 在 Windows 上静默安装 NSIS 包，用安装目录中的 Agent 连接要求 Basic 鉴权的本机测试代理。测试检查 `browser` 工具和右面板的 `session.browser` 能否通过代理访问两个测试域名、共享页面并返回快照和截图。另用回环地址验证本机直连，检查网页返回 401 时收不到代理凭据。各平台构建时都会检查 Playwright 的 `package.json` 和 `browsers.json` 是否已打入单文件。
+[发布流程](../.github/workflows/release.yml) 在 Windows 上静默安装 NSIS 包，用安装目录中的 Agent 连接要求 Basic 鉴权的本机测试代理。测试检查 `browser` 工具和右面板的 `session.browser` 能否通过代理访问两个测试域名、共享页面并返回截图。测试还会读取超出 16,000 字符的快照末尾，按坐标点击按钮，上传临时文件并在网页中执行 JavaScript 核对文件内容。另用回环地址验证本机直连，检查网页返回 401 时收不到代理凭据。各平台构建时都会检查 Playwright 的 `package.json` 和 `browsers.json` 是否已打入单文件。
 
 - [ ] 在安装了 Edge 或 Chrome 的 Windows x64 机器上安装发布包。保持 `MARISA_BROWSER_PATH` 未设置，确认机器上没有构建目录和手工补装的 Playwright。
 - [ ] 从安装目录启动 Marisa，新建本地会话，让 Agent 调用 `browser(action="navigate", url="https://example.com/")`，核对返回的网址和标题。再调用 `snapshot` 和 `screenshot`，确认快照包含页面标题，截图显示页面内容。

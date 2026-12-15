@@ -932,6 +932,10 @@ async fn windows_release_preserves_family_and_msi_command_requests_relaunch() ->
         cmd.get_args().collect::<Vec<_>>(),
         ["/i", msi_name, "/passive", "AUTOLAUNCHAPP=True"]
     );
+    let command = windows_installer_command(Path::new(NAME), UpdateInstallKind::WindowsNsis);
+    let cmd = command.as_std();
+    assert_eq!(cmd.get_program(), NAME);
+    assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["/P", "/UPDATE", "/R"]);
     Ok(())
 }
 
@@ -1203,6 +1207,80 @@ fn harmless_command() -> Result<Command> {
     Ok(command)
 }
 
+#[cfg(windows)]
+pub(super) fn desktop_stub() -> io::Result<tokio::process::Child> {
+    // Keep an independent process alive until wait() closes its input pipe.
+    Command::new("cmd.exe")
+        .args(["/d", "/q"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_installer_waits_for_desktop_exit_and_keeps_package_locked() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cache = root.path().join("cache with spaces/updates");
+    let package = cache.join("hash/Marisa update.msi");
+    fs::create_dir_all(package.parent().unwrap())?;
+    fs::write(&package, CONTENT)?;
+    let started = cache.join("tmp/started");
+    let mut desktop = desktop_stub()?;
+    let mut installer = Command::new("cmd.exe");
+    installer.args(["/d", "/c", "echo installed>started"]);
+    windows::spawn_after_exit(
+        &package,
+        open_installer_guard(root.path())?,
+        installer,
+        desktop.id().unwrap(),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(desktop.try_wait()?.is_none());
+    assert!(!started.exists());
+    assert!(installer_active(root.path())?);
+    assert!(fs::write(&package, "replacement").is_err());
+    desktop.wait().await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while installer_active(root.path())? {
+            tokio::time::sleep(STARTUP_POLL).await;
+        }
+        io::Result::Ok(())
+    })
+    .await??;
+    assert_eq!(fs::read_to_string(started)?.trim(), "installed");
+    fs::write(package, "unlocked")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_abandoned_handoff_releases_guard_without_running_installer() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let package = root.path().join("updates/hash/setup.exe");
+    fs::create_dir_all(package.parent().unwrap())?;
+    fs::write(&package, CONTENT)?;
+    let mut installer = Command::new("cmd.exe");
+    installer.args(["/d", "/c", "echo installed>started"]);
+    let mut waiter = windows::prepare(
+        &package,
+        open_installer_guard(root.path())?,
+        installer,
+        std::process::id(),
+    )
+    .await?;
+    drop(waiter.stdin.take());
+    let status = tokio::time::timeout(Duration::from_secs(5), waiter.wait()).await??;
+    assert!(!status.success());
+    assert!(!root.path().join("updates/tmp/started").exists());
+    assert!(!installer_active(root.path())?);
+    fs::write(package, "unlocked")?;
+    Ok(())
+}
+
 fn instance_probe(root: &Path) -> Result<fs::File> {
     Ok(fs::File::options()
         .read(true)
@@ -1375,6 +1453,8 @@ async fn inherited_installer_guard_rejects_old_and_delays_target_after_core_exit
     fs::write(root.join("finish"), [])?;
     let _core = tokio::time::timeout(Duration::from_secs(5), target).await???;
     assert!(!root.join(INSTALL_VERSION).try_exists()?);
+    #[cfg(windows)]
+    assert!(fs::read_to_string(root.join(INSTALL_LOCK))?.contains("Installer exited"));
     Ok(())
 }
 

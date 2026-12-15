@@ -1,6 +1,8 @@
 mod releases;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod windows;
 
 use crate::{coordinator::Core, credentials::private_dir, db, models::*, Events};
 use anyhow::{ensure, Context, Result};
@@ -802,7 +804,7 @@ impl Core {
         };
         if let Some(gate) = restart {
             shutdown.await?;
-            spawn_guarded_installer(&self.root, &claim.version, command)?;
+            spawn_guarded_installer(&self.root, claim, command).await?;
             gate.keep_until_exit();
         } else {
             command
@@ -834,7 +836,7 @@ fn clear_install_version(root: &Path) -> io::Result<()> {
 }
 
 fn installer_active(root: &Path) -> io::Result<bool> {
-    // Shared probes can run concurrently. The installer's exclusive handle alone
+    // Shared probes can run concurrently. The install guard's exclusive handle alone
     // denies this read on Windows or the shared flock on Unix.
     match fs::File::open(root.join(INSTALL_LOCK)) {
         #[cfg(unix)]
@@ -916,21 +918,27 @@ fn open_installer_guard(root: &Path) -> io::Result<fs::File> {
     }
 }
 
-fn spawn_guarded_installer(root: &Path, version: &str, mut command: Command) -> Result<()> {
-    crate::credentials::atomic(&root.join(INSTALL_VERSION), version.as_bytes())?;
+async fn spawn_guarded_installer(
+    root: &Path,
+    claim: &InstallClaim,
+    command: Command,
+) -> Result<()> {
+    crate::credentials::atomic(&root.join(INSTALL_VERSION), claim.version.as_bytes())?;
+    #[cfg(windows)]
+    let result = match open_installer_guard(root) {
+        Ok(guard) => windows::spawn(&claim.path, guard, command).await,
+        Err(error) => Err(error.into()),
+    };
+    #[cfg(unix)]
     let result = open_installer_guard(root).and_then(|guard| {
-        #[cfg(unix)]
-        let stdin = guard.try_clone()?;
-        #[cfg(not(unix))]
-        let stdin = guard;
+        let mut command = command;
         let child = command
-            .stdin(Stdio::from(stdin))
+            .stdin(Stdio::from(guard.try_clone()?))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
         // A concurrently forked PTY can briefly hold a duplicate before exec.
         // Release the shared open-file-description lock on a failed handoff.
-        #[cfg(unix)]
         if child.is_err() {
             guard.unlock()?;
         }
@@ -975,7 +983,7 @@ fn remove_stale_file(path: &Path, age: Duration) {
 }
 
 fn windows_installer_command(path: &Path, kind: UpdateInstallKind) -> Command {
-    let cmd = if kind == UpdateInstallKind::WindowsMsi {
+    if kind == UpdateInstallKind::WindowsMsi {
         let mut cmd = Command::new("msiexec");
         cmd.arg("/i")
             .arg(path)
@@ -985,14 +993,7 @@ fn windows_installer_command(path: &Path, kind: UpdateInstallKind) -> Command {
         let mut cmd = Command::new(path);
         cmd.args(["/P", "/UPDATE", "/R"]);
         cmd
-    };
-    #[cfg(windows)]
-    let cmd = {
-        let mut cmd = cmd;
-        cmd.creation_flags(0x00000008 | 0x00000200); // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        cmd
-    };
-    cmd
+    }
 }
 
 fn selected_asset(s: &UpdateState) -> Result<&UpdateAssetInfo> {

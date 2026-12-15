@@ -30,6 +30,8 @@ import {
   type MessageTokenUsage,
   type ModelCatalogItem,
   type ModelSettings,
+  type OpenVikingInput,
+  type PluginInfo,
   type Project,
   type ProjectFolder,
   type ProjectFolderInput,
@@ -324,6 +326,7 @@ const mockState: {
   >;
   globalAgentsContent: string;
   skillExtraPaths: string[];
+  openViking: PluginInfo;
   mcpServers: McpServerEntryConfig[];
 } = {
   managedSkills: [
@@ -364,6 +367,11 @@ const mockState: {
   ],
   globalAgentsContent: "",
   skillExtraPaths: [],
+  openViking: {
+    id: "builtin:openviking", name: "OpenViking", version: "dev", description: "",
+    builtIn: true, enabled: false, skills: false, serverNames: ["openviking"], error: null,
+    openViking: { url: "http://127.0.0.1:1933/mcp", hasApiKey: false },
+  },
   mcpServers: [
     {
       name: "filesystem",
@@ -2675,9 +2683,30 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       mockState.globalAgentsContent = String(a.content);
       return null as TauriCommandMap[K]["result"];
     case "get_plugins":
-      return { directory: "~/.marisa/plugins", plugins: [] } as TauriCommandMap[K]["result"];
     case "set_plugin_enabled":
-      throw new Error("未找到插件");
+    case "save_openviking":
+    case "test_openviking": {
+      const plugin = mockState.openViking;
+      if (command === "set_plugin_enabled") {
+        if (a.id !== plugin.id) throw new Error("未找到插件");
+        plugin.enabled = Boolean(a.enabled);
+      } else if (command === "save_openviking" || command === "test_openviking") {
+        const { url, apiKey } = a.input as OpenVikingInput;
+        const parsed = new URL(url);
+        if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
+          throw new Error("无效的 OpenViking 地址");
+        }
+        const base = parsed.href.replace(/\/+$/, "");
+        const endpoint = parsed.pathname.replace(/\/+$/, "").endsWith("/mcp") ? base : base + "/mcp";
+        const saved = plugin.openViking!;
+        if (saved.hasApiKey && saved.url !== endpoint && apiKey === undefined) {
+          throw new Error("OpenViking 地址已更改，请重填或清除 API Key");
+        }
+        if (command === "test_openviking") return 3 as TauriCommandMap[K]["result"];
+        plugin.openViking = { url: endpoint, hasApiKey: apiKey === undefined ? saved.hasApiKey : !!apiKey.trim() };
+      }
+      return { directory: "~/.marisa/plugins", plugins: [{ ...plugin }] } as TauriCommandMap[K]["result"];
+    }
     case "get_skills_overview": {
       const overview: SkillsOverview = {
         marisaSkillsDir: "~/.marisa/skills",

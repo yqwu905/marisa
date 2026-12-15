@@ -1100,7 +1100,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
 
-        {activeTab === "plugins" && <PluginsPanel revision={skillsRevision} />}
+        {activeTab === "plugins" && <PluginsPanel revision={mcpRevision} />}
 
         {activeTab === "skills" && (
           <SkillsPanel

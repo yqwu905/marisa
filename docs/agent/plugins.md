@@ -1,6 +1,18 @@
 # 开发和安装插件
 
-Marisa v1 插件是桌面用户安装的目录包。一个插件可组合分发 Skills、MCP 服务和 IM 通道。要添加可执行的 Agent 工具，在插件中声明 MCP 服务。只有用户在「设置 → 插件」启用插件后，它才会向会话提供能力。
+Marisa 在「设置 → 插件」统一管理内置插件和用户安装的目录包。一个插件可提供 Skills、MCP 服务和 IM 通道。启用后，插件向会话提供相应能力。
+
+## 内置 OpenViking
+
+Marisa 随应用提供 OpenViking 客户端插件，默认关闭。准备好[支持 MCP 的 OpenViking 服务](https://github.com/volcengine/OpenViking/blob/main/docs/zh/agent-integrations/06-mcp-clients.md)后，打开「设置 → 插件 → OpenViking」。
+
+1. 本机默认地址为 `http://127.0.0.1:1933/mcp`。使用其他服务时，填入服务根地址或带 `/mcp` 的地址。使用 Web Host 时，地址以桌面主机为准。
+2. 认证模式下填写用户 API Key，开发模式下留空。点击「测试连接」核对工具数量。测试使用当前输入，修改后点击「保存」。
+3. 勾选「启用」。在项目协调会话或本地可写文件夹会话中发送「用 OpenViking 搜索项目的发布流程，读取最相关的文档并引用原始 URI」。
+
+服务端提供的 `mcp__openviking__search`、`mcp__openviking__read` 和 `mcp__openviking__remember` 直接供 Agent 使用。其他工具可用 `tool_search` 搜索 `openviking`。读写按会话工具权限和审批模式执行。插件按工具调用传递数据，项目的 `MEMORY.md` 和会话历史继续由 Marisa 管理。
+
+API Key 存在桌面凭据库中，通过 `Authorization: Bearer` 发送。更换地址时重填密钥，或选择「清除密钥」再保存。停用插件会保留配置。内置插件随应用更新，独立于 `~/.marisa/plugins/` 目录。全局 MCP 中同名的 `openviking` 配置优先，使用内置插件时可先为同名服务改名。
 
 ## 最小可运行示例
 

@@ -6,7 +6,7 @@
 | 设置 → 模型配置 | 模型提供商、模型、凭据和模型代理配置 |
 | 设置 → AGENTS.md | 编辑 Pi 用户目录中的全局 Agent 指令。Marisa 将其提供给本地和 SSH 会话 |
 | 项目设置 → 系统提示词 | 本项目的协调器、文件夹会话和子 Agent 依次加载全局指令、项目提示词和目录指令。保存后从下一轮对话生效，清空即可移除项目提示词 |
-| 设置 → 插件 | 查看本机已安装的插件、清单错误及启用状态 |
+| 设置 → 插件 | 配置和测试内置 OpenViking，启停插件并查看清单错误 |
 | 设置 → Skills | 查看技能来源、编辑用户技能、启停技能、配置附加搜索路径 |
 | 设置 → MCP | 管理用户级 MCP 服务、导入配置并测试连接 |
 | 设置 → SSH 服务器 | 管理连接、导入 SSH 主机并部署远程 Agent |
@@ -24,7 +24,7 @@
 | `~/.marisa/settings.json` | 全局偏好，如 `defaultApprovalMode`、`smartApprovalModel`、`webSearchProvider`、`defaultUpstreamProxyMode`、`proxyNoProxy`、`verifySsl` |
 | `~/.marisa/model-settings.json` | Marisa 模型提供商和模型配置 |
 | `~/.marisa/plugins/<id>/plugin.json` | 用户安装的插件清单 |
-| `~/.marisa/plugin-settings.json` | 插件启用状态 |
+| `~/.marisa/plugin-settings.json` | 插件启用状态、OpenViking 服务地址和凭据引用 |
 | `~/.marisa/skills-settings.json` | 禁用技能的路径和附加技能路径 |
 | `<Pi 用户目录>/AGENTS.md` | 用户对 Agent 的全局指令 |
 | `<Pi 用户目录>/mcp.json` | 用户级 MCP 服务 |

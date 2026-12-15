@@ -2119,6 +2119,14 @@ impl Core {
         input: TestMcpServerInput,
     ) -> Result<McpConnectionTestResult> {
         let config = self.mcp_settings.resolve_test_config(&input)?;
+        self.test_mcp_config(&input.name, config).await
+    }
+
+    pub(crate) async fn test_mcp_config(
+        self: &Arc<Self>,
+        name: &str,
+        config: Value,
+    ) -> Result<McpConnectionTestResult> {
         let node = self.node("local", false).await?;
         let fetch_proxy_url = self.local_fetch_proxy(&node).await?;
         let response = node
@@ -2126,7 +2134,7 @@ impl Core {
             .request(
                 "runtime.testMcpServer",
                 json!({
-                    "name": input.name, "config": config, "configPath": self.mcp_settings.path,
+                    "name": name, "config": config, "configPath": self.mcp_settings.path,
                     "fetchProxyUrl": fetch_proxy_url,
                 }),
             )
@@ -2636,7 +2644,7 @@ impl Core {
             "effectiveModel": model, "effectiveThinkingLevel": thinking,
         });
         if host == "local" {
-            let plugins = crate::plugins::contributions(&self.root);
+            let plugins = crate::plugins::contributions(&self.root, !read_only);
             params["skillsConfig"] = json!(self
                 .skills_settings
                 .session_skills_config(plugins.skill_dirs)?);

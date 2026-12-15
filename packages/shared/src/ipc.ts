@@ -28,6 +28,7 @@ import type {
   MemoryFileEntry,
   ModelCatalogItem, CodexLoginRequest, CodexLoginStatus, SubscriptionCli,
   ModelSettings,
+  OpenVikingInput,
   SaveMcpServerInput,
   SaveModelSettingsInput,
   SaveSkillPathsInput,
@@ -338,6 +339,8 @@ export interface TauriCommandMap {
   // Skills Management
   get_plugins: { args: Record<string, never>; result: PluginsOverview };
   set_plugin_enabled: { args: { id: string; enabled: boolean }; result: PluginsOverview };
+  save_openviking: { args: { input: OpenVikingInput }; result: PluginsOverview };
+  test_openviking: { args: { input: OpenVikingInput }; result: number };
   get_skills_overview: { args: Record<string, never>; result: SkillsOverview };
   read_skill_content: {
     args: { id: string; relativePath?: string | null };

@@ -15,6 +15,31 @@ const git = (...args) =>
   execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 const requests = [],
   scripted = new Map();
+const vikingKey = "fixture-$OPENVIKING";
+function openViking(req, res, body) {
+  if (req.method !== "POST") return res.writeHead(405).end();
+  if (req.headers.authorization !== "Bearer " + vikingKey) return res.writeHead(401).end();
+  const { id, method, params } = JSON.parse(body);
+  if (id == null) return res.writeHead(202).end();
+  let result;
+  if (method === "initialize") {
+    result = {
+      protocolVersion: params.protocolVersion,
+      capabilities: { tools: {} },
+      serverInfo: { name: "openviking", version: "fixture" },
+    };
+  } else if (method === "tools/list") {
+    result = { tools: [{
+      name: "read", description: "Read a Viking URI",
+      inputSchema: { type: "object", properties: { uri: { type: "string" } }, required: ["uri"] },
+    }] };
+  } else if (method === "tools/call" && params.name === "read") {
+    result = { content: [{ type: "text", text: "Fixture content from " + params.arguments.uri }] };
+  } else {
+    return res.writeHead(400).end();
+  }
+  res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+}
 const model = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "http://1.1.1.1/fixture") {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -23,6 +48,7 @@ const model = http.createServer(async (req, res) => {
   }
   let body = "";
   for await (const chunk of req) body += chunk;
+  if (req.url === "/mcp") return openViking(req, res, body);
   const input = JSON.parse(body);
   requests.push(input);
   res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -134,7 +160,7 @@ async function test() {
         await left.getByRole("region", { name: "会话搜索" }).waitFor();
         assert.equal(await searchBox.evaluate((el) => document.activeElement === el), true);
         panel = left;
-      } else if (tab === "IM 通道" || tab === "Agent 角色") {
+      } else if (tab === "IM 通道" || tab === "Agent 角色" || tab === "插件") {
         await left.getByTitle("设置", { exact: true }).click();
         await click(tab, settings);
         panel = page.getByRole("region", { name: tab, exact: true });
@@ -470,10 +496,37 @@ async function test() {
         .map((m) => JSON.stringify(m.content))
         .join("\n");
     };
+    await enter("插件");
+    const enabled = field("启用 OpenViking");
+    assert.equal(await enabled.isChecked(), false);
+    assert.equal(await field("服务地址").inputValue(), "http://127.0.0.1:1933/mcp");
+    await field("服务地址").fill("http://127.0.0.1:" + port);
+    await field("API Key").fill(vikingKey);
+    await click("测试连接");
+    await panel.getByText("已连接 · 1 个工具").waitFor();
+    await click("保存");
+    await verify(async () => (await field("API Key").inputValue()) === "");
+    await enabled.click();
+    await verify(() => enabled.isChecked());
+    await close();
+    const read = await callTools("OpenVikingCase", [
+      { name: "mcp__openviking__read", args: { uri: "viking://resources/check.md" } },
+    ]);
+    assert.ok(read.includes("Fixture content from viking://resources/check.md"));
+    assert.ok(!JSON.stringify(requests).includes(vikingKey));
+    await enter("插件");
+    await enabled.click();
+    await verify(async () => !(await enabled.isChecked()));
+    await click("清除密钥");
+    await click("保存");
+    await button("清除密钥").waitFor({ state: "hidden" });
+    await close();
     const fetchResult = await callTools("FetchCase", [
       { name: "web_fetch", args: { url: "http://1.1.1.1/fixture" } },
     ]);
     assert.match(fetchResult, /Marisa sample/);
+    assert.ok(!requests.at(-1).tools.some((t) => t.function.name.startsWith("mcp__openviking__")));
+    console.log("PASS built-in OpenViking credentials, connection, tool call and deactivation");
     assert.doesNotMatch(fetchResult, /private/);
     await page.locator("summary").filter({ hasText: "Offline page" }).click();
     await page.locator("details[open] pre").getByText("Marisa sample", { exact: true }).waitFor();

@@ -1071,11 +1071,19 @@ export interface PromptSkillInvocation {
   name: string;
 }
 
+export interface OpenVikingInput {
+  url: string;
+  /** Omit to reuse the saved key at the same endpoint. An empty string clears it. */
+  apiKey?: string;
+}
+
 export interface PluginInfo {
   id: string;
   name: string;
   version: string;
   description: string;
+  builtIn: boolean;
+  openViking?: { url: string; hasApiKey: boolean };
   enabled: boolean;
   skills: boolean;
   serverNames: string[];

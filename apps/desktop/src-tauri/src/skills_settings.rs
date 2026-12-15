@@ -422,7 +422,7 @@ impl SkillsSettings {
         None
     }
     fn overview(&self, stored: &Stored, list_supporting: bool) -> SkillsOverview {
-        let plugins = crate::plugins::contributions(&self.root);
+        let plugins = crate::plugins::contributions(&self.root, false);
         self.scan(stored, plugins.skill_dirs, list_supporting, |_, _, _| {})
     }
 
@@ -561,7 +561,7 @@ impl SkillsSettings {
     pub(crate) fn enabled_skill_files(&self) -> Result<Vec<(ManagedSkillItem, String)>> {
         let _lock = self.lock(false)?;
         let mut result = Vec::new();
-        let plugins = crate::plugins::contributions(&self.root);
+        let plugins = crate::plugins::contributions(&self.root, false);
         self.scan(&self.load()?, plugins.skill_dirs, false, |item, _, body| {
             result.push((item.clone(), body.to_owned()));
         });

@@ -47,6 +47,8 @@ pub async fn invoke(
         "save_global_agents" => call!(save_global_agents, "content", "expectedContent"),
         "get_plugins" => call!(get_plugins),
         "set_plugin_enabled" => call!(set_plugin_enabled, "id", "enabled"),
+        "save_openviking" => call!(save_openviking, "input"),
+        "test_openviking" => call!(test_openviking, "input"),
         "get_skills_overview" => call!(get_skills_overview),
         "read_skill_content" => call!(read_skill_content, "id", "relativePath"),
         "create_skill" => call!(create_skill, "input"),
@@ -150,6 +152,13 @@ pub async fn invoke(
         "list_pending_approvals" => call!(list_pending_approvals),
         "respond_approval" => call!(respond_approval, "decision"),
         "list_directory" => call!(list_directory, "folderId", "relativePath"),
+        "read_media_chunk" => call!(
+            read_media_chunk,
+            "folderId",
+            "relativePath",
+            "offset",
+            "sizeBytes"
+        ),
         "read_file_preview" => call!(read_file_preview, "folderId", "relativePath", "maxBytes"),
         "search_project_paths" => call!(
             search_project_paths,

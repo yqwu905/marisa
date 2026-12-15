@@ -26,11 +26,7 @@ import {
 } from "lucide-react";
 import type {
   AgentSessionRecord,
-  ApprovalDecision,
   ApprovalMode,
-  ApprovalRequest,
-  AskUserQuestionRequest,
-  AskUserQuestionResponse,
   ChatMessageView,
   ProjectFolder,
   ProjectTask,
@@ -57,12 +53,9 @@ import {
   formatTokenSpeed,
 } from "../lib/tokenFormat";
 import { DiffViewer, LightweightMarkdown } from "../lib/markdown";
-import { ApprovalCard } from "./ApprovalCard";
+import { SessionInputCards, type SessionInputProps } from "./SessionInputCards";
 import { ToolCallIntent } from "./ToolCallIntent";
-import {
-  AskUserQuestionCard,
-  AskUserQuestionResultCard,
-} from "./AskUserQuestionCard";
+import { AskUserQuestionResultCard } from "./AskUserQuestionCard";
 import { SubagentToolCallPill } from "./SubagentCard";
 import { SubagentFloatingWindow } from "./SubagentFloatingWindow";
 import { ScheduleTaskToolCallPill } from "./ScheduleTaskToolCallPill";
@@ -76,14 +69,13 @@ import { parseBtwCommand } from "../lib/rightPanel";
 import { canArchiveSession, isArchivedSession } from "../lib/sessionArchive";
 import {
   EMPTY_COMPOSER_DRAFT,
-  isComposerDraftEmpty,
-  mergeRestoredComposerDraft,
   parseRecapCommand,
   reconcileTrackedReferences,
   reconcileTrackedSkill,
   toPromptSkillInvocation,
   type ComposerDraft,
   type TrackedPromptReference,
+  type TrackedSkillInvocation,
 } from "../lib/composer";
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
 import { ComposerContextStatus } from "./ComposerContextStatus";
@@ -102,7 +94,10 @@ import {
 } from "../lib/chatTurnNavigator";
 import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
 
-interface ChatPaneProps {
+interface ChatPaneProps extends SessionInputProps {
+  draft?: ComposerDraft;
+  onChangeDraft: (sessionId: string, draft: ComposerDraft) => void;
+  onRestoreDraft: (sessionId: string, draft: ComposerDraft) => void;
   session: AgentSessionRecord | null;
   projectSessions?: AgentSessionRecord[];
   recentSessions: AgentSessionRecord[];
@@ -121,8 +116,6 @@ interface ChatPaneProps {
   recappingTitle?: boolean;
   subagentRuns: FlattenedSubagentRun[];
   selectedSubagentId: string | null;
-  pendingQuestions: AskUserQuestionRequest[];
-  pendingApprovals: ApprovalRequest[];
   folders: ProjectFolder[];
   servers: SshServer[];
   tasks: ProjectTask[];
@@ -142,7 +135,8 @@ interface ChatPaneProps {
   onSendBtw?: (
     text: string,
     references?: TrackedPromptReference[],
-    images?: import("@marisa/shared").PromptImage[]
+    images?: import("@marisa/shared").PromptImage[],
+    activeSkill?: TrackedSkillInvocation | null
   ) => Promise<boolean | void>;
   onRenameSession?: (sessionId: string, title: string) => Promise<unknown>;
   onRecapTitle?: (sessionId: string, hint?: string) => Promise<unknown>;
@@ -171,8 +165,6 @@ interface ChatPaneProps {
       approvalMode?: ApprovalMode;
     }
   ) => Promise<void>;
-  onRespondQuestion: (response: AskUserQuestionResponse) => Promise<void>;
-  onRespondApproval: (decision: ApprovalDecision) => Promise<void>;
   onSelectSubagent: (subSessionId: string) => void;
   onRetrySessionStats: (sessionId: string) => void;
   onCreateQuickProjectSession: () => void;
@@ -187,6 +179,9 @@ const THINKING_LEVELS = ["off", "low", "medium", "high"];
 
 export const ChatPane: React.FC<ChatPaneProps> = ({
   session,
+  draft: currentDraft = EMPTY_COMPOSER_DRAFT,
+  onChangeDraft: setSessionDraft,
+  onRestoreDraft,
   projectSessions = [],
   recentSessions,
   messages,
@@ -233,9 +228,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onOpenSettings,
   onOpenGlobalTokenStats,
 }) => {
-  const [draftsBySession, setDraftsBySession] = useState<
-    Record<string, ComposerDraft>
-  >({});
   const [sendingBySession, setSendingBySession] = useState<
     Record<string, boolean>
   >({});
@@ -497,18 +489,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     }
   }, [editingHeaderTitle]);
 
-  const setSessionDraft = (sessionId: string, next: ComposerDraft) => {
-    setDraftsBySession((prev) => {
-      if (isComposerDraftEmpty(next)) {
-        if (!(sessionId in prev)) return prev;
-        const copy = { ...prev };
-        delete copy[sessionId];
-        return copy;
-      }
-      return { ...prev, [sessionId]: next };
-    });
-  };
-
   const setSessionSending = (sessionId: string, active: boolean) => {
     setSendingBySession((prev) => {
       if (active) return { ...prev, [sessionId]: true };
@@ -672,16 +652,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       canArchiveSession(session, projectSessions, pendingApprovals, pendingQuestions)
   );
 
-  const sessionQuestions = pendingQuestions.filter(
-    (q) => q.sessionId === session.id || q.rootSessionId === session.id
-  );
-  const sessionApprovals = pendingApprovals.filter(
-    (a) => a.sessionId === session.id || a.rootSessionId === session.id
-  );
   const sessionTodos = todosBySession[session.id];
   const hiddenCompletedTodoIds = todoCompletedHiddenBySession[session.id] ?? [];
 
-  const currentDraft = draftsBySession[session.id] ?? EMPTY_COMPOSER_DRAFT;
   const input = currentDraft.text;
   const sending = Boolean(sendingBySession[session.id]);
 
@@ -700,15 +673,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       references: submittedRefs,
       activeSkill: submittedSkill,
     };
-    const restore = () => {
-      setDraftsBySession((prev) => ({
-        ...prev,
-        [targetSessionId]: mergeRestoredComposerDraft(
-          prev[targetSessionId],
-          failedDraft
-        ),
-      }));
-    };
+    const restore = () => onRestoreDraft(targetSessionId, failedDraft);
     const recap = parseRecapCommand(text);
     if (recap.isRecap && onRecapTitle && !currentDraft.images?.length) {
       if (recappingTitle) return;
@@ -732,7 +697,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         const handled = await onSendBtw(
           btw.prompt || (currentDraft.images?.length ? "请查看图片" : ""),
           btwRefs.length > 0 ? btwRefs : undefined,
-          currentDraft.images
+          currentDraft.images,
+          reconcileTrackedSkill(btw.prompt, submittedSkill)
         );
         if (handled === false) {
           restore();
@@ -1309,39 +1275,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             );
           })}
 
-          {sessionQuestions.length > 0 && (
-            <div className="space-y-2.5">
-              {sessionQuestions.map((req) => (
-                <AskUserQuestionCard
-                  key={req.id}
-                  request={req}
-                  serverName={
-                    req.nodeHost !== "local"
-                      ? serverMap.get(req.nodeHost)?.name
-                      : undefined
-                  }
-                  onRespond={onRespondQuestion}
-                />
-              ))}
-            </div>
-          )}
-
-          {sessionApprovals.length > 0 && (
-            <div className="space-y-2.5">
-              {sessionApprovals.map((req) => (
-                <ApprovalCard
-                  key={req.id}
-                  request={req}
-                  serverName={
-                    req.nodeHost !== "local"
-                      ? serverMap.get(req.nodeHost)?.name
-                      : undefined
-                  }
-                  onDecide={onRespondApproval}
-                />
-              ))}
-            </div>
-          )}
+          <SessionInputCards
+            sessionId={session.id}
+            servers={servers}
+            pendingQuestions={pendingQuestions}
+            pendingApprovals={pendingApprovals}
+            onRespondQuestion={onRespondQuestion}
+            onRespondApproval={onRespondApproval}
+          />
 
           <div ref={bottomRef} />
           </div>

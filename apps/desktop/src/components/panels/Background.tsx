@@ -126,7 +126,7 @@ function Job({ job, ctx, reload }: { job: JobRecord; ctx: Context; reload: () =>
 export function Background({ ctx, initial }: { ctx: Context; initial?: string }) {
   const projectId = ctx.project!.id;
   const sessions = ctx.sessions.filter(
-    (s) => s.sessionKind !== "side_chat" && s.status !== "closed" && !s.archivedAt
+    (s) => s.status !== "closed" && !s.archivedAt
   );
   const [folderId, folder] = useState(ctx.folder?.id ?? ctx.folders[0]?.id ?? "");
   const [sessionId, session] = useState(

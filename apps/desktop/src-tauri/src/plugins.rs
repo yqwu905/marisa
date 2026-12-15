@@ -13,6 +13,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod openviking;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Adapter {
@@ -47,11 +49,14 @@ pub struct PluginInfo {
     name: String,
     version: String,
     description: String,
+    built_in: bool,
     enabled: bool,
     skills: bool,
     server_names: Vec<String>,
     im_channels: Vec<String>,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open_viking: Option<openviking::PublicSettings>,
 }
 
 #[derive(Serialize)]
@@ -126,6 +131,8 @@ fn manifest(directory: &Path, id: &str) -> Result<Manifest> {
 #[derive(Default, Deserialize, Serialize)]
 struct Settings {
     enabled: BTreeSet<String>,
+    #[serde(default, rename = "openViking")]
+    open_viking: openviking::Config,
 }
 
 fn settings(root: &Path) -> Result<Settings> {
@@ -136,18 +143,30 @@ fn settings(root: &Path) -> Result<Settings> {
     }
 }
 
-pub fn contributions(root: &Path) -> Contributions {
-    load_contributions(root).unwrap_or_else(|error| {
+pub fn contributions(root: &Path, include_mcp: bool) -> Contributions {
+    load_contributions(root, include_mcp).unwrap_or_else(|error| {
         log::warn!("Could not load plugins: {error:#}");
         Contributions::default()
     })
 }
 
-fn load_contributions(root: &Path) -> Result<Contributions> {
+fn load_contributions(root: &Path, include_mcp: bool) -> Result<Contributions> {
     let _lock = credentials::settings_lock(&root.join("plugin-settings.lock"), false)?;
     let directory = directory(root)?;
     let mut result = Contributions::default();
-    for id in settings(root)?.enabled {
+    let settings = settings(root)?;
+    for id in settings.enabled {
+        if id == openviking::ID {
+            // Skill discovery alone does not require the saved API key.
+            if !include_mcp {
+                continue;
+            }
+            match settings.open_viking.source(root) {
+                Ok(source) => result.mcp_sources.push(source),
+                Err(error) => log::warn!("Skipping OpenViking: {error:#}"),
+            }
+            continue;
+        }
         let plugin = match manifest(&directory, &id) {
             Ok(plugin) => plugin,
             Err(error) => {
@@ -159,7 +178,7 @@ fn load_contributions(root: &Path) -> Result<Contributions> {
         if plugin.skills {
             result.skill_dirs.push(base_dir.join("skills"));
         }
-        if !plugin.mcp_servers.is_empty() {
+        if include_mcp && !plugin.mcp_servers.is_empty() {
             result.mcp_sources.push(PluginMcpSource {
                 base_dir,
                 mcp_servers: plugin.mcp_servers,
@@ -188,6 +207,7 @@ fn overview_with(root: &Path, settings: &Settings) -> Result<PluginsOverview> {
         Err(e) if e.kind() == ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
+    ids.remove(openviking::ID);
     let plugins = ids
         .into_iter()
         .map(|id| {
@@ -195,6 +215,8 @@ fn overview_with(root: &Path, settings: &Settings) -> Result<PluginsOverview> {
             match manifest(&directory, &id) {
                 Ok(p) => PluginInfo {
                     id,
+                    built_in: false,
+                    open_viking: None,
                     name: p.name,
                     version: p.version,
                     description: p.description,
@@ -207,6 +229,8 @@ fn overview_with(root: &Path, settings: &Settings) -> Result<PluginsOverview> {
                 Err(e) => PluginInfo {
                     name: id.clone(),
                     id,
+                    built_in: false,
+                    open_viking: None,
                     version: String::new(),
                     description: String::new(),
                     enabled,
@@ -217,6 +241,9 @@ fn overview_with(root: &Path, settings: &Settings) -> Result<PluginsOverview> {
                 },
             }
         })
+        .chain([settings
+            .open_viking
+            .info(settings.enabled.contains(openviking::ID))])
         .collect();
     Ok(PluginsOverview { directory, plugins })
 }
@@ -241,15 +268,23 @@ pub fn set_enabled(root: &Path, id: &str, enabled: bool) -> Result<PluginsOvervi
     let _lock = credentials::settings_lock(&root.join("plugin-settings.lock"), true)?;
     let mut settings = settings(root)?;
     if enabled {
-        manifest(&directory(root)?, id)?;
+        if id == openviking::ID {
+            settings.open_viking.source(root)?;
+        } else {
+            manifest(&directory(root)?, id)?;
+        }
         settings.enabled.insert(id.to_owned());
     } else {
         settings.enabled.remove(id);
     }
-    let overview = overview_with(root, &settings)?;
+    persist(root, &settings)
+}
+
+fn persist(root: &Path, settings: &Settings) -> Result<PluginsOverview> {
+    let overview = overview_with(root, settings)?;
     credentials::atomic(
         &root.join("plugin-settings.json"),
-        &serde_json::to_vec_pretty(&settings)?,
+        &serde_json::to_vec_pretty(settings)?,
     )?;
     Ok(overview)
 }
@@ -264,7 +299,7 @@ mod tests {
     fn invalid_packages_are_isolated_and_settings_survive_reopen() -> Result<()> {
         let root = tempfile::tempdir()?;
         let root = root.path();
-        assert!(overview(root)?.plugins.is_empty());
+        assert!(overview(root)?.plugins.iter().all(|p| p.built_in));
         let base = root.join("plugins/hello");
         fs::create_dir_all(base.join("skills/hello"))?;
         fs::write(
@@ -289,7 +324,7 @@ mod tests {
         assert!(!skills[0].editable && !skills[0].deletable);
         set_enabled(root, "hello", false)?;
         assert!(settings.get_skills_overview()?.skills.is_empty());
-        assert!(contributions(root).mcp_sources.is_empty());
+        assert!(contributions(root, true).mcp_sources.is_empty());
         set_enabled(root, "hello", true)?;
         for invalid in [
             json!({"schemaVersion":2}),
@@ -302,15 +337,16 @@ mod tests {
                 .unwrap()
                 .extend(invalid.as_object().unwrap().clone());
             fs::write(&path, changed.to_string())?;
-            assert!(contributions(root).skill_dirs.is_empty());
-            assert!(contributions(root).mcp_sources.is_empty());
+            assert!(contributions(root, true).skill_dirs.is_empty());
+            assert!(contributions(root, true).mcp_sources.is_empty());
         }
         fs::write(&path, manifest.to_string())?;
-        assert_eq!(contributions(root).skill_dirs.len(), 1);
+        assert_eq!(contributions(root, true).skill_dirs.len(), 1);
         fs::remove_dir_all(&base)?;
         let missing = super::overview(root)?;
         assert!(missing.plugins[1].enabled && missing.plugins[1].error.is_some());
-        assert_eq!(set_enabled(root, "hello", false)?.plugins.len(), 1);
+        let remaining = set_enabled(root, "hello", false)?;
+        assert_eq!(remaining.plugins.iter().filter(|p| !p.built_in).count(), 1);
         Ok(())
     }
 

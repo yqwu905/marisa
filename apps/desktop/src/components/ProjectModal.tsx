@@ -91,6 +91,9 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
   onCompleteSshDirectory,
 }) => {
   const [name, setName] = useState(mode === "edit" && project ? project.name : "");
+  const [systemPrompt, setSystemPrompt] = useState(
+    mode === "edit" ? project?.systemPrompt ?? "" : ""
+  );
   const [description, setDescription] = useState(
     mode === "edit" && project ? project.description : ""
   );
@@ -206,6 +209,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
         await onCreateProject({
           name: name.trim(),
           description: description.trim(),
+          systemPrompt,
           defaultModel: defaultModel || null,
           defaultApprovalMode,
         });
@@ -214,6 +218,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
         await onUpdateProject(project.id, {
           name: name.trim(),
           description: description.trim(),
+          ...(systemPrompt !== (project.systemPrompt ?? "") && { systemPrompt }),
           defaultModel: defaultModel || null,
           defaultApprovalMode,
         });
@@ -418,6 +423,16 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="简介"
                 className="orca-input w-full resize-none px-2.5 py-2 text-[12.5px]"
+              />
+            </label>
+
+            <label className="block space-y-1 text-[12px]">
+              <span className="text-[var(--fg-3)]">系统提示词</span>
+              <textarea
+                rows={5}
+                value={systemPrompt}
+                onChange={(e) => setSystemPrompt(e.target.value)}
+                className="orca-input w-full resize-y px-2.5 py-2 text-[12.5px]"
               />
             </label>
 

@@ -299,16 +299,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
     [activeProjectId, sessions, sessionsByProject]
   );
 
-  const runningServerIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const projectSessions of Object.values(rawSessionsByProject)) {
-      for (const { nodeHost, status } of projectSessions) {
-        if (nodeHost !== "local" && (status === "starting" || status === "running")) {
-          ids.add(nodeHost);
-        }
+  const { runningFoldersByProject, hasRunningSshAgent } = useMemo(() => {
+    const runningFoldersByProject = new Map<string, Set<string>>();
+    let hasRunningSshAgent = false;
+    for (const [projectId, projectSessions] of Object.entries(rawSessionsByProject)) {
+      const folderIds = new Set<string>();
+      for (const session of projectSessions) {
+        if (session.status !== "starting" && session.status !== "running") continue;
+        if (session.nodeHost !== "local") hasRunningSshAgent = true;
+        // Subagents and Side Chats count in their own execution folder.
+        if (session.folderId && !isArchivedSession(session)) folderIds.add(session.folderId);
       }
+      runningFoldersByProject.set(projectId, folderIds);
     }
-    return ids;
+    return { runningFoldersByProject, hasRunningSshAgent };
   }, [rawSessionsByProject]);
 
   const archivedItems = useMemo(
@@ -663,9 +667,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const renderFolderCard = (
     projectId: string,
     folder: ProjectFolder,
-    folderSessions: AgentSessionRecord[],
-    hasRunning: boolean
+    folderSessions: AgentSessionRecord[]
   ) => {
+    const hasRunning = runningFoldersByProject.get(projectId)?.has(folder.id);
     const srv =
       folder.locationType === "ssh" && folder.sshServerId
         ? serverById.get(folder.sshServerId)
@@ -788,10 +792,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         const visibleSessions = folderMatch
           ? fSessions
           : fSessions.filter((s) => matchesText(s.title));
-        const hasRunning = f.locationType === "ssh"
-          ? f.sshServerId !== null && runningServerIds.has(f.sshServerId)
-          : fSessions.some((s) => displayStatus(s) === "running" || s.status === "starting");
-        return { folder: f, sessions: visibleSessions, folderMatch, hasRunning };
+        return { folder: f, sessions: visibleSessions, folderMatch };
       })
       .filter(({ sessions, folderMatch }) =>
         sessions.length > 0 || (!activeOnly && folderMatch)
@@ -895,8 +896,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </button>
             ) : (
               <div className="space-y-1">
-                {filteredFolders.map(({ folder, sessions, hasRunning }) =>
-                  renderFolderCard(project.id, folder, sessions, hasRunning)
+                {filteredFolders.map(({ folder, sessions }) =>
+                  renderFolderCard(project.id, folder, sessions)
                 )}
               </div>
             )}
@@ -1201,7 +1202,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           title="SSH 服务器"
           className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[11.5px] text-[var(--fg-3)] transition hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
         >
-          {runningServerIds.size > 0 ? (
+          {hasRunningSshAgent ? (
             <Loader2 aria-label="服务器上有运行中的 Agent" className="h-3.5 w-3.5 animate-spin text-[var(--working)]" />
           ) : (
             <Server className="h-3.5 w-3.5" />

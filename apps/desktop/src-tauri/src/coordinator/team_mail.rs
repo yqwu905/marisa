@@ -6,17 +6,17 @@ impl Core {
         let root = self.db.root_session_id(sender)?;
         let members = self.db.subtree(&root)?.into_iter().map(|id| {
             let row = self.get_session(&id)?;
-            Ok(json!({"id":id,"parentSessionId":row["parentSessionId"],"title":row["title"],"status":row["status"]}))
+            let parent = (id != root).then_some(&row["parentSessionId"]);
+            Ok(json!({"id":id,"parentSessionId":parent,"title":row["title"],"status":row["status"]}))
         }).collect::<Result<Vec<_>>>()?;
         Ok(json!({"members":members}))
     }
 
     pub(super) fn check_team_recipient(&self, recipient: &Value) -> Result<()> {
         let id = field(recipient, "id")?;
-        let root = self.db.root_session_id(id)?;
+        let root = self.db.owner_session_id(id)?;
         ensure!(
-            recipient["sessionKind"] != "side_chat"
-                && recipient["status"] != "closed"
+            recipient["status"] != "closed"
                 && self.db.get(Sessions, &root)?["archivedAt"].is_null(),
             "Team recipient unavailable"
         );

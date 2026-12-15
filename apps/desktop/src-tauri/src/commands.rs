@@ -4,6 +4,7 @@ use crate::{
     files,
     models::*,
     notifications::{NotificationClick, PendingNotificationClick},
+    plugins::{openviking, PluginsOverview},
 };
 use anyhow::Context;
 use serde::Serialize;
@@ -226,6 +227,9 @@ pub async fn create_project(c: App<'_>, input: ProjectInput) -> Reply<Project> {
 pub async fn update_project(c: App<'_>, id: String, input: Value) -> Reply<Project> {
     let result: Project =
         take(c.db.project(Some(&id), &input, &c.settings.lock().default_approval_mode)?)?;
+    if input.get("systemPrompt").is_some() {
+        c.project_prompt_changed(&id);
+    }
     c.emit_state_changed(StateChangeScope::Projects, Some(id));
     Ok(result)
 }
@@ -528,6 +532,18 @@ pub async fn list_directory(
     Ok(files::list(&f, relative_path.as_deref().unwrap_or(""), r.as_deref()).await?)
 }
 #[tauri::command]
+pub async fn read_media_chunk(
+    c: App<'_>,
+    folder_id: String,
+    relative_path: String,
+    offset: u64,
+    size_bytes: u64,
+) -> Reply<String> {
+    let f = c.folder(&folder_id)?;
+    let r = c.remote(&f).await?;
+    Ok(files::media_chunk(&f, &relative_path, offset, size_bytes, r.as_deref()).await?)
+}
+#[tauri::command]
 pub async fn read_file_preview(
     c: App<'_>,
     folder_id: String,
@@ -721,7 +737,7 @@ pub async fn save_global_agents(
 }
 
 #[tauri::command]
-pub async fn get_plugins(c: App<'_>) -> Reply<crate::plugins::PluginsOverview> {
+pub async fn get_plugins(c: App<'_>) -> Reply<PluginsOverview> {
     let root = c.root.clone();
     Ok(
         tokio::task::spawn_blocking(move || crate::plugins::overview(&root))
@@ -731,11 +747,7 @@ pub async fn get_plugins(c: App<'_>) -> Reply<crate::plugins::PluginsOverview> {
 }
 
 #[tauri::command]
-pub async fn set_plugin_enabled(
-    c: App<'_>,
-    id: String,
-    enabled: bool,
-) -> Reply<crate::plugins::PluginsOverview> {
+pub async fn set_plugin_enabled(c: App<'_>, id: String, enabled: bool) -> Reply<PluginsOverview> {
     let root = c.root.clone();
     let _lock = c.plugin_channel_lock(&id).await;
     let plugin = id.clone();
@@ -743,12 +755,43 @@ pub async fn set_plugin_enabled(
         tokio::task::spawn_blocking(move || crate::plugins::set_enabled(&root, &id, enabled))
             .await
             .context("Plugin settings task failed")??;
-    if !enabled {
-        c.stop_plugin_channels(&plugin);
+    if plugin != openviking::ID {
+        if !enabled {
+            c.stop_plugin_channels(&plugin);
+        }
+        c.emit_state_changed(StateChangeScope::Skills, None);
     }
-    c.emit_state_changed(StateChangeScope::Skills, None);
     c.emit_state_changed(StateChangeScope::Mcp, None);
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn save_openviking(c: App<'_>, input: openviking::Input) -> Reply<PluginsOverview> {
+    let root = c.root.clone();
+    let result = tokio::task::spawn_blocking(move || openviking::save(&root, input))
+        .await
+        .context("OpenViking settings task failed")??;
+    c.emit_state_changed(StateChangeScope::Mcp, None);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn test_openviking(c: App<'_>, input: openviking::Input) -> Reply<usize> {
+    let root = c.root.clone();
+    let config = tokio::task::spawn_blocking(move || openviking::test_config(&root, input))
+        .await
+        .context("OpenViking settings task failed")??;
+    let result = c.test_mcp_config(openviking::SERVER, config).await?;
+    // Only return the count. A server can reflect request headers in diagnostics.
+    match result.status {
+        McpConnectionTestStatus::Connected => Ok(result.tools.len()),
+        McpConnectionTestStatus::NeedsAuth => {
+            Err(anyhow::anyhow!("请检查 OpenViking API Key").into())
+        }
+        McpConnectionTestStatus::Failed => {
+            Err(anyhow::anyhow!("OpenViking 连接失败，请检查地址和 API Key").into())
+        }
+    }
 }
 
 #[tauri::command]

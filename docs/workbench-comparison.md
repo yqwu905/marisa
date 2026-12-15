@@ -26,7 +26,7 @@ Claude Code 的链接指向官方更新记录中可观察的产品行为，Codex
 | 14 | 图片附件 | [Claude Code 粘贴图片](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L1374) | 主聊与侧聊输入区支持粘贴、拖放、选择、缩略图、移除和放大 | 剪贴板与拖放事件、图片单发与图文混发、网关图片数、刷新后历史 |
 | 15 | 产物版本 | [Claude Code 版本更新](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L4260) | 右面板「产物」保存和导入项目交付物，管理版本、恢复、导出、删除。在会话卡片打开交付时的版本 | 旧版本写入拒绝、重启读取、跨项目隔离、长内容分页、导出 |
 | 16 | HTML 交互预览 | [Claude Code 交互页面与文档](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L3920) | 文件或产物中切换源码与预览。沙箱允许内联脚本，限制连接、外部资源和父窗口访问 | Chromium 与原生 WebKit 均点击按钮并验证父文档隔离，Web Host 验证连接限制 |
-| 17 | IM 插件 | [Claude Code 通道与插件身份](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L6041)，[OpenClaw 收发与允许列表](https://github.com/openclaw/openclaw/blob/8ba0b71f66ecb3578da4e9795e1a108323efdb6a/docs/plugins/sdk-channel-plugins.md#L24-L30) | 「全局设置 → IM 通道」选择项目，绑定主会话和联系人。插件负责平台协议，主机负责消息路由、去重和断开 | 本地回环适配器、允许列表、消息去重、送达、插件停用清理 |
+| 17 | IM 插件 | [Claude Code 通道与插件身份](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L6041)，[OpenClaw 收发与允许列表](https://github.com/openclaw/openclaw/blob/8ba0b71f66ecb3578da4e9795e1a108323efdb6a/docs/plugins/sdk-channel-plugins.md#L24-L30) | 「全局设置 → IM 通道」支持固定会话、项目内切换和跨项目切换。插件负责平台协议，主机按联系人处理命令和消息 | 回环适配器、允许列表、会话创建、服务器和项目切换、消息去重、送达、插件停用清理 |
 
 ## 运行界面
 

@@ -93,8 +93,14 @@ pub(crate) fn preview_local(
     rel: &str,
     limit: u64,
 ) -> Result<FileContentPreview> {
-    relative(rel)?;
+    let (file, size) = open_regular(f, rel)?;
     let mut buf = vec![];
+    file.take(limit + 1).read_to_end(&mut buf)?;
+    Ok(text_preview(rel, &buf, size, limit as usize))
+}
+
+fn open_regular(f: &ProjectFolder, rel: &str) -> Result<(cap_std::fs::File, u64)> {
+    relative(rel)?;
     let dir = Dir::open_ambient_dir(&f.path, cap_std::ambient_authority())?;
     let mut options = cap_std::fs::OpenOptions::new();
     options.read(true);
@@ -106,8 +112,40 @@ pub(crate) fn preview_local(
     let file = dir.open_with(rel, &options)?;
     let m = file.metadata()?;
     ensure!(m.is_file(), "expected regular file");
-    file.take(limit + 1).read_to_end(&mut buf)?;
-    Ok(text_preview(rel, &buf, m.len(), limit as usize))
+    Ok((file, m.len()))
+}
+
+pub async fn media_chunk(
+    f: &ProjectFolder,
+    rel: &str,
+    offset: u64,
+    size: u64,
+    remote: Option<&Remote>,
+) -> Result<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::io::{Seek, SeekFrom};
+    use tokio::io::AsyncSeekExt;
+
+    relative(rel)?;
+    ensure!(offset < size, "invalid media offset");
+    let mut bytes = vec![0; (size - offset).min(1024 * 1024) as usize];
+    if let Some(r) = remote {
+        let path = r.contained(&f.path, rel).await?;
+        let meta = r.sftp.metadata(&path).await?;
+        ensure!(
+            meta.is_regular() && meta.size == Some(size),
+            "媒体文件已变更"
+        );
+        let mut file = r.sftp.open(path).await?;
+        file.seek(SeekFrom::Start(offset)).await?;
+        file.read_exact(&mut bytes).await?;
+    } else {
+        let (mut file, len) = open_regular(f, rel)?;
+        ensure!(len == size, "媒体文件已变更");
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut bytes)?;
+    }
+    Ok(STANDARD.encode(bytes))
 }
 
 pub(crate) fn text_preview(rel: &str, bytes: &[u8], size: u64, limit: usize) -> FileContentPreview {
@@ -248,6 +286,28 @@ pub async fn replace_text(
 #[cfg(test)]
 mod editor_tests {
     use super::*;
+    #[tokio::test]
+    async fn media_ranges_are_bounded_and_scoped() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let f: ProjectFolder = serde_json::from_value(
+            serde_json::json!({"id":"f","projectId":"p","alias":"test","locationType":"local","sshServerId":null,"path":dir.path(),"description":"","createdAt":"","updatedAt":""}),
+        )?;
+        let end = 1024 * 1024;
+        std::fs::write(dir.path().join("a.mp4"), vec![0; end + 1])?;
+        let size = end as u64 + 1;
+        assert_eq!(
+            media_chunk(&f, "a.mp4", 0, size, None).await?.len(),
+            end.div_ceil(3) * 4
+        );
+        assert_eq!(
+            media_chunk(&f, "a.mp4", size - 1, size, None).await?,
+            "AA=="
+        );
+        assert!(media_chunk(&f, "a.mp4", size, size, None).await.is_err());
+        assert!(media_chunk(&f, "a.mp4", 0, 2, None).await.is_err());
+        assert!(media_chunk(&f, "../a.mp4", 0, size, None).await.is_err());
+        Ok(())
+    }
     #[tokio::test]
     async fn editor_keeps_external_changes_and_rejects_escapes() -> Result<()> {
         let dir = tempfile::tempdir()?;

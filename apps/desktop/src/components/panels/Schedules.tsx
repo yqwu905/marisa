@@ -8,7 +8,7 @@ const status = { pending: "待执行", paused: "已暂停", delivered: "已投�
 export function Schedules({ ctx }: { ctx: Context }) {
   const projectId = ctx.project!.id;
   const sessions = ctx.sessions.filter(
-    (s) => !s.archivedAt && s.sessionKind !== "side_chat" && s.status !== "closed"
+    (s) => !s.archivedAt && s.status !== "closed"
   );
   const [sid, select] = useState(ctx.session?.id ?? "");
   const sessionId = sessions.find((s) => s.id === sid)?.id ?? sessions[0]?.id ?? "";

@@ -404,8 +404,18 @@ jobs:
           VERSION: ${{ needs.metadata.outputs.version }}
         run: |
           mount="$RUNNER_TEMP/marisa-dmg"
-          hdiutil attach ${{ matrix.assets }} -mountpoint "$mount" -nobrowse -readonly
-          trap 'hdiutil detach "$mount"' EXIT
+          # A busy eject can leave the disk attached after the mount point is gone.
+          device=$(hdiutil attach ${{ matrix.assets }} -mountpoint "$mount" -nobrowse -readonly -plist |
+            plutil -extract system-entities.0.dev-entry raw -o - -)
+          cleanup() {
+            for delay in 1 2 4; do
+              hdiutil detach "$device" && return 0
+              sleep "$delay"
+            done
+            hdiutil detach -force "$device" ||
+              echo "::warning::Could not detach $device on the temporary runner"
+          }
+          trap cleanup EXIT
           contents="$mount/Marisa.app/Contents"
           agents="$contents/Resources/agents"
           lipo "$contents/MacOS/marisa-desktop" -verify_arch ${{ matrix.arch }}

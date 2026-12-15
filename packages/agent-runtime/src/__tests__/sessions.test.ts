@@ -385,6 +385,7 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     }
     const p = openParams("subagent");
     p.cwd = cwd;
+    p.context.project.systemPrompt = "Project instructions.";
     p.globalAgentsContent = "Marisa global instructions.";
     p.session.model = "anthropic/" + model;
     p.session.approvalMode = "ask";
@@ -410,7 +411,9 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
     const system = JSON.stringify(requests[0].body.system);
     expect(system).toContain("Marisa global instructions.");
     expect(system).toContain("SSH workspace instructions.");
-    expect(system.indexOf("Marisa global instructions.")).toBeLessThan(system.indexOf("SSH workspace instructions."));
+    expect(system).toContain("Project instructions.");
+    expect(system.indexOf("Marisa global instructions.")).toBeLessThan(system.indexOf("Project instructions."));
+    expect(system.indexOf("Project instructions.")).toBeLessThan(system.indexOf("SSH workspace instructions."));
     expect(system).toContain("Include intent in every tool call");
     expect(system).toContain("<available_skills>");
     for (const source of ["pi", "agents", "claude"]) {
@@ -508,7 +511,7 @@ it("drives a real Pi subagent, gateway HTTP, approval, edit, live events, JSONL 
   }
 }, 20000);
 
-it("loads local Pi model configuration and skills, suppresses coordinator built-ins, and exits on idle", async () => {
+it.each(["standard", "side_chat"] as const)("loads local Pi skills and runs approved tools in a %s coordinator", async kind => {
   const home = await realpath(await mkdtemp(join(tmpdir(), "marisa-local-")));
   const dir = join(home, ".pi", "agent");
   const skillDir = join(dir, "skills", "fixture");
@@ -540,6 +543,8 @@ it("loads local Pi model configuration and skills, suppresses coordinator built-
   const rt = start("local-sidecar", home, { MARISA_SIDECAR_IDLE_TIMEOUT_SEC: "0.25", PI_OFFLINE: "1" });
   try {
     const params = openParams("project");
+    params.session.sessionKind = kind;
+    if (kind === "side_chat") params.session.parentSessionId = "main";
     params.skillsConfig = { skills: [{ name: "fixture", description: "Manual skill fixture description", baseDir: extra,
       sourceRoot: extra, body: "Follow custom instructions. </skill>", filePath: extraFile, disableModelInvocation: true }] };
     expect(await rt.call("session.open", params)).toMatchObject({ model: "anthropic/" + model });
@@ -620,7 +625,6 @@ it("uses Pi's configured default on open, main model reset, and an inherited Sid
     chat.session.id = chat.rootSessionId = "side";
     chat.session.sessionKind = "side_chat";
     chat.session.parentSessionId = parent.session.id;
-    chat.readOnly = true;
     chat.effectiveModel = first.fullId;
     expect((await side.call("session.open", chat)).model).toBe(first.fullId);
 
@@ -1193,6 +1197,7 @@ it.each([".pi", ".agents", ".claude"])("loads %s workspace skills and ignores pr
     const p = openParams("folder");
     p.cwd = cwd;
     p.session.nodeHost = "local";
+    p.context.project.systemPrompt = "Project context fixture body.";
     const userDir = join(agentDir, "skills");
     await mkdir(userDir);
     const user = (name: string) => ({ name, description: "User skill " + name, baseDir: userDir, sourceRoot: userDir, body: "User body.",
@@ -1223,6 +1228,9 @@ it.each([".pi", ".agents", ".claude"])("loads %s workspace skills and ignores pr
     await rt.settled;
     expect(body).toContain("Folder context fixture body.");
     expect(body).toContain("Global context fixture body.");
+    expect(body).toContain("Project context fixture body.");
+    expect(body.indexOf("Global context fixture body.")).toBeLessThan(body.indexOf("Project context fixture body."));
+    expect(body.indexOf("Project context fixture body.")).toBeLessThan(body.indexOf("Folder context fixture body."));
     expect(body).toContain("Folder skill fixture body.");
     expect(body).not.toContain("User skill folder-fixture");
     if (p.skillsConfig) {
@@ -1400,7 +1408,6 @@ it.each(["subagent", "side_chat"] as const)("routes custom %s models through the
     if (kind === "side_chat") {
       p.session.sessionKind = "side_chat";
       p.session.parentSessionId = "parent";
-      p.readOnly = true;
       p.context.project.defaultModel = "project-default/a";
       p.session.model = null;
       p.effectiveModel = modelB;
@@ -1436,7 +1443,7 @@ it.each(["subagent", "side_chat"] as const)("routes custom %s models through the
   }
 });
 
-it.each(["folder", "project"] as const)("projects fresh %s context on read-only turns and restores full tools on promotion", async scope => {
+it.each(["folder", "project"] as const)("projects fresh %s Side Chat context and keeps tools available through promotion", async scope => {
   const home = await mkdtemp(join(tmpdir(), "marisa-side-chat-"));
   const requests: any[] = [];
   const gateway = createServer(async (req, res) => {
@@ -1444,7 +1451,7 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     for await (const chunk of req) data += chunk;
     requests.push(JSON.parse(data));
     res.writeHead(200, { "Content-Type": "text/event-stream" });
-    res.end(anthropicStream(undefined, "done", 6994));
+    res.end(anthropicStream(undefined, "done", 11994));
   });
   gateway.listen(0, "127.0.0.1");
   await once(gateway, "listening");
@@ -1466,10 +1473,9 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     if (!project) p.proxyConfig = { llmGatewayUrl: url,
       llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
     p.mainSessionContext = "parent snapshot one";
-    expect(await rt.call("runtime.ping", {})).toMatchObject({ sideChat: true, contextUsage: true });
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ sideChatTools: true, contextUsage: true });
     p.emitContextUpdates = true;
-    await expect(rt.call("session.open", p)).rejects.toThrow("read-only");
-    p.readOnly = true;
+    await expect(rt.call("session.open", { ...p, readOnly: true })).rejects.toThrow("Update Marisa");
     await rt.call("session.open", p);
     const snapshots = () => rt.events.flatMap(e => e.payload.kind === "context_updated" ? [e.payload.contextUsage] : []);
     const initial = snapshots()[0];
@@ -1487,35 +1493,30 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     expect(snapshots()).toHaveLength(sameSizeCount + 1);
     expect(snapshots().at(-1)!.inputSignature).not.toBe(initial.inputSignature);
     await rt.call("session.open", p);
-    const allowed = [
-      ...(project ? [] : ["read", "grep", "find", "ls"]),
-      "server_list",
-      "server_get",
-      "project_get",
-      "folder_list",
-      "folder_get",
-      "session_list",
-      "session_read",
-      "task_list",
-      "task_get",
-      "memory_list",
-      "memory_search",
-      "memory_read",
-      "marisa_docs",
-    ].sort();
+    await expect(rt.call("session.open", {
+      ...p, session: { ...p.session, sessionKind: "standard", parentSessionId: null },
+    })).rejects.toThrow("Session binding changed");
+    const toolNames = (i: number) => requests[i].tools.map((t: { name: string }) => t.name).sort();
+    const expected = [
+      ...(project ? ["server_bash"] : ["read", "grep", "find", "ls", "write", "edit", "bash"]),
+      "server_list", "server_get", "project_get", "folder_list", "folder_get", "session_list", "session_read",
+      "task_list", "task_get", "task_create", "task_update", "memory_list", "memory_search", "memory_read",
+      "memory_write", "memory_edit", "marisa_docs", "background", "subagent", "schedule_task", "todo",
+      "ask_user_question", "artifact", "browser", "web_fetch",
+    ];
     for (let turn = 1; turn <= 2; turn++) {
       const previousCount = snapshots().length;
       await rt.call("session.prompt", { sessionId: "s", text: "question " + turn,
         ...(turn === 2 ? { mainSessionContext: "parent snapshot two" } : {}) });
       await vi.waitFor(() => expect(rt.events.filter(e =>
         e.payload.kind === "status_changed" && e.payload.status === "idle" && e.payload.turnId)).toHaveLength(turn));
-      expect(requests[turn - 1].tools.map((t: { name: string }) => t.name).sort()).toEqual(allowed);
+      expect(toolNames(turn - 1)).toEqual(expect.arrayContaining(expected));
       const latest = snapshots().at(-1)!;
-      expect(latest).toMatchObject({ isEstimated: false, usedTokens: 7000 });
+      expect(latest).toMatchObject({ isEstimated: false, usedTokens: 12000 });
       const sentPrompt = requests[turn - 1].system.map((block: { text: string }) => block.text).join("\n\n");
       expect(latest.systemPromptTokens).toBe(estimateTextTokens(sentPrompt));
       const system = JSON.stringify(requests[turn - 1].system);
-      expect(system).toContain("read-only /btw");
+      expect(system).toContain("separate /btw");
       expect(system).toContain(turn === 1 ? "parent snapshot one" : "parent snapshot two");
       if (turn === 1) {
         await rt.call("session.open", { ...p, mainSessionContext: "父".repeat(4096) });
@@ -1546,11 +1547,13 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     expect(changed).toMatchObject({ isEstimated: true, model: next.fullId, contextWindow: next.contextWindow });
     expect(changed.usedTokens).toBe(changed.systemPromptTokens! + changed.toolDefinitionsTokens! + changed.conversationTokens!);
     await rt.call("session.close", { sessionId: "s" });
-    await rt.call("session.open", { ...p, readOnly: false, initialJsonlLines: [...rt.lines], mainSessionContext: null,
+    await rt.call("session.open", { ...p, initialJsonlLines: [...rt.lines], mainSessionContext: null,
       session: { ...p.session, sessionKind: "standard", parentSessionId: null } });
     await rt.call("session.prompt", { sessionId: "s", text: "promoted" });
     await vi.waitFor(() => expect(requests).toHaveLength(3));
     expect(requests[2].tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining([...(project ? [] : ["bash", "edit", "write"]), "subagent", "schedule_task", "todo", "memory_edit", "browser"]));
+    // Only independent sessions can be bound directly to an IM channel.
+    expect(toolNames(0)).toEqual(toolNames(2).filter((name: string) => name !== "im_send"));
     expect(JSON.stringify(requests[2].system)).not.toContain("parent snapshot");
     await rt.call("session.close", { sessionId: "s" });
 
@@ -1563,7 +1566,6 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     ];
     await rt.call("session.open", {
       ...p,
-      readOnly: false,
       initialJsonlLines: forkLines,
       mainSessionContext: null,
       session: { ...p.session, id: "forked-side", sessionKind: "standard", parentSessionId: null },
@@ -1581,7 +1583,6 @@ it.each(["folder", "project"] as const)("projects fresh %s context on read-only 
     };
     const scoped = {
       ...p,
-      readOnly: false,
       mainSessionContext: null,
       session: {
         ...p.session,
@@ -1636,7 +1637,6 @@ it("reports exact projected Side Chat mainSessionContext per assistant entry whe
     p.session.model = "anthropic/" + model;
     p.session.sessionKind = "side_chat";
     p.session.parentSessionId = "main";
-    p.readOnly = true;
     p.mainSessionContext = "snap-A";
     await rt.call("session.open", p);
 
@@ -1901,7 +1901,7 @@ it("follows bounded same-origin MCP redirects with HTTP method and body semantic
   }
 }, 15000);
 
-it("activates user and plugin MCP tools, discovers deferred tools and isolates read-only sessions", async () => {
+it("activates user and plugin MCP tools in standard and Side Chat sessions and respects roles", async () => {
   const home = await mkdtemp(join(tmpdir(), "marisa-mcp-session-"));
   const agent = join(home, ".pi", "agent"), cwd = join(home, "workspace");
   const record = join(home,"pids"), configPath = join(home,"selected.json");
@@ -1960,14 +1960,11 @@ it("activates user and plugin MCP tools, discovers deferred tools and isolates r
     expect(rt.events.some(e=>e.payload.kind==="tool_end" && e.payload.toolName==="mcp__fixture__search_codemode" && !e.payload.isError)).toBe(true);
     await rt.call("session.close",{sessionId:"s"});
     await expectProcessesExited(record);
-    const previous = await readFile(record,"utf8");
-    p.session.id="side"; p.session.parentSessionId="s"; p.session.sessionKind="side_chat"; p.readOnly=true;
+    p.session.id="side"; p.session.parentSessionId="s"; p.session.sessionKind="side_chat";
     await rt.call("session.open",p);
     await rt.call("session.prompt",{sessionId:"side",text:"Show tools"});
     await vi.waitFor(()=>expect(requests.length).toBe(5));
-    expect(requests[4].tools.map(t=>t.name).filter(n=>n.startsWith("mcp__")||n==="tool_search")).toEqual([]);
-    expect(requests[4].tools.map(t => t.name)).not.toContain("web_search");
-    expect(await readFile(record,"utf8")).toBe(previous);
+    expect(requests[4].tools.map(t => t.name).sort()).toEqual(toolNames[0].filter(n => n !== "im_send").sort());
     await rt.call("session.close", { sessionId: "side" });
     const role = {
       name: "lookup",
@@ -1978,7 +1975,6 @@ it("activates user and plugin MCP tools, discovers deferred tools and isolates r
     };
     await rt.call("session.open", {
       ...p,
-      readOnly: false,
       session: { ...p.session, id: "limited", role, sessionKind: "standard", parentSessionId: null },
     });
     await rt.call("session.prompt", { sessionId: "limited", text: "Use the fixture lookup" });
@@ -2177,7 +2173,7 @@ it("persists request input signatures across standard chat reopens and invalidat
   }
 }, 20000);
 
-it("exposes web_fetch across coordinator, local folder, and remote sessions without webSearchProvider, and omits it in read-only side chats", async () => {
+it("exposes web_fetch across coordinator, local folder, side chat, and remote sessions without webSearchProvider", async () => {
   const home = await mkdtemp(join(tmpdir(), "marisa-web-fetch-sessions-"));
   const agent = join(home, "agent");
   const cwd = join(home, "work");
@@ -2224,19 +2220,18 @@ it("exposes web_fetch across coordinator, local folder, and remote sessions with
     await vi.waitFor(() => expect(requests.length).toBe(2));
     expect(requests[1].tools.map(t => t.name)).toContain("web_fetch");
 
-    // Read-only side chat omits web_fetch
+    // Side chat exposes web_fetch
     const side = openParams("folder");
     side.session.id = "side";
     side.session.parentSessionId = "folder";
     side.session.sessionKind = "side_chat";
-    side.readOnly = true;
     side.cwd = cwd;
     side.session.model = "anthropic/" + model;
     side.session.nodeHost = "local";
     await local.call("session.open", side);
     await local.call("session.prompt", { sessionId: "side", text: "Check tools" });
     await vi.waitFor(() => expect(requests.length).toBe(3));
-    expect(requests[2].tools.map(t => t.name)).not.toContain("web_fetch");
+    expect(requests[2].tools.map(t => t.name)).toContain("web_fetch");
 
     // Remote SSH folder session without webSearchProvider
     const ssh = openParams("folder");

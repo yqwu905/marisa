@@ -7,12 +7,13 @@ import {
   Loader2,
   Sparkles,
   Square,
-  Wrench,
   X,
   Zap,
 } from "lucide-react";
 import type {
   AgentSessionRecord,
+  ApprovalMode,
+  SessionTodoState,
   ChatMessageView,
   ProjectFolder,
   ProjectTask,
@@ -32,9 +33,13 @@ import type {
 import type { ModelOption } from "../lib/modelOptions";
 import { LightweightMarkdown } from "../lib/markdown";
 import { formatTokenSpeed } from "../lib/tokenFormat";
-import { ToolCallIntent } from "./ToolCallIntent";
+import { CompactToolCalls } from "./CompactToolCalls";
+import { MiniTodoStrip } from "./TodoDock";
+import { SessionInputCards, type SessionInputProps } from "./SessionInputCards";
+import { isSessionActiveStatus } from "../lib/sessionArchive";
+import { SessionDisplayStatus } from "../lib/sessionActivity";
 import { ModelPicker } from "./ModelPicker";
-import { OptionPicker } from "./OptionPicker";
+import { ApprovalModePicker, OptionPicker } from "./OptionPicker";
 import { effortLabel, resolveSelectedThinkingLevel } from "../lib/picker";
 import { isSideChatDetachedError, sideChatDraftKey } from "../lib/rightPanel";
 import {
@@ -59,7 +64,11 @@ export { sideChatDraftKey };
 
 const THINKING_LEVELS = ["off", "low", "medium", "high"];
 
-interface SideChatPanelProps {
+interface SideChatPanelProps extends SessionInputProps {
+  todosBySession: Record<string, SessionTodoState>;
+  onLoadSessionTodos: (sessionId: string) => Promise<void>;
+  onSelectSubagent: (sessionId: string) => void;
+  promoting?: boolean;
   mainSession: AgentSessionRecord | null;
   projectSessions?: AgentSessionRecord[];
   folders?: ProjectFolder[];
@@ -105,7 +114,7 @@ interface SideChatPanelProps {
   onAbort: (sessionId: string) => Promise<void>;
   onUpdateConfig: (
     sessionId: string,
-    patch: { model?: string | null; thinkingLevel?: string | null }
+    patch: { model?: string | null; thinkingLevel?: string | null; approvalMode?: ApprovalMode }
   ) => Promise<void>;
   onDeleteSideChat: (sessionId: string) => Promise<void>;
   onLoadSessionMessages: (sessionId: string) => Promise<void>;
@@ -115,6 +124,14 @@ interface SideChatPanelProps {
 
 export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   mainSession,
+  todosBySession,
+  onLoadSessionTodos,
+  onSelectSubagent,
+  pendingApprovals,
+  pendingQuestions,
+  onRespondApproval,
+  onRespondQuestion,
+  promoting = false,
   projectSessions = [],
   folders = [],
   servers = [],
@@ -150,8 +167,12 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   const [openThinkingIds, setOpenThinkingIds] = useState<Set<string>>(
     () => new Set()
   );
-  const [openToolOutputIds, setOpenToolOutputIds] = useState<Set<string>>(
-    () => new Set()
+  const displayStatus = React.useContext(SessionDisplayStatus);
+  const folderMap = React.useMemo(() => new Map(folders.map((f) => [f.id, f])), [folders]);
+  const serverMap = React.useMemo(() => new Map(servers.map((s) => [s.id, s])), [servers]);
+  const knownSubagentIds = React.useMemo(
+    () => new Set(projectSessions.filter((s) => s.scope === "subagent").map((s) => s.id)),
+    [projectSessions]
   );
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<ComposerInputHandle | null>(null);
@@ -202,12 +223,10 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   const liveSpeed = activeSideChat
     ? liveSpeedBySession[activeSideChat.id] ?? null
     : null;
-  const isRunning = Boolean(
-    activeSideChat &&
-      (activeSideChat.status === "running" ||
-        activeSideChat.status === "starting" ||
-        activeSideChat.status === "waiting_approval" ||
-        activeSideChat.status === "waiting_input")
+  const isRunning = isSessionActiveStatus(activeSideChat?.status);
+  const pendingSessions = React.useMemo(
+    () => new Set([...pendingApprovals, ...pendingQuestions].map((r) => r.rootSessionId)),
+    [pendingApprovals, pendingQuestions]
   );
   const activeStreamingMessageId =
     (activeSideChat
@@ -276,7 +295,8 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
   useEffect(() => {
     if (!activeSideChat) return;
     void onLoadSessionMessages(activeSideChat.id).catch(() => {});
-  }, [activeSideChat?.id, onLoadSessionMessages]);
+    void onLoadSessionTodos(activeSideChat.id).catch(() => {});
+  }, [activeSideChat?.id, onLoadSessionMessages, onLoadSessionTodos]);
 
   useEffect(() => {
     if (!activeSideChat) return;
@@ -285,7 +305,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, activeSideChat?.id]);
+  }, [messages.length, activeSideChat?.id, pendingApprovals.length, pendingQuestions.length]);
 
   if (!mainSession) {
     return (
@@ -318,7 +338,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
     const rawInput = currentDraft.text;
     const text = rawInput.trim() || (currentDraft.images?.length ? "请查看图片" : "");
     const submitKey = draftKey;
-    if (!text || !submitKey || sending) return;
+    if (!text || !submitKey || sending || promoting) return;
     const submittedRefs = reconcileTrackedReferences(text, currentDraft.references);
     const submittedSkill = reconcileTrackedSkill(text, currentDraft.activeSkill);
     const promptRefs = submittedRefs.map((item) => item.reference);
@@ -386,8 +406,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
         <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--border)] bg-[var(--bg)] px-2 py-1.5">
           {sideChats.map((sc) => {
             const active = activeSideChat?.id === sc.id;
-            const scRunning =
-              sc.status === "running" || sc.status === "starting";
+            const scRunning = isSessionActiveStatus(displayStatus(sc));
             return (
               <div
                 key={sc.id}
@@ -405,7 +424,9 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                 }`}
                 title={sc.title}
               >
-                {scRunning && (
+                {pendingSessions.has(sc.id) ? (
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--warning-text)]" aria-label="待处理" />
+                ) : scRunning && (
                   <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--working)]" />
                 )}
                 <span className="truncate">{sc.title}</span>
@@ -429,8 +450,9 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
 
       {/* Messages Stream */}
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-        {messages.length > 0 && (
+        {activeSideChat && (
           <div className="flex flex-col gap-3">
+            <MiniTodoStrip todoState={todosBySession[activeSideChat.id]} />
             {messages.map((msg) => {
               if (msg.role === "user") {
                 return (
@@ -499,61 +521,13 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                   )}
 
                   {msg.toolCalls && msg.toolCalls.length > 0 && (
-                    <div className="space-y-1.5">
-                      {msg.toolCalls.map((tc) => {
-                        const openOut = openToolOutputIds.has(tc.toolCallId);
-                        return (
-                          <div
-                            key={tc.toolCallId}
-                            className="rounded-[8px] border border-[var(--border-card)] bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px]"
-                          >
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setOpenToolOutputIds((prev) => {
-                                  const next = new Set(prev);
-                                  if (next.has(tc.toolCallId)) {
-                                    next.delete(tc.toolCallId);
-                                  } else {
-                                    next.add(tc.toolCallId);
-                                  }
-                                  return next;
-                                })
-                              }
-                              className="flex w-full items-center justify-between gap-2 text-left"
-                            >
-                              <span className="flex min-w-0 items-center gap-1.5">
-                                <Wrench className="h-3 w-3 shrink-0 text-[var(--fg-3)]" />
-                                <span className="font-mono-code shrink-0 font-medium text-[var(--fg)]">
-                                  {tc.toolName}
-                                </span>
-                                <ToolCallIntent intent={tc.intent} />
-                              </span>
-                              <span
-                                className={`shrink-0 text-[10.5px] font-medium ${
-                                  tc.status === "running"
-                                    ? "text-[var(--working)]"
-                                    : tc.isError
-                                    ? "text-[var(--danger)]"
-                                    : "text-[var(--success-text)]"
-                                }`}
-                              >
-                                {tc.status === "running"
-                                  ? "运行中"
-                                  : tc.isError
-                                  ? "失败"
-                                  : "完成"}
-                              </span>
-                            </button>
-                            {openOut && tc.output && (
-                              <pre className="font-mono-code mt-1.5 max-h-40 overflow-auto rounded-[6px] bg-[var(--code-bg)] p-2 text-[11px] text-[var(--fg-2)]">
-                                {tc.output}
-                              </pre>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
+                    <CompactToolCalls
+                      calls={msg.toolCalls}
+                      knownSubagentIds={knownSubagentIds}
+                      onSelectSubagent={onSelectSubagent}
+                      serverMap={serverMap}
+                      folderMap={folderMap}
+                    />
                   )}
 
                   {msg.content && (
@@ -591,12 +565,19 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                 </div>
               );
             })}
+            <SessionInputCards
+              sessionId={activeSideChat.id}
+              servers={servers}
+              pendingQuestions={pendingQuestions}
+              pendingApprovals={pendingApprovals}
+              onRespondQuestion={onRespondQuestion}
+              onRespondApproval={onRespondApproval}
+            />
             <div ref={bottomRef} />
           </div>
         )}
       </div>
 
-      {/* Compact Composer (Model + Effort + Send/Abort; read-only so no Approval picker) */}
       <div className="shrink-0 border-t border-[var(--border)] bg-[var(--bg)] p-2">
         <div className="rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] p-2 transition focus-within:border-[var(--fg-3)]">
           <ComposerInput
@@ -612,14 +593,15 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
             onChangeDraft={(next) => onChangeDraft(draftKey, next)}
             compact
             rows={2}
-            placeholder="/btw…"
+            disabled={promoting}
+            placeholder="输入消息"
             onSubmit={() => void handleSubmit(isRunning ? "steer" : undefined)}
             onSearchPaths={onSearchPaths}
             onListSkills={onListSkills}
           />
 
           <div className="mt-1 flex items-center justify-between gap-1.5">
-            <div className="flex min-w-0 items-center gap-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-1">
               <button
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
@@ -642,6 +624,16 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
               </button>
               {activeSideChat && (
                 <>
+                  <ApprovalModePicker
+                    variant="composer"
+                    value={activeSideChat.approvalMode}
+                    minimum={mainSession.approvalMode}
+                    label="侧聊审批规则"
+                    className="h-6 shrink-0 text-[11px]"
+                    onChange={(approvalMode) => {
+                      void onUpdateConfig(activeSideChat.id, { approvalMode }).catch(() => {});
+                    }}
+                  />
                   <ModelPicker
                     variant="composer"
                     models={models}
@@ -713,7 +705,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleSubmit()}
-                  disabled={(!input.trim() && !currentDraft.images?.length) || sending}
+                  disabled={(!input.trim() && !currentDraft.images?.length) || sending || promoting}
                   title="发送"
                   aria-label="发送"
                   className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-[var(--primary)] text-[var(--primary-fg)] transition hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-35"

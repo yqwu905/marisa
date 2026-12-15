@@ -79,7 +79,7 @@ pub struct Node {
     pub peer: Peer,
     pub remote: Option<Arc<Remote>>,
     remote_channel: Option<ssh::SetupChannel>,
-    read_only: bool,
+    side_chat: bool,
     supports_session_title: bool,
     supports_context_usage: bool,
     last_used: Mutex<Instant>,
@@ -132,6 +132,7 @@ struct UnconfirmedExit {
 
 struct Binding {
     owner: Weak<Core>,
+    runtime_project_prompt_gen: u64,
     runtime_global_agents_gen: u64,
     runtime_skills_gen: Option<u64>,
     runtime_mcp_gen: Option<u64>,
@@ -140,7 +141,7 @@ struct Binding {
     history_digest: HistoryDigest,
     retiring: bool,
     retire_error: bool,
-    read_only: bool,
+    side_chat: bool,
     supports_context_usage: bool,
     generation: String,
     project: String,
@@ -440,6 +441,7 @@ pub struct Core {
     pub model_settings: Arc<ModelSettings>,
     pub skills_settings: Arc<SkillsSettings>,
     pub mcp_settings: Arc<McpSettings>,
+    project_prompt_gens: Mutex<HashMap<String, u64>>,
     runtime_global_agents_gen: AtomicU64,
     runtime_skills_gen: AtomicU64,
     runtime_mcp_gen: AtomicU64,
@@ -651,6 +653,7 @@ impl Core {
                 skills_settings.agent_dir.join("mcp.json"),
             )),
             skills_settings,
+            project_prompt_gens: Mutex::new(HashMap::new()),
             runtime_global_agents_gen: AtomicU64::new(1),
             runtime_skills_gen: AtomicU64::new(1),
             runtime_mcp_gen: AtomicU64::new(1),
@@ -764,7 +767,27 @@ impl Core {
         .context("Settings task failed")?
     }
 
+    pub(crate) fn project_prompt_changed(&self, project: &str) {
+        *self
+            .project_prompt_gens
+            .lock()
+            .entry(project.into())
+            .or_default() += 1;
+        self.retire_stale_extensions();
+    }
+
+    fn project_prompt_gen(&self, project: &str) -> u64 {
+        self.project_prompt_gens
+            .lock()
+            .get(project)
+            .copied()
+            .unwrap_or_default()
+    }
+
     fn extensions_stale(&self, binding: &Binding) -> bool {
+        if binding.runtime_project_prompt_gen != self.project_prompt_gen(&binding.project) {
+            return true;
+        }
         binding.runtime_global_agents_gen != self.runtime_global_agents_gen.load(Ordering::Acquire)
             || binding
                 .runtime_skills_gen
@@ -916,12 +939,7 @@ impl Core {
     }
 
     fn policy_tree(&self, id: &str) -> Result<Arc<RwLock<()>>> {
-        let session = self.db.get(Sessions, id)?;
-        let root = if session["sessionKind"] == "side_chat" {
-            field(&session, "parentSessionId")?.to_owned()
-        } else {
-            self.db.root_session_id(id)?
-        };
+        let root = self.db.owner_session_id(id)?;
         let mut trees = self.policy_trees.lock();
         if let Some(lock) = trees.get(&root).and_then(Weak::upgrade) {
             return Ok(lock);
@@ -949,17 +967,12 @@ impl Core {
         self.emit("marisa://server-status",json!({"serverId":id,"status":s["status"],"deployedAgentVersion":s["deployedAgentVersion"],"lastError":s["lastError"]}))?;
         Ok(s)
     }
-    fn handler(self: &Arc<Self>, gen: String, read_only: bool) -> Handler {
+    fn handler(self: &Arc<Self>, gen: String) -> Handler {
         let weak = Arc::downgrade(self);
         Arc::new(move |method, p| {
             let c = weak.upgrade();
             let g = gen.clone();
-            async move {
-                c.context("desktop closed")?
-                    .callback(&g, read_only, &method, p)
-                    .await
-            }
-            .boxed()
+            async move { c.context("desktop closed")?.callback(&g, &method, p).await }.boxed()
         })
     }
     pub async fn node(self: &Arc<Self>, host: &str, force: bool) -> Result<Arc<Node>> {
@@ -969,7 +982,7 @@ impl Core {
     async fn node_unless_cancelled(
         self: &Arc<Self>,
         host: &str,
-        read_only: bool,
+        side_chat: bool,
         force: bool,
         stop: &CancellationToken,
     ) -> Result<Arc<Node>> {
@@ -984,9 +997,9 @@ impl Core {
             guard = lock.lock() => guard,
         };
         self.ensure_accepting_work()?;
-        // Both permissions share the host lifecycle lock. A remote Side Chat gets
+        // Both peers share the host lifecycle lock. A remote Side Chat gets
         // its own agent process and channel on the regular node's SSH connection.
-        let primary = if read_only && host != "local" {
+        let primary = if side_chat && host != "local" {
             Some(
                 self.start_node_locked(host, false, false, stop, None)
                     .await?,
@@ -994,19 +1007,19 @@ impl Core {
         } else {
             None
         };
-        self.start_node_locked(host, read_only, force, stop, primary.as_deref())
+        self.start_node_locked(host, side_chat, force, stop, primary.as_deref())
             .await
     }
 
     async fn start_node_locked(
         self: &Arc<Self>,
         host: &str,
-        read_only: bool,
+        side_chat: bool,
         force: bool,
         stop: &CancellationToken,
         primary: Option<&Node>,
     ) -> Result<Arc<Node>> {
-        let key = (host.to_owned(), read_only);
+        let key = (host.to_owned(), side_chat);
         let existing = self.nodes.lock().get(&key).cloned();
         if let Some(n) = existing {
             if n.peer.alive()
@@ -1021,11 +1034,11 @@ impl Core {
             } else {
                 NodeStop::Disconnected
             };
-            self.stop_peer_and_dependents(host, read_only, reason)
+            self.stop_peer_and_dependents(host, side_chat, reason)
                 .await?;
         }
         let generation = db::id();
-        let handler = self.handler(generation.clone(), read_only);
+        let handler = self.handler(generation.clone());
         let (peer, remote, remote_channel, exited, supports_session_title, supports_context_usage) =
             if host == "local" {
                 let (peer, exited, caps) =
@@ -1103,7 +1116,7 @@ impl Core {
             remote_channel,
             exited,
             generation,
-            read_only,
+            side_chat,
             supports_session_title,
             supports_context_usage,
             last_used: Mutex::new(Instant::now()),
@@ -1137,8 +1150,8 @@ impl Core {
         host: &str,
         node: &Node,
     ) -> tokio::task::JoinHandle<()> {
-        let read_only = node.read_only;
-        let key = (host.to_owned(), read_only);
+        let side_chat = node.side_chat;
+        let key = (host.to_owned(), side_chat);
         let weak = Arc::downgrade(self);
         let closed = node.peer.closed();
         let gen = node.generation.clone();
@@ -1166,7 +1179,7 @@ impl Core {
                         }
                     } else {
                         let _ = c
-                            .stop_peer_and_dependents(&h, read_only, NodeStop::Disconnected)
+                            .stop_peer_and_dependents(&h, side_chat, NodeStop::Disconnected)
                             .await;
                     }
                 }
@@ -1322,11 +1335,11 @@ impl Core {
                 let lock = c.lock("node/local".into());
                 let _g = lock.lock().await;
                 let timeout = c.settings.lock().sidecar_idle_timeout_sec;
-                for read_only in [false, true] {
+                for side_chat in [false, true] {
                     let reap = timeout > 0
                         && c.nodes
                             .lock()
-                            .get(&("local".into(), read_only))
+                            .get(&("local".into(), side_chat))
                             .is_some_and(|n| {
                                 Arc::strong_count(n) == 1
                                     && !c.background.lock().active(&n.generation)
@@ -1338,7 +1351,7 @@ impl Core {
                                         .any(|b| b.generation == n.generation && b.busy)
                             });
                     if reap {
-                        let _ = c.stop_peer("local", read_only, NodeStop::Requested).await;
+                        let _ = c.stop_peer("local", side_chat, NodeStop::Requested).await;
                     }
                 }
             }
@@ -1354,10 +1367,10 @@ impl Core {
     async fn stop_peer_and_dependents(
         &self,
         host: &str,
-        read_only: bool,
+        side_chat: bool,
         reason: NodeStop,
     ) -> Result<()> {
-        if !read_only && host != "local" {
+        if !side_chat && host != "local" {
             let stopped = self.stop_node(host, reason).await;
             if matches!(reason, NodeStop::Disconnected) {
                 let _ = self.server_state(
@@ -1367,12 +1380,12 @@ impl Core {
             }
             stopped
         } else {
-            self.stop_peer(host, read_only, reason).await
+            self.stop_peer(host, side_chat, reason).await
         }
     }
 
-    async fn stop_peer(&self, host: &str, read_only: bool, reason: NodeStop) -> Result<()> {
-        let key = (host.to_owned(), read_only);
+    async fn stop_peer(&self, host: &str, side_chat: bool, reason: NodeStop) -> Result<()> {
+        let key = (host.to_owned(), side_chat);
         let n = self.nodes.lock().get(&key).cloned();
         if let Some(n) = n {
             let _attempt = self
@@ -1497,7 +1510,7 @@ impl Core {
                 }
             }
         }
-        Box::pin(self.stop_peer_and_dependents(host, n.read_only, NodeStop::Requested)).await?;
+        Box::pin(self.stop_peer_and_dependents(host, n.side_chat, NodeStop::Requested)).await?;
         Ok(false)
     }
 
@@ -2096,6 +2109,14 @@ impl Core {
         input: TestMcpServerInput,
     ) -> Result<McpConnectionTestResult> {
         let config = self.mcp_settings.resolve_test_config(&input)?;
+        self.test_mcp_config(&input.name, config).await
+    }
+
+    pub(crate) async fn test_mcp_config(
+        self: &Arc<Self>,
+        name: &str,
+        config: Value,
+    ) -> Result<McpConnectionTestResult> {
         let node = self.node("local", false).await?;
         let fetch_proxy_url = self.local_fetch_proxy(&node).await?;
         let response = node
@@ -2103,7 +2124,7 @@ impl Core {
             .request(
                 "runtime.testMcpServer",
                 json!({
-                    "name": input.name, "config": config, "configPath": self.mcp_settings.path,
+                    "name": name, "config": config, "configPath": self.mcp_settings.path,
                     "fetchProxyUrl": fetch_proxy_url,
                 }),
             )
@@ -2446,18 +2467,18 @@ impl Core {
         let mut s = self.db.get(Sessions, id)?;
         expected.check(&s)?;
         let host = field(&s, "nodeHost")?.to_owned();
-        let read_only = s["sessionKind"] == "side_chat";
+        let side_chat = s["sessionKind"] == "side_chat";
         let lifecycle = self.lock(format!("node/{host}"));
         let runtime_global_agents_gen = self.runtime_global_agents_gen.load(Ordering::Acquire);
         let runtime_skills_gen =
             (host == "local").then(|| self.runtime_skills_gen.load(Ordering::Acquire));
         let runtime_mcp_gen =
-            (host == "local" && !read_only).then(|| self.runtime_mcp_gen.load(Ordering::Acquire));
+            (host == "local").then(|| self.runtime_mcp_gen.load(Ordering::Acquire));
         let mut refresh_turn = turn.cloned();
         let (node, _connected, contents) = loop {
             self.close_archived_binding(id).await?;
             let node = self
-                .node_unless_cancelled(&host, read_only, false, stop)
+                .node_unless_cancelled(&host, side_chat, false, stop)
                 .await?;
             let _connected = tokio::select! { biased;
                 _ = stop.cancelled() => bail!("Delegation aborted"),
@@ -2466,8 +2487,8 @@ impl Core {
             ensure!(
                 self.nodes
                     .lock()
-                    .get(&(host.clone(), read_only))
-                    .is_some_and(|n| Arc::ptr_eq(n, &node) && n.read_only == read_only),
+                    .get(&(host.clone(), side_chat))
+                    .is_some_and(|n| Arc::ptr_eq(n, &node) && n.side_chat == side_chat),
                 "session disconnected"
             );
             let (contents, cached_policy) = {
@@ -2477,7 +2498,7 @@ impl Core {
                 let mut bindings = self.bindings.lock();
                 let Some(b) = bindings
                     .get_mut(id)
-                    .filter(|b| b.generation == node.generation && b.read_only == read_only)
+                    .filter(|b| b.generation == node.generation && b.side_chat == side_chat)
                 else {
                     break (node, _connected, contents);
                 };
@@ -2548,7 +2569,7 @@ impl Core {
                 |row| {
                     expected.check(row)?;
                     ensure!(
-                        (row["sessionKind"] == "side_chat") == read_only,
+                        (row["sessionKind"] == "side_chat") == side_chat,
                         "Session role changed; reload before sending"
                     );
                     Ok(())
@@ -2595,6 +2616,7 @@ impl Core {
                 );
             }
         }
+        let runtime_project_prompt_gen = self.project_prompt_gen(project);
         let project_record = self.db.get(Projects, project)?;
         let (model, thinking) = self.effective_settings(&s, &project_record)?;
         let custom_gateway = stop
@@ -2613,16 +2635,14 @@ impl Core {
             "effectiveModel": model, "effectiveThinkingLevel": thinking,
         });
         if host == "local" {
-            let plugins = crate::plugins::contributions(&self.root);
+            let plugins = crate::plugins::contributions(&self.root, true);
             params["skillsConfig"] = json!(self
                 .skills_settings
                 .session_skills_config(plugins.skill_dirs)?);
-            if !read_only {
-                params["mcpConfig"] = json!(SessionMcpConfig {
-                    plugin_sources: plugins.mcp_sources,
-                    config_path: Some(self.mcp_settings.path.to_string_lossy().into_owned())
-                });
-            }
+            params["mcpConfig"] = json!(SessionMcpConfig {
+                plugin_sources: plugins.mcp_sources,
+                config_path: Some(self.mcp_settings.path.to_string_lossy().into_owned())
+            });
         } else {
             // The SSH agent cannot read the desktop's Pi profile.
             match global_agents::read(&self.global_agents_path()) {
@@ -2633,13 +2653,13 @@ impl Core {
                 _ => {}
             }
         }
-        let runtime_web_search_gen = (!read_only).then(|| {
+        let runtime_web_search_gen = {
             let settings = self.settings.lock();
             if let Some(provider) = settings.web_search_provider {
                 params["webSearchProvider"] = json!(provider);
             }
-            self.runtime_web_search_gen.load(Ordering::Acquire)
-        });
+            Some(self.runtime_web_search_gen.load(Ordering::Acquire))
+        };
         if !s["role"].is_null() {
             let capabilities = node.peer.request("runtime.ping", json!({})).await?;
             ensure!(
@@ -2648,18 +2668,16 @@ impl Core {
             );
         }
         let roles = crate::roles::catalog(&self.root);
-        if !roles.is_empty() && !read_only {
+        if !roles.is_empty() {
             params["context"]["roles"] = json!(roles);
         }
-        let initial_side_context = if read_only {
-            // Older agents accept the folder/project scope but expose native write tools.
+        let initial_side_context = if side_chat {
             let capabilities = node.peer.request("runtime.ping", json!({})).await?;
             ensure!(
-                capabilities["sideChat"] == true,
-                "Update marisa-agent to use read-only Side Chats"
+                capabilities["sideChatTools"] == true,
+                "Update marisa-agent to use Side Chat tools"
             );
             let ctx = self.parent_transcript(&s)?;
-            params["readOnly"] = json!(true);
             params["mainSessionContext"] = json!(&ctx);
             Some(ctx)
         } else {
@@ -2670,6 +2688,7 @@ impl Core {
             id.into(),
             Binding {
                 owner: Arc::downgrade(self),
+                runtime_project_prompt_gen,
                 runtime_global_agents_gen,
                 runtime_mcp_gen,
                 runtime_web_search_gen,
@@ -2678,7 +2697,7 @@ impl Core {
                 history_digest: HistoryDigest::new(&contents),
                 retiring: false,
                 retire_error: false,
-                read_only,
+                side_chat,
                 supports_context_usage: node.supports_context_usage,
                 generation: node.generation.clone(),
                 project: project.into(),
@@ -2955,7 +2974,7 @@ impl Core {
         ensure!(
             expected
                 .kind
-                .is_none_or(|kind| (kind == SessionKind::SideChat) == n.read_only),
+                .is_none_or(|kind| (kind == SessionKind::SideChat) == n.side_chat),
             "Session role changed; reload before sending"
         );
         let session_lock = self.lock(format!("session/{id}"));
@@ -2986,7 +3005,8 @@ impl Core {
                 .messages(id)?
                 .iter()
                 .any(|m| m.role == ChatMessageViewRole::User);
-        let auto_title = side_chat
+        let auto_title = mail.is_none()
+            && side_chat
             && session["title"]
                 .as_str()
                 .is_some_and(|t| t.trim().is_empty() || t == "Side Chat")
@@ -3011,7 +3031,7 @@ impl Core {
             let binding = bindings
                 .get_mut(id)
                 .filter(|b| {
-                    !b.retiring && b.generation == n.generation && b.read_only == n.read_only
+                    !b.retiring && b.generation == n.generation && b.side_chat == n.side_chat
                 })
                 .context("session disconnected")?;
             let already_running = binding.busy;
@@ -3108,11 +3128,11 @@ impl Core {
             if self
                 .nodes
                 .lock()
-                .get(&(host.into(), n.read_only))
+                .get(&(host.into(), n.side_chat))
                 .is_some_and(|current| Arc::ptr_eq(current, &n))
             {
                 if !n.peer.alive() {
-                    self.stop_peer_and_dependents(host, n.read_only, NodeStop::Disconnected)
+                    self.stop_peer_and_dependents(host, n.side_chat, NodeStop::Disconnected)
                         .await?;
                 } else {
                     {
@@ -3429,7 +3449,7 @@ impl Core {
     ) -> Result<ApprovalMode> {
         let mut mode = self.own_approval_mode(session, requested, false)?;
         if let Some(parent) = session["parentSessionId"].as_str() {
-            for ancestor in self.db.lineage(parent)? {
+            for ancestor in self.db.policy_lineage(parent)? {
                 let record = self.db.get(Sessions, &ancestor)?;
                 // A failed relaxation leaves the ancestor's confirmed effective
                 // mode authoritative, even if its requested minimum was lower.
@@ -3513,7 +3533,7 @@ impl Core {
             .context("Session disconnected")?;
         ensure!(!b.retiring, "Runtime retirement unconfirmed");
         let current = turn.is_some()
-            && b.read_only == (row["sessionKind"] == "side_chat")
+            && b.side_chat == (row["sessionKind"] == "side_chat")
             && b.history_digest.matches(&self.history.contents(id)?);
         b.retiring = !current;
         Ok(current)
@@ -3533,7 +3553,7 @@ impl Core {
         if self
             .nodes
             .lock()
-            .get(&(host.to_owned(), node.read_only))
+            .get(&(host.to_owned(), node.side_chat))
             .is_none_or(|n| n.generation != node.generation)
         {
             return Ok(());
@@ -4265,13 +4285,13 @@ impl Core {
     }
 
     fn restore_preserved_sessions<'a>(&self, ids: impl IntoIterator<Item = &'a (String, bool)>) {
-        for (id, read_only) in ids {
+        for (id, side_chat) in ids {
             // A different instance may already be using the preserved session.
             let Ok(Some(_lock)) = self.db.try_turn_lock(id) else {
                 continue;
             };
             if self.db.get(Sessions, id).is_ok_and(|s| {
-                (s["sessionKind"] == "side_chat") == *read_only
+                (s["sessionKind"] == "side_chat") == *side_chat
                     && matches!(
                         s["status"].as_str(),
                         Some(
@@ -4344,7 +4364,7 @@ impl Core {
             let _cleanup = cleanup.lock().await;
             if let Some(b) = self.bindings.lock().get_mut(child) {
                 b.closing = true;
-                closed.push((child.clone(), b.read_only));
+                closed.push((child.clone(), b.side_chat));
             }
             self.cancel_pending(child, "Session closing");
             if let Some(n) = self.bound_node(child) {
@@ -4367,7 +4387,7 @@ impl Core {
                     {
                         Box::pin(self.stop_peer_and_dependents(
                             host,
-                            n.read_only,
+                            n.side_chat,
                             NodeStop::Requested,
                         ))
                         .await?;
@@ -4403,6 +4423,7 @@ impl Core {
             }
         }
         if deleted && matches!(table, Projects) {
+            self.channels.lock().remove_project(id);
             if let Err(error) = self.memory.remove_project(id) {
                 log::warn!("Could not remove deleted project memory {id}: {error}");
             }
@@ -6499,10 +6520,6 @@ impl Core {
         }
         let payload = serde_json::to_value(&event.payload)?;
         let kind = field(&payload, "kind")?;
-        ensure!(
-            s["sessionKind"] != "side_chat" || kind != "todo_updated",
-            "Side Chat is read-only"
-        );
         if matches!(
             kind,
             "message_persisted"
@@ -6646,7 +6663,7 @@ impl Core {
             *status == SessionStatus::Idle && turn_id.is_none() && b.turn_lock.is_none();
         let Some((session, restored)) =
             self.db
-                .runtime_status(id, status, b.read_only, opening_idle)?
+                .runtime_status(id, status, b.side_chat, opening_idle)?
         else {
             // The stale peer must stop if it started a turn under its old role.
             ensure!(*status != SessionStatus::Running, "Session role changed");
@@ -6744,34 +6761,7 @@ impl Core {
         }
     }
 
-    async fn callback(
-        self: &Arc<Self>,
-        gen: &str,
-        read_only: bool,
-        m: &str,
-        mut p: Value,
-    ) -> Result<Value> {
-        if read_only && m.starts_with("host.") {
-            ensure!(
-                matches!(
-                    m,
-                    "host.docs.read"
-                        | "host.project.get"
-                        | "host.folder.list"
-                        | "host.folder.get"
-                        | "host.server.list"
-                        | "host.server.get"
-                        | "host.session.list"
-                        | "host.session.read"
-                        | "host.task.list"
-                        | "host.task.get"
-                        | "host.memory.list"
-                        | "host.memory.search"
-                        | "host.memory.read"
-                ),
-                "Side Chat is read-only"
-            );
-        }
+    async fn callback(self: &Arc<Self>, gen: &str, m: &str, mut p: Value) -> Result<Value> {
         if matches!(
             m,
             "host.subagent.create"
@@ -6783,7 +6773,6 @@ impl Core {
             self.ensure_accepting_work()?;
         }
         if m == "event.fileWrite" {
-            ensure!(!read_only, "read only session");
             let s = self.owned(gen, field(&p, "sessionId")?)?;
             let folder = self.folder(field(&s, "folderId")?)?;
             self.note_write(
@@ -6800,7 +6789,6 @@ impl Core {
         if m == "host.question.request" {
             let mut q: AskUserQuestionRequest = serde_json::from_value(p["request"].clone())?;
             let s = self.owned(gen, &q.session_id)?;
-            ensure!(s["sessionKind"] != "side_chat", "Side Chat is read-only");
             q.root_session_id = self.db.root_session_id(&q.session_id)?;
             q.node_host = field(&s, "nodeHost")?.into();
             q.session_title = s["title"].as_str().map(str::to_owned);
@@ -6847,13 +6835,6 @@ impl Core {
         }
         if m == "host.approval.request" {
             let mut a: ApprovalRequest = serde_json::from_value(p["request"].clone())?;
-            let s = self.owned(gen, &a.session_id)?;
-            if s["sessionKind"] == "side_chat" {
-                return Ok(
-                    json!({"requestId":a.id, "approved":false, "reason":"Side Chat is read-only"}),
-                );
-            }
-            a.root_session_id = self.db.root_session_id(&a.session_id)?;
             let (tx, rx) = oneshot::channel();
             let s = {
                 let policy = self.lock(format!("approval-policy/{}", a.session_id));
@@ -6862,6 +6843,7 @@ impl Core {
                 let deleting = self.deleting_container.lock();
                 let _gate = self.input_gate.lock();
                 let s = self.owned(gen, &a.session_id)?;
+                a.root_session_id = self.db.root_session_id(&a.session_id)?;
                 ensure!(s["status"] != "paused", "Session paused");
                 let mut pending = self.approvals.lock();
                 let turn_id = self.input_turn(gen, &a.session_id, p["turnId"].as_u64())?;
@@ -6941,13 +6923,11 @@ impl Core {
         );
         let project = project.as_str();
         if matches!(m, "host.memory.write" | "host.memory.edit") {
-            if let Some(id) = p["sessionId"].as_str() {
-                let s = self.owned(gen, id)?;
-                ensure!(
-                    s["projectId"] == project && s["sessionKind"] != "side_chat",
-                    "Invalid session for memory mutation (Side Chat is read-only)"
-                );
-            }
+            let session = self.owned(gen, field(&p, "sessionId")?)?;
+            ensure!(
+                session["projectId"] == project,
+                "Invalid session for memory mutation"
+            );
         }
         let find = |rows: Vec<Value>, key: &str, alias: &str| {
             rows.into_iter().find(|v| v["id"] == key || v[alias] == key)
@@ -6956,28 +6936,19 @@ impl Core {
             "host.im.send" => {
                 let sid = field(&p, "sessionId")?;
                 let s = self.owned(gen, sid)?;
-                ensure!(
-                    s["projectId"] == project && s["sessionKind"] != "side_chat",
-                    "Invalid IM session"
-                );
+                ensure!(s["projectId"] == project, "Invalid IM session");
                 self.im_send(&p, sid).await?
             }
             "host.artifact" => {
                 let sid = field(&p, "sessionId")?;
                 let s = self.owned(gen, sid)?;
-                ensure!(
-                    s["projectId"] == project && s["sessionKind"] != "side_chat",
-                    "Invalid session"
-                );
+                ensure!(s["projectId"] == project, "Invalid session");
                 self.artifacts(&p)?
             }
             "host.background" => self.runtime_job(gen, &p).await?,
             "host.web.fetch" => {
                 let s = self.owned(gen, field(&p, "sessionId")?)?;
-                ensure!(
-                    s["projectId"] == project && s["sessionKind"] != "side_chat",
-                    "invalid session"
-                );
+                ensure!(s["projectId"] == project, "invalid session");
                 let config = self.settings.lock().clone();
                 tokio::time::timeout(
                     Duration::from_secs(30),
@@ -7042,10 +7013,6 @@ impl Core {
                 let sid = field(&p, "sessionId")?.to_owned();
                 let session = self.owned(gen, &sid)?;
                 ensure!(session["projectId"] == project, "foreign session");
-                ensure!(
-                    session["sessionKind"] != "side_chat",
-                    "Side Chat is read-only"
-                );
                 if m == "host.task.create" {
                     p.as_object_mut().unwrap().remove("sessionId");
                     json!({"task":self.task(None,&p,Some(&sid))?})
@@ -7265,14 +7232,14 @@ pub(super) mod tests {
     pub(super) fn attach_role(
         core: &Arc<Core>,
         host: &str,
-        read_only: bool,
+        side_chat: bool,
     ) -> (Peer, mpsc::UnboundedReceiver<(String, Value)>) {
-        attach_role_with_abort(core, host, read_only, || std::future::ready(Ok(true)))
+        attach_role_with_abort(core, host, side_chat, || std::future::ready(Ok(true)))
     }
     fn attach_role_with_abort<F>(
         core: &Arc<Core>,
         host: &str,
-        read_only: bool,
+        side_chat: bool,
         abort_reply: impl Fn() -> F + Send + Sync + 'static,
     ) -> (Peer, mpsc::UnboundedReceiver<(String, Value)>)
     where
@@ -7283,14 +7250,14 @@ pub(super) mod tests {
         let peer = attach_role_with_timeout(
             core,
             host,
-            read_only,
+            side_chat,
             Arc::new(move |m, p| {
                 let tx = tx.clone();
                 let abort_reply = abort_reply.clone();
                 async move {
                     tx.send((m.clone(), p.clone()))?;
                     Ok(match m.as_str() {
-                        "runtime.ping" => json!({"sideChat":true}),
+                        "runtime.ping" => json!({"sideChatTools":true}),
                         "session.open" => json!({"sessionId":p["session"]["id"],"model":null}),
                         "session.prompt" | "session.teamMessage" | "session.steer" => {
                             json!({"accepted":true})
@@ -7325,19 +7292,18 @@ pub(super) mod tests {
     pub(super) fn attach_role_with_timeout(
         core: &Arc<Core>,
         host: &str,
-        read_only: bool,
+        side_chat: bool,
         handler: Handler,
         timeout: Duration,
     ) -> Peer {
         let (desktop, runtime) = tokio::io::duplex(131072);
         let (r, w) = tokio::io::split(desktop);
         let generation = db::id();
-        let peer =
-            Peer::spawn_with_timeout(r, w, core.handler(generation.clone(), read_only), timeout);
+        let peer = Peer::spawn_with_timeout(r, w, core.handler(generation.clone()), timeout);
         core.nodes.lock().insert(
-            (host.into(), read_only),
+            (host.into(), side_chat),
             Arc::new(Node {
-                read_only,
+                side_chat,
                 supports_session_title: false,
                 supports_context_usage: false,
                 remote_channel: None,
@@ -7438,8 +7404,8 @@ pub(super) mod tests {
             Arc::new(|_, _| Ok(())),
         )?;
         let other = Db::open(&root.path().join("marisa.db"))?;
-        let (_writable, mut writes) = attach(&core, "local");
-        let (_readonly, mut reads) = attach_role(&core, "local", true);
+        let (_main, mut main_calls) = attach(&core, "local");
+        let (_side, mut side_calls) = attach_role(&core, "local", true);
         let project = core
             .db
             .project(None, &json!({"name":"p"}), &ApprovalMode::Auto)?;
@@ -7478,7 +7444,7 @@ pub(super) mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("Session role changed"));
-            assert!(writes.try_recv().is_err() && reads.try_recv().is_err());
+            assert!(main_calls.try_recv().is_err() && side_calls.try_recv().is_err());
             assert_eq!(other.get(Sessions, id)?["status"], "idle");
         }
         Ok(())
@@ -7591,7 +7557,7 @@ pub(super) mod tests {
                     let confirm = confirm.clone();
                     async move {
                         Ok(match method.as_str() {
-                            "runtime.ping" => json!({"sideChat":true}),
+                            "runtime.ping" => json!({"sideChatTools":true}),
                             "session.open" => json!({"sessionId":params["session"]["id"]}),
                             "session.prompt" => return std::future::pending().await,
                             "session.close" => {
@@ -7698,6 +7664,47 @@ pub(super) mod tests {
         );
         core.open(active_id).await?;
         assert_eq!(calls.try_recv()?.0, "session.open");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_prompt_refreshes_only_its_own_sessions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let session = remote_child_fixture(&core)?;
+        let project = field(&session, "projectId")?;
+        let id = field(&session, "id")?;
+        let other = core
+            .db
+            .project(None, &json!({"name":"Other"}), &ApprovalMode::Auto)?;
+        let other_session = core
+            .db
+            .session(&json!({"scope":"project","projectId":other["id"]}), None)?;
+        let other_id = field(&other_session, "id")?;
+        let (_node, mut calls) = attach(&core, "local");
+        core.open(other_id).await?;
+        assert_eq!(calls.try_recv()?.0, "session.open");
+        core.open(id).await?;
+        assert_eq!(calls.try_recv()?.0, "session.open");
+        for prompt in ["Project instructions", ""] {
+            core.db.project(
+                Some(project),
+                &json!({"systemPrompt":prompt}),
+                &ApprovalMode::Auto,
+            )?;
+            core.project_prompt_changed(project);
+            let close = tokio::time::timeout(Duration::from_secs(2), calls.recv()).await?;
+            assert_eq!(
+                close,
+                Some(("session.close".into(), json!({"sessionId":id})))
+            );
+            core.open(id).await?;
+            let (method, open) = calls.try_recv()?;
+            assert_eq!(method, "session.open");
+            assert_eq!(open["context"]["project"]["systemPrompt"], prompt);
+            core.open(other_id).await?;
+            assert!(calls.try_recv().is_err());
+        }
         Ok(())
     }
 
@@ -7904,7 +7911,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn local_side_chat_refreshes_skills_and_ignores_mcp_changes() -> Result<()> {
+    async fn local_side_chat_refreshes_skills_and_mcp_changes() -> Result<()> {
         use crate::commands::{self, App};
         let root = tempfile::tempdir()?;
         let core = shared_instance(root.path())?;
@@ -7919,8 +7926,16 @@ pub(super) mod tests {
         assert_eq!(calls.try_recv()?.0, "runtime.ping");
         assert_eq!(calls.try_recv()?.1["skillsConfig"]["skills"], json!([]));
         core.emit_state_changed(StateChangeScope::Mcp, None);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                .await?
+                .unwrap()
+                .0,
+            "session.close"
+        );
         core.open(id).await?;
-        assert!(calls.try_recv().is_err());
+        assert_eq!(calls.try_recv()?.0, "runtime.ping");
+        assert!(calls.try_recv()?.1["mcpConfig"].is_object());
         let item = commands::create_skill(App(&core), serde_json::from_value(
             json!({"name":"fixture","description":"test","body":"body","disableModelInvocation":true}))?)
             .await.map_err(|e| e.0)?;
@@ -7940,7 +7955,14 @@ pub(super) mod tests {
             open["skillsConfig"]["skills"][0]["disableModelInvocation"],
             true
         );
-        assert!(open.get("mcpConfig").is_none());
+        assert!(open["mcpConfig"].is_object());
+        core.prompt(id, "/fixture run it", None, ExpectedRole::observed(&chat))
+            .await?;
+        let (method, prompt) = calls.try_recv()?;
+        assert_eq!(method, "session.prompt");
+        let text = field(&prompt, "text")?;
+        assert!(text.starts_with(r#"<skill name="fixture""#));
+        assert!(text.ends_with("body\n</skill>\n\nrun it"));
         Ok(())
     }
 
@@ -8000,7 +8022,7 @@ pub(super) mod tests {
         assert_eq!(side_calls.try_recv()?.0, "runtime.ping");
         let side = side_calls.try_recv()?.1;
         assert_eq!(side["skillsConfig"], open["skillsConfig"]);
-        assert!(side.get("mcpConfig").is_none());
+        assert_eq!(side["mcpConfig"], open["mcpConfig"]);
         let mut request = json!({"projectId": parent["projectId"]});
         assert_eq!(
             side_peer.request("host.docs.read", request.clone()).await?["topic"],
@@ -8064,7 +8086,8 @@ pub(super) mod tests {
                     exec sleep 30
                 "#,
                     "runtime",
-                    &json!({"jsonrpc":"2.0","id":"host-1","result":{"sideChat":true}}).to_string(),
+                    &json!({"jsonrpc":"2.0","id":"host-1","result":{"sideChatTools":true}})
+                        .to_string(),
                     &json!({"jsonrpc":"2.0","id":"host-2","result":{"sessionId":id}}).to_string(),
                 ])
                 .stdin(std::process::Stdio::piped())
@@ -8075,7 +8098,7 @@ pub(super) mod tests {
             let peer = Peer::spawn_with_timeout(
                 child.stdout.take().unwrap(),
                 child.stdin.take().unwrap(),
-                owner.handler(generation.clone(), true),
+                owner.handler(generation.clone()),
                 Duration::from_millis(250),
             );
             let disconnected = peer.closed();
@@ -8085,7 +8108,7 @@ pub(super) mod tests {
                 Arc::new(Node {
                     generation,
                     peer,
-                    read_only: true,
+                    side_chat: true,
                     supports_session_title: false,
                     supports_context_usage: false,
                     remote: None,
@@ -8636,7 +8659,7 @@ pub(super) mod tests {
                     let other = other.clone();
                     async move {
                         Ok(match method.as_str() {
-                            "runtime.ping" => json!({"sideChat":true}),
+                            "runtime.ping" => json!({"sideChatTools":true}),
                             "session.open" => json!({"sessionId":params["session"]["id"]}),
                             "session.close" => {
                                 other
@@ -8745,7 +8768,7 @@ pub(super) mod tests {
         other
             .promote_side_chat(id, Some("Independent".into()))
             .await?;
-        // A late close from the old read-only runtime must preserve the new role's status.
+        // A late close from the old Side Chat runtime must preserve the new role's status.
         let gen = core.live_node(id).unwrap().generation.clone();
         core.incoming(
             &gen,
@@ -8868,7 +8891,7 @@ pub(super) mod tests {
         let (_, open) = calls.try_recv()?;
         assert_eq!(open["mainSessionContext"], "User: original");
         assert_eq!(open["initialJsonlLines"], json!([]));
-        assert_eq!(open["readOnly"], true);
+        assert!(open.get("readOnly").is_none());
         assert_eq!(open["rootSessionId"], id.as_str());
         assert_eq!(side.parent_session_id.as_deref(), Some(main_id));
         assert!(core
@@ -8924,22 +8947,24 @@ pub(super) mod tests {
         assert_eq!(core.history.messages(id)?.len(), 1);
         assert_eq!(core.history.messages(main_id)?.len(), 2);
 
-        let args = json!({"projectId":pid,"sessionId":id,"parentSessionId":id,"path":"blocked.md","content":"blocked"});
-        for method in [
-            "host.task.create",
-            "host.task.update",
+        let task = peer
+            .request(
+                "host.task.create",
+                json!({"projectId":pid,"sessionId":id,"title":"Side task"}),
+            )
+            .await?["task"]
+            .clone();
+        let updated = peer.request("host.task.update",
+            json!({"projectId":pid,"sessionId":id,"taskIdOrKey":task["id"],"patch":{"status":"done"}})).await?;
+        assert_eq!(updated["task"]["status"], "done");
+        peer.request(
             "host.memory.write",
-            "host.memory.edit",
-            "host.subagent.create",
-            "host.subagent.list",
-        ] {
-            assert!(peer
-                .request(method, args.clone())
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("read-only"));
-        }
+            json!({"projectId":pid,"sessionId":id,"path":"side.md","content":"before"}),
+        )
+        .await?;
+        peer.request("host.memory.edit",
+            json!({"projectId":pid,"sessionId":id,"path":"side.md","oldText":"before","newText":"after"})).await?;
+        assert_eq!(core.memory.read(pid, "side.md")?.as_deref(), Some("after"));
         assert!(peer
             .request(
                 "host.memory.write",
@@ -8948,18 +8973,41 @@ pub(super) mod tests {
             .await
             .is_err());
         assert!(core.memory.read(pid, "blocked.md")?.is_none());
-        let approval = peer.request("host.approval.request",json!({"request":{"id":"denied","sessionId":id,"rootSessionId":id,
-            "toolCallId":"call","toolName":"edit","args":{},"cwd":"/","nodeHost":"local","source":"ask_mode","createdAt":"now"}})).await;
-        assert!(approval.unwrap_err().to_string().contains("read-only"));
-        assert!(core.approval_list().is_empty());
-        let question = peer
+        peer.request(
+            "event.session",
+            json!({"sessionId":id,"rootSessionId":id,"timestamp":"now",
+            "payload":{"kind":"status_changed","status":"running","turnId":1}}),
+        )
+        .await?;
+        let approval = peer
             .request(
-                "host.question.request",
-                json!({"request":{"id":"denied","sessionId":id,"rootSessionId":id,
-            "toolCallId":"call","cwd":"/","nodeHost":"local","questions":[],"createdAt":"now"}}),
+                "host.approval.request",
+                approval_params(id, "auto", "ask_mode"),
             )
-            .await;
-        assert!(question.unwrap_err().to_string().contains("read-only"));
+            .await?;
+        assert_eq!(approval["approved"], true);
+        assert!(core.approval_list().is_empty());
+        let question = peer.request(
+            "host.question.request",
+            json!({"turnId":1,"request":{"id":"q","sessionId":id,"rootSessionId":main_id,
+            "toolCallId":"call","cwd":"/","nodeHost":"local","questions":[],"createdAt":"now"}}),
+        );
+        tokio::pin!(question);
+        tokio::select! {
+            ready = tokio::time::timeout(Duration::from_secs(2), async {
+                while core.question_list().is_empty() { tokio::task::yield_now().await; }
+            }) => ready.context("Side Chat question did not reach the host")?,
+            result = &mut question => panic!("unexpected question response: {result:?}"),
+        }
+        assert_eq!(core.question_list()[0].root_session_id, *id);
+        assert!(core.respond_question(AskUserQuestionResponse {
+            request_id: "q".into(),
+            answers: vec![],
+            unanswered: None,
+            cancelled: false,
+            global_note: None,
+        })?);
+        assert_eq!(question.await?["requestId"], "q");
         assert!(peer
             .request("host.project.get", json!({"projectId":pid}))
             .await
@@ -8976,7 +9024,7 @@ pub(super) mod tests {
             .await
             .unwrap_err()
             .to_string()
-            .contains("read-only"));
+            .contains("not bound"));
         assert!(core.memory.read(pid, "standard.md")?.is_none());
         standard.request("host.memory.write", write).await?;
         assert_eq!(core.memory.read(pid, "standard.md")?.as_deref(), Some("ok"));
@@ -8997,6 +9045,28 @@ pub(super) mod tests {
         assert_eq!(core.db.get(Sessions, id)?["title"], "first side question");
         assert!(core.abort(id).await?);
         calls.try_recv()?;
+        let job = peer
+            .request(
+                "host.background",
+                json!({
+                    "projectId":pid,"sessionId":id,"action":"start","tool":"grep",
+                    "label":"background search","wakeOnExit":false
+                }),
+            )
+            .await?;
+        assert!(core
+            .promote_side_chat(id, None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("后台任务"));
+        peer.request(
+            "host.background",
+            json!({
+                "projectId":pid,"sessionId":id,"action":"finish","id":job["id"],"state":"completed"
+            }),
+        )
+        .await?;
         let promoted = core.promote_side_chat(id, Some("Formal".into())).await?;
         assert_eq!(calls.try_recv()?.0, "session.close");
         assert_eq!(promoted.session_kind, Some(SessionKind::Standard));
@@ -9037,7 +9107,74 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn side_chat_rejects_an_agent_without_read_only_support_before_open() -> Result<()> {
+    async fn side_chat_delegates_to_its_own_team_under_the_main_approval_policy() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let main = project_session(&core)?;
+        let main_id = field(&main, "id")?;
+        let project = &main["projectId"];
+        core.db.folder(
+            None,
+            &json!({
+                "projectId":project,"alias":"work","locationType":"local","path":root.path()
+            }),
+        )?;
+        core.config(
+            main_id,
+            json!({"model":"test/model","thinkingLevel":"high"}),
+        )
+        .await?;
+        let (peer, _side_calls) = attach_role(&core, "local", true);
+        let (_standard, mut child_calls) = attach(&core, "local");
+        let chat = core
+            .create_side_chat(&CreateSideChatInput {
+                parent_session_id: main_id.into(),
+                title: None,
+                model: None,
+                thinking_level: None,
+            })
+            .await?;
+        let sid = chat.id.as_str();
+        let created = peer.request("host.subagent.create", json!({
+            "projectId":project,"parentSessionId":sid,"folderIdOrAlias":"work","prompt":"inspect"
+        })).await?;
+        let child = field(&created, "subSessionId")?;
+        let (method, open) = tokio::time::timeout(Duration::from_secs(3), child_calls.recv())
+            .await?
+            .context("missing child open")?;
+        assert_eq!(method, "session.open");
+        assert_eq!(open["rootSessionId"], sid);
+        assert_eq!(open["session"]["model"], "test/model");
+        assert_eq!(open["session"]["thinkingLevel"], "high");
+        assert_eq!(core.db.owner_session_id(child)?, main_id);
+        assert_eq!(core.db.subtree(main_id)?, vec![main_id]);
+        assert_eq!(core.db.subtree(sid)?, vec![child, sid]);
+        let members = core.team_members(child)?;
+        let members = members["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        assert!(members
+            .iter()
+            .any(|m| m["id"] == sid && m["parentSessionId"].is_null()));
+        assert!(core
+            .message_teammate(&core.db.get(Sessions, child)?, main_id, "outside")
+            .is_err());
+        core.pause_subagent(child).await?;
+        core.config(main_id, json!({"approvalMode":"ask"})).await?;
+        assert_eq!(core.db.get(Sessions, sid)?["approvalMode"], "ask");
+        assert_eq!(
+            core.config(child, json!({"approvalMode":"auto"})).await?["approvalMode"],
+            "ask"
+        );
+        core.promote_side_chat(sid, None).await?;
+        assert_eq!(core.db.get(Sessions, sid)?["requestedApprovalMode"], "ask");
+        assert_eq!(core.db.owner_session_id(child)?, sid);
+        core.delete_session(main_id).await?;
+        assert_eq!(core.db.root_session_id(child)?, sid);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn side_chat_rejects_a_legacy_agent_before_open() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let core = Core::new(
             tmp.path().into(),
@@ -9051,7 +9188,7 @@ pub(super) mod tests {
             Arc::new(|method, _| {
                 async move {
                     ensure!(method == "runtime.ping", "unexpected {method}");
-                    Ok(json!({"turnIds":true,"agentTools":true}))
+                    Ok(json!({"turnIds":true,"agentTools":true,"sideChat":true}))
                 }
                 .boxed()
             }),
@@ -9345,7 +9482,6 @@ pub(super) mod tests {
         tokio::select! { _ = entered.cancelled() => {}, result = &mut switch => panic!("early config {result:?}") };
         let approval = core.callback(
             &node.generation,
-            false,
             "host.approval.request",
             approval_params(id, "during", "ask_mode"),
         );
@@ -11689,7 +11825,7 @@ pub(super) mod tests {
         });
         while ui.recv().await.context("events closed")?["payload"]["kind"] != "question_required" {}
         let generation = core.bindings.lock()[id].generation.clone();
-        let handler = core.handler(generation, false);
+        let handler = core.handler(generation);
         let delayed_question = handler("host.question.request".into(), question());
         let delayed_approval = handler("host.approval.request".into(), request("delayed"));
         let closing = async {

@@ -28,6 +28,7 @@ import type {
   MemoryFileEntry,
   ModelCatalogItem, CodexLoginRequest, CodexLoginStatus, SubscriptionCli,
   ModelSettings,
+  OpenVikingInput,
   SaveMcpServerInput,
   SaveModelSettingsInput,
   SaveSkillPathsInput,
@@ -306,6 +307,10 @@ export interface TauriCommandMap {
 
   // On-demand Read-only File Preview & Composer Autocomplete
   list_directory: { args: { folderId: string; relativePath?: string }; result: FileEntry[] };
+  read_media_chunk: {
+    args: { folderId: string; relativePath: string; offset: number; sizeBytes: number };
+    result: string;
+  };
   read_file_preview: {
     args: { folderId: string; relativePath: string; maxBytes?: number };
     result: FileContentPreview;
@@ -334,6 +339,8 @@ export interface TauriCommandMap {
   // Skills Management
   get_plugins: { args: Record<string, never>; result: PluginsOverview };
   set_plugin_enabled: { args: { id: string; enabled: boolean }; result: PluginsOverview };
+  save_openviking: { args: { input: OpenVikingInput }; result: PluginsOverview };
+  test_openviking: { args: { input: OpenVikingInput }; result: number };
   get_skills_overview: { args: Record<string, never>; result: SkillsOverview };
   read_skill_content: {
     args: { id: string; relativePath?: string | null };

@@ -263,11 +263,10 @@ impl Core {
     fn require_local_bash_session(&self, gen: &str, session: &Value) -> Result<()> {
         ensure!(
             session["nodeHost"] == "local"
-                && session["sessionKind"] != "side_chat"
                 && self
                     .nodes
                     .lock()
-                    .get(&("local".to_owned(), false))
+                    .get(&("local".to_owned(), session["sessionKind"] == "side_chat"))
                     .is_some_and(|node| node.generation == gen && node.peer.alive()),
             "server_bash is only available from local sessions"
         );

@@ -125,6 +125,11 @@ impl Registry {
             .iter()
             .any(|j| j.state == "running" && j.generation.as_deref() == Some(generation))
     }
+    pub(super) fn running_in_session(&self, session: &str) -> bool {
+        self.0
+            .iter()
+            .any(|job| job.session == session && job.state == "running" && job.generation.is_some())
+    }
     fn stop_where(&mut self, selected: impl Fn(&Job) -> bool) {
         for job in self
             .0
@@ -265,7 +270,7 @@ impl Core {
         let sid = field(p, "sessionId")?;
         let session = self.owned(gen, sid)?;
         ensure!(
-            session["projectId"] == field(p, "projectId")? && session["sessionKind"] != "side_chat",
+            session["projectId"] == field(p, "projectId")?,
             "Foreign session"
         );
         let action = field(p, "action")?;

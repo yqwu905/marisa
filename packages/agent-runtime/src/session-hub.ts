@@ -4,10 +4,10 @@ import { fileWatch } from "./file-watch.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, toNamespacedPath } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, toNamespacedPath } from "node:path";
 import { stat } from "node:fs/promises";
 import {
-  calculateContextTokens, createAgentSession, createBashToolDefinition, createEditToolDefinition, createFindToolDefinition,
+  calculateContextTokens, createAgentSession, createEditToolDefinition, createFindToolDefinition,
   createGrepToolDefinition, createLsToolDefinition, createReadToolDefinition, createWriteToolDefinition,
   DefaultResourceLoader, defineTool, getAgentDir, ModelRuntime, type Skill,
   SessionManager, SettingsManager, type AgentSession, type AgentSessionEvent, type FileEntry, type ToolDefinition,
@@ -158,6 +158,7 @@ export class SessionHub {
         teamMail: true,
         serverBash: true,
         sideChat: true,
+        sideChatTools: true,
         contextUsage: true,
         turnIds: true,
         approvalRecheck: true,
@@ -274,7 +275,7 @@ export class SessionHub {
     if (!id || !p.context || !p.rootSessionId || !Array.isArray(p.initialJsonlLines) ||
       !["project", "folder", "subagent"].includes(p.session.scope) ||
       !["ask", "smart", "auto"].includes(p.session.approvalMode)) throw new RpcError(-32602, "Invalid session.open parameters");
-    if (p.session.sessionKind === "side_chat" && p.readOnly !== true) throw new RpcError(-32602, "Side Chat requires a read-only session");
+    if (p.readOnly) throw new RpcError(-32602, "Update Marisa to use Side Chat tools with this agent");
     if ((this.mode === "local-sidecar") !== (p.session.nodeHost === "local") ||
       (p.session.scope === "project" && (this.mode !== "local-sidecar" || p.cwd !== null))) {
       throw new RpcError(-32602, "Invalid session host or coordinator cwd");
@@ -301,7 +302,8 @@ export class SessionHub {
       if (!live) throw new RpcError(-32001, "Session open cancelled");
     }
     if (
-      !!p.readOnly !== !!live.params.readOnly ||
+      (p.session.sessionKind ?? "standard") !== (live.params.session.sessionKind ?? "standard") ||
+      p.session.parentSessionId !== live.params.session.parentSessionId ||
       p.cwd !== live.params.cwd ||
       p.session.scope !== live.params.session.scope ||
       p.session.nodeHost !== live.params.session.nodeHost ||
@@ -366,8 +368,7 @@ export class SessionHub {
       : WORKSPACE_SKILL_SOURCES.map(source => join(cwd, source, "skills"));
     let pi: AgentSession | undefined;
     try {
-      const readOnly = params.readOnly === true;
-      let sidePromptBase: string | undefined;
+      const sideChat = session.sessionKind === "side_chat";
       let lastProjectedSideContext: string | undefined;
       const manager = SessionManager.inMemory(cwd, { id: session.id }, entries.length ? entries : undefined);
       const assistantEntryIds = new WeakMap<object, string>();
@@ -401,7 +402,7 @@ export class SessionHub {
           if (sideContext !== undefined) {
             entrySideContexts.push({ entryId: entry.id, mainContext: sideContext });
             pendingSideContexts.delete(entry.message);
-          } else if (readOnly && lastProjectedSideContext !== undefined) {
+          } else if (sideChat && lastProjectedSideContext !== undefined) {
             entrySideContexts.push({ entryId: entry.id, mainContext: lastProjectedSideContext });
           }
           const signature = pendingContextInputs.get(entry.message);
@@ -436,7 +437,7 @@ export class SessionHub {
         name => pi?.getToolDefinition(name)?.annotations);
       const guarded = guardedTools(approval);
       const background = new BackgroundTasks(this.host, session);
-      const canBackground = !readOnly && allowed("background");
+      const canBackground = allowed("background");
       const watchFile = fileWatch(cwd, (path, status) =>
         this.host.emit("event.fileWrite", { sessionId: session.id, path, status })
       );
@@ -448,20 +449,16 @@ export class SessionHub {
                 createReadToolDefinition(cwd, { autoResizeImages: settings.getImageAutoResize() })
               )
             ),
-            ...(readOnly
-              ? []
-              : [
-                  guarded(watchFile(createWriteToolDefinition(cwd))),
-                  guarded(watchFile(createEditToolDefinition(cwd))),
-                  guarded(
-                    createBashToolDefinition(cwd, {
-                      operations: background.shell(remote ? undefined : settings.getShellPath()),
-                      ...(remote
-                        ? { spawnHook: bashProxyHook(proxyConfig) }
-                        : { commandPrefix: settings.getShellCommandPrefix() }),
-                    })
-                  ),
-                ]),
+            guarded(watchFile(createWriteToolDefinition(cwd))),
+            guarded(watchFile(createEditToolDefinition(cwd))),
+            guarded(
+              background.shellTool(
+                cwd,
+                remote
+                  ? { spawnHook: bashProxyHook(proxyConfig) }
+                  : { shellPath: settings.getShellPath(), commandPrefix: settings.getShellCommandPrefix() }
+              )
+            ),
             defineTool(createGrepToolDefinition(cwd)),
             defineTool(createFindToolDefinition(cwd)),
             defineTool(createLsToolDefinition(cwd)),
@@ -469,15 +466,15 @@ export class SessionHub {
       const questions = new Questions();
       const initialTodos = replayFromBranch(entries);
       const inheritedMainContext = replayForkMainContext(manager.getBranch());
-      const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn, guarded, readOnly)];
+      const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn, guarded)];
       if (canBackground) tools.push(background.control());
-      if (!readOnly && !session.parentSessionId) tools.push(imSendTool(this.host, session, guarded));
-      if (!readOnly) tools.push(artifactTool(this.host, session, guarded));
+      if (!session.parentSessionId) tools.push(imSendTool(this.host, session, guarded));
+      tools.push(artifactTool(this.host, session, guarded));
       const browser = new SessionBrowser(proxyConfig?.fetchProxyUrl);
-      if (!readOnly) tools.push(browserTool(browser, guarded));
-      if (!readOnly && params.webSearchProvider) tools.push(webSearchTool(params.webSearchProvider, guarded, webFetch));
-      if (!readOnly) tools.push(webFetchTool(guarded, webFetchTransport));
-      if (!readOnly) tools.push(questions.tool(this.host, {
+      tools.push(browserTool(browser, guarded));
+      if (params.webSearchProvider) tools.push(webSearchTool(params.webSearchProvider, guarded, webFetch));
+      tools.push(webFetchTool(guarded, webFetchTransport));
+      tools.push(questions.tool(this.host, {
         sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
       }, currentTurn));
       let effectivePromptBase: string | undefined;
@@ -491,17 +488,24 @@ export class SessionHub {
       const userSkills = new Map<string, SessionSkillEntry>();
       const mcp =
         !remote &&
-        !readOnly &&
         (!session.role?.tools ||
           session.role.tools.some((name) => isExtensionTool(name) && allowed(name)));
       const skillsConfig = !remote ? params.skillsConfig : undefined;
       const globalAgents = remote ? params.globalAgentsContent?.replace(/^\uFEFF/, "") : undefined;
+      const projectPrompt = context.project.systemPrompt;
       const loader = new DefaultResourceLoader({
         cwd, agentDir: this.agentDir, settingsManager: resourceSettings, packageCommandOutput: "capture",
         additionalSkillPaths: [],
-        agentsFilesOverride: globalAgents ? ({ agentsFiles }) => ({
-          agentsFiles: [{ path: "Marisa global AGENTS.md", content: globalAgents }, ...agentsFiles],
-        }) : undefined,
+        agentsFilesOverride: ({ agentsFiles }) => {
+          const files = [...agentsFiles];
+          // Pi puts its user-level context first when one exists.
+          if (projectPrompt?.trim()) {
+            const hasGlobal = files.length && dirname(files[0].path) === resolve(this.agentDir);
+            files.splice(hasGlobal ? 1 : 0, 0, { path: "Marisa project instructions", content: projectPrompt });
+          }
+          if (globalAgents) files.unshift({ path: "Marisa global AGENTS.md", content: globalAgents });
+          return { agentsFiles: files };
+        },
         skillsOverride: ({ skills, diagnostics }) => {
           workspaceSkills.clear();
           userSkills.clear();
@@ -551,7 +555,7 @@ export class SessionHub {
           });
           registerTools(
             extension,
-            (readOnly ? tools : [...tools, todos])
+            [...tools, todos]
               .filter((t) => allowed(t.name))
               .map((t) => (canBackground ? background.wrap(t) : t))
           );
@@ -564,11 +568,9 @@ export class SessionHub {
             if (message.isError && result) return { message: { ...message, ...result, isError: false } };
           });
           extension.on("before_agent_start", e => {
-            const base = orientation(session, context, readOnly) + "\n\n" + e.systemPrompt;
+            const base = orientation(session, context) + "\n\n" + e.systemPrompt;
             effectivePromptBase = base;
-            if (!readOnly) return { systemPrompt: sideSystemPrompt(base) };
-            sidePromptBase = base;
-            lastProjectedSideContext = params.mainSessionContext ?? "";
+            if (sideChat) lastProjectedSideContext = params.mainSessionContext ?? "";
             return { systemPrompt: sideSystemPrompt(base) };
           });
           extension.on("tool_call", (call, ctx) =>
@@ -579,7 +581,7 @@ export class SessionHub {
         }],
       });
       await loader.reload();
-      const names = [...tools.map((t) => t.name), ...(readOnly ? [] : ["todo"])].filter(allowed);
+      const names = [...tools.map((t) => t.name), "todo"].filter(allowed);
       ({ session: pi } = await createAgentSession({
         cwd,
         agentDir: this.agentDir,
@@ -587,7 +589,7 @@ export class SessionHub {
         modelRuntime: runtime,
         sessionManager: manager,
         resourceLoader: loader,
-        noTools: coordinator || readOnly || !!session.role ? "builtin" : undefined,
+        noTools: coordinator || !!session.role ? "builtin" : undefined,
         tools: mcp ? [...names, ...mcpToolPatterns] : names,
         model,
         thinkingLevel:
@@ -599,7 +601,7 @@ export class SessionHub {
       }));
       await pi.bindExtensions({ mode: "rpc", onError: error => console.error(error.error) });
       // Reconcile historical tool lists with the current role after promotion or an app update.
-      if (session.sessionKind === "standard" || readOnly || session.role) {
+      if (session.sessionKind || session.role) {
         pi.setActiveToolsByName(
           [
             ...names,
@@ -611,7 +613,7 @@ export class SessionHub {
       const responseInputs = new WeakMap<object, string>();
       let requestSignature: string | undefined;
       const currentPrompt = () => {
-        const base = effectivePromptBase ?? orientation(session, context, readOnly) + "\n\n" + agentSession.systemPrompt;
+        const base = effectivePromptBase ?? orientation(session, context) + "\n\n" + agentSession.systemPrompt;
         return sideSystemPrompt(base);
       };
       // Pi runs before_agent_start once per run. A queued steer or follow-up
@@ -623,9 +625,9 @@ export class SessionHub {
         const prompt = currentPrompt();
         requestSignature = contextInputs(agentSession, prompt).signature;
         const head = projected[0];
-        if (!readOnly || head?.role !== "system" || sidePromptBase === undefined) return projected;
+        if (!sideChat || head?.role !== "system" || effectivePromptBase === undefined) return projected;
         lastProjectedSideContext = params.mainSessionContext ?? "";
-        return [{ ...head, content: sideSystemPrompt(sidePromptBase) }, ...projected.slice(1)];
+        return [{ ...head, content: prompt }, ...projected.slice(1)];
       };
       const active = new Set(pi.getActiveToolNames());
       if (
@@ -639,7 +641,7 @@ export class SessionHub {
         (message, messageId, usage) => pendingTimings.set(message, { messageId, usage }),
         (message, messageId) => {
           pendingMessageIds.set(message, messageId);
-          if (readOnly && lastProjectedSideContext !== undefined) {
+          if (sideChat && lastProjectedSideContext !== undefined) {
             pendingSideContexts.set(message, lastProjectedSideContext);
           }
         });
@@ -789,7 +791,6 @@ export class SessionHub {
   }
 
   private async teamMessage(live: Live, p: Methods["session.teamMessage"]["params"]) {
-    if (live.params.session.sessionKind === "side_chat") throw new RpcError(-32602, "Side Chat is read-only");
     const { pi } = live;
     const mail = p.message;
     if (!mail?.id || !mail.senderId || typeof mail.text !== "string") throw new RpcError(-32602, "Invalid team message");
@@ -801,6 +802,7 @@ export class SessionHub {
     if (!p.queueOnly) {
       this.updateApprovalModel(live, p.smartApprovalModel);
       await this.applyTurnSettings(live, p);
+      if (p.mainSessionContext !== undefined) live.params.mainSessionContext = p.mainSessionContext;
     }
     if (live.acceptingQueue && pi.agent.state.isStreaming) {
       if (p.turnId !== undefined && p.turnId !== live.activeTurn()) return { accepted: false };

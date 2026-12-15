@@ -121,7 +121,7 @@ export interface PluginMcpSource {
 }
 
 export interface SessionMcpConfig {
-  /** Validated user-installed packages in plugin ID order, local writable sessions only. */
+  /** Validated user-installed packages in plugin ID order, local sessions only. */
   pluginSources?: PluginMcpSource[];
   /** Path to the user mcp.json file. Defaults to <agentDir>/mcp.json when omitted. */
   configPath?: string | null;
@@ -162,7 +162,7 @@ export interface RuntimeRpcMethods {
   };
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; webFetch?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; webFetch?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -199,6 +199,7 @@ export interface RuntimeRpcMethods {
   };
   "session.open": {
     params: {
+      /** Legacy hosts can request read-only access. New agents reject it before opening. */
       readOnly?: boolean;
       emitContextUpdates?: boolean;
       mainSessionContext?: string | null;
@@ -425,12 +426,12 @@ export interface HostCallbackRpcMethods {
     result: { path: string; content: string | null };
   };
   "host.memory.write": {
-    params: { sessionId?: string; serverId?: string; projectId: string; path: string; content: string };
+    params: { sessionId: string; serverId?: string; projectId: string; path: string; content: string };
     result: { path: string; sizeBytes: number };
   };
   "host.memory.edit": {
     params: {
-      sessionId?: string; serverId?: string; projectId: string;
+      sessionId: string; serverId?: string; projectId: string;
       path: string;
       oldText: string;
       newText: string;

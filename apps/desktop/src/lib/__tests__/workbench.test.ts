@@ -22,16 +22,19 @@ it("keeps the role body, case-sensitive MCP name and inheritance when editing to
   expect(() => readPermissions(source.replace("Read, mcp__Example__Query", "[{}]"))).toThrow();
 });
 
-it("groups nested team members by their owner and leaves side chats outside the tree", () => {
+it("shows side chats as separate teams only when they have subagents", () => {
   const rows = [
     { id: "a" },
     { id: "b", parentSessionId: "a" },
     { id: "c", parentSessionId: "b" },
     { id: "side", parentSessionId: "a", sessionKind: "side_chat" },
+    { id: "solo", parentSessionId: "a", sessionKind: "side_chat" },
+    { id: "agent", parentSessionId: "side", scope: "subagent" },
     { id: "d", parentSessionId: "missing" },
   ] as AgentSessionRecord[];
   const teams = teamForest(rows);
-  expect(teams.get("")?.map((s) => s.id)).toEqual(["a", "d"]);
+  expect(teams.get("")?.map((s) => s.id)).toEqual(["a", "side", "d"]);
+  expect(teams.get("side")?.map((s) => s.id)).toEqual(["agent"]);
   expect(teams.get("a")?.map((s) => s.id)).toEqual(["b"]);
   expect(teams.get("b")?.map((s) => s.id)).toEqual(["c"]);
 });

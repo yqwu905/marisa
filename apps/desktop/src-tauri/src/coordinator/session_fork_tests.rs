@@ -504,6 +504,7 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
         side_id.into(),
         Binding {
             owner: Weak::new(),
+            runtime_project_prompt_gen: 0,
             runtime_global_agents_gen: 1,
             runtime_skills_gen: Some(1),
             runtime_mcp_gen: Some(1),
@@ -512,7 +513,7 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
             history_digest: HistoryDigest::new(""),
             retiring: false,
             retire_error: false,
-            read_only: true,
+            side_chat: true,
             supports_context_usage: true,
             latest_live_context: None,
             live_context_seq: 0,

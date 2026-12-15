@@ -29,7 +29,9 @@ export function browserUrl(raw?: string) {
 }
 
 async function launch(proxyUrl?: string | null) {
-  const { chromium } = await import("playwright-core");
+  const playwright = await import("playwright-core");
+  const chromium = playwright.chromium ?? playwright.default?.chromium;
+  if (!chromium) throw new Error("playwright-core 未提供 Chromium 启动器");
   const candidates = [
     process.env.MARISA_BROWSER_PATH,
     chromium.executablePath(),

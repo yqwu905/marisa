@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -74,14 +74,28 @@ try {
     ? target.replace("bun-", "marisa-agent-")
     : "marisa-agent";
   const output = outputBase + exeSuffix;
+  const metafile = join(stage, "bundle.json");
   execFileSync("bun", [
     "build", "--compile", "--no-compile-autoload-bunfig", "--no-compile-autoload-dotenv",
     // The Bun binary uses Bun's own proxy option; undici is only loaded by Node.
     "--external", "undici",
     // Playwright loads this optional adapter only for WebDriver BiDi.
     "--external", "chromium-bidi",
-    "--target=" + target, entry, "--outfile", join(bin, output),
+    "--target=" + target, "--metafile=" + metafile, entry, "--outfile", join(stage, output),
   ], { cwd: root, stdio: "inherit" });
+
+  // The pnpm patch makes Playwright's two startup requires static. A test on
+  // the build host can otherwise silently read both files from node_modules.
+  const { outputs } = JSON.parse(readFileSync(metafile, "utf8"));
+  const bundled = Object.values(outputs).flatMap(file => Object.entries(file.inputs ?? {}))
+    .filter(([, info]) => info.bytesInOutput > 0)
+    .map(([path]) => path.replaceAll("\\", "/"));
+  for (const name of ["package.json", "browsers.json"]) {
+    if (!bundled.some(path => path.endsWith("/playwright-core/" + name))) {
+      throw new Error("Missing bundled playwright-core/" + name + ". Check the playwright-core pnpm patch.");
+    }
+  }
+  renameSync(join(stage, output), join(bin, output));
 } finally {
   rmSync(stage, { recursive: true, force: true });
 }

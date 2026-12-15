@@ -286,6 +286,63 @@ function anthropicStream(tool?: ToolUse | ToolUse[], text = "done", inputTokens 
   return events.map(([type, data]) => "event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n").join("");
 }
 
+it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser between the agent and panel", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-packaged-browser-"));
+  const actions: ToolUse[] = [];
+  const server = createServer(async (req, res) => {
+    if (req.method === "GET") {
+      res.writeHead(200, { "content-type": "text/html" }).end("<title>Fixture</title><h1>Marisa browser</h1>");
+      return;
+    }
+    for await (const _ of req) { /* drain the model request */ }
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(anthropicStream(actions.shift()));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const baseUrl = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  const url = baseUrl + "/page";
+  actions.push(
+    { name: "browser", input: { action: "navigate", url } },
+    { name: "browser", input: { action: "snapshot" } },
+    { name: "browser", input: { action: "screenshot" } },
+  );
+  await writeFile(join(home, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl } } }));
+  await writeFile(join(home, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
+  // Let the sidecar discover an installed browser without MARISA_BROWSER_PATH.
+  const env: Record<string, string> = { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: home };
+  if (process.platform === "win32") {
+    for (const key of ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "SystemRoot", "PATH", "USERPROFILE", "TEMP", "TMP"]) {
+      if (process.env[key]) env[key] = process.env[key];
+    }
+  }
+  const rt = start("local-sidecar", home, env);
+  try {
+    const p = openParams("project");
+    p.session.model = "anthropic/" + model;
+    p.session.approvalMode = "auto";
+    const { sessionId } = await rt.call("session.open", p);
+    await rt.call("session.prompt", { sessionId, text: "Inspect the fixture" });
+    await rt.settled;
+    const results = rt.lines.map(line => JSON.parse(line).message).filter(m => m?.role === "toolResult");
+    expect(results).toMatchObject([
+      { toolName: "browser", isError: false, details: { url, title: "Fixture" } },
+      { toolName: "browser", isError: false, content: [{ text: expect.stringContaining("Marisa browser") }] },
+      { toolName: "browser", isError: false, content: [
+        { type: "text" }, { type: "image", mimeType: "image/jpeg", data: expect.stringMatching(/^\/9j\//) },
+      ] },
+    ]);
+    const preview = await rt.call("session.browser", { sessionId, input: { action: "preview" } });
+    expect(preview).toMatchObject({ url, title: "Fixture", jpeg: expect.stringMatching(/^\/9j\//) });
+    const panelUrl = baseUrl + "/panel";
+    const frame = await rt.call("session.browser", { sessionId, input: { action: "navigate", url: panelUrl } });
+    expect(frame).toMatchObject({ url: panelUrl, title: "Fixture", jpeg: expect.stringMatching(/^\/9j\//) });
+  } finally {
+    await rt.end();
+    server.close();
+    await rm(home, { recursive: true, force: true });
+  }
+}, 45000);
+
 it("applies a model proxy override to a running local Codex session", async () => {
   const home = await mkdtemp(join(tmpdir(), "marisa-codex-proxy-"));
   const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "proxy-account" } };

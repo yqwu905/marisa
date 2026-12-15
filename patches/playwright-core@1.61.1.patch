@@ -1,0 +1,21 @@
+diff --git a/lib/coreBundle.js b/lib/coreBundle.js
+index 7d8468fd89fd4d292eade471c36e757c23cbec44..1a19ef0cabe05fbadf41915a80e689edc330adb7 100644
+--- a/lib/coreBundle.js
++++ b/lib/coreBundle.js
+@@ -10716,7 +10716,7 @@ var init_package = __esm({
+     "use strict";
+     import_path8 = __toESM(require("path"));
+     packageRoot = import_path8.default.join(__dirname, "..");
+-    packageJSON = require(import_path8.default.join(packageRoot, "package.json"));
++    packageJSON = require("../package.json");
+     binPath = import_path8.default.join(packageRoot, "bin");
+   }
+ });
+@@ -29402,6 +29402,6 @@
+         return [...new Set(executables)];
+       }
+     };
+-    registry = new Registry(require(import_path19.default.join(packageRoot, "browsers.json")));
++    registry = new Registry(require("../browsers.json"));
+   }
+ });

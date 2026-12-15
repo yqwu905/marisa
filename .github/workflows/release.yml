@@ -367,6 +367,19 @@ jobs:
           wait "$wix"
           mv "$msi/bundle/msi" "$release/bundle/"
 
+      - name: Verify the installed Windows browser
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $setup = Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis -Filter "*-setup.exe"
+          $dest = Join-Path $env:RUNNER_TEMP "marisa-browser-test"
+          $install = Start-Process -FilePath $setup.FullName -ArgumentList "/S", "/D=$dest" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "NSIS install failed with exit code $($install.ExitCode)" }
+          $env:MARISA_TEST_BINARY = Join-Path $dest "agents\marisa-agent-windows-x64.exe"
+          if (-not (Test-Path -LiteralPath $env:MARISA_TEST_BINARY -PathType Leaf)) { throw "Installed agent missing" }
+          pnpm --filter @marisa/agent-runtime test src/__tests__/sessions.test.ts -t "shares the packaged browser"
+
       - name: Build Tauri installers
         if: runner.os != 'Windows'
         shell: bash

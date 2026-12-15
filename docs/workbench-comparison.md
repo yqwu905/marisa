@@ -89,6 +89,14 @@ Linux 原生窗口另用 [WebKitWebDriver 脚本](../scripts/workbench-native.mj
 xvfb-run --auto-servernum dbus-run-session -- node scripts/workbench-native.mjs
 ```
 
+### 发布验证 · 打包版内置浏览器
+
+[发布流程](../.github/workflows/release.yml) 在 Windows 上静默安装 NSIS 包，用安装目录中的 Agent 和本机测试页检查 `browser` 工具与右面板的 `session.browser` 是否共享页面。各平台构建时都会检查 Playwright 的 `package.json` 和 `browsers.json` 是否已打入单文件。
+
+- [ ] 在安装了 Edge 或 Chrome 的 Windows x64 机器上安装发布包。保持 `MARISA_BROWSER_PATH` 未设置，确认机器上没有构建目录和手工补装的 Playwright。
+- [ ] 从安装目录启动 Marisa，新建本地会话，让 Agent 调用 `browser(action="navigate", url="https://example.com/")`，核对返回的网址和标题。再调用 `snapshot` 和 `screenshot`，确认快照包含页面标题，截图显示页面内容。
+- [ ] 在同一会话的右面板「浏览器」中确认页面一致。输入另一个网址并回车，再让 Agent 调用 `snapshot`，检查新网址和内容。
+
 ## 使用边界
 
 - 工作树隔离工作目录与索引，分支引用与对象库共享。移除树前先保留需要的提交和会话。

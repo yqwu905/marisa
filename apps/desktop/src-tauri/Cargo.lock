@@ -2907,7 +2907,7 @@ dependencies = [
 
 [[package]]
 name = "marisa-desktop"
-version = "0.7.7"
+version = "0.7.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

@@ -14,6 +14,7 @@ import {
 import type {
   AgentSessionRecord,
   ApprovalDecision,
+  ApprovalMode,
   ApprovalRequest,
   AskUserQuestionRequest,
   AskUserQuestionResponse,
@@ -47,6 +48,7 @@ import { FileTreePanel } from "./FileTreePanel";
 import { TerminalDockPanel } from "./TerminalDockPanel";
 import { GitControls } from "./panels/Git";
 import { GitDiffPanel } from "./GitDiffPanel";
+import { isSessionActiveStatus } from "../lib/sessionArchive";
 import { SideChatPanel } from "./SideChatPanel";
 import { SubagentDetailPanel } from "./SubagentDetailPanel";
 
@@ -192,7 +194,7 @@ interface RightPanelShellProps {
   onAbortSideChat: (sessionId: string) => Promise<void>;
   onUpdateSideChatConfig: (
     sessionId: string,
-    patch: { model?: string | null; thinkingLevel?: string | null }
+    patch: { model?: string | null; thinkingLevel?: string | null; approvalMode?: ApprovalMode }
   ) => Promise<void>;
   onDeleteSideChat: (sessionId: string) => Promise<void>;
   onPromoteSideChat: (sessionId: string) => Promise<void>;
@@ -383,11 +385,6 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
               change={(tree) => onAgentView(tree ? "topology" : "list")}
             />
           )}
-          {activePanel === "sidechat" && (
-            <span className="shrink-0 rounded-[4px] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--fg-3)]">
-              只读
-            </span>
-          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
@@ -475,7 +472,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
                 <>
                   <button
                     type="button"
-                    disabled={promotingActiveSideChat}
+                    disabled={promotingActiveSideChat || isSessionActiveStatus(activeSideChat.status)}
                     onClick={() => {
                       const targetId = activeSideChat.id;
                       setPromotingSideChatIds((prev) => {
@@ -494,11 +491,11 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
                           });
                         });
                     }}
-                    title="转正为正式会话"
-                    aria-label="转正为正式会话"
-                    className="orca-icon-btn h-6.5 w-6.5 disabled:cursor-not-allowed disabled:opacity-40"
+                    title="转为正式对话"
+                    className="orca-btn-ghost h-6.5 gap-1 px-1.5 text-[11.5px] disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <ArrowUpRight className="h-3.5 w-3.5" />
+                    转为正式对话
                   </button>
                   <button
                     type="button"
@@ -664,6 +661,14 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
             tasks={tasks}
             sideChats={sideChats}
             activeSideChatId={activeSideChatId}
+            promoting={promotingActiveSideChat}
+            pendingQuestions={pendingQuestions}
+            pendingApprovals={pendingApprovals}
+            onRespondQuestion={onRespondQuestion}
+            onRespondApproval={onRespondApproval}
+            todosBySession={todosBySession}
+            onLoadSessionTodos={onLoadSessionTodos}
+            onSelectSubagent={onSelectSubagent}
             draftsByKey={sideChatDraftsByKey}
             onChangeDraft={onChangeSideChatDraft}
             onTransferDraft={onTransferSideChatDraft}

@@ -513,7 +513,7 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
             history_digest: HistoryDigest::new(""),
             retiring: false,
             retire_error: false,
-            read_only: true,
+            side_chat: true,
             supports_context_usage: true,
             latest_live_context: None,
             live_context_seq: 0,

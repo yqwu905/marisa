@@ -797,6 +797,8 @@ describe("session archive UI rendering", () => {
     const baseProps: React.ComponentProps<typeof ChatPane> = {
       session: archived,
       projectSessions: [archived],
+      onChangeDraft: () => {},
+      onRestoreDraft: () => {},
       recentSessions: [],
       messages: [],
       messagesBySession: {},

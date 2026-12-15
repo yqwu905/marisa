@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-// Keep the installed manual available to every agent, including SSH and read-only sessions.
+// Keep the installed manual available to every agent, including SSH sessions and Side Chats.
 pub fn read(topic: Option<&Value>) -> Result<Value> {
     let topic = match topic {
         None => "index",

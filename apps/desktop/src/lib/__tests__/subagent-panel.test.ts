@@ -667,6 +667,8 @@ describe("ChatPane subagent layout", () => {
 
     const pane = React.createElement(ChatPane, {
         session: mainSession,
+        onChangeDraft: () => {},
+        onRestoreDraft: () => {},
         recentSessions: [mainSession],
         messages: [
           {

@@ -76,6 +76,7 @@ import {
   findOwningStandardSessionId,
   hasActiveWorkInSessionTree,
   isArchivedSession,
+  isSessionActiveStatus,
 } from "./sessionArchive";
 import { computeZonedTimeBucket, parseStrictRfc3339Ms } from "./tokenFormat";
 import { webInvoke, webListenEvent } from "./webClient";
@@ -2062,13 +2063,14 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         scope: parent.scope,
         folderId: parent.folderId,
         parentSessionId: parent.id,
-        linkedTaskId: null,
+        linkedTaskId: parent.linkedTaskId,
+        role: parent.role,
         sessionKind: "side_chat",
         title: input.title?.trim() || "Side Chat",
         model: input.model !== undefined ? input.model : null,
         thinkingLevel:
           input.thinkingLevel !== undefined ? input.thinkingLevel : null,
-        approvalMode: "ask",
+        approvalMode: parent.approvalMode,
         status: "idle",
         nodeHost: parent.nodeHost,
         createdAt: nowIso(),
@@ -2085,12 +2087,20 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       if (s.sessionKind !== "side_chat") {
         throw new Error("Session is not a side chat");
       }
+      if (isSessionActiveStatus(s.status)) throw new Error("Side Chat is busy");
+      const parent = mockState.sessions.find((x) => x.id === s.parentSessionId);
+      if (!parent) throw new Error("Parent session not found");
+      s.model ??= parent.model;
+      s.thinkingLevel ??= parent.thinkingLevel;
+      s.requestedApprovalMode = s.approvalMode;
+      s.status = "idle";
       s.sessionKind = "standard";
       s.parentSessionId = null;
       delete s.archivedAt;
       delete s.archiveRevision;
       if (typeof a.title === "string" && a.title.trim()) {
         s.title = a.title.trim();
+        s.titleSource = "user";
       }
       s.updatedAt = nowIso();
       return { ...s } as TauriCommandMap[K]["result"];
@@ -2384,7 +2394,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         const rootOf = (target: AgentSessionRecord): string => {
           let curr: AgentSessionRecord | undefined = target;
           const seen = new Set<string>([target.id]);
-          while (curr?.parentSessionId && !seen.has(curr.parentSessionId)) {
+          while (curr?.parentSessionId && curr.sessionKind !== "side_chat" && !seen.has(curr.parentSessionId)) {
             seen.add(curr.parentSessionId);
             const next = mockState.sessions.find((x) => x.id === curr!.parentSessionId);
             if (!next) break;

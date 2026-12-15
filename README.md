@@ -14,6 +14,7 @@ Multi-host Pi Agent desktop workbench built with **Tauri v2**, **Rust (`russh` /
 
 ## Agent tools
 
+- Open **Side Chat** or send `/btw /skill-name task` to use tools and enabled skills in a separate conversation with the main transcript as context. Select **转为正式对话** when idle to keep its history and draft as an independent session.
 - Search titles and messages from the left sidebar with `Ctrl/Cmd + Shift + F`. Switch to **项目目录** to filter the project tree.
 - Use the list and topology toggle in **子 Agent** at the top right. Select a node to open its details.
 - In the right panel, **Git** includes changes, branches and worktrees. **文件目录** includes file activity, **记忆** searches project and server notes, and **终端** includes background jobs. **定时任务** and **产物** have their own tabs.
@@ -24,11 +25,11 @@ The [feature guide](docs/agent/workbench.md) covers tool permissions, isolated w
 
 ## Plugins and Agent documentation
 
-Marisa ships with an [OpenViking plugin](docs/agent/plugins.md#内置-openviking). In **设置 → 插件 → OpenViking**, test the default local server at `http://127.0.0.1:1933/mcp` or save your server URL and user API key. Enable the plugin to search, read and save context from writable local sessions.
+Marisa ships with an [OpenViking plugin](docs/agent/plugins.md#内置-openviking). In **设置 → 插件 → OpenViking**, test the default local server at `http://127.0.0.1:1933/mcp` or save your server URL and user API key. Enable the plugin to search, read and save context from local sessions, including Side Chats.
 
 Install a plugin under `~/.marisa/plugins/<id>/`, then enable it in **设置 → 插件**. Each package can provide Skills, MCP servers and IM channels. The [plugin guide](docs/agent/plugins.md) includes a two-file starter and a working MCP tool example.
 
-Agents can call `marisa_docs` to read the manual shipped with the desktop app, including from an SSH session or a read-only Side Chat. The same pages are available in the [Agent manual](docs/agent/index.md).
+Agents can call `marisa_docs` to read the manual shipped with the desktop app, including from an SSH session or a Side Chat. The same pages are available in the [Agent manual](docs/agent/index.md).
 
 ## Development
 

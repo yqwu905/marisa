@@ -57,7 +57,7 @@ fn session(
             history_digest: HistoryDigest::new(""),
             retiring: false,
             retire_error: false,
-            read_only: false,
+            side_chat: false,
             supports_context_usage: true,
             generation: "peer".into(),
             project: id(project).into(),
@@ -647,7 +647,7 @@ async fn stats_write_failures_preserve_history_stream_delivery_and_rpc() -> Resu
         CREATE TRIGGER no_update BEFORE UPDATE ON token_usage_events BEGIN SELECT RAISE(ABORT,'update failed'); END;")?;
     let (desktop, mut runtime) = tokio::io::duplex(8192);
     let (r, w) = tokio::io::split(desktop);
-    let peer = Peer::spawn(r, w, core.handler("peer".into(), false));
+    let peer = Peer::spawn(r, w, core.handler("peer".into()));
     let mut completion = end_params(&session, &old, 200, 100, None);
     completion["payload"]["usage"]["inputTokens"] = json!(u64::MAX);
     for (method, params) in [
@@ -2363,11 +2363,11 @@ async fn config_reply_does_not_overwrite_newer_live_context_arriving_before_resu
         let (desktop, runtime) = tokio::io::duplex(131072);
         let (dr, dw) = tokio::io::split(desktop);
         let generation = db::id();
-        let peer = Peer::spawn(dr, dw, core.handler(generation.clone(), false));
+        let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
         core.nodes.lock().insert(
             ("local".into(), false),
             Arc::new(Node {
-                read_only: false,
+                side_chat: false,
                 supports_session_title: false,
                 supports_context_usage: true,
                 remote_channel: None,
@@ -2526,7 +2526,7 @@ async fn context_snapshot_write_errors_do_not_disconnect_shared_peer() -> Result
         }
         let (desktop, mut runtime) = tokio::io::duplex(8192);
         let (r, w) = tokio::io::split(desktop);
-        let peer = Peer::spawn(r, w, core.handler("peer".into(), false));
+        let peer = Peer::spawn(r, w, core.handler("peer".into()));
         let context_frame = |tokens: i64| {
             json!({
                 "jsonrpc": "2.0",
@@ -2649,11 +2649,11 @@ async fn delayed_stats_read_cannot_overwrite_live_snapshot_after_config_reconcil
     let (desktop, runtime) = tokio::io::duplex(131072);
     let (dr, dw) = tokio::io::split(desktop);
     let generation = db::id();
-    let peer = Peer::spawn(dr, dw, core.handler(generation.clone(), false));
+    let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
     core.nodes.lock().insert(
         ("local".into(), false),
         Arc::new(Node {
-            read_only: false,
+            side_chat: false,
             supports_session_title: false,
             supports_context_usage: true,
             remote_channel: None,
@@ -2809,11 +2809,11 @@ async fn unsequenced_old_model_event_in_flight_does_not_suppress_new_model_confi
     let (desktop, runtime) = tokio::io::duplex(131072);
     let (dr, dw) = tokio::io::split(desktop);
     let generation = db::id();
-    let peer = Peer::spawn(dr, dw, core.handler(generation.clone(), false));
+    let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
     core.nodes.lock().insert(
         ("local".into(), false),
         Arc::new(Node {
-            read_only: false,
+            side_chat: false,
             supports_session_title: false,
             supports_context_usage: true,
             remote_channel: None,
@@ -2953,11 +2953,11 @@ async fn stats_reads_around_model_commit_cannot_displace_live_snapshot() -> Resu
     let (desktop, runtime) = tokio::io::duplex(131072);
     let (dr, dw) = tokio::io::split(desktop);
     let generation = db::id();
-    let peer = Peer::spawn(dr, dw, core.handler(generation.clone(), false));
+    let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
     core.nodes.lock().insert(
         ("local".into(), false),
         Arc::new(Node {
-            read_only: false,
+            side_chat: false,
             supports_session_title: false,
             supports_context_usage: true,
             remote_channel: None,
@@ -3133,11 +3133,11 @@ async fn config_reconciliation_preserves_newer_history_cursor() -> Result<()> {
         let (desktop, runtime) = tokio::io::duplex(131072);
         let (dr, dw) = tokio::io::split(desktop);
         let generation = db::id();
-        let peer = Peer::spawn(dr, dw, core.handler(generation.clone(), false));
+        let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
         core.nodes.lock().insert(
             ("local".into(), false),
             Arc::new(Node {
-                read_only: false,
+                side_chat: false,
                 supports_session_title: false,
                 supports_context_usage: true,
                 remote_channel: None,
@@ -3321,11 +3321,11 @@ async fn unsequenced_same_model_events_follow_rpc_receive_order() -> Result<()> 
         let (desktop, runtime) = tokio::io::duplex(131072);
         let (dr, dw) = tokio::io::split(desktop);
         let generation = db::id();
-        let peer = Peer::spawn(dr, dw, core.handler(generation.clone(), false));
+        let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
         core.nodes.lock().insert(
             ("local".into(), false),
             Arc::new(Node {
-                read_only: false,
+                side_chat: false,
                 supports_session_title: false,
                 supports_context_usage: true,
                 remote_channel: None,
@@ -6343,7 +6343,7 @@ fn reopened_default_model_snapshot_is_not_reverted_by_historical_model_change() 
 }
 
 #[tokio::test]
-async fn promoting_side_chat_invalidates_readonly_context_snapshot_and_signature() -> Result<()> {
+async fn promoting_side_chat_invalidates_parent_context_snapshot_and_signature() -> Result<()> {
     let dir = tempdir()?;
     let emitted = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let emitted_sink = emitted.clone();
@@ -6361,7 +6361,7 @@ async fn promoting_side_chat_invalidates_readonly_context_snapshot_and_signature
         None,
     )?;
 
-    // Case A: Side Chat with cached measured read-only snapshot; model and JSONL line count
+    // Case A: Side Chat with cached measured Side Chat snapshot; model and JSONL line count
     // remain unchanged across promotion.
     let side_a = core.db.session(
         &json!({
@@ -6399,13 +6399,13 @@ async fn promoting_side_chat_invalidates_readonly_context_snapshot_and_signature
         "parentId": "a1",
         "timestamp": TIME,
         "customType": "marisa-context-inputs",
-        "data": {"entryId": "a1", "signature": "side-readonly-sig"}
+        "data": {"entryId": "a1", "signature": "side-context-sig"}
     });
     core.history.append(
         sid_a,
         &[u1.to_string(), a1.to_string(), sig_side.to_string()],
     )?;
-    let mut readonly_measured = SessionContextUsage {
+    let mut side_measured = SessionContextUsage {
         used_tokens: Some(7000),
         context_window: Some(8192),
         system_prompt_tokens: Some(2000),
@@ -6413,12 +6413,12 @@ async fn promoting_side_chat_invalidates_readonly_context_snapshot_and_signature
         conversation_tokens: Some(4),
         model: Some("test/alias".into()),
         is_estimated: false,
-        input_signature: Some("side-readonly-sig".into()),
+        input_signature: Some("side-context-sig".into()),
         updated_at: Some(TIME.into()),
         ..Default::default()
     };
     assert_eq!(
-        core.persist_context_snapshot(sid_a, &mut readonly_measured),
+        core.persist_context_snapshot(sid_a, &mut side_measured),
         (Some(1), Some(3))
     );
 
@@ -6429,7 +6429,7 @@ async fn promoting_side_chat_invalidates_readonly_context_snapshot_and_signature
     assert_eq!(promoted_a.model.as_deref(), Some("test/alias"));
 
     // Immediate stats read (same model, same JSONL line count) must return the invalidated
-    // promoted snapshot rather than the cached 7,000-token read-only measurement.
+    // promoted snapshot rather than the cached 7,000-token Side Chat measurement.
     let after_promote = core.session_token_stats(sid_a)?.context_usage.unwrap();
     assert_eq!(after_promote.revision, Some(2));
     assert!(after_promote.is_estimated);
@@ -6457,7 +6457,7 @@ async fn promoting_side_chat_invalidates_readonly_context_snapshot_and_signature
     assert_eq!(emitted_ctx["usedTokens"], 4);
 
     // Appending a new user message before reopening must keep is_estimated=true and never revive
-    // the pre-promotion 7,000-token read-only reply.
+    // the pre-promotion 7,000-token Side Chat reply.
     let u2 = json!({
         "type": "message",
         "id": "u2",
@@ -6701,11 +6701,11 @@ async fn legacy_reopen_uses_reported_default_model_and_rejects_delayed_old_model
     let (desktop, runtime) = tokio::io::duplex(131072);
     let (dr, dw) = tokio::io::split(desktop);
     let generation = db::id();
-    let peer = Peer::spawn(dr, dw, core.handler(generation.clone(), false));
+    let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
     core.nodes.lock().insert(
         ("local".into(), false),
         Arc::new(Node {
-            read_only: false,
+            side_chat: false,
             supports_session_title: false,
             supports_context_usage: false,
             remote_channel: None,

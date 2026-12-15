@@ -157,7 +157,7 @@ fn load_contributions(root: &Path, include_mcp: bool) -> Result<Contributions> {
     let settings = settings(root)?;
     for id in settings.enabled {
         if id == openviking::ID {
-            // Skill discovery and read-only sessions never need the saved API key.
+            // Skill discovery alone does not require the saved API key.
             if !include_mcp {
                 continue;
             }

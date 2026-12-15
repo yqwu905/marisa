@@ -197,7 +197,7 @@ async fn archive_owner_restored_and_broadcast_after_acceptance_for_all_roles() -
     for target in ["main", "side", "child", "resume"] {
         let f = Family::new()?;
         let (_standard, _calls) = attach(&f.core, "local");
-        let (_readonly, _calls) = attach_role(&f.core, "local", true);
+        let (_side, _calls) = attach_role(&f.core, "local", true);
         let sid = match target {
             "main" => &f.main,
             "side" => &f.side,
@@ -657,7 +657,7 @@ async fn archive_during_side_chat_ping(supported: bool) -> Result<()> {
                         "runtime.ping" => {
                             ping.cancel();
                             allow_open.cancelled().await;
-                            Ok(json!({"sideChat":supported}))
+                            Ok(json!({"sideChatTools":supported}))
                         }
                         "session.open" => {
                             calls.lock().push((method, params["session"]["id"].clone()));
@@ -729,10 +729,7 @@ async fn archive_during_side_chat_ping(supported: bool) -> Result<()> {
         );
         assert!(f.core.db.try_turn_lock(sid)?.is_some());
     } else {
-        assert!(created
-            .unwrap_err()
-            .to_string()
-            .contains("read-only Side Chats"));
+        assert!(created.unwrap_err().to_string().contains("Side Chat tools"));
         assert!(calls.lock().is_empty());
         assert!(f.core.db.get(Sessions, sid).is_err());
     }
@@ -788,7 +785,7 @@ async fn recover_after_late_exit(child: bool) -> Result<()> {
         .db
         .session(&json!({"scope":"project","projectId":f.project}), None)?;
     let sibling = field(&sibling, "id")?;
-    let (_readonly, _calls) = attach_role(&f.core, "local", true);
+    let (_side, _calls) = attach_role(&f.core, "local", true);
     let side = f.core.db.session(
         &json!({"scope":"project","sessionKind":"side_chat","projectId":f.project}),
         Some(sibling),

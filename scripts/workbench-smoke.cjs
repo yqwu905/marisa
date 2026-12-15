@@ -473,13 +473,13 @@ async function test() {
     await close();
     console.log("PASS background process and regex wake, IM plugin roundtrip into runtime");
 
-    const callTools = async (key, planned) => {
+    const callTools = async (key, planned, prefix = "") => {
       const before = requests.length;
       const toolCount = () => requests.at(-1)?.messages.filter((m) => m.role === "tool").length ?? 0;
       const replies = () => page.getByText("Offline reply", { exact: true }).count();
       const count = await replies();
       scripted.set(key, planned);
-      await input.fill(key);
+      await input.fill(prefix + key);
       await input.press("Enter");
       await verify(
         async () => requests.length >= before + 2 && (await replies()) > count,
@@ -513,6 +513,11 @@ async function test() {
       { name: "mcp__openviking__read", args: { uri: "viking://resources/check.md" } },
     ]);
     assert.ok(read.includes("Fixture content from viking://resources/check.md"));
+    const sideRead = await callTools("SideVikingCase", [
+      { name: "mcp__openviking__read", args: { uri: "viking://resources/side.md" } },
+    ], "/btw ");
+    assert.ok(sideRead.includes("Fixture content from viking://resources/side.md"));
+    await close();
     assert.ok(!JSON.stringify(requests).includes(vikingKey));
     await enter("插件");
     await enabled.click();
@@ -824,6 +829,93 @@ async function test() {
     await panel.getByText("已断开").waitFor();
     await close();
     console.log("PASS IM navigation, session creation, delivery and switching");
+
+    await left.getByText("Smoke main", { exact: true }).first().click();
+    const skills = path.join(dir, "app", "skills");
+    fs.mkdirSync(skills, { recursive: true });
+    fs.writeFileSync(
+      path.join(skills, "side-proof.md"),
+      "---\nname: side-proof\ndescription: Side skill\ndisable-model-invocation: true\n---\nUse the side skill fixture."
+    );
+    await input.fill("Keep main draft");
+    await enter("Side Chat");
+    await click("新建 Side Chat");
+    await click("侧聊审批规则: 自动执行");
+    await page.getByRole("option", { name: "人工审批" }).click();
+    await button("侧聊审批规则: 人工审批").waitFor();
+    const sideInput = right.getByPlaceholder("输入消息", { exact: true });
+    const sideSkill = async (text) => {
+      await sideInput.fill("/side-proof");
+      await page.getByRole("option", { name: /side-proof/ }).click();
+      await sideInput.press("End");
+      await page.keyboard.insertText(text);
+      await button("移除 Skill", right).waitFor();
+    };
+    scripted.set("SideWriteCase", [
+      { name: "write", args: { path: "side-proof.txt", content: "approved" } },
+    ]);
+    await sideSkill("SideWriteCase");
+    await sideInput.press("Enter");
+    await button("允许").waitFor({ timeout: 18000 });
+    assert.equal(await button("转为正式对话").isDisabled(), true);
+    assert.equal(fs.existsSync(path.join(repo, "side-proof.txt")), false);
+    await shot("side-approval");
+    await click("允许");
+    await right.getByText("Offline reply", { exact: true }).first().waitFor();
+    assert.equal(fs.readFileSync(path.join(repo, "side-proof.txt"), "utf8"), "approved");
+    const sideId = await right.locator("[data-chat-session]").first().getAttribute("data-chat-session");
+    const sideRequest = requests.find((r) => JSON.stringify(r.messages.at(-1)).includes("SideWriteCase"));
+    assert.match(JSON.stringify(sideRequest.messages.at(-1)), /Use the side skill fixture/);
+    await sideSkill("SideFollowUp");
+    const draft = await sideInput.inputValue();
+    await click("转为正式对话");
+    await right.waitFor({ state: "hidden" });
+    await page.locator('[data-chat-session="' + sideId + '"]').first().waitFor();
+    assert.equal(await input.inputValue(), draft);
+    await button("移除 Skill", page).waitFor();
+    await input.press("Enter");
+    await verify(
+      () => requests.some((r) => JSON.stringify(r.messages.at(-1)).includes("SideFollowUp")),
+      "promoted conversation follow-up",
+      18000
+    );
+    const followUp = requests.find((r) => JSON.stringify(r.messages.at(-1)).includes("SideFollowUp"));
+    assert.match(JSON.stringify(followUp.messages), /SideWriteCase/);
+    assert.doesNotMatch(JSON.stringify(followUp.messages), /separate \/btw conversation/);
+    await left.getByText("Smoke main", { exact: true }).first().click();
+    await verify(async () => (await input.inputValue()) === "Keep main draft");
+    console.log("PASS Side Chat skill, approval, write, promotion, drafts and continued history");
+
+    scripted.set("SideQuestionCase", [
+      {
+        name: "ask_user_question",
+        args: {
+          questions: [{
+            header: "Review",
+            question: "Choose the review scope",
+            options: [
+              { label: "One file", description: "Review the change" },
+              { label: "All files", description: "Review the project" },
+            ],
+          }],
+        },
+      },
+    ]);
+    await input.fill("/btw /side-proof");
+    await page.getByRole("option", { name: /side-proof/ }).click();
+    await input.press("End");
+    await page.keyboard.insertText("SideQuestionCase");
+    await input.press("Enter");
+    await right.getByText("Choose the review scope", { exact: true }).waitFor({ timeout: 18000 });
+    assert.equal(await button("转为正式对话", right).isDisabled(), true);
+    await right.getByRole("button", { name: /One file/ }).click();
+    await click("提交", right);
+    await right.getByText("Offline reply", { exact: true }).first().waitFor();
+    const question = requests.find((r) => JSON.stringify(r.messages.at(-1)).includes("SideQuestionCase"));
+    assert.match(JSON.stringify(question.messages.at(-1)), /Use the side skill fixture/);
+    assert.ok(requests.some((r) => r.messages.at(-1).role === "tool" &&
+      JSON.stringify(r.messages.at(-1)).includes("One file")));
+    console.log("PASS /btw user skill picker and Side Chat question");
     assert.deepEqual(errors, []);
   } catch (e) {
     console.error((await page.locator("body").innerText()).slice(-680), errors);

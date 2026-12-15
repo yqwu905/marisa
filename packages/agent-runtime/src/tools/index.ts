@@ -12,28 +12,11 @@ import { subagentTool } from "./subagent.js";
 import { taskTools } from "./tasks.js";
 import { withToolIntent } from "./intent.js";
 
-const readOnlyNames = new Set([
-  "marisa_docs",
-  "server_list",
-  "server_get",
-  "project_get",
-  "folder_list",
-  "folder_get",
-  "session_list",
-  "session_read",
-  "task_list",
-  "task_get",
-  "memory_search",
-  "memory_list",
-  "memory_read",
-]);
-
 export function marisaTools(
   host: HostClient,
   session: AgentSessionRecord,
   currentTurn: () => number,
-  guarded: ReturnType<typeof guardedTools>,
-  readOnly = false
+  guarded: ReturnType<typeof guardedTools>
 ): ToolDefinition<any>[] {
   const project = { projectId: session.projectId };
   const empty = Type.Object({}, { additionalProperties: false });
@@ -111,7 +94,6 @@ export function marisaTools(
         )
     ),
   ];
-  if (readOnly) return tools.filter((tool) => readOnlyNames.has(tool.name));
   return [
     ...tools,
     ...(session.nodeHost === "local" ? [serverBashTool(host, session, currentTurn, guarded)] : []),

@@ -1089,7 +1089,7 @@ mod tests {
             .to_string()
             .contains("foreign session"));
 
-        // 8. Read-only Side Chat peer is allowed to call host.session.list and host.session.read
+        // 8. Side Chat peer is allowed to call host.session.list and host.session.read
         let ro_list = ro_peer
             .request(
                 "host.session.list",

@@ -62,9 +62,9 @@ impl ExpectedRole {
     }
 
     fn matches(&self, session: &Value) -> bool {
-        let read_only = session["sessionKind"] == "side_chat";
+        let side_chat = session["sessionKind"] == "side_chat";
         self.kind
-            .is_none_or(|kind| (kind == SessionKind::SideChat) == read_only)
+            .is_none_or(|kind| (kind == SessionKind::SideChat) == side_chat)
             && self
                 .parent
                 .as_ref()
@@ -293,15 +293,12 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
     }
 
     fn restore_session_owner(c: &Connection, session: &mut Value) -> Result<bool> {
-        let owner_id = if session["sessionKind"] == "side_chat" {
-            field(session, "parentSessionId")?.to_owned()
-        } else if session["scope"] == "subagent" {
-            Self::lineage_in(c, field(session, "id")?)?
-                .pop()
-                .context("missing session owner")?
-        } else {
+        if session["parentSessionId"].is_null() {
             return Self::write_archive_state(c, session, false);
-        };
+        }
+        let owner_id = Self::ancestors(c, field(session, "id")?, true)?
+            .pop()
+            .context("missing session owner")?;
         let mut owner = Self::read(c, Sessions, &owner_id)?;
         Self::write_archive_state(c, &mut owner, false)
     }
@@ -335,7 +332,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         &self,
         id: &str,
         status: &SessionStatus,
-        read_only: bool,
+        side_chat: bool,
         opening_idle: bool,
     ) -> Result<Option<(Value, bool)>> {
         let status = serde_json::to_value(status)?;
@@ -345,7 +342,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
             "UPDATE sessions SET doc=json_set(doc,'$.status',?2,'$.updatedAt',?3)
              WHERE id=?1 AND (COALESCE(doc->>'sessionKind','standard')='side_chat')=?4
              AND (NOT ?5 OR doc->>'status' NOT IN ('starting','running','waiting_approval','waiting_input')) RETURNING doc",
-            params![id, status.as_str(), now(), read_only, opening_idle], |r| r.get(0),
+            params![id, status.as_str(), now(), side_chat, opening_idle], |r| r.get(0),
         ).optional()?;
         let result = if let Some(doc) = doc {
             let mut session = serde_json::from_str(&doc)?;
@@ -548,6 +545,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         fields.remove("archiveRevision");
         chat["sessionKind"] = json!("standard");
         chat["parentSessionId"] = Value::Null;
+        chat["requestedApprovalMode"] = chat["approvalMode"].clone();
         chat["status"] = json!("idle");
         if let Some(title) = title {
             let trimmed = title.trim();
@@ -936,14 +934,15 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
     pub fn effective_mode(&self, host: &str, requested: &Value) -> Result<ApprovalMode> {
         Self::approval_mode(&self.0.lock(), host, requested)
     }
-    // The chain starts with the session itself and ends with its root.
-    pub(crate) fn lineage_in(c: &Connection, id: &str) -> Result<Vec<String>> {
+    // Side Chats root their own agent team, but share the main session's archive
+    // state and approval policy, including for any children they delegate to.
+    fn ancestors(c: &Connection, id: &str, include_side_parent: bool) -> Result<Vec<String>> {
         let mut next = Some(id.to_owned());
         let mut chain = Vec::new();
         while let Some(id) = next {
             ensure!(!chain.contains(&id), "session ancestry cycle");
             let row = Self::read(c, Sessions, &id)?;
-            next = if row["sessionKind"] == "side_chat" {
+            next = if !include_side_parent && row["sessionKind"] == "side_chat" {
                 None
             } else {
                 row["parentSessionId"].as_str().map(str::to_owned)
@@ -951,6 +950,21 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
             chain.push(id);
         }
         Ok(chain)
+    }
+
+    pub(crate) fn lineage_in(c: &Connection, id: &str) -> Result<Vec<String>> {
+        Self::ancestors(c, id, false)
+    }
+
+    pub fn policy_lineage(&self, id: &str) -> Result<Vec<String>> {
+        Self::ancestors(&self.0.lock(), id, true)
+    }
+
+    pub fn owner_session_id(&self, id: &str) -> Result<String> {
+        Ok(self
+            .policy_lineage(id)?
+            .pop()
+            .expect("lineage includes session"))
     }
 
     pub fn lineage(&self, id: &str) -> Result<Vec<String>> {
@@ -1120,13 +1134,10 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
         let requested = if let Some(id) = parent {
             let parent = Self::read(c, Sessions, id)?;
             ensure!(parent["projectId"] == project, "foreign parent session");
-            ensure!(
-                parent["sessionKind"] != "side_chat",
-                "Side Chats cannot own child sessions"
-            );
             if side_chat {
                 ensure!(
-                    parent["parentSessionId"].is_null()
+                    parent["sessionKind"] != "side_chat"
+                        && parent["parentSessionId"].is_null()
                         && parent["scope"] == scope
                         && parent["folderId"] == input["folderId"],
                     "Side Chat requires a matching main session"

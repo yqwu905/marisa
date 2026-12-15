@@ -15,10 +15,6 @@ impl Core {
         action: &str,
         p: &Value,
     ) -> Result<Value> {
-        ensure!(
-            parent["sessionKind"] != "side_chat",
-            "Side Chat is read-only"
-        );
         let pid = field(parent, "id")?;
         match action {
             "create" => return self.start_child(parent, None, p, None).await,
@@ -202,9 +198,12 @@ impl Core {
                     .into_iter()
                     .find(|f| f["id"] == key || f["alias"] == key)
                     .context("folder not found")?;
+                // Inherit explicit settings from the Side Chat or its main session.
+                // Keep project defaults dynamic when neither has an override.
+                let (model, thinking) = self.effective_settings(parent, &Value::Null)?;
                 let child = self.reserve_session(&json!({"projectId":project,"scope":"subagent","folderId":folder["id"],"roleName":p["roleName"],
-                    "model":p["model"].as_str().or(parent["model"].as_str()),
-                    "thinkingLevel":p["thinkingLevel"].as_str().or(parent["thinkingLevel"].as_str()),
+                    "model":p["model"].as_str().or(model.as_str()),
+                    "thinkingLevel":p["thinkingLevel"].as_str().or(thinking.as_str()),
                     "title":p["title"].as_str().or(folder["alias"].as_str()),"linkedTaskId":parent["linkedTaskId"]}), Some(pid))?;
                 (child, field(&folder, "alias")?.to_owned())
             };

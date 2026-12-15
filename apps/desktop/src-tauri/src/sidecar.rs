@@ -97,7 +97,7 @@ async fn spawn_candidates(
         }
     }
     anyhow::bail!(
-        "Install an updated local marisa-agent with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs and pluginMcp support. Attempts: {}",
+        "Install an updated local marisa-agent with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs, pluginMcp and sideChatTools support. Attempts: {}",
         failures.join(", ")
     )
 }
@@ -170,6 +170,7 @@ async fn start(
                 && r["networkSettings"] == true
                 && r["marisaDocs"] == true
                 && r["pluginMcp"] == true
+                && r["sideChatTools"] == true
             {
                 let capabilities = SidecarCapabilities {
                     session_title: r["sessionTitle"] == true,
@@ -177,7 +178,7 @@ async fn start(
                 };
                 return Ok((guard.0.take().unwrap(), exited, capabilities));
             }
-            "Update the local marisa-agent binary to a version with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs and pluginMcp support and reconnect"
+            "Update the local marisa-agent binary to a version with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs, pluginMcp and sideChatTools support and reconnect"
         }
         _ => "local sidecar failed runtime.ping",
     };
@@ -206,8 +207,10 @@ mod tests {
         let missing_login = root.path().join("missing-login");
         let missing_recheck = root.path().join("missing-recheck");
         let missing_skills = root.path().join("missing-skills");
+        let missing_side_chat = root.path().join("missing-side-chat-tools");
         for (path, server_bash, codex_login, recheck) in [
             (&cached, true, true, true),
+            (&missing_side_chat, true, true, true),
             (&missing_skills, true, true, true),
             (&packaged, true, true, true),
             (&missing_login, true, false, true),
@@ -218,6 +221,9 @@ mod tests {
             if path != &cached {
                 reply["result"]["modelProxy"] = json!(true);
                 reply["result"]["mcp"] = json!(true);
+            }
+            if path != &missing_side_chat {
+                reply["result"]["sideChatTools"] = json!(true);
             }
             if path != &missing_skills {
                 reply["result"]["skillsConfig"] = json!(true);
@@ -244,6 +250,7 @@ mod tests {
             (cached, 1),
             (missing_login, 1),
             (missing_skills, 1),
+            (missing_side_chat, 1),
             (missing_recheck, 1),
             (root.path().join("missing"), 0),
         ] {

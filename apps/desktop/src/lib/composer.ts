@@ -219,20 +219,27 @@ export function findTokenBoundarySpan(
   return null;
 }
 
+/** The first token after /btw belongs to the new Side Chat. */
+export function btwPrefixLength(text: string): number {
+  return /^\s*\/btw\s+/i.exec(text)?.[0].length ?? 0;
+}
+
 /**
  * Detect active `/` (leading command/skill) or `@` (inline mention) trigger at the caret.
- * - `/` only activates on the very first non-whitespace token of the composer.
+ * - `/` activates at the start of a prompt, including the prompt after `/btw`.
  * - `@` activates anywhere except mid-ASCII-word (so email addresses like `user@example.com`
  *   do not trigger, while CJK text immediately before `@` like `看看@App.tsx` does trigger).
  */
 export function detectComposerTrigger(
   text: string,
-  rawCaret: number
+  rawCaret: number,
+  allowBtw = false
 ): ComposerTrigger | null {
   const caret = Math.max(0, Math.min(rawCaret, text.length));
 
   // 1. Check leading `/` slash command/skill
-  let firstNonWs = 0;
+  const prefix = allowBtw ? btwPrefixLength(text) : 0;
+  let firstNonWs = caret > prefix ? prefix : 0;
   while (firstNonWs < text.length && /\s/.test(text[firstNonWs]!)) {
     firstNonWs += 1;
   }
@@ -444,7 +451,7 @@ export function reconcileTrackedSkill(
   tracked: TrackedSkillInvocation | null
 ): TrackedSkillInvocation | null {
   if (!tracked) return null;
-  const trimmed = text.trimStart();
+  const trimmed = text.slice(btwPrefixLength(text)).trimStart();
   const candidates = [tracked.token, `/skill:${tracked.skill.name}`];
   for (const prefix of candidates) {
     if (!trimmed.startsWith(prefix)) continue;
@@ -498,8 +505,8 @@ export function removeTrackedSkill(
   nextSkill: TrackedSkillInvocation | null;
 } {
   if (!tracked) return { nextText: text, nextSkill: null };
-  const leadingWs = text.length - text.trimStart().length;
-  const rest = text.slice(leadingWs);
+  const start = btwPrefixLength(text) || text.length - text.trimStart().length;
+  const rest = text.slice(start);
   const candidates = [tracked.token, `/skill:${tracked.skill.name}`];
   for (const prefix of candidates) {
     if (!rest.startsWith(prefix)) continue;
@@ -507,7 +514,7 @@ export function removeTrackedSkill(
     if (nextChar === undefined || /\s/.test(nextChar)) {
       const after = rest.slice(prefix.length).replace(/^[ \t]+/, "");
       return {
-        nextText: `${text.slice(0, leadingWs)}${after}`,
+        nextText: `${text.slice(0, start)}${after}`,
         nextSkill: null,
       };
     }

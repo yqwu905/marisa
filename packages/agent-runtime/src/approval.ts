@@ -142,6 +142,11 @@ function* outputTargets(command: string) {
 }
 
 export function obviousRisk(call: ToolCall, cwd: string, lexical = false): string | undefined {
+  if (call.toolName === "browser") {
+    if (call.input.action === "upload") return "Share files from the session host with the current webpage.";
+    if (call.input.action === "evaluate") return "Execute JavaScript in the current webpage.";
+    return "Interact with the session browser.";
+  }
   if (call.toolName !== "bash" && call.toolName !== "server_bash") {
     if (typeof call.input.path !== "string" || unsafePath(cwd, call.input.path)) return "Target path is sensitive, outside the session folder, or could not be verified.";
     return;

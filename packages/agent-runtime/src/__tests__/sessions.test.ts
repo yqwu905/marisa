@@ -324,10 +324,11 @@ it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser between th
     await rt.call("session.prompt", { sessionId, text: "Inspect the fixture" });
     await rt.settled;
     const results = rt.lines.map(line => JSON.parse(line).message).filter(m => m?.role === "toolResult");
+    for (const result of results) expect(result.isError, result.content[0]?.text).toBe(false);
     expect(results).toMatchObject([
-      { toolName: "browser", isError: false, details: { url, title: "Fixture" } },
-      { toolName: "browser", isError: false, content: [{ text: expect.stringContaining("Marisa browser") }] },
-      { toolName: "browser", isError: false, content: [
+      { toolName: "browser", details: { url, title: "Fixture" } },
+      { toolName: "browser", content: [{ text: expect.stringContaining("Marisa browser") }] },
+      { toolName: "browser", content: [
         { type: "text" }, { type: "image", mimeType: "image/jpeg", data: expect.stringMatching(/^\/9j\//) },
       ] },
     ]);

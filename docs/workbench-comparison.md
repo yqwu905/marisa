@@ -71,7 +71,7 @@ pnpm exec playwright install chromium
 
 浏览器测试在临时项目内启动实际 Web Host、Pi 运行时和 Chromium。用本机脚本化模型响应驱动工具调用，检查返回模型的消息与磁盘结果。Git 推拉使用临时裸仓库，网页样本由回环代理返回，IM 使用 [loopback](../examples/plugins/loopback)。SSH 用例在本机 SSH/SFTP 测试服务器上运行。验证重点是工具、存储、权限和界面行为。
 
-可在 Linux x64 构建独立 Agent 后复跑集成测试。构建脚本使用 Bun。
+可在 Linux x64 构建独立 Agent 后复跑集成测试。发布流程使用 Bun 1.4.5。构建 Windows Agent 需要 Bun 1.4 或更高版本，以包含 [Chromium 调试管道修复](https://github.com/oven-sh/bun/pull/31829)。
 
 ```bash
 pnpm build:agent-bin

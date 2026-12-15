@@ -24,6 +24,15 @@ const [triple, archiveExt, rgDigest, fdDigest] = releases[target];
 const isWindowsTarget = target.startsWith("bun-windows-");
 const exeSuffix = isWindowsTarget ? ".exe" : "";
 
+// Bun 1.3 leaves writes to Chromium's debugging pipe pending on Windows (oven-sh/bun#31829).
+if (isWindowsTarget) {
+  const version = execFileSync("bun", ["--version"], { encoding: "utf8" }).trim();
+  const [major, minor] = version.split(".").map(Number);
+  if (major < 1 || (major === 1 && minor < 4)) {
+    throw new Error(`Windows agents require Bun 1.4 or newer for Playwright, found ${version}`);
+  }
+}
+
 const bin = join(root, "bin");
 mkdirSync(bin, { recursive: true });
 const stage = mkdtempSync(join(bin, ".build-"));

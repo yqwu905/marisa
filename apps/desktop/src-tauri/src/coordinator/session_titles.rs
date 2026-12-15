@@ -382,11 +382,11 @@ mod tests {
         let (desktop, runtime) = tokio::io::duplex(131072);
         let (r, w) = tokio::io::split(desktop);
         let generation = db::id();
-        let peer = Peer::spawn(r, w, core.handler(generation.clone(), false));
+        let peer = Peer::spawn(r, w, core.handler(generation.clone()));
         core.nodes.lock().insert(
             ("local".into(), false),
             Arc::new(Node {
-                read_only: false,
+                side_chat: false,
                 supports_session_title,
                 supports_context_usage: false,
                 supports_remote_mcp_bridge: false,

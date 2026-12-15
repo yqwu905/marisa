@@ -39,6 +39,7 @@ import {
   applySlashSelection,
   buildMentionOptions,
   buildSlashOptions,
+  btwPrefixLength,
   detectComposerTrigger,
   formatReferenceChipLabel,
   formatReferenceTitle,
@@ -232,8 +233,8 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
 
     const rawTrigger: ComposerTrigger | null = useMemo(() => {
       if (disabled || !focused || isComposing) return null;
-      return detectComposerTrigger(value, caret);
-    }, [disabled, focused, isComposing, value, caret]);
+      return detectComposerTrigger(value, caret, allowBtw);
+    }, [disabled, focused, isComposing, value, caret, allowBtw]);
 
     const triggerKey = rawTrigger
       ? `${rawTrigger.kind}:${rawTrigger.start}:${rawTrigger.query}`
@@ -419,13 +420,14 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
 
     const slashOptions = useMemo(() => {
       if (!trigger || trigger.kind !== "slash") return [];
+      const inSidePrompt = allowBtw && btwPrefixLength(value.slice(0, trigger.start)) > 0;
       return buildSlashOptions({
         query: trigger.query,
         skills,
-        allowBtw,
-        allowRecap,
+        allowBtw: allowBtw && !inSidePrompt,
+        allowRecap: allowRecap && !inSidePrompt,
       });
-    }, [trigger, skills, allowBtw, allowRecap]);
+    }, [trigger, skills, allowBtw, allowRecap, value]);
 
     const optionCount =
       trigger?.kind === "mention"
@@ -591,22 +593,24 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
           if (disabled) return;
           setDismissedKey(null);
           setFocused(true);
-          const trimmedStartIdx = value.length - value.trimStart().length;
+          const prefix = allowBtw ? btwPrefixLength(value) : 0;
+          const trimmedStartIdx = prefix || value.length - value.trimStart().length;
           if (value[trimmedStartIdx] === "/") {
             setCaretSoon(trimmedStartIdx + 1);
             return;
           }
-          const padAfter = value.length > 0 && !/^\s/.test(value) ? " " : "";
-          const nextText = `/${padAfter}${value}`;
+          const rest = value.slice(prefix);
+          const padAfter = rest.length > 0 && !/^\s/.test(rest) ? " " : "";
+          const nextText = `${value.slice(0, prefix)}/${padAfter}${rest}`;
           onChangeDraft({
             text: nextText,
             references: reconcileTrackedReferences(nextText, references),
             activeSkill: reconcileTrackedSkill(nextText, activeSkill),
           });
-          setCaretSoon(1);
+          setCaretSoon(prefix + 1);
         },
       }),
-      [disabled, value, references, activeSkill, onChangeDraft, setCaretSoon]
+      [disabled, value, references, activeSkill, onChangeDraft, setCaretSoon, allowBtw]
     );
 
     const handleTextChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {

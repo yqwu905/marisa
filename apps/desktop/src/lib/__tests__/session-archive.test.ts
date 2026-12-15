@@ -28,6 +28,7 @@ import {
   shouldApplySessionArchiveResult,
 } from "../../state/storeReconcile";
 import { invokeCmd } from "../tauri";
+import { sessionDisplayStatus, SessionDisplayStatus } from "../sessionActivity";
 import { Sidebar } from "../../components/Sidebar";
 import { ChatPane } from "../../components/ChatPane";
 
@@ -726,31 +727,65 @@ describe("session archive UI rendering", () => {
     }
   });
 
-  it("shows activity on the executing SSH host across projects until its last agent stops", () => {
-    const remote = { ...folder, locationType: "ssh" as const, sshServerId: "server-a" };
-    const otherRemote = { ...remote, id: "f-2", alias: "other-dir", sshServerId: "server-b" };
-    const otherSessions = [
-      makeSession("worker", {
-        projectId: otherProject.id, scope: "subagent", status: "running", nodeHost: "server-a",
-      }),
-      makeSession("side", {
-        projectId: otherProject.id, sessionKind: "side_chat", status: "starting", nodeHost: "server-a",
-      }),
-    ];
-    const render = (workers: AgentSessionRecord[]) => renderToStaticMarkup(React.createElement(Sidebar, {
-      ...props, sessionFilter: "all", folders: [remote, otherRemote],
-      sessionsByProject: { [otherProject.id]: workers },
+  const folderButton = (html: string, alias: string) =>
+    html.split(`aria-label="折叠目录 ${alias}"`)[1].split("</button>")[0];
+  const remote = { ...folder, locationType: "ssh" as const, sshServerId: "server-a" };
+  const remoteSession = { ...unread, nodeHost: remote.sshServerId };
+
+  it("only spins the executing folder when two folders share an SSH server", () => {
+    const sibling = { ...remote, id: "f-2", alias: "other-dir" };
+    const other = { ...remoteSession, id: "other", folderId: sibling.id };
+    const main: AgentSessionRecord = { ...remoteSession, status: "running" };
+    const side: AgentSessionRecord = {
+      ...remoteSession, id: "side", sessionKind: "side_chat",
+      parentSessionId: main.id, status: "starting",
+    };
+    const render = (current: AgentSessionRecord[]) => renderToStaticMarkup(React.createElement(Sidebar, {
+      ...props, sessionFilter: "all", folders: [remote, sibling], sessions: [...current, other],
+      sessionsByProject: {},
     }));
-    for (const remaining of [otherSessions, otherSessions.slice(1)]) {
-      const html = render(remaining);
-      const folderButton = (alias: string) => html.split(`aria-label="折叠目录 ${alias}"`)[1].split("</button>")[0];
-      expect(folderButton(remote.alias)).toContain('aria-label="Agent 运行中"');
-      expect(folderButton(otherRemote.alias)).not.toContain("animate-spin");
+    for (const current of [[main], [remoteSession, side]]) {
+      const html = render(current);
+      expect(folderButton(html, remote.alias)).toContain('aria-label="Agent 运行中"');
+      expect(folderButton(html, sibling.alias)).not.toContain("animate-spin");
       expect(html).toContain('aria-label="服务器上有运行中的 Agent"');
     }
-    const waiting = render(otherSessions.map((s) => ({ ...s, status: "waiting_input" })));
+    const waiting = render([
+      { ...main, status: "waiting_input" }, { ...side, status: "waiting_approval" },
+    ]);
     expect(waiting).not.toContain('aria-label="Agent 运行中"');
     expect(waiting).not.toContain('aria-label="服务器上有运行中的 Agent"');
+    const archivedOnly = render([{ ...main, archivedAt: archived.archivedAt }]);
+    expect(folderButton(archivedOnly, remote.alias)).not.toContain("animate-spin");
+  });
+
+  it("keeps activity in a different project on the same server in the SSH footer", () => {
+    const worker = makeSession("worker", {
+      projectId: otherProject.id, folderId: "f-2", scope: "subagent",
+      status: "running", nodeHost: remote.sshServerId,
+    });
+    const html = renderToStaticMarkup(React.createElement(Sidebar, {
+      ...props, sessionFilter: "all", folders: [remote], sessions: [remoteSession],
+      sessionsByProject: { [otherProject.id]: [worker] },
+    }));
+    expect(folderButton(html, remote.alias)).not.toContain("animate-spin");
+    expect(html).toContain('aria-label="服务器上有运行中的 Agent"');
+  });
+
+  it("attributes a delegated task to its execution folder even when its parent shows activity", () => {
+    const target = makeFolder("f-2", project.id, "target");
+    const worker = { ...child, folderId: target.id, parentSessionId: unread.id };
+    const current = [unread, worker];
+    const html = renderToStaticMarkup(React.createElement(
+      SessionDisplayStatus.Provider, { value: sessionDisplayStatus(current) },
+      React.createElement(Sidebar, {
+        ...props, sessionFilter: "all", folders: [folder, target], sessions: current,
+        sessionsByProject: {},
+      })
+    ));
+    expect(folderButton(html, folder.alias)).not.toContain("animate-spin");
+    expect(folderButton(html, target.alias)).toContain('aria-label="Agent 运行中"');
+    expect(html).not.toContain('aria-label="服务器上有运行中的 Agent"');
   });
 
   it("renders 已归档 badge and disables the archive button specifically while running", () => {
@@ -762,6 +797,8 @@ describe("session archive UI rendering", () => {
     const baseProps: React.ComponentProps<typeof ChatPane> = {
       session: archived,
       projectSessions: [archived],
+      onChangeDraft: () => {},
+      onRestoreDraft: () => {},
       recentSessions: [],
       messages: [],
       messagesBySession: {},

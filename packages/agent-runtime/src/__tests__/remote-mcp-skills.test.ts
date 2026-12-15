@@ -552,7 +552,8 @@ it("bridges desktop stdio and HTTP MCP servers to remote-agent with tool_search,
       { timeout: 10000 },
     );
 
-    // 4. Read-only Side Chat on remote-agent must NOT expose MCP tools or call host.mcp.*.
+    // 4. Remote Side Chat without mcpBridge does NOT expose MCP tools or call host.mcp.*,
+    // and legacy readOnly=true is rejected.
     const callsBeforeSideChat = mcpCalls.length;
     const reqsBeforeSideChat = requests.length;
     const side = openParams("folder");
@@ -562,17 +563,18 @@ it("bridges desktop stdio and HTTP MCP servers to remote-agent with tool_search,
     side.session.nodeHost = "ssh-1";
     side.session.sessionKind = "side_chat";
     side.session.model = "anthropic/" + model;
-    side.readOnly = true;
-    side.mcpBridge = true; // even if passed, readOnly must disable it
     side.proxyConfig = {
       llmGatewayUrl: gatewayUrl,
       llmGatewayToken: "gw-token",
       httpProxyUrl: null,
       proxyBashEnabled: false,
     };
+    await expect(
+      remote.call("session.open", { ...side, readOnly: true, mcpBridge: true }),
+    ).rejects.toThrow("Side Chat tools");
     actionQueue = [undefined];
     await remote.call("session.open", side);
-    await remote.call("session.prompt", { sessionId: "side", text: "Read-only check" });
+    await remote.call("session.prompt", { sessionId: "side", text: "No-bridge check" });
     await vi.waitFor(() => expect(requests.length).toBe(reqsBeforeSideChat + 1), { timeout: 10000 });
     const sideTools = requests[reqsBeforeSideChat].tools.map(t => t.name);
     expect(sideTools.filter(n => n.startsWith("mcp__") || n === "tool_search" || n.includes("mcp_resource"))).toEqual([]);

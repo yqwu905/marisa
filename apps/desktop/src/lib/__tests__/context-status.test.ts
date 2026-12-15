@@ -480,6 +480,8 @@ describe("ComposerContextStatus rendering", () => {
     const chatHtml = renderToStaticMarkup(
       React.createElement(ChatPane, {
         session,
+        onChangeDraft: () => {},
+        onRestoreDraft: () => {},
         recentSessions: [session],
         messages: [],
         messagesBySession: {},
@@ -546,6 +548,13 @@ describe("ComposerContextStatus rendering", () => {
         onSendSidePrompt: async () => {},
         onAbort: async () => {},
         onUpdateConfig: async () => {},
+        pendingApprovals: [],
+        pendingQuestions: [],
+        onRespondApproval: async () => {},
+        onRespondQuestion: async () => {},
+        todosBySession: {},
+        onLoadSessionTodos: async () => {},
+        onSelectSubagent: () => {},
         onDeleteSideChat: async () => {},
         onLoadSessionMessages: async () => {},
       })

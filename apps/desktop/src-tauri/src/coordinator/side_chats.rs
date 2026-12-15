@@ -48,6 +48,11 @@ impl Core {
             !self.bindings.lock().get(id).is_some_and(|b| b.busy),
             "Side Chat is busy"
         );
+        // Closing the side peer would stop jobs still running in its runtime.
+        ensure!(
+            !self.background.lock().running_in_session(id),
+            "侧聊仍有后台任务在运行"
+        );
         let host = field(&s, "nodeHost")?;
         let lifecycle = self.lock(format!("node/{host}"));
         let _connected = lifecycle.lock().await;

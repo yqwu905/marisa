@@ -84,6 +84,8 @@ function renderChatPaneMarkup(
   return renderToStaticMarkup(
     React.createElement(ChatPane, {
       session,
+      onChangeDraft: () => {},
+      onRestoreDraft: () => {},
       recentSessions: [],
       messages,
       messagesBySession: { [session.id]: messages },
@@ -778,6 +780,13 @@ describe("Message action bar rendering across ChatPane, SideChatPanel, and Subag
         onSendSidePrompt: async () => {},
         onAbort: async () => {},
         onUpdateConfig: async () => {},
+        pendingApprovals: [],
+        pendingQuestions: [],
+        onRespondApproval: async () => {},
+        onRespondQuestion: async () => {},
+        todosBySession: {},
+        onLoadSessionTodos: async () => {},
+        onSelectSubagent: () => {},
         onDeleteSideChat: async () => {},
         onLoadSessionMessages: async () => {},
         onForkSession: async () => {},

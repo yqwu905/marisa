@@ -60,12 +60,10 @@ it("routes every tool through its typed host callback and supplies session-owned
     const names = (nodeHost: string) => marisaTools({} as HostClient, { ...session, nodeHost }, turn, guard).map(t => t.name);
     expect(names("local")).toEqual([...cases.map(c => c[0]), "server_bash", "subagent", "schedule_task"]);
     expect(names("ssh-1")).toEqual([...cases.map(c => c[0]), "subagent", "schedule_task"]);
-    const readOnlyTools = marisaTools({} as HostClient, { ...session, nodeHost: "local" }, turn, guard, true).map(t => t.name);
-    expect(readOnlyTools).not.toContain("server_bash");
-    expect(readOnlyTools).not.toContain("schedule_task");
-    expect(readOnlyTools).toContain("marisa_docs");
-    expect(readOnlyTools).toContain("session_list");
-    expect(readOnlyTools).toContain("session_read");
+    if (scope === "folder") {
+      const side = { ...session, sessionKind: "side_chat" as const, parentSessionId: "main", nodeHost: "local" };
+      expect(marisaTools({} as HostClient, side, turn, guard).map(t => t.name)).toEqual(names("local"));
+    }
   }
 });
 
@@ -132,12 +130,12 @@ it("places optional public servers before folders and directs simple work to ser
   context.servers = [{ name: "build|box", id: "ssh-1", host: "build.test" } as NonNullable<typeof context.servers>[number]];
   const prompt = orientation(session, context);
   const remotePrompt = orientation({ scope: "subagent", nodeHost: "ssh-1" }, context);
-  const readOnlyPrompt = orientation(session, context, true);
+  const sidePrompt = orientation({ ...session, sessionKind: "side_chat" }, context);
   expect(remotePrompt).not.toContain("server_bash");
   expect(remotePrompt).not.toContain("Servers\n");
-  expect(readOnlyPrompt).not.toContain("server_bash");
-  expect(readOnlyPrompt).not.toContain("Servers\n");
-  expect(readOnlyPrompt).not.toContain("schedule_task");
+  expect(sidePrompt).toContain("server_bash");
+  expect(sidePrompt).toContain("Servers\n");
+  expect(sidePrompt).toContain("schedule_task");
   expect(prompt).toContain("server_bash directly for simple");
   expect(prompt).toContain("subagent for multi-step");
   expect(prompt).toContain("schedule_task");

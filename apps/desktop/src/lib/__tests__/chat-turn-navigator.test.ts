@@ -267,6 +267,8 @@ describe("ChatPane user turn navigator integration", () => {
     const session = makeSession("root-1");
     return {
       session,
+      onChangeDraft: () => {},
+      onRestoreDraft: () => {},
       recentSessions: [session],
       messages,
       messagesBySession: { "root-1": messages },

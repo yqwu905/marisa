@@ -120,7 +120,6 @@ async fn tightening_timeout_isolates_the_turn_before_answering_its_approval() ->
         let generation = f.core.bindings.lock()[&id].generation.clone();
         let approval = f.core.callback(
             &generation,
-            false,
             "host.approval.request",
             approval_params(&id, "during", "ask_mode"),
         );
@@ -149,7 +148,6 @@ async fn tightening_timeout_isolates_the_turn_before_answering_its_approval() ->
         );
         let approval = f.core.callback(
             &generation,
-            false,
             "host.approval.request",
             approval_params(&id, "fresh", "ask_mode"),
         );
@@ -187,7 +185,6 @@ async fn failed_relaxation_requires_manual_review_until_reconfirmed() -> Result<
     assert!(core.bindings.lock()[&id].policy_unconfirmed);
     let pending = core.callback(
         &generation,
-        false,
         "host.approval.request",
         approval_params(&id, "unsure", "ask_mode"),
     );
@@ -237,7 +234,6 @@ async fn disconnect_before_relaxation_enqueue_restores_config_on_reopen() -> Res
     let node = core.live_node(id).unwrap();
     let approval = core.callback(
         &node.generation,
-        false,
         "host.approval.request",
         approval_params(id, "pending", "ask_mode"),
     );
@@ -306,7 +302,6 @@ async fn unacknowledged_relaxation_keeps_the_commit_and_isolates_before_updating
         assert!(f.core.bindings.lock()[&id].policy_unconfirmed);
         let approval = f.core.callback(
             &generation,
-            false,
             "host.approval.request",
             approval_params(&id, "late", "smart_escalated"),
         );
@@ -455,7 +450,6 @@ async fn tightening_reaches_the_leaf_before_either_ancestor_acknowledges() -> Re
     let generation = core.bindings.lock()[&leaf].generation.clone();
     let pending = core.callback(
         &generation,
-        false,
         "host.approval.request",
         approval_params(&leaf, "leaf", "ask_mode"),
     );
@@ -653,7 +647,6 @@ async fn parent_abort_rejects_pending_and_late_child_approvals() -> Result<()> {
     let generation = f.core.bindings.lock()[&id].generation.clone();
     let pending = f.core.callback(
         &generation,
-        false,
         "host.approval.request",
         approval_params(&id, "manual", "ask_mode"),
     );

@@ -80,11 +80,13 @@ import {
   isComposerDraftEmpty,
   mergeRestoredComposerDraft,
   transferComposerDraft,
+  toPromptSkillInvocation,
   type ComposerDraft,
   type TrackedPromptReference,
+  type TrackedSkillInvocation,
 } from "./lib/composer";
 import { useSidebarWidths } from "./lib/sidebarLayout";
-import { canArchiveSession, isArchivedSession } from "./lib/sessionArchive";
+import { canArchiveSession, isArchivedSession, isSessionActiveStatus } from "./lib/sessionArchive";
 import { sessionDisplayStatus, SessionDisplayStatus } from "./lib/sessionActivity";
 import { collectDescendantSubagents } from "./lib/subagents";
 import { readStoredThemeMode, useResolvedTheme } from "./lib/theme";
@@ -173,7 +175,7 @@ export const App: React.FC = () => {
   const [detachedSideChatIds, setDetachedSideChatIds] = useState<Set<string>>(
     () => new Set()
   );
-  const [sideChatDraftsByKey, setSideChatDraftsByKey] = useState<
+  const [composerDrafts, setComposerDrafts] = useState<
     Map<string, ComposerDraft>
   >(() => new Map());
 
@@ -198,9 +200,9 @@ export const App: React.FC = () => {
     []
   );
 
-  const setSideChatDraft = useCallback((key: string, value: ComposerDraft) => {
+  const setComposerDraft = useCallback((key: string, value: ComposerDraft) => {
     if (!key) return;
-    setSideChatDraftsByKey((prev) => {
+    setComposerDrafts((prev) => {
       const next = new Map(prev);
       if (!isComposerDraftEmpty(value)) next.set(key, value);
       else next.delete(key);
@@ -208,15 +210,15 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const transferSideChatDraft = useCallback((fromKey: string, toKey: string) => {
+  const moveComposerDraft = useCallback((fromKey: string, toKey: string) => {
     if (!fromKey || !toKey || fromKey === toKey) return;
-    setSideChatDraftsByKey((prev) => transferComposerDraft(prev, fromKey, toKey));
+    setComposerDrafts((prev) => transferComposerDraft(prev, fromKey, toKey));
   }, []);
 
-  const restoreSideChatDraft = useCallback(
+  const restoreComposerDraft = useCallback(
     (key: string, failedDraft: ComposerDraft) => {
       if (!key || isComposerDraftEmpty(failedDraft)) return;
-      setSideChatDraftsByKey((prev) => {
+      setComposerDrafts((prev) => {
         const next = new Map(prev);
         next.set(key, mergeRestoredComposerDraft(prev.get(key), failedDraft));
         return next;
@@ -650,13 +652,7 @@ export const App: React.FC = () => {
     return activeSideChats[0]?.id ?? null;
   }, [activeSession, activeSideChatByMain, activeSideChats]);
 
-  const sideChatRunning = activeSideChats.some(
-    (s) =>
-      s.status === "running" ||
-      s.status === "starting" ||
-      s.status === "waiting_approval" ||
-      s.status === "waiting_input"
-  );
+  const sideChatRunning = activeSideChats.some((s) => isSessionActiveStatus(displayStatus(s)));
 
   const activeSessionSubagents = useMemo(
     () =>
@@ -666,7 +662,16 @@ export const App: React.FC = () => {
       ),
     [activeSession?.id, store.subagentsByParent]
   );
-  const subagentRunning = activeSessionSubagents.some(
+  const panelSubagents = useMemo(
+    () => [
+      ...activeSessionSubagents,
+      ...activeSideChats.flatMap((chat) =>
+        collectDescendantSubagents(chat.id, store.subagentsByParent)
+      ),
+    ],
+    [activeSessionSubagents, activeSideChats, store.subagentsByParent]
+  );
+  const subagentRunning = panelSubagents.some(
     (item) =>
       item.run.subSession.status === "running" ||
       item.run.subSession.status === "starting" ||
@@ -682,15 +687,15 @@ export const App: React.FC = () => {
     [store.servers]
   );
   const selectedSubagentRun = useMemo(() => {
-    if (activeSessionSubagents.length === 0) return null;
+    if (panelSubagents.length === 0) return null;
     if (selectedSubagentId) {
-      const matched = activeSessionSubagents.find(
+      const matched = panelSubagents.find(
         (item) => item.run.subSession.id === selectedSubagentId
       );
       if (matched) return matched;
     }
-    return activeSessionSubagents[0] ?? null;
-  }, [activeSessionSubagents, selectedSubagentId]);
+    return panelSubagents[0] ?? null;
+  }, [panelSubagents, selectedSubagentId]);
 
   const uiNavKey = `${activeTabId}|${
     rightPanelState.open ? rightPanelState.panel : "closed"
@@ -721,19 +726,19 @@ export const App: React.FC = () => {
   }, [activeProject?.id]);
 
   useEffect(() => {
-    if (!activeSessionSubagents.length) {
+    if (!panelSubagents.length) {
       if (selectedSubagentId !== null) setSelectedSubagentId(null);
       return;
     }
     if (
       selectedSubagentId &&
-      !activeSessionSubagents.some(
+      !panelSubagents.some(
         (item) => item.run.subSession.id === selectedSubagentId
       )
     ) {
-      setSelectedSubagentId(activeSessionSubagents[0].run.subSession.id);
+      setSelectedSubagentId(panelSubagents[0].run.subSession.id);
     }
-  }, [activeSessionSubagents, selectedSubagentId]);
+  }, [panelSubagents, selectedSubagentId]);
 
   const handleSelectSubagent = (subSessionId: string) => {
     uiNavGenRef.current += 1;
@@ -1113,7 +1118,8 @@ export const App: React.FC = () => {
   const handleSendBtwFromMainChat = async (
     promptText: string,
     trackedRefs?: TrackedPromptReference[],
-    images?: import("@marisa/shared").PromptImage[]
+    images?: import("@marisa/shared").PromptImage[],
+    activeSkill: TrackedSkillInvocation | null = null
   ): Promise<boolean> => {
     if (!activeSession) return false;
     if (
@@ -1128,10 +1134,12 @@ export const App: React.FC = () => {
     if (!rec) return false;
     if (promptText) {
       const references = trackedRefs?.map((item) => item.reference);
+      const skill = toPromptSkillInvocation(activeSkill);
       try {
         await store.sendPrompt(rec.id, promptText, undefined, {
           expectedSessionKind: "side_chat",
           expectedParentSessionId: mainId,
+          ...(skill ? { skill } : {}),
           ...(images?.length ? { images } : {}),
           ...(references && references.length > 0 ? { references } : {}),
         });
@@ -1143,11 +1151,11 @@ export const App: React.FC = () => {
           }
           return false;
         }
-        restoreSideChatDraft(sideChatDraftKey(mainId, rec.id), {
+        restoreComposerDraft(sideChatDraftKey(mainId, rec.id), {
           text: promptText,
           images,
           references: trackedRefs ?? [],
-          activeSkill: null,
+          activeSkill,
         });
         return true;
       }
@@ -1172,7 +1180,7 @@ export const App: React.FC = () => {
       throw err;
     }
     if (mainId) {
-      setSideChatDraft(sideChatDraftKey(mainId, sideChatId), EMPTY_COMPOSER_DRAFT);
+      setComposerDraft(sideChatDraftKey(mainId, sideChatId), EMPTY_COMPOSER_DRAFT);
       setActiveSideChatByMain((prev) => {
         if (prev[mainId] !== sideChatId) return prev;
         const remaining = activeSideChats.filter((s) => s.id !== sideChatId);
@@ -1198,7 +1206,7 @@ export const App: React.FC = () => {
       throw err;
     }
     if (mainId) {
-      setSideChatDraft(sideChatDraftKey(mainId, sideChatId), EMPTY_COMPOSER_DRAFT);
+      moveComposerDraft(sideChatDraftKey(mainId, sideChatId), sideChatId);
       setActiveSideChatByMain((prev) => {
         if (prev[mainId] !== sideChatId) return prev;
         const next = { ...prev };
@@ -1207,6 +1215,7 @@ export const App: React.FC = () => {
       });
     }
     setActiveTabId("chat");
+    setRightPanelState((prev) => prev.panel === "sidechat" ? { ...prev, open: false } : prev);
   };
 
   const openTokenStats = (projectId?: string | null) => {
@@ -1748,7 +1757,7 @@ export const App: React.FC = () => {
               sideChatCount={activeSideChats.length}
               sideChatRunning={sideChatRunning}
               memoryCount={store.memoryFiles.length}
-              subagentCount={activeSessionSubagents.length}
+              subagentCount={panelSubagents.length}
               subagentRunning={subagentRunning}
               onSelectPanel={handleSelectRightPanel}
             />
@@ -1761,6 +1770,9 @@ export const App: React.FC = () => {
               <div className={showChat ? "flex min-h-0 min-w-0 flex-1" : "hidden"}>
                 <ChatPane
                   session={activeSession}
+                  draft={activeSession ? composerDrafts.get(activeSession.id) : undefined}
+                  onChangeDraft={setComposerDraft}
+                  onRestoreDraft={restoreComposerDraft}
                   projectSessions={activeProjectSessions}
                   recentSessions={recentSessions}
                   messages={
@@ -1885,6 +1897,7 @@ export const App: React.FC = () => {
                   <SettingsView
                     panelContext={panelContext}
                     sessionsByProject={store.sessionsByProject}
+                    foldersByProject={store.foldersByProject}
                     activeTab={settingsSubTab}
                     onChangeTab={setSettingsSubTab}
                     settings={store.settings}
@@ -2081,10 +2094,10 @@ export const App: React.FC = () => {
                 projectSessions={activeProjectSessions}
                 sideChats={activeSideChats}
                 activeSideChatId={activeSideChatId}
-                sideChatDraftsByKey={sideChatDraftsByKey}
-                onChangeSideChatDraft={setSideChatDraft}
-                onTransferSideChatDraft={transferSideChatDraft}
-                onRestoreSideChatDraft={restoreSideChatDraft}
+                sideChatDraftsByKey={composerDrafts}
+                onChangeSideChatDraft={setComposerDraft}
+                onTransferSideChatDraft={moveComposerDraft}
+                onRestoreSideChatDraft={restoreComposerDraft}
                 messagesBySession={store.messagesBySession}
                 liveSpeedBySession={store.liveSpeedBySession}
                 streamingMessageIdBySession={store.streamingMessageIdBySession}
@@ -2108,7 +2121,7 @@ export const App: React.FC = () => {
                 onPromoteSideChat={handlePromoteSideChat}
                 onLoadSessionMessages={store.loadSessionMessages}
                 onForkSession={handleForkSession}
-                subagentRuns={activeSessionSubagents}
+                subagentRuns={panelSubagents}
                 selectedSubagentRun={selectedSubagentRun}
                 todosBySession={store.todosBySession}
                 sessionStatsBySession={store.sessionStatsBySession}
@@ -2203,14 +2216,14 @@ export const App: React.FC = () => {
             </>
           )}
           {webMode ? (
-            <span>v{store.updateState?.currentVersion ?? webAuth.version ?? "0.7.3"}</span>
+            <span>v{store.updateState?.currentVersion ?? webAuth.version ?? "0.7.5"}</span>
           ) : (
             <button
               type="button"
               onClick={() => setUpdateModalOpen(true)}
               className="transition hover:text-[var(--fg)]"
             >
-              v{store.updateState?.currentVersion ?? "0.7.3"}
+              v{store.updateState?.currentVersion ?? "0.7.5"}
             </button>
           )}
         </div>
@@ -2308,7 +2321,7 @@ export const App: React.FC = () => {
             ({
               revision: 0,
               status: "idle",
-              currentVersion: "0.7.3",
+              currentVersion: "0.7.5",
               repository: "yqwu905/marisa",
               lastCheckedAt: null,
               release: null,

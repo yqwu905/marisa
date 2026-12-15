@@ -4087,37 +4087,26 @@ export function useMarisaStore(): MarisaStore {
             statusTrackerRef.current,
             updated
           );
-          setSessions((prev) =>
-            prev.some((s) => s.id === updated.id)
-              ? prev.map((s) =>
+          sessionSnapshotEpochRef.current.invalidate(updated.projectId);
+          const upsert = (sessions: AgentSessionRecord[]) =>
+            sessions.some((s) => s.id === updated.id)
+              ? sessions.map((s) =>
                   s.id === updated.id
-                    ? preserveNewerArchiveState(
-                        statusTrackerRef.current,
-                        updated,
-                        s
-                      )
+                    ? preserveNewerArchiveState(statusTrackerRef.current, updated, s)
                     : s
                 )
-              : [mergedForInsert, ...prev]
-          );
-          setSessionsByProject((prev) => {
-            const list = prev[updated.projectId] ?? [];
-            return {
-              ...prev,
-              [updated.projectId]: list.some((s) => s.id === updated.id)
-                ? list.map((s) =>
-                    s.id === updated.id
-                      ? preserveNewerArchiveState(
-                          statusTrackerRef.current,
-                          updated,
-                          s
-                        )
-                      : s
-                  )
-                : [mergedForInsert, ...list],
-            };
-          });
+              : [mergedForInsert, ...sessions];
+          sessionsByProjectRef.current = {
+            ...sessionsByProjectRef.current,
+            [updated.projectId]: upsert(sessionsByProjectRef.current[updated.projectId] ?? []),
+          };
+          setSessionsByProject((prev) => ({
+            ...prev,
+            [updated.projectId]: upsert(prev[updated.projectId] ?? []),
+          }));
           if (activeProjectRef.current === updated.projectId) {
+            sessionsRef.current = upsert(sessionsRef.current);
+            setSessions(upsert);
             setActiveSessionId(updated.id);
           } else {
             selectProjectSession(updated.projectId, updated.id);

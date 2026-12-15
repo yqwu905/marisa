@@ -90,6 +90,7 @@ export type SettingsTabId = "general" | "models" | "agents" | "skills" | "mcp" |
 interface SettingsViewProps {
   panelContext?: PanelContext;
   sessionsByProject?: Record<string, PanelContext["sessions"]>;
+  foldersByProject?: Record<string, PanelContext["folders"]>;
   activeTab: SettingsTabId;
   onChangeTab: (tab: SettingsTabId) => void;
   settings: AppSettings;
@@ -143,6 +144,7 @@ interface SettingsViewProps {
 export const SettingsView: React.FC<SettingsViewProps> = ({
   panelContext,
   sessionsByProject = {},
+  foldersByProject = {},
   activeTab,
   onChangeTab,
   settings,
@@ -944,7 +946,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <div className="flex flex-wrap items-center gap-2 text-[13px]">
                           <span className="font-medium text-[var(--fg)]">版本</span>
                           <span className="font-mono-code rounded-[5px] bg-[var(--surface-2)] px-2 py-0.5 text-[11.5px] text-[var(--fg-2)]">
-                            v{updateState?.currentVersion ?? "0.7.3"}
+                            v{updateState?.currentVersion ?? "0.7.5"}
                           </span>
                           {updateState?.status === "up_to_date" && (
                             <span className="inline-flex items-center gap-1 text-[12px] text-[var(--success-text)]">
@@ -1090,11 +1092,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
         {panelContext && activeTab === "channels" && (
           <div className="pane settings-module" role="region" aria-label="IM 通道">
-            <ChannelSettings ctx={panelContext} sessionsByProject={sessionsByProject} />
+            <ChannelSettings
+              ctx={panelContext}
+              sessionsByProject={sessionsByProject}
+              foldersByProject={foldersByProject}
+            />
           </div>
         )}
 
-        {activeTab === "plugins" && <PluginsPanel revision={skillsRevision} />}
+        {activeTab === "plugins" && <PluginsPanel revision={mcpRevision} />}
 
         {activeTab === "skills" && (
           <SkillsPanel

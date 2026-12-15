@@ -120,7 +120,7 @@ fn session_eligible_for_schedule(tx: &Transaction<'_>, session_id: &str) -> Resu
         return Ok(None);
     };
     let session: Value = serde_json::from_str(&doc)?;
-    if session["sessionKind"] == "side_chat" || session["status"] == "closed" {
+    if session["status"] == "closed" {
         return Ok(None);
     }
     let mut current = session.clone();
@@ -234,10 +234,6 @@ impl Core {
         action: &str,
         p: &Value,
     ) -> Result<Value> {
-        ensure!(
-            session["sessionKind"] != "side_chat",
-            "Side Chat is read-only"
-        );
         let session_id = field(session, "id")?;
         let project_id = field(session, "projectId")?;
         let now_ms = Utc::now().timestamp_millis();
@@ -887,7 +883,7 @@ mod tests {
         let (a, b) = tokio::io::duplex(65536);
         let (ar, aw) = tokio::io::split(a);
         let (br, bw) = tokio::io::split(b);
-        let core_peer = Peer::spawn(ar, aw, core.handler("gen-local".into(), false));
+        let core_peer = Peer::spawn(ar, aw, core.handler("gen-local".into()));
         let _runtime_peer = Peer::spawn(
             br,
             bw,
@@ -913,7 +909,7 @@ mod tests {
                 peer: core_peer,
                 remote: None,
                 remote_channel: None,
-                read_only: false,
+                side_chat: false,
                 supports_session_title: false,
                 supports_context_usage: false,
                 supports_remote_mcp_bridge: false,
@@ -1081,7 +1077,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn side_chat_cannot_call_schedule_callbacks() -> Result<()> {
+    async fn side_chat_schedules_its_own_turn_and_keeps_tasks_after_promotion() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let core = Core::new(
             tmp.path().into(),
@@ -1100,18 +1096,38 @@ mod tests {
             &json!({"projectId":project_id,"scope":"project","sessionKind":"side_chat"}),
             Some(main_id),
         )?;
-        assert!(core
-            .schedule_tool(&side, "create", &json!({"message":"no","delaySeconds":10}))
-            .is_err());
-        assert!(core
-            .callback(
-                "gen",
-                true,
-                "host.schedule.list",
-                json!({"projectId":project_id,"sessionId":side["id"]})
-            )
-            .await
-            .is_err());
+        let sid = field(&side, "id")?;
+        let (peer, mut calls) = super::super::tests::attach_role(&core, "local", true);
+        core.open(sid).await?;
+        let params = json!({"projectId":project_id,"sessionId":sid,"message":"check again","delaySeconds":10});
+        let created = peer.request("host.schedule.create", params.clone()).await?;
+        assert_eq!(created["task"]["sessionId"], sid);
+        assert_eq!(
+            peer.request("host.schedule.list", params).await?["tasks"],
+            json!([created["task"]])
+        );
+        assert_eq!(
+            core.schedule_tool(&main, "list", &json!({}))?["tasks"],
+            json!([])
+        );
+        core.process_due_scheduled_tasks_at(Utc::now().timestamp_millis() + 11_000)?;
+        let mail = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some((method, params)) = calls.recv().await {
+                if method == "session.teamMessage" {
+                    return Ok::<_, anyhow::Error>(params);
+                }
+            }
+            bail!("runtime disconnected")
+        })
+        .await??;
+        assert_eq!(mail["sessionId"], sid);
+        assert_eq!(mail["message"]["text"], "check again");
+        assert_eq!(core.db.get(Sessions, main_id)?["status"], "idle");
+        core.abort(sid).await?;
+        core.promote_side_chat(sid, None).await?;
+        let promoted = core.db.get(Sessions, sid)?;
+        let tasks = core.schedule_tool(&promoted, "list", &json!({"includeCompleted":true}))?;
+        assert_eq!(tasks["tasks"][0]["id"], created["task"]["id"]);
         Ok(())
     }
 
@@ -1137,7 +1153,7 @@ mod tests {
         let (a, b) = tokio::io::duplex(65536);
         let (ar, aw) = tokio::io::split(a);
         let (br, bw) = tokio::io::split(b);
-        let core_peer = Peer::spawn(ar, aw, core.handler("gen-busy".into(), false));
+        let core_peer = Peer::spawn(ar, aw, core.handler("gen-busy".into()));
         let _runtime_peer = Peer::spawn(
             br,
             bw,
@@ -1160,7 +1176,7 @@ mod tests {
                 peer: core_peer,
                 remote: None,
                 remote_channel: None,
-                read_only: false,
+                side_chat: false,
                 supports_session_title: false,
                 supports_context_usage: false,
                 supports_remote_mcp_bridge: false,
@@ -1186,7 +1202,7 @@ mod tests {
                 history_digest: HistoryDigest::new(""),
                 retiring: false,
                 retire_error: false,
-                read_only: false,
+                side_chat: false,
                 uses_mcp_bridge: false,
                 supports_context_usage: false,
                 generation: "gen-busy".into(),
@@ -1215,7 +1231,6 @@ mod tests {
         let created = core
             .callback(
                 "gen-busy",
-                false,
                 "host.schedule.create",
                 json!({"projectId":project_id,"sessionId":sid,"message":"mid-turn reminder","delaySeconds":5}),
             )
@@ -1226,7 +1241,6 @@ mod tests {
         assert!(core
             .callback(
                 "gen-other",
-                false,
                 "host.schedule.list",
                 json!({"projectId":project_id,"sessionId":sid})
             )

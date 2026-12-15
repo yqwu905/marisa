@@ -152,7 +152,7 @@ async fn approval_and_question_target_the_root_session_and_respect_settings() ->
         let id = format!("approval-{sequence}");
         let call = core.callback(
             &gen,
-            false, "host.approval.request",
+            "host.approval.request",
             json!({"turnId":1,"request":{"id":id,"sessionId":session,"rootSessionId":"forged","toolCallId":"tool","toolName":"write","args":{},
                 "intent":intent,"riskSummary":"替换现有文件","cwd":"/","nodeHost":"forged","source":"ask_mode","createdAt":"now"}}),
         );
@@ -187,7 +187,7 @@ async fn approval_and_question_target_the_root_session_and_respect_settings() ->
         core.update_settings(&json!({"notifyOnApproval":enabled}))?;
         let call = core.callback(
             &gen,
-            false, "host.question.request",
+            "host.question.request",
             json!({"turnId":1,"request":{"id":"question","sessionId":f.child,"rootSessionId":"forged","toolCallId":"tool","cwd":"/",
                 "nodeHost":"forged","createdAt":"now","questions":[{"question":" 是否\t继续？ ","header":" ","options":[]},{"question":"第二个问题","header":"第二个","options":[]}]}}),
         );
@@ -264,7 +264,7 @@ async fn project_side_chat_inherits_policy_and_receives_its_own_turn_notificatio
         .await?;
     assert_eq!(calls.try_recv()?.0, "runtime.ping");
     let (_, opened) = calls.try_recv()?;
-    assert_eq!(opened["readOnly"], true);
+    assert!(opened.get("readOnly").is_none());
 
     f.core
         .config(&f.root, json!({"approvalMode":"smart"}))

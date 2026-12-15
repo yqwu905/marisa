@@ -155,8 +155,10 @@ export interface ArtifactResult {
   deleted?: boolean;
 }
 
+export type ChannelMode = "fixed" | "project" | "global";
 export interface ChannelInput {
-  projectId: string;
+  projectId?: string;
+  mode?: ChannelMode;
   action: "list" | "start" | "stop" | "send";
   sessionId?: string;
   channel?: string;
@@ -164,9 +166,17 @@ export interface ChannelInput {
   recipient?: string;
   text?: string;
 }
+export interface ChannelRoute {
+  projectId: string | null;
+  folderId: string | null;
+  sessionId: string | null;
+}
 export interface ChannelView {
   channel: string;
-  sessionId: string;
+  mode: ChannelMode;
+  projectId: string | null;
+  sessionId: string | null;
+  routes: Record<string, ChannelRoute>;
   senders: string[];
   state: "connecting" | "connected" | "error" | "stopped";
   error?: string | null;

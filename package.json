@@ -1,6 +1,6 @@
 {
   "name": "marisa-monorepo",
-  "version": "0.7.3",
+  "version": "0.7.5",
   "private": true,
   "packageManager": "pnpm@11.1.2",
   "scripts": {
@@ -11,7 +11,8 @@
     "dev:tauri": "pnpm --filter @marisa/desktop tauri dev",
     "build:desktop": "pnpm --filter @marisa/desktop build",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test"
+    "test": "pnpm -r test",
+    "test:plugins": "node --test \"examples/plugins/welink/*.test.mjs\""
   },
   "devDependencies": {
     "playwright": "1.61.1"

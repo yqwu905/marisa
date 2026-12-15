@@ -51,7 +51,6 @@ impl Core {
     ) -> Result<Value> {
         let session_id = field(params, "sessionId")?.to_owned();
         let s = self.owned(gen, &session_id)?;
-        ensure!(s["sessionKind"] != "side_chat", "Side Chat is read-only");
         let host = field(&s, "nodeHost")?.to_owned();
         ensure!(
             host != "local",
@@ -64,24 +63,24 @@ impl Core {
             let _gate = self.input_gate.lock();
             ensure!(!aborting.contains_key(&session_id), "Session aborting");
             let _turn_id = self.input_turn(gen, &session_id, params["turnId"].as_u64())?;
-            {
+            let side_chat = {
                 let bindings = self.bindings.lock();
                 let binding = bindings
                     .get(&session_id)
                     .filter(|b| b.generation == gen)
                     .context("session is not bound to this peer")?;
-                ensure!(!binding.read_only, "Side Chat is read-only");
                 ensure!(
                     binding.uses_mcp_bridge,
                     "MCP bridge is not enabled for this session"
                 );
-            }
+                binding.side_chat
+            };
             self.mcp_bridge
                 .lock()
                 .insert(request_id.clone(), session_id.clone(), stop.clone());
             self.nodes
                 .lock()
-                .get(&(host.clone(), false))
+                .get(&(host.clone(), side_chat))
                 .filter(|n| n.generation == gen)
                 .map(|n| n.peer.closed())
         };
@@ -108,7 +107,7 @@ impl Core {
         let fetch_proxy_url = self.local_fetch_proxy(&local_node).await?;
         let config_revision = self.runtime_mcp_gen.load(Ordering::Acquire);
         let config_path = self.mcp_settings.path.to_string_lossy().into_owned();
-        let plugins = crate::plugins::contributions(&self.root);
+        let plugins = crate::plugins::contributions(&self.root, true);
 
         let (runtime_method, mut payload) = match method {
             "host.mcp.listTools" => ("runtime.mcp.listTools", json!({})),
@@ -190,19 +189,19 @@ mod tests {
     fn attach_node_with_caps(
         core: &Arc<Core>,
         host: &str,
-        read_only: bool,
+        side_chat: bool,
         remote_mcp_bridge: bool,
         inline_skills: bool,
         handler: Handler,
     ) -> Peer {
         let peer =
-            attach_role_with_timeout(core, host, read_only, handler, Duration::from_secs(30));
+            attach_role_with_timeout(core, host, side_chat, handler, Duration::from_secs(30));
         let mut nodes = core.nodes.lock();
-        let node = nodes.get(&(host.into(), read_only)).unwrap().clone();
+        let node = nodes.get(&(host.into(), side_chat)).unwrap().clone();
         nodes.insert(
-            (host.into(), read_only),
+            (host.into(), side_chat),
             Arc::new(Node {
-                read_only: node.read_only,
+                side_chat: node.side_chat,
                 supports_session_title: node.supports_session_title,
                 supports_context_usage: node.supports_context_usage,
                 supports_remote_mcp_bridge: remote_mcp_bridge,
@@ -368,7 +367,7 @@ mod tests {
             assert!(b.runtime_skills_gen.is_none());
         }
 
-        // 3. Read-only SSH Side Chat must never enable mcpBridge.
+        // 3. Capable SSH Side Chat enables inline skills, promptTemplates, and mcpBridge.
         let side_opens = Arc::new(Mutex::new(Vec::<Value>::new()));
         let side_cap = side_opens.clone();
         let _side_peer = attach_node_with_caps(
@@ -381,7 +380,7 @@ mod tests {
                 let side_cap = side_cap.clone();
                 async move {
                     if m == "runtime.ping" {
-                        return Ok(json!({"sideChat": true}));
+                        return Ok(json!({"sideChat": true, "sideChatTools": true}));
                     }
                     if m == "session.open" {
                         side_cap.lock().push(p.clone());
@@ -402,10 +401,10 @@ mod tests {
             let recorded = side_opens.lock();
             assert_eq!(recorded.len(), 1);
             let open = &recorded[0];
-            assert!(open.get("mcpBridge").is_none());
+            assert_eq!(open["mcpBridge"], json!(true));
             assert_eq!(open["skillsConfig"]["inline"], json!(true));
             let b = core.bindings.lock();
-            assert!(!b.get(&side_id).unwrap().uses_mcp_bridge);
+            assert!(b.get(&side_id).unwrap().uses_mcp_bridge);
         }
         Ok(())
     }
@@ -548,7 +547,8 @@ mod tests {
             .await?;
         assert_eq!(call_res["content"][0]["text"], "pong");
 
-        // Read-only Side Chat peer is rejected even if it sends host.mcp.listTools.
+        // Capable SSH Side Chat peer can route host.mcp.listTools during an active turn,
+        // while a session without uses_mcp_bridge is rejected.
         let side_peer = attach_node_with_caps(
             &core,
             &host,
@@ -558,7 +558,7 @@ mod tests {
             Arc::new(|m, p| {
                 async move {
                     if m == "runtime.ping" {
-                        return Ok(json!({"sideChat": true}));
+                        return Ok(json!({"sideChat": true, "sideChatTools": true}));
                     }
                     if m == "session.open" {
                         return Ok(json!({"sessionId": p["session"]["id"]}));
@@ -585,14 +585,32 @@ mod tests {
                 }),
             )
             .await?;
-        let side_err = side_peer
+        let side_catalog = side_peer
+            .request(
+                "host.mcp.listTools",
+                json!({"sessionId": side_id, "turnId": 1}),
+            )
+            .await?;
+        assert_eq!(
+            side_catalog["tools"][0]["registeredName"],
+            "mcp__demo__ping"
+        );
+        core.bindings
+            .lock()
+            .get_mut(&side_id)
+            .unwrap()
+            .uses_mcp_bridge = false;
+        let disabled_err = side_peer
             .request(
                 "host.mcp.listTools",
                 json!({"sessionId": side_id, "turnId": 1}),
             )
             .await
             .unwrap_err();
-        assert!(side_err.to_string().contains("read-only"), "{side_err}");
+        assert!(
+            disabled_err.to_string().contains("not enabled"),
+            "{disabled_err}"
+        );
 
         // In-flight slow host.mcp.callTool is cancelled when the remote session aborts.
         let slow_peer = remote_peer.clone();

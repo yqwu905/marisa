@@ -137,6 +137,7 @@ const FIELD_APPROVAL_OPTIONS: readonly PickerOption<ApprovalMode>[] = [
 ];
 
 export interface ApprovalModePickerProps {
+  minimum?: ApprovalMode;
   value: ApprovalMode;
   onChange: (value: ApprovalMode) => void;
   label?: string;
@@ -147,26 +148,27 @@ export interface ApprovalModePickerProps {
 
 export function ApprovalModePicker({
   value,
+  minimum = "auto",
   onChange,
   label = "审批规则",
   variant = "field",
   className = "",
   disabled = false,
 }: ApprovalModePickerProps) {
+  const options = variant === "composer" ? COMPOSER_APPROVAL_OPTIONS : FIELD_APPROVAL_OPTIONS;
+  const allowed = options.filter(({ value }) =>
+    minimum === "auto" || value === "ask" || value === minimum
+  );
   return (
     <OptionPicker
-      options={
-        variant === "composer"
-          ? COMPOSER_APPROVAL_OPTIONS
-          : FIELD_APPROVAL_OPTIONS
-      }
+      options={allowed}
       value={value}
       label={label}
       onChange={onChange}
       variant={variant}
       className={className}
       menuMinWidth={variant === "composer" ? 144 : 168}
-      disabled={disabled}
+      disabled={disabled || allowed.length === 1}
     />
   );
 }

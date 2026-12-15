@@ -222,6 +222,21 @@ const SKILLS: SkillCatalogItem[] = [
 ];
 
 describe("detectComposerTrigger", () => {
+  it("selects a user skill for /btw and keeps its identity when the prefix is stripped", () => {
+    const text = "/btw /com changes";
+    expect(detectComposerTrigger(text, 9)).toBeNull();
+    const trigger = detectComposerTrigger(text, 9, true)!;
+    expect(trigger).toEqual({ kind: "slash", start: 5, end: 9, query: "com" });
+    const option = buildSlashOptions({ query: "com", skills: SKILLS, allowBtw: false })[0]!;
+    const { nextText, nextSkill } = applySlashSelection(text, trigger, option);
+    expect(nextText).toBe("/btw /commit changes");
+    expect(nextSkill?.skill.id).toBe(SKILLS[1]!.id);
+    expect(reconcileTrackedSkill(nextText, nextSkill)).toEqual(nextSkill);
+    expect(reconcileTrackedSkill(nextText.slice(5), nextSkill)).toEqual(nextSkill);
+    expect(removeTrackedSkill(nextText, nextSkill).nextText).toBe("/btw changes");
+    expect(detectComposerTrigger("/btw see /usr", 13, true)).toBeNull();
+  });
+
   it("detects leading slash commands and skills only on the first token", () => {
     expect(detectComposerTrigger("/", 1)).toEqual({
       kind: "slash",

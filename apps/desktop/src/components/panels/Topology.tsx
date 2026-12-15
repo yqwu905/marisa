@@ -6,10 +6,13 @@ import { subagentStatusMeta } from "../../lib/subagents";
 import { type Context, Notice } from "./shared";
 
 export function teamForest(sessions: AgentSessionRecord[]) {
-  const nodes = new Map(sessions.filter((s) => s.sessionKind !== "side_chat").map((s) => [s.id, s]));
+  const parents = new Set(sessions.map((s) => s.parentSessionId));
+  const nodes = new Map(sessions
+    .filter((s) => s.sessionKind !== "side_chat" || parents.has(s.id))
+    .map((s) => [s.id, s]));
   const edges = new Map<string, AgentSessionRecord[]>();
   for (const s of nodes.values()) {
-    const parent = s.parentSessionId && nodes.has(s.parentSessionId) ? s.parentSessionId : "";
+    const parent = s.sessionKind !== "side_chat" && s.parentSessionId && nodes.has(s.parentSessionId) ? s.parentSessionId : "";
     const children = edges.get(parent) ?? [];
     children.push(s);
     edges.set(parent, children);

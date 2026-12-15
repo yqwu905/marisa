@@ -30,6 +30,8 @@ import {
   type MessageTokenUsage,
   type ModelCatalogItem,
   type ModelSettings,
+  type OpenVikingInput,
+  type PluginInfo,
   type Project,
   type ProjectFolder,
   type ProjectFolderInput,
@@ -74,6 +76,7 @@ import {
   findOwningStandardSessionId,
   hasActiveWorkInSessionTree,
   isArchivedSession,
+  isSessionActiveStatus,
 } from "./sessionArchive";
 import { computeZonedTimeBucket, parseStrictRfc3339Ms } from "./tokenFormat";
 import { webInvoke, webListenEvent } from "./webClient";
@@ -324,6 +327,7 @@ const mockState: {
   >;
   globalAgentsContent: string;
   skillExtraPaths: string[];
+  openViking: PluginInfo;
   mcpServers: McpServerEntryConfig[];
 } = {
   managedSkills: [
@@ -364,6 +368,11 @@ const mockState: {
   ],
   globalAgentsContent: "",
   skillExtraPaths: [],
+  openViking: {
+    id: "builtin:openviking", name: "OpenViking", version: "dev", description: "",
+    builtIn: true, enabled: false, skills: false, serverNames: ["openviking"], error: null,
+    openViking: { url: "http://127.0.0.1:1933/mcp", hasApiKey: false },
+  },
   mcpServers: [
     {
       name: "filesystem",
@@ -529,7 +538,7 @@ const mockState: {
   updateState: {
     revision: 0,
     status: "idle",
-    currentVersion: "0.7.3",
+    currentVersion: "0.7.5",
     repository: "yqwu905/marisa",
     lastCheckedAt: null,
     release: null,
@@ -2054,13 +2063,14 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         scope: parent.scope,
         folderId: parent.folderId,
         parentSessionId: parent.id,
-        linkedTaskId: null,
+        linkedTaskId: parent.linkedTaskId,
+        role: parent.role,
         sessionKind: "side_chat",
         title: input.title?.trim() || "Side Chat",
         model: input.model !== undefined ? input.model : null,
         thinkingLevel:
           input.thinkingLevel !== undefined ? input.thinkingLevel : null,
-        approvalMode: "ask",
+        approvalMode: parent.approvalMode,
         status: "idle",
         nodeHost: parent.nodeHost,
         createdAt: nowIso(),
@@ -2077,12 +2087,20 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       if (s.sessionKind !== "side_chat") {
         throw new Error("Session is not a side chat");
       }
+      if (isSessionActiveStatus(s.status)) throw new Error("Side Chat is busy");
+      const parent = mockState.sessions.find((x) => x.id === s.parentSessionId);
+      if (!parent) throw new Error("Parent session not found");
+      s.model ??= parent.model;
+      s.thinkingLevel ??= parent.thinkingLevel;
+      s.requestedApprovalMode = s.approvalMode;
+      s.status = "idle";
       s.sessionKind = "standard";
       s.parentSessionId = null;
       delete s.archivedAt;
       delete s.archiveRevision;
       if (typeof a.title === "string" && a.title.trim()) {
         s.title = a.title.trim();
+        s.titleSource = "user";
       }
       s.updatedAt = nowIso();
       return { ...s } as TauriCommandMap[K]["result"];
@@ -2376,7 +2394,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         const rootOf = (target: AgentSessionRecord): string => {
           let curr: AgentSessionRecord | undefined = target;
           const seen = new Set<string>([target.id]);
-          while (curr?.parentSessionId && !seen.has(curr.parentSessionId)) {
+          while (curr?.parentSessionId && curr.sessionKind !== "side_chat" && !seen.has(curr.parentSessionId)) {
             seen.add(curr.parentSessionId);
             const next = mockState.sessions.find((x) => x.id === curr!.parentSessionId);
             if (!next) break;
@@ -2675,9 +2693,30 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       mockState.globalAgentsContent = String(a.content);
       return null as TauriCommandMap[K]["result"];
     case "get_plugins":
-      return { directory: "~/.marisa/plugins", plugins: [] } as TauriCommandMap[K]["result"];
     case "set_plugin_enabled":
-      throw new Error("未找到插件");
+    case "save_openviking":
+    case "test_openviking": {
+      const plugin = mockState.openViking;
+      if (command === "set_plugin_enabled") {
+        if (a.id !== plugin.id) throw new Error("未找到插件");
+        plugin.enabled = Boolean(a.enabled);
+      } else if (command === "save_openviking" || command === "test_openviking") {
+        const { url, apiKey } = a.input as OpenVikingInput;
+        const parsed = new URL(url);
+        if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
+          throw new Error("无效的 OpenViking 地址");
+        }
+        const base = parsed.href.replace(/\/+$/, "");
+        const endpoint = parsed.pathname.replace(/\/+$/, "").endsWith("/mcp") ? base : base + "/mcp";
+        const saved = plugin.openViking!;
+        if (saved.hasApiKey && saved.url !== endpoint && apiKey === undefined) {
+          throw new Error("OpenViking 地址已更改，请重填或清除 API Key");
+        }
+        if (command === "test_openviking") return 3 as TauriCommandMap[K]["result"];
+        plugin.openViking = { url: endpoint, hasApiKey: apiKey === undefined ? saved.hasApiKey : !!apiKey.trim() };
+      }
+      return { directory: "~/.marisa/plugins", plugins: [{ ...plugin }] } as TauriCommandMap[K]["result"];
+    }
     case "get_skills_overview": {
       const overview: SkillsOverview = {
         marisaSkillsDir: "~/.marisa/skills",

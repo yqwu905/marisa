@@ -1,3 +1,4 @@
+import { parseTaskText } from "./lib/taskText";
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -1338,7 +1339,7 @@ export const App: React.FC = () => {
       scope: folder ? "folder" : "project",
       folderId: folder?.id ?? null,
       linkedTaskId: task.id,
-      title: `${task.key}: ${task.title}`,
+      title: `${task.key}: ${parseTaskText(task.title).text}`,
       model: activeProject.defaultModel,
       approvalMode: srv?.defaultApprovalMode ?? activeProject.defaultApprovalMode,
     });
@@ -1871,6 +1872,9 @@ export const App: React.FC = () => {
                   {activeProject ? (
                     <TaskBoardPanel
                       variant="kanban"
+                      sessions={activeProjectSessions}
+                      servers={store.servers}
+                      onOpenSession={(id) => panelContext.openSession(activeProject.id, id)}
                       projectId={activeProject.id}
                       tasks={activeProjectTasks}
                       folders={activeProjectFolders}
@@ -2061,6 +2065,9 @@ export const App: React.FC = () => {
                 onLaunchTaskSession={(t, fid) =>
                   void handleLaunchTaskSession(t, fid)
                 }
+                onOpenTaskSession={(id) => {
+                  if (activeProject) panelContext.openSession(activeProject.id, id);
+                }}
                 onOpenFullTasksBoard={() => setActiveTabId("tasks")}
                 memoryFiles={store.memoryFiles}
                 filesRefreshNonce={filesRefreshNonce}

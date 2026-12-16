@@ -1,3 +1,4 @@
+import { taskOptions } from "../../components/TaskMentions";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -724,4 +725,36 @@ it("retains image-only drafts and merges failed submissions ahead of new images"
   expect(isComposerDraftEmpty(first)).toBe(false);
   expect(mergeRestoredComposerDraft(undefined, first).images).toEqual([image]);
   expect(mergeRestoredComposerDraft(second, first).images).toEqual([image, second.images[0]]);
+});
+
+describe("task field mentions", () => {
+  const sources = {
+    sessions: SESSIONS,
+    servers: SERVERS,
+    folders: FOLDERS,
+    tasks: TASKS,
+    openTask: () => {},
+  };
+
+  it("includes the active session, servers and other tasks", () => {
+    const items = taskOptions(sources, "", "all");
+    expect(new Set(items.slice(0, 3).map((item) => item.kind))).toEqual(
+      new Set(["session", "server", "task"])
+    );
+    expect(items.some((item) => item.id === "sess-current")).toBe(true);
+    expect(items.some((item) => item.id === SESSIONS.find((s) => s.scope === "subagent")?.id)).toBe(false);
+    expect(taskOptions(sources, "", "task", "task-1")).toEqual([]);
+  });
+
+  it("finds servers by address without putting credentials into the option", () => {
+    expect(taskOptions(sources, "10.0.0.10", "server")).toEqual([
+      {
+        kind: "server",
+        id: "srv-1",
+        name: "gpu-box",
+        detail: "dev@10.0.0.10:22",
+        score: 1000,
+      },
+    ]);
+  });
 });

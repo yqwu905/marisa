@@ -1,3 +1,4 @@
+import { parseTaskText } from "./taskText";
 import type {
   AgentSessionRecord,
   FolderLocationType,
@@ -733,10 +734,11 @@ export function buildMentionOptions({
   if (category === "all" || category === "task") {
     for (let idx = 0; idx < tasks.length; idx += 1) {
       const t = tasks[idx]!;
+      const title = parseTaskText(t.title).text;
       const keyScore = adjustMatchScore(scoreFuzzyMatch(t.key, q), 40);
-      const titleScore = scoreFuzzyMatch(t.title, q);
+      const titleScore = scoreFuzzyMatch(title, q);
       const comboScore = adjustMatchScore(
-        scoreFuzzyMatch(`${t.key} ${t.title}`, q),
+        scoreFuzzyMatch(`${t.key} ${title}`, q),
         -20
       );
       const best = Math.max(keyScore, titleScore, comboScore);
@@ -745,12 +747,12 @@ export function buildMentionOptions({
         kind: "task",
         taskId: t.id,
         key: t.key,
-        title: t.title,
+        title,
       };
       taskItems.push({
         key: promptReferenceKey(ref),
         category: "task",
-        label: `${t.key} ${t.title}`,
+        label: `${t.key} ${title}`,
         subtitle: t.status,
         badge: "任务",
         status: t.status,

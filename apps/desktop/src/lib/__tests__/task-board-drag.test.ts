@@ -322,6 +322,29 @@ describe("createTaskStatusCommitController", () => {
 });
 
 describe("TaskBoardPanel rendering", () => {
+  it.each(["kanban", "drawer"] as const)(
+    "offers editing in the %s task detail even without a description",
+    (variant) => {
+      const task = makeTask("1", "done");
+      const html = renderToStaticMarkup(
+        React.createElement(TaskBoardPanel, {
+          variant,
+          projectId: task.projectId,
+          tasks: [task],
+          folders: [],
+          focusedTaskId: task.id,
+          onSelectTask: () => {},
+          onCreateTask: async () => task,
+          onUpdateTask: async () => task,
+          onDeleteTask: async () => {},
+          onLaunchTaskSession: () => {},
+        })
+      );
+
+      expect(html).toContain("编辑</button>");
+    }
+  );
+
   it("renders all six status drop columns in kanban mode even when no cancelled task exists", () => {
     const tasks = [makeTask("1", "todo"), makeTask("2", "in_progress")];
     const folders = [makeFolder("f1", "web")];

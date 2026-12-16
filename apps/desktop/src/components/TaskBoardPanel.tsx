@@ -7,6 +7,7 @@ import {
   Link2,
   Maximize2,
   MessageSquarePlus,
+  Pencil,
   Plus,
   Send,
   Trash2,
@@ -100,6 +101,117 @@ const PRIORITY_META: Record<TaskPriority, { label: string; cls: string }> = {
   high: { label: "高", cls: "bg-[var(--warning-bg)] text-[var(--warning-text)]" },
   urgent: { label: "紧急", cls: "bg-[var(--danger-bg)] text-[var(--danger)] font-semibold" },
 };
+
+function TaskContent({
+  task,
+  onUpdateTask,
+}: {
+  task: ProjectTask;
+  onUpdateTask: TaskBoardPanelProps["onUpdateTask"];
+}) {
+  const [draft, setDraft] = useState<Pick<
+    UpdateTaskInput,
+    "title" | "description"
+  > | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  if (!draft) {
+    return (
+      <>
+        <div className="flex items-start justify-between gap-2">
+          <h3 className="min-w-0 break-words text-[14px] font-semibold leading-snug text-[var(--fg)]">
+            {task.title}
+          </h3>
+          <button
+            type="button"
+            className="orca-btn-ghost inline-flex h-6 shrink-0 items-center gap-1 px-2 text-[11.5px]"
+            onClick={() => setDraft({})}
+          >
+            <Pencil className="h-3.5 w-3.5" />
+            编辑
+          </button>
+        </div>
+        {task.description && (
+          <p className="whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-[var(--fg-2)]">
+            {task.description}
+          </p>
+        )}
+      </>
+    );
+  }
+
+  const title = draft.title ?? task.title;
+  const description = draft.description ?? task.description;
+  const patch: UpdateTaskInput = {};
+  if (title.trim() !== task.title.trim()) patch.title = title.trim();
+  if (description !== task.description) patch.description = description;
+  const canSave = !saving && !!title.trim() && Object.keys(patch).length > 0;
+
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!canSave) return;
+    setSaving(true);
+    try {
+      await onUpdateTask(task.id, patch);
+      setDraft(null);
+    } catch {
+      // The store displays the error. Keep the draft for retry.
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <form
+      className="space-y-2.5"
+      onSubmit={save}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === "Escape" && !saving) {
+          event.stopPropagation();
+          setDraft(null);
+        }
+      }}
+    >
+      <input
+        autoFocus
+        required
+        aria-label="任务标题"
+        placeholder="任务标题"
+        value={title}
+        disabled={saving}
+        onChange={(event) => setDraft({ ...draft, title: event.target.value })}
+        className="orca-input h-8 w-full px-2.5 text-[12.5px]"
+      />
+      <textarea
+        rows={5}
+        aria-label="任务描述"
+        placeholder="任务描述"
+        value={description}
+        disabled={saving}
+        onChange={(event) => setDraft({ ...draft, description: event.target.value })}
+        className="orca-input w-full resize-y px-2.5 py-1.5 text-[12.5px]"
+      />
+      <div className="flex justify-end gap-1.5">
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => setDraft(null)}
+          className="orca-btn-ghost h-7 px-2.5 text-[12px]"
+        >
+          取消
+        </button>
+        <button
+          type="submit"
+          disabled={!canSave}
+          className="orca-btn-primary h-7 px-3 text-[12px] disabled:opacity-50"
+        >
+          保存
+        </button>
+      </div>
+    </form>
+  );
+}
 
 export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
   variant = "drawer",
@@ -982,15 +1094,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
             </div>
           </div>
 
-          <h3 className="text-[14px] font-semibold leading-snug text-[var(--fg)]">
-            {task.title}
-          </h3>
-
-          {task.description && (
-            <p className="whitespace-pre-wrap text-[12.5px] leading-relaxed text-[var(--fg-2)]">
-              {task.description}
-            </p>
-          )}
+          <TaskContent key={task.id} task={task} onUpdateTask={onUpdateTask} />
 
           {task.blockedBy.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--warning-text)]">

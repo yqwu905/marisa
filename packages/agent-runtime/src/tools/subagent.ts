@@ -7,14 +7,14 @@ export function subagentTool(host: HostClient, session: AgentSessionRecord) {
   const str = Type.Optional(Type.String({ minLength: 1 }));
   return tool(
     "subagent",
-    "Manage descendant agents. Background create and resume automatically report their final answer or error to the parent. Use members to list the team, and message with to (a member session ID, parent or root) and prompt to contact a teammate. Set wait to true to receive the result in this call. Delegate multi-step or substantial folder work. Project agents must select a folder.",
+    "Manage descendant agents. Background create and resume automatically report their final answer or error to the parent. Use members to list the team, and message with to (a member session ID, parent or root) and prompt to contact a teammate. Use subscribe with source (session ID from session_list with includeSubagents=true) and events to wake this session across teams in the same project. Events: started, completed, failed, aborted or custom.<name>. First match consumes the hook unless once=false. Optional prompt is your reminder. List with subscriptions, cancel with unsubscribe and subscriptionId. Use emit with event custom.<name> and prompt to report progress to subscribers. Set wait to true to receive the result in this call. Delegate multi-step or substantial folder work. Project agents must select a folder.",
     Type.Object(
       {
         action: Type.Unsafe<
-          "create" | "read" | "pause" | "resume" | "steer" | "list" | "members" | "message"
+          "create" | "read" | "pause" | "resume" | "steer" | "list" | "members" | "message" | "subscribe" | "subscriptions" | "unsubscribe" | "emit"
         >({
           type: "string",
-          enum: ["create", "read", "pause", "resume", "steer", "list", "members", "message"],
+          enum: ["create", "read", "pause", "resume", "steer", "list", "members", "message", "subscribe", "subscriptions", "unsubscribe", "emit"],
         }),
         roleName: Type.Optional(
           Type.String({ description: "Use a named role from the available roles list." })
@@ -25,6 +25,11 @@ export function subagentTool(host: HostClient, session: AgentSessionRecord) {
               "Start in a fresh Git worktree and branch from HEAD. Does not include uncommitted edits.",
           })
         ),
+        source: str,
+        events: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: 16 })),
+        once: Type.Optional(Type.Boolean()),
+        subscriptionId: str,
+        event: str,
         to: str,
         folderIdOrAlias: str,
         prompt: str,
@@ -50,6 +55,20 @@ export function subagentTool(host: HostClient, session: AgentSessionRecord) {
         maxMessages,
       } = params;
       const parent = { projectId: session.projectId, parentSessionId: session.id };
+      if (action === "subscribe") {
+        const { source, events, once = true } = params;
+        if (!source?.trim() || !events?.length) throw new Error("subscribe requires source and events");
+        return host.call("host.subagent.subscribe", { ...parent, source, events, once, prompt }, signal);
+      }
+      if (action === "subscriptions") return host.call("host.subagent.subscriptions", parent, signal);
+      if (action === "unsubscribe") {
+        if (!params.subscriptionId?.trim()) throw new Error("unsubscribe requires subscriptionId");
+        return host.call("host.subagent.unsubscribe", { ...parent, subscriptionId: params.subscriptionId }, signal);
+      }
+      if (action === "emit") {
+        if (!params.event?.startsWith("custom.") || !prompt?.trim()) throw new Error("emit requires custom.<name> event and prompt");
+        return host.call("host.subagent.emit", { ...parent, event: params.event, prompt }, signal);
+      }
       if (action === "members") return host.call("host.subagent.members", parent, signal);
       if (action === "message") {
         if (!params.to?.trim() || !prompt?.trim()) throw new Error("message requires to and prompt");

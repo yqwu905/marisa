@@ -987,7 +987,7 @@ it("assigns a new turn to a folder follow-up crossing settlement and tags both i
   }
 });
 
-it("delivers idle and active team mail to the model and deduplicates after reopening", async () => {
+it.each(["completed", "hook"] as const)("delivers idle %s and active team mail to the model and deduplicates after reopening", async kind => {
   const home = await mkdtemp(join(tmpdir(), "marisa-team-mail-"));
   const requests: string[] = [];
   let release!: () => void;
@@ -1010,11 +1010,16 @@ it("delivers idle and active team mail to the model and deduplicates after reope
     p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (gateway.address() as AddressInfo).port,
       llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
     await rt.call("session.open", p);
-    const first = { id: "mail-1", senderId: "child-a", senderTitle: "A", kind: "completed" as const, text: "first finding" };
-    const second = { ...first, id: "mail-2", kind: "scheduled" as const, text: "check build status", scheduledTaskId: "sched-1", scheduledFor: "2026-12-08T13:00:00.000Z" };
+    const first = { id: "mail-1", senderId: "child-a", senderTitle: "A", kind, text: "first finding",
+      ...(kind === "hook" ? { subscriptionId: "watch-1", event: "custom.ready", reminder: "inspect output" } : {}) };
+    const second = { senderId: first.senderId, senderTitle: first.senderTitle, id: "mail-2", kind: "scheduled" as const, text: "check build status", scheduledTaskId: "sched-1", scheduledFor: "2026-12-08T13:00:00.000Z" };
     expect(await rt.call("session.teamMessage", { sessionId: "s", message: first })).toEqual({ accepted: true });
     await vi.waitFor(() => expect(requests[0]).toContain("first finding"));
-    expect(requests[0]).toContain("Agent team update");
+    expect(requests[0]).toContain(kind === "hook" ? "Subscribed agent event" : "Agent team update");
+    if (kind === "hook") {
+      expect(requests[0]).toContain("custom.ready");
+      expect(requests[0]).toContain("inspect output");
+    }
     for (let i = 0; i < 2; i++) {
       expect(await rt.call("session.teamMessage", { sessionId: "s", message: second, queueOnly: true, turnId: 1 })).toEqual({ accepted: true });
     }

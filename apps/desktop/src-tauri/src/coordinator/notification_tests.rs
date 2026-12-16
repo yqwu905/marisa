@@ -780,3 +780,171 @@ async fn abort_waiting_on_prompt_lock_preserves_disconnect_notification() -> Res
         "主 对话 · 本地 Agent 进程意外退出",
     )
 }
+
+#[tokio::test]
+async fn agent_hook_wakes_an_idle_session_for_another_teams_child() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    let watcher = f
+        .core
+        .db
+        .session(&json!({"projectId":f.project,"scope":"project"}), None)?;
+    let me = field(&watcher, "id")?;
+    f.core.open(me).await?;
+    let request = json!({"projectId":f.project,"parentSessionId":me,"source":f.child,
+        "events":["failed","completed"],"prompt":"Check results"});
+    let hook = f
+        .runtime
+        .request("host.subagent.subscribe", request.clone())
+        .await?;
+    assert_eq!(hook["once"], true);
+    assert_eq!(
+        hook,
+        f.runtime
+            .request("host.subagent.subscribe", request.clone())
+            .await?
+    );
+    f.status(&f.child, "idle", None)?;
+    f.status(&f.child, "running", Some(1))?;
+    assert_eq!(
+        f.runtime
+            .request("host.subagent.subscriptions", request.clone())
+            .await?["subscriptions"],
+        json!([hook])
+    );
+    f.status(&f.child, "idle", Some(1))?;
+    let p = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (method, p) = f.calls.recv().await.unwrap();
+            if method == "session.teamMessage" {
+                break p;
+            }
+        }
+    })
+    .await?;
+    assert_eq!(p["sessionId"], me);
+    assert_ne!(p["queueOnly"], true);
+    let mail = &p["message"];
+    assert_eq!(mail["kind"], "hook");
+    assert_eq!(mail["senderId"], f.child);
+    assert_eq!(mail["event"], "completed");
+    assert_eq!(mail["subscriptionId"], hook["subscriptionId"]);
+    assert_eq!(mail["reminder"], "Check results");
+    assert_eq!(
+        f.runtime
+            .request("host.subagent.subscriptions", request)
+            .await?["subscriptions"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_hook_guards_project_ownership_cycles_and_custom_events() -> Result<()> {
+    let f = Fixture::new().await?;
+    let core = &f.core;
+    let root = core.get_session(&f.root)?;
+    let child = core.get_session(&f.child)?;
+    let project = core
+        .db
+        .project(None, &json!({"name":"other"}), &ApprovalMode::Ask)?;
+    let outside = core
+        .db
+        .session(&json!({"projectId":project["id"],"scope":"project"}), None)?;
+    let watch = |caller: &Value, source: &str| {
+        core.agent_hook(
+            caller,
+            "subscribe",
+            &json!({"source":source,"events":["custom.ready","failed","aborted"],"once":false}),
+        )
+    };
+    assert!(watch(&root, field(&outside, "id")?).is_err());
+    assert!(watch(&root, &f.root).is_err());
+    assert!(watch(&child, &f.root).is_err());
+    let watcher = core
+        .db
+        .session(&json!({"projectId":f.project,"scope":"project"}), None)?;
+    let me = field(&watcher, "id")?;
+    core.set_status(me, "paused")?;
+    let hook = watch(&watcher, &f.root)?;
+    assert!(watch(&root, me).is_err());
+    assert_eq!(
+        core.agent_hook(&root, "unsubscribe", &hook)?["removed"],
+        false
+    );
+    assert!(core
+        .agent_hook(&root, "emit", &json!({"event":"failed","prompt":"forged"}))
+        .is_err());
+    let emit = || {
+        core.agent_hook(
+            &root,
+            "emit",
+            &json!({"event":"custom.ready","prompt":"ready"}),
+        )
+    };
+    assert_eq!(emit()?["queued"], 1);
+    f.status(&f.root, "running", Some(1))?;
+    f.event(
+        &f.root,
+        json!({"kind":"status_changed","status":"idle","turnId":1,"outcome":"failed"}),
+    )?;
+    f.status(&f.root, "idle", Some(1))?;
+    f.status(&f.root, "running", Some(2))?;
+    f.event(
+        &f.root,
+        json!({"kind":"status_changed","status":"idle","turnId":2,"outcome":"aborted"}),
+    )?;
+    let events = core
+        .db
+        .0
+        .lock()
+        .prepare("SELECT message->>'event' FROM agent_mailbox WHERE recipient=?1 ORDER BY rowid")?
+        .query_map([me], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(events, ["custom.ready", "failed", "aborted"]);
+    assert_eq!(
+        core.agent_hook(&watcher, "unsubscribe", &hook)?["removed"],
+        true
+    );
+    assert_eq!(emit()?["queued"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_hook_keeps_one_shot_on_archive_and_mailbox_failure() -> Result<()> {
+    let f = Fixture::new().await?;
+    let core = &f.core;
+    let sender = core.get_session(&f.root)?;
+    let watcher = core
+        .db
+        .session(&json!({"projectId":f.project,"scope":"project"}), None)?;
+    let me = field(&watcher, "id")?;
+    let hook = core.agent_hook(
+        &watcher,
+        "subscribe",
+        &json!({"source":f.root,"events":["custom.build"]}),
+    )?;
+    let emit = || {
+        core.agent_hook(
+            &sender,
+            "emit",
+            &json!({"event":"custom.build","prompt":"done"}),
+        )
+    };
+    core.set_session_archived(me, true).await?;
+    assert_eq!(emit()?["queued"], 0);
+    core.set_session_archived(me, false).await?;
+    core.set_status(me, "paused")?;
+    core.db.0.lock().execute_batch(
+        "CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON agent_mailbox
+         BEGIN SELECT RAISE(ABORT, 'mailbox unavailable'); END;",
+    )?;
+    assert!(emit().is_err());
+    core.db.0.lock().execute_batch("DROP TRIGGER fail_insert")?;
+    assert_eq!(
+        core.agent_hook(&watcher, "subscriptions", &json!({}))?["subscriptions"],
+        json!([hook])
+    );
+    assert_eq!(emit()?["queued"], 1);
+    assert_eq!(emit()?["queued"], 0);
+    Ok(())
+}

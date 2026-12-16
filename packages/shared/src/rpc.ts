@@ -22,11 +22,22 @@ import type {
   WebSearchProvider,
 } from "./models.js";
 
+interface AgentSubscription {
+  subscriptionId: string;
+  source: string;
+  events: string[];
+  once: boolean;
+  prompt: string;
+}
+
 export interface AgentTeamMessage {
   id: string;
   senderId: string;
   senderTitle: string;
-  kind: "message" | "completed" | "failed" | "scheduled";
+  kind: "message" | "completed" | "failed" | "scheduled" | "hook";
+  event?: string;
+  subscriptionId?: string;
+  reminder?: string;
   text: string;
   scheduledTaskId?: string;
   scheduledFor?: string;
@@ -457,6 +468,22 @@ export interface HostCallbackRpcMethods {
   "host.subagent.members": {
     params: SubagentParent;
     result: { members: Array<Pick<AgentSessionRecord, "id" | "parentSessionId" | "title" | "status">> };
+  };
+  "host.subagent.subscribe": {
+    params: SubagentParent & Omit<AgentSubscription, "subscriptionId" | "prompt"> & { prompt?: string };
+    result: AgentSubscription;
+  };
+  "host.subagent.subscriptions": {
+    params: SubagentParent;
+    result: { subscriptions: AgentSubscription[] };
+  };
+  "host.subagent.unsubscribe": {
+    params: SubagentParent & { subscriptionId: string };
+    result: { removed: boolean };
+  };
+  "host.subagent.emit": {
+    params: SubagentParent & { event: string; prompt: string };
+    result: { queued: number };
   };
   "host.subagent.message": {
     params: SubagentParent & { to: string; prompt: string };

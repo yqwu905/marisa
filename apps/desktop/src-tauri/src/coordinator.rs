@@ -1,3 +1,4 @@
+mod agent_hooks;
 mod artifacts;
 mod background;
 mod channels;
@@ -6691,6 +6692,36 @@ impl Core {
             self.retire_if_idle(id, b);
         }
         drop(bindings);
+        let failed = *status == SessionStatus::Error
+            || *outcome == Some(TurnOutcome::Failed)
+            || (outcome.is_none() && finished.as_ref().is_some_and(|t| t.error.is_some()));
+        // Only publish accepted, turn-scoped transitions. Opening a session can
+        // also report idle, and stale settlements were rejected above.
+        if let (Some(owner), Some(_)) = (&mail_owner, turn_id) {
+            let hook = match status {
+                SessionStatus::Running => Some("started"),
+                SessionStatus::Idle | SessionStatus::Error => {
+                    Some(if *outcome == Some(TurnOutcome::Aborted) {
+                        "aborted"
+                    } else if failed {
+                        "failed"
+                    } else {
+                        "completed"
+                    })
+                }
+                _ => None,
+            };
+            if let Some(name) = hook {
+                if let Err(error) = owner.publish_agent_event(
+                    &session,
+                    name,
+                    detail.as_deref().unwrap_or(name),
+                    &aborting,
+                ) {
+                    log::warn!("Could not publish {name} for {id}: {error:#}");
+                }
+            }
+        }
         if turn_id.is_some()
             && matches!(status, SessionStatus::Running | SessionStatus::Idle)
             && *outcome != Some(TurnOutcome::Aborted)
@@ -6728,9 +6759,7 @@ impl Core {
             let notification = finished.and_then(|turn| {
                 DesktopNotification::settled(
                     &session,
-                    *status == SessionStatus::Error
-                        || *outcome == Some(TurnOutcome::Failed)
-                        || (outcome.is_none() && turn.error.is_some()),
+                    failed,
                     detail.as_deref().or(turn.error.as_deref()),
                 )
             });
@@ -6766,6 +6795,8 @@ impl Core {
             "host.subagent.create"
                 | "host.subagent.resume"
                 | "host.subagent.steer"
+                | "host.subagent.subscribe"
+                | "host.subagent.emit"
                 | "host.subagent.message"
                 | "host.schedule.create"
         ) {

@@ -11,7 +11,12 @@ import React, {
 import { ImageStrip, imageTypes, readImages } from "./ImageAttachments";
 import { createPortal } from "react-dom";
 import {
-  CheckSquare,
+  Circle,
+  CircleCheck,
+  CircleDot,
+  CircleX,
+  CircleSlash,
+  Eye,
   CornerDownRight,
   FileText,
   Folder,
@@ -109,14 +114,22 @@ const MENTION_TABS: Array<{ id: MentionCategory; label: string }> = [
   { id: "task", label: "任务" },
 ];
 
-const TASK_STATUS_DOT: Record<string, string> = {
-  todo: "bg-[var(--fg-4)]",
-  in_progress: "bg-[var(--working)]",
-  blocked: "bg-[var(--danger)]",
-  in_review: "bg-[var(--info)]",
-  done: "bg-[var(--success)]",
-  cancelled: "bg-[var(--fg-4)]",
+const TASK_STATUS_ICONS: Record<
+  ProjectTask["status"],
+  { icon: typeof Circle; color: string }
+> = {
+  todo: { icon: Circle, color: "text-[var(--fg-4)]" },
+  in_progress: { icon: CircleDot, color: "text-[var(--working)]" },
+  blocked: { icon: CircleSlash, color: "text-[var(--danger)]" },
+  in_review: { icon: Eye, color: "text-[var(--info)]" },
+  done: { icon: CircleCheck, color: "text-[var(--success)]" },
+  cancelled: { icon: CircleX, color: "text-[var(--fg-4)]" },
 };
+
+function TaskMentionIcon({ status }: { status: ProjectTask["status"] }) {
+  const { icon: Icon, color } = TASK_STATUS_ICONS[status] ?? TASK_STATUS_ICONS.todo;
+  return <Icon className={`h-3.5 w-3.5 shrink-0 ${color}`} />;
+}
 
 export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>(
   function ComposerInput(
@@ -978,7 +991,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
                             ) : item.category === "session" ? (
                               <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--violet)]" />
                             ) : (
-                              <CheckSquare className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" />
+                              <TaskMentionIcon status={item.status} />
                             )}
 
                             <div className="flex min-w-0 flex-col">
@@ -1008,14 +1021,6 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
                           </div>
 
                           <div className="flex shrink-0 items-center gap-1.5">
-                            {item.category === "task" && item.status && (
-                              <span
-                                className={`h-1.5 w-1.5 rounded-full ${
-                                  TASK_STATUS_DOT[item.status] ??
-                                  "bg-[var(--fg-4)]"
-                                }`}
-                              />
-                            )}
                             {mentionCategory === "all" && item.badge && (
                               <span className="rounded-[4px] bg-[var(--surface)] px-1.5 py-0.5 text-[10px] text-[var(--fg-3)]">
                                 {item.badge}

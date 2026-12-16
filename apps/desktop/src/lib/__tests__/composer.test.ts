@@ -352,6 +352,47 @@ describe("mention and slash selection lifecycle", () => {
 });
 
 describe("buildMentionOptions and buildSlashOptions", () => {
+  it.each(["task", "all"] as const)(
+    "puts completed tasks last in %s mentions before applying limits",
+    (category) => {
+      const done: ProjectTask = {
+        ...TASKS[0]!,
+        id: "finished",
+        key: "TASK",
+        status: "done",
+      };
+      const options = (query: string, tasks: ProjectTask[]) =>
+        buildMentionOptions({
+          query,
+          category,
+          folders: FOLDERS,
+          servers: SERVERS,
+          sessions: SESSIONS,
+          tasks,
+          currentSessionId: "sess-current",
+          preferredFolderId: "fld-web",
+          remotePaths: REMOTE_PATHS,
+        });
+
+      for (const query of ["", "TASK"]) {
+        const items = options(query, [done, ...TASKS]);
+        expect(items.at(-1)?.key).toBe("task:finished");
+        const statuses = items.flatMap((item) =>
+          item.category === "task" ? [item.status] : []
+        );
+        expect(statuses).toEqual(["in_progress", "done"]);
+      }
+
+      const finished = Array.from({ length: 40 }, (_, i) => ({
+        ...done,
+        id: `finished-${i}`,
+      }));
+      const items = options("", [...finished, ...TASKS]);
+      const firstTask = items.find((item) => item.category === "task");
+      expect(firstTask?.key).toBe("task:task-1");
+    }
+  );
+
   it("includes files, folders, same-project non-current sessions, and tasks", () => {
     const all = buildMentionOptions({
       query: "",

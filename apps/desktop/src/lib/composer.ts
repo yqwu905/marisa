@@ -128,18 +128,21 @@ export function transferComposerDraft(
   return next;
 }
 
-export interface ComposerMentionOption {
+export type ComposerMentionOption = {
   key: string;
-  category: Exclude<MentionCategory, "all">;
   label: string;
   subtitle: string;
   badge?: string;
   locationType?: FolderLocationType;
   isRootFolder?: boolean;
-  status?: string;
   reference: PromptReference;
   score: number;
-}
+} & (
+  | { category: "task"; status: ProjectTask["status"] }
+  | { category: "session"; status: AgentSessionRecord["status"] }
+  | { category: "file" }
+  | { category: "folder" }
+);
 
 export type ComposerSlashOption =
   | {
@@ -757,8 +760,12 @@ export function buildMentionOptions({
     }
   }
 
+  const isDone = (item: ComposerMentionOption) =>
+    item.category === "task" && item.status === "done";
   const byScore = (a: ComposerMentionOption, b: ComposerMentionOption) =>
-    b.score - a.score || a.label.localeCompare(b.label);
+    Number(isDone(a)) - Number(isDone(b)) ||
+    b.score - a.score ||
+    a.label.localeCompare(b.label);
 
   if (category === "file") return fileItems.sort(byScore).slice(0, 40);
   if (category === "folder") return folderItems.sort(byScore).slice(0, 40);
@@ -766,12 +773,14 @@ export function buildMentionOptions({
   if (category === "task") return taskItems.sort(byScore).slice(0, 40);
 
   if (!q) {
-    // Balanced top slice across all 4 categories on bare `@`
+    // Keep the task quota on bare `@`, with completed tasks after sessions.
+    const visibleTasks = taskItems.sort(byScore).slice(0, 6);
     return [
       ...fileItems.sort(byScore).slice(0, 8),
       ...folderItems.sort(byScore).slice(0, 6),
-      ...taskItems.sort(byScore).slice(0, 6),
+      ...visibleTasks.filter((item) => !isDone(item)),
       ...sessionItems.sort(byScore).slice(0, 6),
+      ...visibleTasks.filter(isDone),
     ];
   }
 

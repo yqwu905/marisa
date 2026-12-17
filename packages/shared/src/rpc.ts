@@ -22,11 +22,22 @@ import type {
   WebSearchProvider,
 } from "./models.js";
 
+interface AgentSubscription {
+  subscriptionId: string;
+  source: string;
+  events: string[];
+  once: boolean;
+  prompt: string;
+}
+
 export interface AgentTeamMessage {
   id: string;
   senderId: string;
   senderTitle: string;
-  kind: "message" | "completed" | "failed" | "scheduled";
+  kind: "message" | "completed" | "failed" | "scheduled" | "hook";
+  event?: string;
+  subscriptionId?: string;
+  reminder?: string;
   text: string;
   scheduledTaskId?: string;
   scheduledFor?: string;
@@ -162,7 +173,7 @@ export interface RuntimeRpcMethods {
   };
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; webFetch?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; historyChunks?: boolean; webFetch?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -209,8 +220,6 @@ export interface RuntimeRpcMethods {
       rootSessionId: string;
       cwd: string | null;
       context: SessionInitContext;
-      /** Persisted JSONL history lines from local ~/.marisa/sessions/<id>.jsonl */
-      initialJsonlLines: string[];
       proxyConfig?: RemoteProxyConfig | null;
       customModelGateway?: CustomModelGateway | null;
       smartApprovalModel?: string | null;
@@ -218,7 +227,11 @@ export interface RuntimeRpcMethods {
       mcpConfig?: SessionMcpConfig | null;
       globalAgentsContent?: string;
       webSearchProvider?: WebSearchProvider;
-    };
+    } & (
+      | { initialJsonlLines: string[]; initialJsonlBytes?: never }
+      /** UTF-8 byte length of the snapshot available through host.session.historyChunk. */
+      | { initialJsonlBytes: number; initialJsonlLines?: never }
+    );
     result: { sessionId: string; model: string | null };
   };
   "session.prompt": {
@@ -369,6 +382,10 @@ export interface HostCallbackRpcMethods {
     params: { projectId: string; topic?: string };
     result: { topic: string; content: string };
   };
+  "host.session.historyChunk": {
+    params: { sessionId: string; offset: number };
+    result: { text: string };
+  };
   "host.session.read": {
     params: {
       projectId: string;
@@ -457,6 +474,22 @@ export interface HostCallbackRpcMethods {
   "host.subagent.members": {
     params: SubagentParent;
     result: { members: Array<Pick<AgentSessionRecord, "id" | "parentSessionId" | "title" | "status">> };
+  };
+  "host.subagent.subscribe": {
+    params: SubagentParent & Omit<AgentSubscription, "subscriptionId" | "prompt"> & { prompt?: string };
+    result: AgentSubscription;
+  };
+  "host.subagent.subscriptions": {
+    params: SubagentParent;
+    result: { subscriptions: AgentSubscription[] };
+  };
+  "host.subagent.unsubscribe": {
+    params: SubagentParent & { subscriptionId: string };
+    result: { removed: boolean };
+  };
+  "host.subagent.emit": {
+    params: SubagentParent & { event: string; prompt: string };
+    result: { queued: number };
   };
   "host.subagent.message": {
     params: SubagentParent & { to: string; prompt: string };

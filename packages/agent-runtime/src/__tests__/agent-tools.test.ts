@@ -153,6 +153,17 @@ it.each(["project", "folder", "subagent"] as const)("routes subagent actions in 
   }
   await run({ action: "message", to: "parent", prompt: "done" });
   expect(call).toHaveBeenLastCalledWith("host.subagent.message", { parentSessionId: "s", projectId: "p", to: "parent", prompt: "done" }, undefined);
+  const parent = { parentSessionId: "s", projectId: "p" };
+  await run({ action: "subscribe", source: "other", events: ["completed", "failed"] });
+  expect(call).toHaveBeenLastCalledWith("host.subagent.subscribe", { ...parent, source: "other", events: ["completed", "failed"], once: true }, undefined);
+  await run({ action: "subscriptions" });
+  expect(call).toHaveBeenLastCalledWith("host.subagent.subscriptions", parent, undefined);
+  await run({ action: "unsubscribe", subscriptionId: "hook" });
+  expect(call).toHaveBeenLastCalledWith("host.subagent.unsubscribe", { ...parent, subscriptionId: "hook" }, undefined);
+  await run({ action: "emit", event: "custom.ready", prompt: "ready" });
+  expect(call).toHaveBeenLastCalledWith("host.subagent.emit", { ...parent, event: "custom.ready", prompt: "ready" }, undefined);
+  await expect(run({ action: "emit", event: "completed", prompt: "fake" })).rejects.toThrow("custom");
+  await expect(run({ action: "subscribe", source: "other" })).rejects.toThrow("events");
   if (scope === "project") await expect(run({ action: "create", prompt: "go" })).rejects.toThrow("folder");
   else await run({ action: "create", prompt: "go" });
   await expect(run({ action: "pause" })).rejects.toThrow("subSessionId");

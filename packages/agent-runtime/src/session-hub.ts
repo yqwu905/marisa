@@ -77,6 +77,16 @@ function thinkingLevel(level?: string | null): ThinkingLevel | undefined {
   }
 }
 
+function appendHistoryLine(entries: FileEntry[], id: string, line: string) {
+  let entry: unknown;
+  try { entry = JSON.parse(line); } catch { throw new RpcError(-32602, "Invalid session JSONL entry"); }
+  if (!isRecord(entry) || typeof entry.type !== "string") throw new RpcError(-32602, "Invalid session JSONL entry");
+  if (entries.length === 0 ? entry.type !== "session" || entry.id !== id : entry.type === "session") {
+    throw new RpcError(-32602, "Invalid session JSONL header");
+  }
+  entries.push(entry as unknown as FileEntry);
+}
+
 function replayForkMainContext(entries: readonly FileEntry[]): string | null {
   let ctx: string | null = null;
   for (const entry of entries) {
@@ -159,6 +169,7 @@ export class SessionHub {
         serverBash: true,
         sideChat: true,
         sideChatTools: true,
+        historyChunks: true,
         contextUsage: true,
         turnIds: true,
         approvalRecheck: true,
@@ -272,7 +283,9 @@ export class SessionHub {
 
   private async open(p: Open) {
     const id = p.session?.id;
-    if (!id || !p.context || !p.rootSessionId || !Array.isArray(p.initialJsonlLines) ||
+    const validHistory = p.initialJsonlBytes === undefined ? Array.isArray(p.initialJsonlLines) :
+      p.initialJsonlLines === undefined && Number.isSafeInteger(p.initialJsonlBytes) && p.initialJsonlBytes > 0;
+    if (!id || !p.context || !p.rootSessionId || !validHistory ||
       !["project", "folder", "subagent"].includes(p.session.scope) ||
       !["ask", "smart", "auto"].includes(p.session.approvalMode)) throw new RpcError(-32602, "Invalid session.open parameters");
     if (p.readOnly) throw new RpcError(-32602, "Update Marisa to use Side Chat tools with this agent");
@@ -280,15 +293,8 @@ export class SessionHub {
       (p.session.scope === "project" && (this.mode !== "local-sidecar" || p.cwd !== null))) {
       throw new RpcError(-32602, "Invalid session host or coordinator cwd");
     }
-    const entries: FileEntry[] = p.initialJsonlLines.map(line => {
-      let entry: unknown;
-      try { entry = JSON.parse(line); } catch { throw new RpcError(-32602, "Invalid session JSONL entry"); }
-      if (!isRecord(entry) || typeof entry.type !== "string") throw new RpcError(-32602, "Invalid session JSONL entry");
-      return entry as unknown as FileEntry;
-    });
-    if (entries.length && (entries[0].type !== "session" || entries[0].id !== id || entries.slice(1).some(e => e.type === "session"))) {
-      throw new RpcError(-32602, "Invalid session JSONL header");
-    }
+    const entries: FileEntry[] = [];
+    for (const line of p.initialJsonlLines ?? []) appendHistoryLine(entries, id, line);
     if (this.closing.has(id)) throw new RpcError(-32001, "Session is closing");
     if (this.disposalErrors.has(id)) throw this.disposalErrors.get(id);
     let live = this.sessions.get(id);
@@ -328,9 +334,33 @@ export class SessionHub {
     return { sessionId: id, model: modelId(pi.model?.provider, pi.model?.id) };
   }
 
+  private async readHistory(id: string, bytes: number, entries: FileEntry[]) {
+    let tail = "";
+    let offset = 0;
+    while (offset < bytes) {
+      const chunk = await this.host.call("host.session.historyChunk", { sessionId: id, offset });
+      if (this.closing.has(id)) throw new RpcError(-32001, "Session open cancelled");
+      const size = typeof chunk?.text === "string" ? Buffer.byteLength(chunk.text) : 0;
+      if (!size || offset + size > bytes) {
+        throw new RpcError(-32602, "Invalid session JSONL chunk");
+      }
+      offset += size;
+      // A single image entry may span many frames. Keep only the incomplete line.
+      const lines = chunk.text.split("\n");
+      lines[0] = tail + lines[0];
+      tail = lines.pop()!;
+      for (const line of lines) appendHistoryLine(entries, id, line);
+    }
+    if (tail) appendHistoryLine(entries, id, tail);
+  }
+
   private async createForOpen(p: Open, entries: FileEntry[]) {
     const id = p.session.id;
     try {
+      if (p.initialJsonlBytes !== undefined) {
+        await this.readHistory(id, p.initialJsonlBytes, entries);
+        if (this.closing.has(id)) return undefined;
+      }
       const live = await this.create(p, entries);
       if (this.closing.has(id)) {
         await this.dispose(id, live.pi, live.workspaceHandle);
@@ -796,7 +826,9 @@ export class SessionHub {
     if (!mail?.id || !mail.senderId || typeof mail.text !== "string") throw new RpcError(-32602, "Invalid team message");
     if (live.recordedTeamMail.has(mail.id)) return { accepted: true, recorded: true };
     if (live.queuedTeamMail.has(mail.id)) return { accepted: true };
-    const prefix = mail.kind === "scheduled" ? "Scheduled self-message\n" : "Agent team update\n";
+    const prefix = mail.kind === "scheduled" ? "Scheduled self-message\n"
+      : mail.kind === "hook" ? "Subscribed agent event (reminder from this session, text from source)\n"
+      : "Agent team update\n";
     const custom = { customType: "marisa-team-message", details: mail, display: false,
       content: prefix + JSON.stringify(mail) };
     if (!p.queueOnly) {

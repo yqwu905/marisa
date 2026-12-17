@@ -123,6 +123,7 @@ interface RightPanelShellProps {
   // Tasks
   tasks: ProjectTask[];
   focusedTaskId: string | null;
+  onOpenTaskSession: (id: string) => void;
   onSelectTask: (taskId: string | null) => void;
   onCreateTask: (input: CreateTaskInput) => Promise<ProjectTask>;
   onUpdateTask: (taskId: string, patch: UpdateTaskInput) => Promise<ProjectTask>;
@@ -257,6 +258,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
   onClose,
   tasks,
   focusedTaskId,
+  onOpenTaskSession,
   onSelectTask,
   onCreateTask,
   onUpdateTask,
@@ -555,6 +557,9 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
               tasks={tasks}
               folders={folders}
               focusedTaskId={focusedTaskId}
+              sessions={projectSessions}
+              servers={servers}
+              onOpenSession={onOpenTaskSession}
               onSelectTask={onSelectTask}
               onCreateTask={onCreateTask}
               onUpdateTask={onUpdateTask}

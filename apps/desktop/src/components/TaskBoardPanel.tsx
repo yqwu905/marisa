@@ -1,3 +1,5 @@
+import { TaskMentions, TaskField, TaskText } from "./TaskMentions";
+import { parseTaskText } from "../lib/taskText";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -7,12 +9,15 @@ import {
   Link2,
   Maximize2,
   MessageSquarePlus,
+  Pencil,
   Plus,
   Send,
   Trash2,
   X,
 } from "lucide-react";
 import type {
+  AgentSessionRecord,
+  SshServer,
   CreateTaskInput,
   ProjectFolder,
   ProjectTask,
@@ -43,6 +48,9 @@ interface TaskBoardPanelProps {
   variant?: "drawer" | "kanban";
   projectId: string;
   tasks: ProjectTask[];
+  sessions?: AgentSessionRecord[];
+  servers?: SshServer[];
+  onOpenSession?: (id: string) => void;
   folders: ProjectFolder[];
   focusedTaskId: string | null;
   onSelectTask: (taskId: string | null) => void;
@@ -101,7 +109,133 @@ const PRIORITY_META: Record<TaskPriority, { label: string; cls: string }> = {
   urgent: { label: "紧急", cls: "bg-[var(--danger-bg)] text-[var(--danger)] font-semibold" },
 };
 
-export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
+function TaskContent({
+  task,
+  onUpdateTask,
+}: {
+  task: ProjectTask;
+  onUpdateTask: TaskBoardPanelProps["onUpdateTask"];
+}) {
+  const [draft, setDraft] = useState<Pick<
+    UpdateTaskInput,
+    "title" | "description"
+  > | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  if (!draft) {
+    return (
+      <>
+        <div className="flex items-start justify-between gap-2">
+          <h3 className="min-w-0 break-words text-[14px] font-semibold leading-snug text-[var(--fg)]">
+            <TaskText value={task.title} />
+          </h3>
+          <button
+            type="button"
+            className="orca-btn-ghost inline-flex h-6 shrink-0 items-center gap-1 px-2 text-[11.5px]"
+            onClick={() => setDraft({})}
+          >
+            <Pencil className="h-3.5 w-3.5" />
+            编辑
+          </button>
+        </div>
+        {task.description && (
+          <p className="whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-[var(--fg-2)]">
+            <TaskText value={task.description} />
+          </p>
+        )}
+      </>
+    );
+  }
+
+  const title = draft.title ?? task.title;
+  const description = draft.description ?? task.description;
+  const patch: UpdateTaskInput = {};
+  if (title.trim() !== task.title.trim()) patch.title = title.trim();
+  if (description !== task.description) patch.description = description;
+  const canSave = !saving && !!title.trim() && Object.keys(patch).length > 0;
+
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!canSave) return;
+    setSaving(true);
+    try {
+      await onUpdateTask(task.id, patch);
+      setDraft(null);
+    } catch {
+      // The store displays the error. Keep the draft for retry.
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <form
+      className="space-y-2.5"
+      onSubmit={save}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === "Escape" && !saving) {
+          event.stopPropagation();
+          setDraft(null);
+        }
+      }}
+    >
+      <TaskField
+        exclude={task.id}
+        autoFocus
+        required
+        placeholder="任务标题"
+        value={title}
+        disabled={saving}
+        onChange={(title) => setDraft({ ...draft, title })}
+        className="orca-input h-8 w-full px-2.5 text-[12.5px]"
+      />
+      <TaskField
+        exclude={task.id}
+        rows={5}
+        placeholder="任务描述"
+        value={description}
+        disabled={saving}
+        onChange={(description) => setDraft({ ...draft, description })}
+        className="orca-input w-full resize-y px-2.5 py-1.5 text-[12.5px]"
+      />
+      <div className="flex justify-end gap-1.5">
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => setDraft(null)}
+          className="orca-btn-ghost h-7 px-2.5 text-[12px]"
+        >
+          取消
+        </button>
+        <button
+          type="submit"
+          disabled={!canSave}
+          className="orca-btn-primary h-7 px-3 text-[12px] disabled:opacity-50"
+        >
+          保存
+        </button>
+      </div>
+    </form>
+  );
+}
+
+export function TaskBoardPanel(props: TaskBoardPanelProps) {
+  return (
+    <TaskMentions.Provider value={{
+      sessions: props.sessions ?? [],
+      servers: props.servers ?? [],
+      tasks: props.tasks,
+      folders: props.folders,
+      openSession: props.onOpenSession,
+      openTask: props.onSelectTask,
+    }}>
+      <TaskBoardBody {...props} />
+    </TaskMentions.Provider>
+  );
+}
+
+const TaskBoardBody: React.FC<TaskBoardPanelProps> = ({
   variant = "drawer",
   projectId,
   tasks,
@@ -750,7 +884,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
             isKanban ? "mt-1.5 text-[13px]" : "mt-1 text-[12.5px]"
           }`}
         >
-          {draggingTask.title}
+          {parseTaskText(draggingTask.title).text}
         </div>
 
         {(draggingTask.folderIds.length > 0 || subs.length > 0) && (
@@ -792,7 +926,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
     return (
       <form
         onSubmit={(e) => void handleCreate(e)}
-        className="space-y-2.5 border-b border-[var(--border)] bg-[var(--surface)] p-3"
+        className="max-h-[75%] shrink-0 space-y-2.5 overflow-y-auto border-b border-[var(--border)] bg-[var(--surface)] p-3"
       >
         <div className="flex items-center justify-between text-[12px] font-semibold text-[var(--fg)]">
           <span>
@@ -809,19 +943,18 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
           </button>
         </div>
 
-        <input
-          type="text"
+        <TaskField
           required
           value={newTitle}
-          onChange={(e) => setNewTitle(e.target.value)}
+          onChange={setNewTitle}
           placeholder="任务标题"
           className="orca-input h-8 w-full px-2.5 text-[12.5px]"
         />
 
-        <textarea
+        <TaskField
           rows={2}
           value={newDesc}
-          onChange={(e) => setNewDesc(e.target.value)}
+          onChange={setNewDesc}
           placeholder="任务描述"
           className="orca-input w-full resize-none px-2.5 py-1.5 text-[12.5px]"
         />
@@ -982,15 +1115,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
             </div>
           </div>
 
-          <h3 className="text-[14px] font-semibold leading-snug text-[var(--fg)]">
-            {task.title}
-          </h3>
-
-          {task.description && (
-            <p className="whitespace-pre-wrap text-[12.5px] leading-relaxed text-[var(--fg-2)]">
-              {task.description}
-            </p>
-          )}
+          <TaskContent key={task.id} task={task} onUpdateTask={onUpdateTask} />
 
           {task.blockedBy.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--warning-text)]">
@@ -1068,7 +1193,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
                   <span
                     className={`h-2 w-2 shrink-0 rounded-full ${STATUS_META[sub.status].dot}`}
                   />
-                  <span className="truncate text-[var(--fg)]">{sub.title}</span>
+                  <span className="truncate text-[var(--fg)]">{parseTaskText(sub.title).text}</span>
                 </span>
                 <span className="font-mono-code shrink-0 text-[10.5px] text-[var(--fg-3)]">
                   {sub.key}
@@ -1100,25 +1225,20 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
                     </span>
                   </div>
                   <div className="whitespace-pre-wrap text-[var(--fg-2)]">
-                    {n.content}
+                    <TaskText value={n.content} />
                   </div>
                 </div>
               ))}
             </div>
           )}
           <div className="flex gap-1.5">
-            <input
-              type="text"
+            <TaskField
+              exclude={task.id}
               value={noteInput}
-              onChange={(e) => setNoteInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  void handleAddNote();
-                }
-              }}
+              onChange={setNoteInput}
+              onEnter={() => void handleAddNote()}
               placeholder="添加记录"
-              className="orca-input h-8 flex-1 px-2.5 text-[12px]"
+              className="orca-input h-8 w-full px-2.5 text-[12px]"
             />
             <button
               type="button"
@@ -1281,7 +1401,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
                           </div>
 
                           <div className="mt-1.5 text-[13px] font-medium leading-snug text-[var(--fg)]">
-                            {task.title}
+                            {parseTaskText(task.title).text}
                           </div>
 
                           <div className="mt-2.5 flex items-center justify-between gap-2">
@@ -1508,7 +1628,7 @@ export const TaskBoardPanel: React.FC<TaskBoardPanelProps> = ({
                             </div>
 
                             <div className="mt-1 text-[12.5px] font-medium leading-snug text-[var(--fg)]">
-                              {task.title}
+                              {parseTaskText(task.title).text}
                             </div>
 
                             {(task.folderIds.length > 0 || subs.length > 0) && (

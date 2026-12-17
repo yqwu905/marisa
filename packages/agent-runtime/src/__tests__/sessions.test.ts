@@ -286,6 +286,100 @@ function anthropicStream(tool?: ToolUse | ToolUse[], text = "done", inputTokens 
   return events.map(([type, data]) => "event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n").join("");
 }
 
+it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser through an authenticated proxy between the agent and panel", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-packaged-browser-"));
+  const actions: ToolUse[] = [];
+  const originAuth: boolean[] = [];
+  const server = createServer(async (req, res) => {
+    if (req.url === "/private.js") {
+      originAuth.push(!!req.headers.authorization);
+      res.writeHead(401, { "WWW-Authenticate": 'Basic realm="website"' }).end();
+      return;
+    }
+    if (req.method === "GET") {
+      res.writeHead(200, { "content-type": "text/html" }).end('<title>Loopback</title><script src="/private.js"></script>');
+      return;
+    }
+    for await (const _ of req) { /* drain the model request */ }
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(anthropicStream(actions.shift()));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const baseUrl = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  // A loopback page alone skips the desktop forwarder's 407 challenge.
+  const url = "http://browser.example.test/page";
+  const panelUrl = "http://panel.example.test/panel";
+  const expectedAuth = "Basic " + Buffer.from("marisa:fixture@pw").toString("base64");
+  const authenticated = new Set<string>();
+  const proxy = createServer((req, res) => {
+    if (req.url !== url && req.url !== panelUrl) return res.writeHead(404).end();
+    if (req.headers["proxy-authorization"] !== expectedAuth) {
+      return res.writeHead(407, { "Proxy-Authenticate": 'Basic realm="marisa"' }).end();
+    }
+    authenticated.add(req.url);
+    res.writeHead(200, { "content-type": "text/html" }).end(`<title>Fixture</title><h1>Marisa browser</h1>
+      <button style="position:fixed;top:0;left:0;width:100px;height:50px" onclick="this.textContent='Clicked'">Click</button>
+      <input type="file" hidden><p>${"test ".repeat(3400)}end of snapshot</p>`);
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  const fetchProxyUrl = "http://marisa:fixture%40pw@127.0.0.1:" + (proxy.address() as AddressInfo).port;
+  const upload = join(home, "fixture.txt");
+  await writeFile(upload, "uploaded fixture");
+  actions.push(
+    { name: "browser", input: { action: "navigate", url } },
+    { name: "browser", input: { action: "snapshot" } },
+    { name: "browser", input: { action: "screenshot" } },
+    { name: "browser", input: { action: "click", x: 25, y: 15 } },
+    { name: "browser", input: { action: "upload", selector: "input[type=file]", files: [upload] } },
+    { name: "browser", input: { action: "evaluate", expression: "document.querySelector('input').files[0].text()" } },
+  );
+  await writeFile(join(home, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl } } }));
+  await writeFile(join(home, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
+  // Let the sidecar discover an installed browser without MARISA_BROWSER_PATH.
+  const env: Record<string, string> = { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: home };
+  if (process.platform === "win32") {
+    for (const key of ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "SystemRoot", "PATH", "USERPROFILE", "TEMP", "TMP"]) {
+      if (process.env[key]) env[key] = process.env[key];
+    }
+  }
+  const rt = start("local-sidecar", home, env);
+  try {
+    const p = openParams("project");
+    p.session.model = "anthropic/" + model;
+    p.session.approvalMode = "auto";
+    p.proxyConfig = { fetchProxyUrl, httpProxyUrl: null, proxyBashEnabled: false, llmGatewayUrl: null, llmGatewayToken: null };
+    const { sessionId } = await rt.call("session.open", p);
+    await rt.call("session.prompt", { sessionId, text: "Inspect the fixture" });
+    await rt.settled;
+    const results = rt.lines.map(line => JSON.parse(line).message).filter(m => m?.role === "toolResult");
+    for (const result of results) expect(result.isError, result.content[0]?.text).toBe(false);
+    expect(results).toMatchObject([
+      { toolName: "browser", details: { url, title: "Fixture" } },
+      { toolName: "browser", content: [{ text: expect.stringContaining("end of snapshot") }] },
+      { toolName: "browser", content: [
+        { type: "text" }, { type: "image", mimeType: "image/jpeg", data: expect.stringMatching(/^\/9j\//) },
+      ] },
+      { toolName: "browser", content: [{ text: expect.stringContaining("Clicked") }] },
+      { toolName: "browser", details: { url, title: "Fixture" } },
+      { toolName: "browser", content: [{ text: expect.stringContaining("uploaded fixture") }] },
+    ]);
+    const preview = await rt.call("session.browser", { sessionId, input: { action: "preview" } });
+    expect(preview).toMatchObject({ url, title: "Fixture", jpeg: expect.stringMatching(/^\/9j\//) });
+    const frame = await rt.call("session.browser", { sessionId, input: { action: "navigate", url: panelUrl } });
+    expect(frame).toMatchObject({ url: panelUrl, title: "Fixture", jpeg: expect.stringMatching(/^\/9j\//) });
+    expect(authenticated).toEqual(new Set([url, panelUrl]));
+    const direct = await rt.call("session.browser", { sessionId, input: { action: "navigate", url: baseUrl + "/local" } });
+    expect(direct.title).toBe("Loopback");
+    expect(originAuth).toEqual([false]);
+  } finally {
+    await rt.end();
+    proxy.close();
+    server.close();
+    await rm(home, { recursive: true, force: true });
+  }
+}, 45000);
+
 it("applies a model proxy override to a running local Codex session", async () => {
   const home = await mkdtemp(join(tmpdir(), "marisa-codex-proxy-"));
   const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "proxy-account" } };
@@ -643,6 +737,90 @@ it("uses Pi's configured default on open, main model reset, and an inherited Sid
   }
 }, 20000);
 
+it("restores image history larger than an RPC frame across UTF-8 byte offsets and partial lines", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-history-"));
+  const input = new PassThrough(), output = new PassThrough();
+  const transport = new RpcTransport(input, output), host = new RpcTransport(output, input);
+  const hub = new SessionHub("remote-agent", transport, home);
+  const created = vi.spyOn(SessionManager, "inMemory");
+  host.on("event.session", () => {});
+  host.on("event.jsonlAppend", () => {});
+  try {
+    const header = JSON.stringify({ type: "session", version: 3, id: "s", cwd: home });
+    const entries = Array.from({ length: 20 }, (_, i) => ({
+      type: "message", id: String(i), parentId: i ? String(i - 1) : null,
+      message: { role: "toolResult", toolName: "read", toolCallId: "read-" + i, timestamp: i, isError: false,
+        content: [{ type: "text", text: "图🙂\u2028\u2029" }, { type: "image", mimeType: "image/png", data: "A".repeat(900_000) }] },
+    }));
+    // Split inside each image. The final line intentionally has no LF.
+    const chunks = [header + "\n"];
+    for (const entry of entries) {
+      const line = JSON.stringify(entry);
+      chunks[chunks.length - 1] += line.slice(0, 4096);
+      chunks.push(line.slice(4096) + "\n");
+    }
+    chunks[chunks.length - 1] = chunks.at(-1)!.slice(0, -1);
+    const bytes = chunks.reduce((n, text) => n + Buffer.byteLength(text), 0);
+    expect(bytes).toBeGreaterThan(16 * 1024 * 1024);
+    let offset = 0;
+    host.on("host.session.historyChunk", params => {
+      expect(params).toEqual({ sessionId: "s", offset });
+      const text = chunks.shift()!;
+      offset += Buffer.byteLength(text);
+      return { text };
+    });
+    const params = { ...openParams(), cwd: home, initialJsonlLines: undefined, initialJsonlBytes: bytes };
+    await expect(host.request("session.open", params)).resolves.toMatchObject({ sessionId: "s" });
+    expect(offset).toBe(bytes);
+    const manager = created.mock.results[0].value as SessionManager;
+    expect(manager.getEntries().slice(0, entries.length)).toEqual(entries);
+  } finally {
+    created.mockRestore();
+    await hub.shutdown();
+    transport.close();
+    host.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("discards invalid or cancelled history transfers before publishing a session", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-history-error-"));
+  const input = new PassThrough(), output = new PassThrough();
+  const transport = new RpcTransport(input, output), host = new RpcTransport(output, input);
+  const hub = new SessionHub("remote-agent", transport, home);
+  const header = JSON.stringify({ type: "session", version: 3, id: "s", cwd: home }) + "\n";
+  const params = { ...openParams(), cwd: home, initialJsonlLines: undefined, initialJsonlBytes: Buffer.byteLength(header) };
+  host.on("event.session", () => {});
+  host.on("event.jsonlAppend", () => {});
+  try {
+    await expect(host.request("session.open", { ...params, initialJsonlLines: [] })).rejects.toThrow("parameters");
+    for (const [text, error] of [["", "chunk"], [header + "x", "chunk"], [header.replace('"s"', '"t"'), "header"]]) {
+      host.on("host.session.historyChunk", () => ({ text }));
+      await expect(host.request("session.open", params)).rejects.toThrow(error);
+      expect(hub.activeSessions).toBe(0);
+    }
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const read = vi.fn(async () => { await gate; return { text: header.slice(0, 1) }; });
+    host.on("host.session.historyChunk", read);
+    const opening = expect(host.request("session.open", params)).rejects.toThrow("cancelled");
+    await vi.waitFor(() => expect(read).toHaveBeenCalled());
+    const closing = host.request("session.close", { sessionId: "s" });
+    resume();
+    await opening;
+    await expect(closing).resolves.toEqual({ closed: true });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(hub.activeSessions).toBe(0);
+    host.on("host.session.historyChunk", () => ({ text: header }));
+    await expect(host.request("session.open", params)).resolves.toMatchObject({ sessionId: "s" });
+  } finally {
+    await hub.shutdown();
+    transport.close();
+    host.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 it.each([
   ["success", "open cancelled"],
   ["creation failure", "fixture creation failed"],
@@ -893,7 +1071,7 @@ it("assigns a new turn to a folder follow-up crossing settlement and tags both i
   }
 });
 
-it("delivers idle and active team mail to the model and deduplicates after reopening", async () => {
+it.each(["completed", "hook"] as const)("delivers idle %s and active team mail to the model and deduplicates after reopening", async kind => {
   const home = await mkdtemp(join(tmpdir(), "marisa-team-mail-"));
   const requests: string[] = [];
   let release!: () => void;
@@ -916,11 +1094,16 @@ it("delivers idle and active team mail to the model and deduplicates after reope
     p.proxyConfig = { llmGatewayUrl: "http://127.0.0.1:" + (gateway.address() as AddressInfo).port,
       llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
     await rt.call("session.open", p);
-    const first = { id: "mail-1", senderId: "child-a", senderTitle: "A", kind: "completed" as const, text: "first finding" };
-    const second = { ...first, id: "mail-2", kind: "scheduled" as const, text: "check build status", scheduledTaskId: "sched-1", scheduledFor: "2026-12-08T13:00:00.000Z" };
+    const first = { id: "mail-1", senderId: "child-a", senderTitle: "A", kind, text: "first finding",
+      ...(kind === "hook" ? { subscriptionId: "watch-1", event: "custom.ready", reminder: "inspect output" } : {}) };
+    const second = { senderId: first.senderId, senderTitle: first.senderTitle, id: "mail-2", kind: "scheduled" as const, text: "check build status", scheduledTaskId: "sched-1", scheduledFor: "2026-12-08T13:00:00.000Z" };
     expect(await rt.call("session.teamMessage", { sessionId: "s", message: first })).toEqual({ accepted: true });
     await vi.waitFor(() => expect(requests[0]).toContain("first finding"));
-    expect(requests[0]).toContain("Agent team update");
+    expect(requests[0]).toContain(kind === "hook" ? "Subscribed agent event" : "Agent team update");
+    if (kind === "hook") {
+      expect(requests[0]).toContain("custom.ready");
+      expect(requests[0]).toContain("inspect output");
+    }
     for (let i = 0; i < 2; i++) {
       expect(await rt.call("session.teamMessage", { sessionId: "s", message: second, queueOnly: true, turnId: 1 })).toEqual({ accepted: true });
     }

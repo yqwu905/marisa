@@ -511,6 +511,7 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
             runtime_web_search_gen: None,
             live_messages: LiveMessages::default(),
             history_digest: HistoryDigest::new(""),
+            opening_history: Weak::new(),
             retiring: false,
             retire_error: false,
             side_chat: true,
@@ -650,6 +651,59 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
     let no_ts_text = core.history.lines(&no_ts_fork.id)?.join("\n");
     assert!(!no_ts_text.contains("marisa-fork-context"));
     assert!(!no_ts_text.contains("MAIN-TURN-2-FUTURE"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires built Marisa Pi runtime or a development Node installation"]
+async fn real_pi_reopens_large_history_and_fork_on_shared_sidecar() -> Result<()> {
+    let (_dir, core, source) = setup()?;
+    let id = field(&source, "id")?;
+    let model = crate::tests::offline_model(&core, 1)?;
+    core.db
+        .update::<AgentSessionRecord>(Sessions, id, json!({"model":model}), &["model"])?;
+    let other = core.db.session(
+        &json!({"projectId":source["projectId"],"scope":"project","model":model}),
+        None,
+    )?;
+    let other_id = field(&other, "id")?;
+    let node = core.open(other_id).await?;
+
+    // Even one read result can exceed the entire stdio frame budget.
+    let mut question = msg("q", "user");
+    question["parentId"] = Value::Null;
+    let mut answer = msg("a", "assistant");
+    answer["parentId"] = json!("image");
+    append(
+        &core,
+        id,
+        &[
+            json!({"type":"session","version":3,"id":id,"cwd":core.root}),
+            question,
+            json!({"type":"message","id":"image","parentId":"q","message":{
+                "role":"toolResult","toolCallId":"read-1","toolName":"read","isError":false,
+                "content":[{"type":"image","mimeType":"image/png","data":"A".repeat(16 * 1024 * 1024)}],
+                "timestamp":123
+            }}),
+            answer,
+        ],
+    )?;
+    let fork = core.fork_session(&input(id, "a")).await?;
+    for session in [id, &fork.id] {
+        let history = core.history.contents(session)?;
+        assert!(history.len() > 16 * 1024 * 1024);
+        assert!(
+            core.prompt(session, "继续", None, Default::default())
+                .await?
+        );
+        assert!(core.history.contents(session)?.starts_with(&history));
+    }
+    assert!(Arc::ptr_eq(&node, &core.open(other_id).await?));
+    assert_eq!(
+        node.peer.request("runtime.ping", json!({})).await?["activeSessions"],
+        3
+    );
+    core.shutdown().await;
     Ok(())
 }
 

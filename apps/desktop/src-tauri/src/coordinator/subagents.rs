@@ -18,6 +18,9 @@ impl Core {
         let pid = field(parent, "id")?;
         match action {
             "create" => return self.start_child(parent, None, p, None).await,
+            "subscribe" | "subscriptions" | "unsubscribe" | "emit" => {
+                return self.agent_hook(parent, action, p)
+            }
             "members" => return self.team_members(pid),
             "message" => {
                 return self.message_teammate(parent, field(p, "to")?, field(p, "prompt")?)

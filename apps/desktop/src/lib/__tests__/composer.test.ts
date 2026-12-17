@@ -1,3 +1,4 @@
+import { taskOptions } from "../../components/TaskMentions";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -352,6 +353,47 @@ describe("mention and slash selection lifecycle", () => {
 });
 
 describe("buildMentionOptions and buildSlashOptions", () => {
+  it.each(["task", "all"] as const)(
+    "puts completed tasks last in %s mentions before applying limits",
+    (category) => {
+      const done: ProjectTask = {
+        ...TASKS[0]!,
+        id: "finished",
+        key: "TASK",
+        status: "done",
+      };
+      const options = (query: string, tasks: ProjectTask[]) =>
+        buildMentionOptions({
+          query,
+          category,
+          folders: FOLDERS,
+          servers: SERVERS,
+          sessions: SESSIONS,
+          tasks,
+          currentSessionId: "sess-current",
+          preferredFolderId: "fld-web",
+          remotePaths: REMOTE_PATHS,
+        });
+
+      for (const query of ["", "TASK"]) {
+        const items = options(query, [done, ...TASKS]);
+        expect(items.at(-1)?.key).toBe("task:finished");
+        const statuses = items.flatMap((item) =>
+          item.category === "task" ? [item.status] : []
+        );
+        expect(statuses).toEqual(["in_progress", "done"]);
+      }
+
+      const finished = Array.from({ length: 40 }, (_, i) => ({
+        ...done,
+        id: `finished-${i}`,
+      }));
+      const items = options("", [...finished, ...TASKS]);
+      const firstTask = items.find((item) => item.category === "task");
+      expect(firstTask?.key).toBe("task:task-1");
+    }
+  );
+
   it("includes files, folders, same-project non-current sessions, and tasks", () => {
     const all = buildMentionOptions({
       query: "",
@@ -683,4 +725,36 @@ it("retains image-only drafts and merges failed submissions ahead of new images"
   expect(isComposerDraftEmpty(first)).toBe(false);
   expect(mergeRestoredComposerDraft(undefined, first).images).toEqual([image]);
   expect(mergeRestoredComposerDraft(second, first).images).toEqual([image, second.images[0]]);
+});
+
+describe("task field mentions", () => {
+  const sources = {
+    sessions: SESSIONS,
+    servers: SERVERS,
+    folders: FOLDERS,
+    tasks: TASKS,
+    openTask: () => {},
+  };
+
+  it("includes the active session, servers and other tasks", () => {
+    const items = taskOptions(sources, "", "all");
+    expect(new Set(items.slice(0, 3).map((item) => item.kind))).toEqual(
+      new Set(["session", "server", "task"])
+    );
+    expect(items.some((item) => item.id === "sess-current")).toBe(true);
+    expect(items.some((item) => item.id === SESSIONS.find((s) => s.scope === "subagent")?.id)).toBe(false);
+    expect(taskOptions(sources, "", "task", "task-1")).toEqual([]);
+  });
+
+  it("finds servers by address without putting credentials into the option", () => {
+    expect(taskOptions(sources, "10.0.0.10", "server")).toEqual([
+      {
+        kind: "server",
+        id: "srv-1",
+        name: "gpu-box",
+        detail: "dev@10.0.0.10:22",
+        score: 1000,
+      },
+    ]);
+  });
 });

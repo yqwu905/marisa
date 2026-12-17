@@ -1200,6 +1200,7 @@ mod tests {
                 runtime_global_agents_gen: 1,
                 live_messages: LiveMessages::default(),
                 history_digest: HistoryDigest::new(""),
+                opening_history: Weak::new(),
                 retiring: false,
                 retire_error: false,
                 side_chat: false,

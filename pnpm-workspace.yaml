@@ -8,3 +8,4 @@ allowBuilds:
 
 patchedDependencies:
   '@earendil-works/pi-ai@1.8.0': patches/@earendil-works__pi-ai@1.8.0.patch
+  playwright-core@1.61.1: patches/playwright-core@1.61.1.patch

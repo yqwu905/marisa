@@ -1,3 +1,4 @@
+import { parseTaskText } from "./taskText";
 import type {
   AgentSessionRecord,
   FolderLocationType,
@@ -128,18 +129,21 @@ export function transferComposerDraft(
   return next;
 }
 
-export interface ComposerMentionOption {
+export type ComposerMentionOption = {
   key: string;
-  category: Exclude<MentionCategory, "all">;
   label: string;
   subtitle: string;
   badge?: string;
   locationType?: FolderLocationType;
   isRootFolder?: boolean;
-  status?: string;
   reference: PromptReference;
   score: number;
-}
+} & (
+  | { category: "task"; status: ProjectTask["status"] }
+  | { category: "session"; status: AgentSessionRecord["status"] }
+  | { category: "file" }
+  | { category: "folder" }
+);
 
 export type ComposerSlashOption =
   | {
@@ -730,10 +734,11 @@ export function buildMentionOptions({
   if (category === "all" || category === "task") {
     for (let idx = 0; idx < tasks.length; idx += 1) {
       const t = tasks[idx]!;
+      const title = parseTaskText(t.title).text;
       const keyScore = adjustMatchScore(scoreFuzzyMatch(t.key, q), 40);
-      const titleScore = scoreFuzzyMatch(t.title, q);
+      const titleScore = scoreFuzzyMatch(title, q);
       const comboScore = adjustMatchScore(
-        scoreFuzzyMatch(`${t.key} ${t.title}`, q),
+        scoreFuzzyMatch(`${t.key} ${title}`, q),
         -20
       );
       const best = Math.max(keyScore, titleScore, comboScore);
@@ -742,12 +747,12 @@ export function buildMentionOptions({
         kind: "task",
         taskId: t.id,
         key: t.key,
-        title: t.title,
+        title,
       };
       taskItems.push({
         key: promptReferenceKey(ref),
         category: "task",
-        label: `${t.key} ${t.title}`,
+        label: `${t.key} ${title}`,
         subtitle: t.status,
         badge: "任务",
         status: t.status,
@@ -757,8 +762,12 @@ export function buildMentionOptions({
     }
   }
 
+  const isDone = (item: ComposerMentionOption) =>
+    item.category === "task" && item.status === "done";
   const byScore = (a: ComposerMentionOption, b: ComposerMentionOption) =>
-    b.score - a.score || a.label.localeCompare(b.label);
+    Number(isDone(a)) - Number(isDone(b)) ||
+    b.score - a.score ||
+    a.label.localeCompare(b.label);
 
   if (category === "file") return fileItems.sort(byScore).slice(0, 40);
   if (category === "folder") return folderItems.sort(byScore).slice(0, 40);
@@ -766,12 +775,14 @@ export function buildMentionOptions({
   if (category === "task") return taskItems.sort(byScore).slice(0, 40);
 
   if (!q) {
-    // Balanced top slice across all 4 categories on bare `@`
+    // Keep the task quota on bare `@`, with completed tasks after sessions.
+    const visibleTasks = taskItems.sort(byScore).slice(0, 6);
     return [
       ...fileItems.sort(byScore).slice(0, 8),
       ...folderItems.sort(byScore).slice(0, 6),
-      ...taskItems.sort(byScore).slice(0, 6),
+      ...visibleTasks.filter((item) => !isDone(item)),
       ...sessionItems.sort(byScore).slice(0, 6),
+      ...visibleTasks.filter(isDone),
     ];
   }
 

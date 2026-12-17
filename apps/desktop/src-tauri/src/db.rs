@@ -151,6 +151,13 @@ impl Db {
  CREATE TABLE IF NOT EXISTS im_navigation_receipts(
  channel TEXT NOT NULL,sender TEXT NOT NULL,external_id TEXT NOT NULL,
  PRIMARY KEY(channel,sender,external_id)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS agent_hooks(
+ id TEXT PRIMARY KEY,
+ source TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ subscriber TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ events TEXT NOT NULL, once_only INTEGER NOT NULL, prompt TEXT NOT NULL,
+ UNIQUE(source,subscriber,events,once_only,prompt));
+ CREATE INDEX IF NOT EXISTS agent_hooks_subscriber ON agent_hooks(subscriber);
  CREATE TABLE IF NOT EXISTS agent_mailbox(
  id TEXT NOT NULL UNIQUE, recipient TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, message TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS agent_mailbox_recipient ON agent_mailbox(recipient);

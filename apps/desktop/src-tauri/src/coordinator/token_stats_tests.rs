@@ -55,6 +55,7 @@ fn session(
             runtime_web_search_gen: None,
             live_messages: LiveMessages::default(),
             history_digest: HistoryDigest::new(""),
+            opening_history: Weak::new(),
             retiring: false,
             retire_error: false,
             side_chat: false,

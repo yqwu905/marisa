@@ -18,6 +18,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+// RpcTransport.consume counts UTF-8 bytes before the terminating LF.
+const MAX_RUNTIME_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 pub type Handler = Arc<dyn Fn(String, Value) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
 /// An error reply from the remote handler, received for this request.
 #[derive(Debug)]
@@ -225,13 +228,25 @@ impl Drop for Pending<'_> {
         self.0.pending.lock().remove(&self.1);
     }
 }
-fn encode_frame(v: &Value) -> serde_json::Result<Vec<u8>> {
+fn encode_frame(v: &Value) -> Result<Vec<u8>> {
     let mut b = serde_json::to_vec(v)?;
+    ensure!(
+        b.len() <= MAX_RUNTIME_FRAME_BYTES,
+        "RPC frame exceeds size limit ({} bytes, maximum {MAX_RUNTIME_FRAME_BYTES})",
+        b.len()
+    );
     b.push(b'\n');
     Ok(b)
 }
 async fn send(i: &Inner, v: Value) -> Result<()> {
-    let b = encode_frame(&v)?;
+    // An oversized callback result must still settle the runtime's pending request.
+    let b = match encode_frame(&v) {
+        Err(error) if v.get("id").is_some() && v.get("method").is_none() => {
+            encode_frame(&json!({"jsonrpc":"2.0","id":v["id"],
+                "error":{"code":-32000,"message":error.to_string()}}))?
+        }
+        frame => frame?,
+    };
     tokio::select! {_=i.cancel.cancelled()=>bail!("runtime closed"),r=i.send.send(b)=>r.map_err(|_|anyhow!("runtime writer closed"))}
 }
 async fn read_frame<R: AsyncRead + Unpin>(r: &mut BufReader<R>, buf: &mut Vec<u8>) -> Result<bool> {
@@ -267,6 +282,38 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oversized_requests_and_callback_results_leave_the_peer_usable() -> Result<()> {
+        let (desktop, runtime) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(desktop);
+        let host = Peer::spawn(
+            r,
+            w,
+            Arc::new(|_, _| {
+                Box::pin(async { Ok(Value::String("x".repeat(MAX_RUNTIME_FRAME_BYTES))) })
+            }),
+        );
+        let (r, w) = tokio::io::split(runtime);
+        let agent = Peer::spawn(
+            r,
+            w,
+            Arc::new(|method, _| Box::pin(async move { Ok(json!(method)) })),
+        );
+
+        // The text fits before JSON escaping. The actual request does not.
+        let request = json!({"text":"\n".repeat(MAX_RUNTIME_FRAME_BYTES / 2)});
+        let err = host.request("session.prompt", request).await.unwrap_err();
+        assert!(err.is::<RpcUnsentError>() && err.to_string().contains("size limit"));
+        assert!(host.0.pending.lock().is_empty());
+        let err = agent.request("host.large", json!({})).await.unwrap_err();
+        assert!(err.is::<RpcResponseError>() && err.to_string().contains("size limit"));
+        assert_eq!(
+            host.request("runtime.ping", json!({})).await?,
+            "runtime.ping"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn only_timeout_before_writer_enqueue_is_unsent() -> Result<()> {

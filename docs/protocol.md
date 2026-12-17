@@ -10,6 +10,7 @@ This document is the canonical contract between:
 
 - Transport: `stdin` / `stdout` of the child process (local Sidecar process or SSH Exec Channel running `~/.marisa/bin/marisa-agent --mode remote-agent`).
 - Framing: Strict LF (`\n`) delimited JSON lines (NDJSON). Never split on Unicode U+2028/U+2029.
+- A frame from the host to the runtime may contain up to 16 MiB of serialized UTF-8 JSON, excluding the LF. The host rejects an oversized request before enqueueing it and answers an oversized callback result with a JSON-RPC error carrying the original ID. The host accepts up to 32 MiB in the reverse direction.
 - Logging: Diagnostics/logs from `agent-runtime` MUST go strictly to `stderr` so `stdout` carries only valid JSON-RPC frames.
 - Bidirectional: Both Rust Core and Agent Runtime may initiate JSON-RPC requests (`id` + `method` + `params`) and notifications (`method` + `params`, no `id`) over the same stdio stream. Use distinct ID prefixes (`host-*` from Rust, `rt-*` from Runtime) so request IDs never collide.
 
@@ -21,9 +22,11 @@ When Rust Core connects to an SSH server with `proxyEnabled: true`:
 1. Rust opens an SSH `tcpip-forward` listener bound on remote `127.0.0.1:0` (ephemeral port `P_proxy`) routed to Rust's embedded HTTP/CONNECT forward proxy (which connects directly or chains to `upstreamProxyUrl` / system proxy).
 2. Rust opens a second SSH `tcpip-forward` listener bound on remote `127.0.0.1:0` (ephemeral port `P_gateway`) routed to Rust's embedded **Local LLM Auth Gateway**, with a random per-connection 256-bit hex token `T_conn`.
 3. Rust passes `RemoteProxyConfig` in `session.open`:
-   - `httpProxyUrl`: `"http://127.0.0.1:<P_proxy>"`
+   - `httpProxyUrl` uses the authenticated forward URL when Bash proxying is enabled and is `null` otherwise.
    - `proxyBashEnabled`: boolean (if `true`, Agent Runtime injects `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` via `createBashTool` `spawnHook`).
-   - `fetchProxyUrl`: `"http://marisa:<T_forward>@127.0.0.1:<P_proxy>"`. Outbound HTTP the runtime issues itself — `web_search` and streamable-HTTP MCP servers — must go through this loopback forward proxy. The runtime never resolves proxies on its own: Bun passes it as `fetch`'s `proxy` option and Node installs an undici dispatcher. Local sidecar sessions receive the same field from the desktop's default upstream proxy settings (system or custom); a `direct` mode sends no `fetchProxyUrl`.
+   - `fetchProxyUrl` is `"http://marisa:<T_forward>@127.0.0.1:<P_proxy>"`. Local sidecar sessions also receive an authenticated loopback URL, including in direct mode. The desktop forwarder applies `proxyNoProxy` and selects the direct, system or custom upstream route.
+     - For `web_search` and streamable-HTTP MCP, Bun passes this URL to `fetch` and Node installs an undici dispatcher.
+     - The built-in browser skips loopback destinations. It passes the proxy server and decoded credentials to Playwright separately. The Chromium patch restricts credentials to proxy authentication challenges from this forwarder (407). Website login challenges (401) are cancelled.
    - `llmGatewayUrl`: `"http://127.0.0.1:<P_gateway>"`
    - `llmGatewayToken`: `"<T_conn>"`
 4. In `remote-agent` mode:
@@ -37,7 +40,9 @@ When Rust Core connects to an SSH server with `proxyEnabled: true`:
 
 ## 3. Sessions and agent tools
 
-The desktop requires local and SSH agents to advertise `agentTools: true`, `teamMail: true`, `sideChatTools: true`, `turnIds: true` and `approvalRecheck: true` in `runtime.ping`. The local sidecar must also advertise `codexLogin: true` and `serverBash: true`. After a startup or handshake failure, the desktop closes the failed candidate and tries the next available binary. For SSH it deploys the next `marisa-agent-<os>-<arch>` candidate over SFTP. Setting `MARISA_AGENT_BINARY` selects a single local executable.
+The desktop requires local and SSH agents to advertise `agentTools: true`, `teamMail: true`, `sideChatTools: true`, `turnIds: true`, `approvalRecheck: true` and `historyChunks: true` in `runtime.ping`. The local sidecar must also advertise `codexLogin: true` and `serverBash: true`. After a startup or handshake failure, the desktop closes the failed candidate and tries the next available binary. For SSH it deploys the next `marisa-agent-<os>-<arch>` candidate over SFTP. Setting `MARISA_AGENT_BINARY` selects a single local executable.
+
+`session.open` carries exactly one history source. The desktop sends `initialJsonlLines` for snapshots up to 2 MiB. For larger histories it sends `initialJsonlBytes`, the UTF-8 byte count of the same immutable snapshot used for the binding digest. Only the bound runtime can call `host.session.historyChunk({ sessionId, offset })` during that open. Starting at byte offset zero, the runtime advances by the UTF-8 length of each returned `{ text }` until it reaches the declared size. Each chunk contains up to 2 MiB and ends at a UTF-8 character boundary. A JSONL entry can span multiple chunks. The runtime validates the complete history before creating the Pi session.
 
 A Side Chat opens with `session.sessionKind = "side_chat"` and the same tools, skill sources and role checks as its parent scope. The runtime rejects legacy `readOnly: true` requests. `mainSessionContext` provides the parent transcript for each turn. The Side Chat owns its history and agent team. Approval policy includes the parent and host minimums. Promotion closes its runtime binding, preserves the session ID and JSONL history, and clears the parent link. Subsequent turns open as a standard session.
 
@@ -55,10 +60,11 @@ Project sessions run on the local sidecar. Folder and subagent sessions run in t
 | `server_bash` | Available only to Project Coordinators and local folder or subagent sessions on the trusted desktop sidecar. Runs a foreground or background shell command directly on a project server or in a project folder. The optional `servers` array in the `session.open` context lists project-visible SSH servers. |
 | `session_list` | Read-only tool calling `host.session.list`. Lists sessions within the current project (both project-level and folder-level), with optional filtering by `folderIdOrAlias`, `currentFolderOnly`, `scope`, `includeSubagents`, `includeSideChats`, `query`, and `limit` (default 50, max 200). The `query` filter includes message bodies. Returns session metadata, `folderAlias`, `isCurrent`, `messageCount`, and a truncated `latestSummary`. |
 | `session_read` | Read-only tool calling `host.session.read`. Reads a same-project session's metadata, `folderAlias`, `linkedTask`, `todos`, and paginated conversation context (`from`: `end`/`start`, `offset`, `maxMessages`, `maxChars`, `includeToolCalls`, `includeThinking`). Compacts wire prompt wrappers and enforces same-project isolation. |
-| `subagent` | Calls `host.subagent.{create,read,pause,resume,steer,list,members,message}`. The host binds the caller to its peer. Management actions operate on descendants. Members lists the current team tree. Message addresses another member by session ID, `parent` or `root`. Create accepts a folder ID or alias, an optional `roleName` and `isolation: "worktree"`. Folder and subagent callers default to their own folder, and project callers supply a folder. The maximum depth is three below a root. |
+| `subagent` | Calls `host.subagent.{create,read,pause,resume,steer,list,members,message,subscribe,subscriptions,unsubscribe,emit}`. The host binds the caller to its peer. Management actions operate on descendants. Members lists the current team tree. Message addresses another member by session ID, `parent` or `root`. Create accepts a folder ID or alias, an optional `roleName` and `isolation: "worktree"`. Folder and subagent callers default to their own folder, and project callers supply a folder. The maximum depth is three below a root. |
 | `schedule_task` | `host.schedule.{create,list,pause,resume,cancel}` manages self-messages. Use `runAt` or `delaySeconds` with optional `intervalSeconds`, or `cron` alone. SQLite stores `pending`, `paused`, `delivered` and `cancelled` rows. Each due tick enqueues one scheduled mailbox message and updates the next deadline or completion in one transaction. |
 | `memory_search` | `host.memory.search` searches file names and Markdown contents. `serverId` selects a server linked to the project and is also accepted by list, read, write and edit. |
 | `web_fetch` | `host.web.fetch` fetches public textual HTTP(S) responses through the desktop network policy. The runtime extracts the title and page text. |
+| `browser` | The guarded agent tool shares a page with the panel. Tool clicks use viewport pixels, while `session.browser` pointer events use fractions of the frame. Only the tool accepts page JavaScript and file uploads. The latter also require the role's `read` permission. See the [browser actions](agent/workbench.md#网页和图片). |
 | `background` | `host.background` tracks a session's detached commands and tool calls. `session.backgroundStop` aborts a runtime-owned job. Rust observes host command output directly. Pattern and exit wakes use the mailbox. |
 | `artifact` | `host.artifact` lists, reads, versions or deletes project deliverables. Updates and deletes check the latest version inside the transaction. |
 | `im_send` | `host.im.send` checks that the recipient is allowed and the calling root session is the fixed target or that contact’s current selection. The host handles navigation commands before mailbox delivery. See [IM protocol](agent/plugins.md). |
@@ -78,6 +84,20 @@ The host rejects `host.server.bashTarget`, `host.server.bash` and `server_bash` 
 Create and resume accept optional `model` and `thinkingLevel`. By default both return the reserved session, its ID, folder alias and `starting` status before runtime startup. The parent receives subsequent updates and completion on its stream. With `wait: true` they also return the final status, summary, error flag and pause flag. A new runtime `running` turn ID starts a fresh attempt. The final attempt supplies the summary or error. Read returns recent messages (default 20, maximum 1000) and the child's todos. List returns descendant records with absolute depth and the latest assistant summary when available.
 
 Background turns send their final assistant text or error to the direct parent. A synchronous caller receives its result in the tool response. Peer messages and automatic reports enter the recipient's SQLite mailbox with a stable message ID and host-attributed sender. `session.teamMessage` steers a running recipient or starts a turn for an idle recipient. Pi records the envelope as a `marisa-team-message` custom message. The host acknowledges persisted messages and recovers pending mail on startup. Paused recipients receive queued mail when resumed. Aborting a tree clears its pending inboxes.
+
+Project hooks use the same mailbox. Use `session_list` with `includeSubagents: true` to find another session ID, including an agent under a different root in this project. Run the following calls on the subscriber and source respectively.
+
+```json
+{"action":"subscribe","source":"<session-id>","events":["custom.ready","failed"],"prompt":"Check the build logs"}
+```
+
+```json
+{"action":"emit","event":"custom.ready","prompt":"Build artifacts are ready"}
+```
+
+The host publishes `started`, `completed`, `failed` and `aborted` for runtime turns. Lifecycle messages carry the event and optional status detail. Use `session_read` for the result. Only the source may emit its own `custom.<name>` events. A hook envelope contains the source ID and title, subscription ID, event, subscriber reminder and event text. Direct messages retain their team boundary.
+
+The first matching event consumes the subscription atomically with mailbox insertion. Set `once: false` for recurring delivery. The host rejects recurring cycles including automatic child-to-parent reports. Repeating an identical registration returns the existing subscription. Use `subscriptions` to list your hooks and `unsubscribe` with `subscriptionId` to cancel future deliveries. Archived or closed endpoints skip events. Deleting either session removes the subscription.
 
 The host emits `subagent_spawned`, `subagent_updated` and `subagent_completed` on the direct parent's stream. Every stream event carries its originating `sessionId` and top-level `rootSessionId`. Approvals, questions and token usage also use this root. Desktop can call `pause_subagent`, `resume_subagent` and `steer_subagent` with `sessionId`. Pause retains JSONL history, resume starts a new turn, and `session.steer` and `session.followUp` synchronously queue literal input on the active Pi turn. Both RPCs return `{ accepted: false }` after the queue closes. The desktop reports a resume error for late queued input. Fresh subagent prompts use the monitored resume lifecycle. Aborting or deleting a parent covers its full subtree.
 

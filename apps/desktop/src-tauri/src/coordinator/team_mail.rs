@@ -56,15 +56,32 @@ impl Core {
     ) -> Result<String> {
         let aborting = self.aborting.lock();
         ensure!(!aborting.contains_key(recipient), "Recipient stopping");
-        let id = db::id();
-        let message = json!({"id":id,"kind":kind,"senderId":field(sender,"id")?,
-            "senderTitle":sender["title"],"text":text});
-        self.db.0.lock().execute(
-            "INSERT INTO agent_mailbox(id,recipient,message) VALUES(?1,?2,?3)",
-            params![id, recipient, message.to_string()],
+        let id = Self::insert_team_mail(
+            &self.db.0.lock(),
+            sender,
+            recipient,
+            json!({"kind":kind,"text":text}),
         )?;
         drop(aborting);
         self.schedule_team_mail(recipient);
+        Ok(id)
+    }
+
+    // A caller consuming a one-shot hook can use its own transaction.
+    pub(super) fn insert_team_mail(
+        conn: &rusqlite::Connection,
+        sender: &Value,
+        recipient: &str,
+        mut message: Value,
+    ) -> Result<String> {
+        let id = db::id();
+        message["id"] = json!(id);
+        message["senderId"] = json!(field(sender, "id")?);
+        message["senderTitle"] = sender["title"].clone();
+        conn.execute(
+            "INSERT INTO agent_mailbox(id,recipient,message) VALUES(?1,?2,?3)",
+            params![id, recipient, message.to_string()],
+        )?;
         Ok(id)
     }
 

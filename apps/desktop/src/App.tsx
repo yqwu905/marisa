@@ -1,3 +1,4 @@
+import { parseTaskText } from "./lib/taskText";
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -1338,7 +1339,7 @@ export const App: React.FC = () => {
       scope: folder ? "folder" : "project",
       folderId: folder?.id ?? null,
       linkedTaskId: task.id,
-      title: `${task.key}: ${task.title}`,
+      title: `${task.key}: ${parseTaskText(task.title).text}`,
       model: activeProject.defaultModel,
       approvalMode: srv?.defaultApprovalMode ?? activeProject.defaultApprovalMode,
     });
@@ -1871,6 +1872,9 @@ export const App: React.FC = () => {
                   {activeProject ? (
                     <TaskBoardPanel
                       variant="kanban"
+                      sessions={activeProjectSessions}
+                      servers={store.servers}
+                      onOpenSession={(id) => panelContext.openSession(activeProject.id, id)}
                       projectId={activeProject.id}
                       tasks={activeProjectTasks}
                       folders={activeProjectFolders}
@@ -2061,6 +2065,9 @@ export const App: React.FC = () => {
                 onLaunchTaskSession={(t, fid) =>
                   void handleLaunchTaskSession(t, fid)
                 }
+                onOpenTaskSession={(id) => {
+                  if (activeProject) panelContext.openSession(activeProject.id, id);
+                }}
                 onOpenFullTasksBoard={() => setActiveTabId("tasks")}
                 memoryFiles={store.memoryFiles}
                 filesRefreshNonce={filesRefreshNonce}
@@ -2216,14 +2223,14 @@ export const App: React.FC = () => {
             </>
           )}
           {webMode ? (
-            <span>v{store.updateState?.currentVersion ?? webAuth.version ?? "0.7.5"}</span>
+            <span>v{store.updateState?.currentVersion ?? webAuth.version ?? "0.7.9"}</span>
           ) : (
             <button
               type="button"
               onClick={() => setUpdateModalOpen(true)}
               className="transition hover:text-[var(--fg)]"
             >
-              v{store.updateState?.currentVersion ?? "0.7.5"}
+              v{store.updateState?.currentVersion ?? "0.7.9"}
             </button>
           )}
         </div>
@@ -2321,7 +2328,7 @@ export const App: React.FC = () => {
             ({
               revision: 0,
               status: "idle",
-              currentVersion: "0.7.5",
+              currentVersion: "0.7.9",
               repository: "yqwu905/marisa",
               lastCheckedAt: null,
               release: null,

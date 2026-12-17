@@ -173,7 +173,7 @@ export interface RuntimeRpcMethods {
   };
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; historyChunks?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -220,8 +220,6 @@ export interface RuntimeRpcMethods {
       rootSessionId: string;
       cwd: string | null;
       context: SessionInitContext;
-      /** Persisted JSONL history lines from local ~/.marisa/sessions/<id>.jsonl */
-      initialJsonlLines: string[];
       proxyConfig?: RemoteProxyConfig | null;
       customModelGateway?: CustomModelGateway | null;
       smartApprovalModel?: string | null;
@@ -229,7 +227,11 @@ export interface RuntimeRpcMethods {
       mcpConfig?: SessionMcpConfig | null;
       globalAgentsContent?: string;
       webSearchProvider?: WebSearchProvider;
-    };
+    } & (
+      | { initialJsonlLines: string[]; initialJsonlBytes?: never }
+      /** UTF-8 byte length of the snapshot available through host.session.historyChunk. */
+      | { initialJsonlBytes: number; initialJsonlLines?: never }
+    );
     result: { sessionId: string; model: string | null };
   };
   "session.prompt": {
@@ -379,6 +381,10 @@ export interface HostCallbackRpcMethods {
   "host.docs.read": {
     params: { projectId: string; topic?: string };
     result: { topic: string; content: string };
+  };
+  "host.session.historyChunk": {
+    params: { sessionId: string; offset: number };
+    result: { text: string };
   };
   "host.session.read": {
     params: {

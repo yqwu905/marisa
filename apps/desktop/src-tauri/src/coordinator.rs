@@ -90,6 +90,9 @@ pub struct Node {
     local_fetch_proxy: OnceCell<Option<String>>,
     supports_network_settings: bool,
 }
+// Even the worst-case JSON escape (six bytes) leaves room for the RPC envelope.
+const HISTORY_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
 // Tracks the bytes this runtime has seen, including exactly one LF per appended entry.
 struct HistoryDigest {
     sha: ring::digest::Context,
@@ -140,6 +143,7 @@ struct Binding {
     runtime_web_search_gen: Option<u64>,
     live_messages: LiveMessages,
     history_digest: HistoryDigest,
+    opening_history: Weak<String>,
     retiring: bool,
     retire_error: bool,
     side_chat: bool,
@@ -2629,7 +2633,6 @@ impl Core {
             "cwd": folder.as_ref().and_then(|f|f["path"].as_str()),
             "context": {"project":project_record,"servers":self.db.public_servers(project)?,"folders":self.db.list(Folders,Some(project))?,"currentFolder":folder,"linkedTask":task,"memoryIndexContent":self.memory.read(project,"MEMORY.md")?.unwrap_or_default()},
             "emitContextUpdates": true,
-            "initialJsonlLines": contents.split_terminator('\n').collect::<Vec<_>>(),
             "proxyConfig": proxy,
             "customModelGateway": custom_gateway,
             "effectiveModel": model, "effectiveThinkingLevel": thinking,
@@ -2684,6 +2687,17 @@ impl Core {
             None
         };
         ensure!(!stop.is_cancelled(), "Delegation aborted");
+        // Serve exactly the snapshot we hashed. Only this open owns it, including
+        // when cancellation drops the request while a callback is in flight.
+        let contents = Arc::new(contents);
+        let opening_history = if contents.len() > HISTORY_CHUNK_BYTES {
+            params["initialJsonlBytes"] = json!(contents.len());
+            Arc::downgrade(&contents)
+        } else {
+            params["initialJsonlLines"] =
+                json!(contents.split_terminator('\n').collect::<Vec<_>>());
+            Weak::new()
+        };
         self.bindings.lock().insert(
             id.into(),
             Binding {
@@ -2695,6 +2709,7 @@ impl Core {
                 runtime_skills_gen,
                 live_messages: LiveMessages::default(),
                 history_digest: HistoryDigest::new(&contents),
+                opening_history,
                 retiring: false,
                 retire_error: false,
                 side_chat,
@@ -2725,6 +2740,7 @@ impl Core {
             _ = stop.cancelled() => None,
             result = node.peer.request("session.open", params) => Some(result),
         };
+        drop(contents);
         if let Some(Ok(v)) = &result {
             if v["sessionId"] == id {
                 self.confirm_model(id, &node, model_gen);
@@ -2761,6 +2777,12 @@ impl Core {
                 "Session closing"
             );
             self.release_locked(id);
+        }
+        if let Some(Err(error)) = &result {
+            if error.is::<RpcUnsentError>() {
+                self.set_status(id, "error")?;
+                bail!("could not open session: {error}");
+            }
         }
         // Even a malformed reply cannot establish whether the runtime published the session.
         let peer = node.peer.clone();
@@ -6816,6 +6838,25 @@ impl Core {
         if matches!(m, "event.session" | "event.jsonlAppend") {
             return self.incoming(gen, m, p);
         }
+        if m == "host.session.historyChunk" {
+            let id = field(&p, "sessionId")?;
+            let contents = self
+                .bindings
+                .lock()
+                .get(id)
+                .filter(|b| b.generation == gen && !b.closing && !b.retiring)
+                .and_then(|b| b.opening_history.upgrade())
+                .context("No opening history for this session and peer")?;
+            let offset = p["offset"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .context("Invalid history offset")?;
+            let rest = contents
+                .get(offset..)
+                .filter(|s| !s.is_empty())
+                .context("Invalid history offset")?;
+            return Ok(json!({"text": &rest[..rest.floor_char_boundary(HISTORY_CHUNK_BYTES)]}));
+        }
         if m == "host.question.request" {
             let mut q: AskUserQuestionRequest = serde_json::from_value(p["request"].clone())?;
             let s = self.owned(gen, &q.session_id)?;
@@ -8565,6 +8606,62 @@ pub(super) mod tests {
         assert_eq!(calls.try_recv()?.0, "session.close");
         assert!(calls.try_recv().is_err());
         assert!(a.live_node(&chat.id).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_chunks_are_bound_to_the_opening_peer_and_snapshot() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let session = project_session(&core)?;
+        let id = field(&session, "id")?;
+        let header = json!({"type":"session","id":id}).to_string();
+        let prefix = format!("{header}\n{{\"type\":\"custom\",\"data\":\"");
+        let padding = "x".repeat(HISTORY_CHUNK_BYTES - prefix.len() - 1);
+        let history = format!("{prefix}{padding}图🙂\"}}\n");
+        core.history
+            .write_lines(id, &history.lines().map(str::to_owned).collect::<Vec<_>>())?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let runtime = attach_with(
+            &core,
+            "local",
+            Arc::new(move |method, p| {
+                let tx = tx.clone();
+                async move {
+                    ensure!(method == "session.open");
+                    let (finish, wait) = oneshot::channel();
+                    tx.send((p, finish))?;
+                    Ok(wait.await?)
+                }
+                .boxed()
+            }),
+        );
+        let callback = "host.session.historyChunk";
+        let read =
+            |offset: usize| runtime.request(callback, json!({"sessionId":id,"offset":offset}));
+        let transfer = async {
+            let (params, finish) = rx.recv().await.context("missing open")?;
+            assert_eq!(params["initialJsonlBytes"], history.len());
+            assert!(params.get("initialJsonlLines").is_none());
+            assert!(core
+                .callback("another peer", callback, json!({"sessionId":id,"offset":0}))
+                .await
+                .is_err());
+            assert!(read(HISTORY_CHUNK_BYTES).await.is_err()); // Inside the UTF-8 character.
+            assert!(read(history.len()).await.is_err());
+            let first = read(0).await?;
+            let text = field(&first, "text")?;
+            assert_eq!(text.len(), HISTORY_CHUNK_BYTES - 1);
+            core.history
+                .append(id, &[json!({"type":"custom","data":"later"}).to_string()])?;
+            let last = read(text.len()).await?;
+            assert!(text.to_owned() + field(&last, "text")? == history);
+            finish.send(json!({"sessionId":id})).unwrap();
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(core.open(id), transfer)?;
+        assert!(read(0).await.is_err());
         Ok(())
     }
 

@@ -10,6 +10,7 @@ This document is the canonical contract between:
 
 - Transport: `stdin` / `stdout` of the child process (local Sidecar process or SSH Exec Channel running `~/.marisa/bin/marisa-agent --mode remote-agent`).
 - Framing: Strict LF (`\n`) delimited JSON lines (NDJSON). Never split on Unicode U+2028/U+2029.
+- A frame from the host to the runtime may contain up to 16 MiB of serialized UTF-8 JSON, excluding the LF. The host rejects an oversized request before enqueueing it and answers an oversized callback result with a JSON-RPC error carrying the original ID. The host accepts up to 32 MiB in the reverse direction.
 - Logging: Diagnostics/logs from `agent-runtime` MUST go strictly to `stderr` so `stdout` carries only valid JSON-RPC frames.
 - Bidirectional: Both Rust Core and Agent Runtime may initiate JSON-RPC requests (`id` + `method` + `params`) and notifications (`method` + `params`, no `id`) over the same stdio stream. Use distinct ID prefixes (`host-*` from Rust, `rt-*` from Runtime) so request IDs never collide.
 
@@ -39,7 +40,9 @@ When Rust Core connects to an SSH server with `proxyEnabled: true`:
 
 ## 3. Sessions and agent tools
 
-The desktop requires local and SSH agents to advertise `agentTools: true`, `teamMail: true`, `sideChatTools: true`, `turnIds: true` and `approvalRecheck: true` in `runtime.ping`. The local sidecar must also advertise `codexLogin: true` and `serverBash: true`. After a startup or handshake failure, the desktop closes the failed candidate and tries the next available binary. For SSH it deploys the next `marisa-agent-<os>-<arch>` candidate over SFTP. Setting `MARISA_AGENT_BINARY` selects a single local executable.
+The desktop requires local and SSH agents to advertise `agentTools: true`, `teamMail: true`, `sideChatTools: true`, `turnIds: true`, `approvalRecheck: true` and `historyChunks: true` in `runtime.ping`. The local sidecar must also advertise `codexLogin: true` and `serverBash: true`. After a startup or handshake failure, the desktop closes the failed candidate and tries the next available binary. For SSH it deploys the next `marisa-agent-<os>-<arch>` candidate over SFTP. Setting `MARISA_AGENT_BINARY` selects a single local executable.
+
+`session.open` carries exactly one history source. The desktop sends `initialJsonlLines` for snapshots up to 2 MiB. For larger histories it sends `initialJsonlBytes`, the UTF-8 byte count of the same immutable snapshot used for the binding digest. Only the bound runtime can call `host.session.historyChunk({ sessionId, offset })` during that open. Starting at byte offset zero, the runtime advances by the UTF-8 length of each returned `{ text }` until it reaches the declared size. Each chunk contains up to 2 MiB and ends at a UTF-8 character boundary. A JSONL entry can span multiple chunks. The runtime validates the complete history before creating the Pi session.
 
 A Side Chat opens with `session.sessionKind = "side_chat"` and the same tools, skill sources and role checks as its parent scope. The runtime rejects legacy `readOnly: true` requests. `mainSessionContext` provides the parent transcript for each turn. The Side Chat owns its history and agent team. Approval policy includes the parent and host minimums. Promotion closes its runtime binding, preserves the session ID and JSONL history, and clears the parent link. Subsequent turns open as a standard session.
 

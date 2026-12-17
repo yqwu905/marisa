@@ -737,6 +737,90 @@ it("uses Pi's configured default on open, main model reset, and an inherited Sid
   }
 }, 20000);
 
+it("restores image history larger than an RPC frame across UTF-8 byte offsets and partial lines", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-history-"));
+  const input = new PassThrough(), output = new PassThrough();
+  const transport = new RpcTransport(input, output), host = new RpcTransport(output, input);
+  const hub = new SessionHub("remote-agent", transport, home);
+  const created = vi.spyOn(SessionManager, "inMemory");
+  host.on("event.session", () => {});
+  host.on("event.jsonlAppend", () => {});
+  try {
+    const header = JSON.stringify({ type: "session", version: 3, id: "s", cwd: home });
+    const entries = Array.from({ length: 20 }, (_, i) => ({
+      type: "message", id: String(i), parentId: i ? String(i - 1) : null,
+      message: { role: "toolResult", toolName: "read", toolCallId: "read-" + i, timestamp: i, isError: false,
+        content: [{ type: "text", text: "图🙂\u2028\u2029" }, { type: "image", mimeType: "image/png", data: "A".repeat(900_000) }] },
+    }));
+    // Split inside each image. The final line intentionally has no LF.
+    const chunks = [header + "\n"];
+    for (const entry of entries) {
+      const line = JSON.stringify(entry);
+      chunks[chunks.length - 1] += line.slice(0, 4096);
+      chunks.push(line.slice(4096) + "\n");
+    }
+    chunks[chunks.length - 1] = chunks.at(-1)!.slice(0, -1);
+    const bytes = chunks.reduce((n, text) => n + Buffer.byteLength(text), 0);
+    expect(bytes).toBeGreaterThan(16 * 1024 * 1024);
+    let offset = 0;
+    host.on("host.session.historyChunk", params => {
+      expect(params).toEqual({ sessionId: "s", offset });
+      const text = chunks.shift()!;
+      offset += Buffer.byteLength(text);
+      return { text };
+    });
+    const params = { ...openParams(), cwd: home, initialJsonlLines: undefined, initialJsonlBytes: bytes };
+    await expect(host.request("session.open", params)).resolves.toMatchObject({ sessionId: "s" });
+    expect(offset).toBe(bytes);
+    const manager = created.mock.results[0].value as SessionManager;
+    expect(manager.getEntries().slice(0, entries.length)).toEqual(entries);
+  } finally {
+    created.mockRestore();
+    await hub.shutdown();
+    transport.close();
+    host.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("discards invalid or cancelled history transfers before publishing a session", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-history-error-"));
+  const input = new PassThrough(), output = new PassThrough();
+  const transport = new RpcTransport(input, output), host = new RpcTransport(output, input);
+  const hub = new SessionHub("remote-agent", transport, home);
+  const header = JSON.stringify({ type: "session", version: 3, id: "s", cwd: home }) + "\n";
+  const params = { ...openParams(), cwd: home, initialJsonlLines: undefined, initialJsonlBytes: Buffer.byteLength(header) };
+  host.on("event.session", () => {});
+  host.on("event.jsonlAppend", () => {});
+  try {
+    await expect(host.request("session.open", { ...params, initialJsonlLines: [] })).rejects.toThrow("parameters");
+    for (const [text, error] of [["", "chunk"], [header + "x", "chunk"], [header.replace('"s"', '"t"'), "header"]]) {
+      host.on("host.session.historyChunk", () => ({ text }));
+      await expect(host.request("session.open", params)).rejects.toThrow(error);
+      expect(hub.activeSessions).toBe(0);
+    }
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const read = vi.fn(async () => { await gate; return { text: header.slice(0, 1) }; });
+    host.on("host.session.historyChunk", read);
+    const opening = expect(host.request("session.open", params)).rejects.toThrow("cancelled");
+    await vi.waitFor(() => expect(read).toHaveBeenCalled());
+    const closing = host.request("session.close", { sessionId: "s" });
+    resume();
+    await opening;
+    await expect(closing).resolves.toEqual({ closed: true });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(hub.activeSessions).toBe(0);
+    host.on("host.session.historyChunk", () => ({ text: header }));
+    await expect(host.request("session.open", params)).resolves.toMatchObject({ sessionId: "s" });
+  } finally {
+    await hub.shutdown();
+    transport.close();
+    host.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 it.each([
   ["success", "open cancelled"],
   ["creation failure", "fixture creation failed"],

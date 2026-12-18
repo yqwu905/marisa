@@ -24,8 +24,8 @@ When Rust Core connects to an SSH server with `proxyEnabled: true`:
 3. Rust passes `RemoteProxyConfig` in `session.open`:
    - `httpProxyUrl` uses the authenticated forward URL when Bash proxying is enabled and is `null` otherwise.
    - `proxyBashEnabled`: boolean (if `true`, Agent Runtime injects `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` via `createBashTool` `spawnHook`).
-   - `fetchProxyUrl` is `"http://marisa:<T_forward>@127.0.0.1:<P_proxy>"`. Local sidecar sessions also receive an authenticated loopback URL, including in direct mode. The desktop forwarder applies `proxyNoProxy` and selects the direct, system or custom upstream route.
-     - For `web_search` and streamable-HTTP MCP, Bun passes this URL to `fetch` and Node installs an undici dispatcher.
+   - `fetchProxyUrl` is `"http://marisa:<T_forward>@127.0.0.1:<P_proxy>"`. Local sidecar sessions also receive an authenticated loopback URL backed by Rust's `Proxy::forward`, including in direct mode, so Rust's `public_address` check blocks private, loopback, and link-local destinations across `direct`, `system`, and `custom` modes. The desktop forwarder applies `proxyNoProxy` and selects the direct, system or custom upstream route.
+     - For `web_fetch`, `web_search`, and streamable-HTTP MCP, Bun passes this URL to `fetch` and Node installs an undici dispatcher. `web_fetch` fails closed when `fetchProxyUrl` is absent.
      - The built-in browser skips loopback destinations. It passes the proxy server and decoded credentials to Playwright separately. The Chromium patch restricts credentials to proxy authentication challenges from this forwarder (407). Website login challenges (401) are cancelled.
    - `llmGatewayUrl`: `"http://127.0.0.1:<P_gateway>"`
    - `llmGatewayToken`: `"<T_conn>"`
@@ -67,7 +67,7 @@ Project sessions run on the local sidecar. Folder and subagent sessions run in t
 | `subagent` | Calls `host.subagent.{create,read,pause,resume,steer,list,members,message,subscribe,subscriptions,unsubscribe,emit}`. The host binds the caller to its peer. Management actions operate on descendants. Members lists the current team tree. Message addresses another member by session ID, `parent` or `root`. Create accepts a folder ID or alias, an optional `roleName` and `isolation: "worktree"`. Folder and subagent callers default to their own folder, and project callers supply a folder. The maximum depth is three below a root. |
 | `schedule_task` | `host.schedule.{create,list,pause,resume,cancel}` manages self-messages. Use `runAt` or `delaySeconds` with optional `intervalSeconds`, or `cron` alone. SQLite stores `pending`, `paused`, `delivered` and `cancelled` rows. Each due tick enqueues one scheduled mailbox message and updates the next deadline or completion in one transaction. |
 | `memory_search` | `host.memory.search` searches file names and Markdown contents. `serverId` selects a server linked to the project and is also accepted by list, read, write and edit. |
-| `web_fetch` | `host.web.fetch` fetches public textual HTTP(S) responses through the desktop network policy. The runtime extracts the title and page text. |
+| `web_fetch` | Available in Project Coordinator, folder, side chat, and subagent sessions regardless of whether `webSearchProvider` is configured (advertised as `webFetch: true` in `runtime.ping`). Fetches a public `http:` or `https:` URL through `proxyConfig.fetchProxyUrl` (failing closed if absent), manually following up to 5 HTTP/HTTPS redirects while stripping `Authorization`, `Cookie`, and `Proxy-Authorization` across origins. Streams up to 2 MiB raw, converts HTML to Markdown, passes through `text/plain`, `text/markdown`, and `application/json`, rejects unsupported binary content types, and supports `offset`/`maxChars` pagination returning final URL, HTTP status, content type, `truncated`, and `nextOffset`. Guarded by `ApprovalPolicy`. |
 | `browser` | The guarded agent tool shares a page with the panel. Tool clicks use viewport pixels, while `session.browser` pointer events use fractions of the frame. Only the tool accepts page JavaScript and file uploads. The latter also require the role's `read` permission. See the [browser actions](agent/workbench.md#网页和图片). |
 | `background` | `host.background` tracks a session's detached commands and tool calls. `session.backgroundStop` aborts a runtime-owned job. Rust observes host command output directly. Pattern and exit wakes use the mailbox. |
 | `artifact` | `host.artifact` lists, reads, versions or deletes project deliverables. Updates and deletes check the latest version inside the transaction. |
@@ -121,7 +121,7 @@ For `server_bash`, the effective mode is the stricter of the session policy and 
 
 Implemented inside Pi extension `tool_call` hook:
 - Read-only tools (`read`, `grep`, `find`, `ls`, `server_list`, `server_get`, `project_*`, `folder_list`, `folder_get`, `session_list`, `session_read`, `task_list`, `task_get`, `memory_list`, `memory_read`) ALWAYS execute without blocking.
-- Mutating / shell tools (`bash`, `server_bash`, `write`, `edit`):
+- Mutating, shell, and external web tools (`bash`, `server_bash`, `write`, `edit`, `web_search`, `web_fetch`):
   - `auto`: Allow immediately.
   - `ask`: Call `host.approval.request` -> UI displays ApprovalCard -> allow or block with user reason.
   - `smart` (Model Auto-Approve, Codex-style):

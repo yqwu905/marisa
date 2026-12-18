@@ -182,6 +182,7 @@ export class SessionHub {
         sessionTitle: mode === "local-sidecar",
         mcp: mode === "local-sidecar",
         skillsConfig: mode === "local-sidecar",
+        webFetch: true,
       }),
       "runtime.configureNetwork": p => {
         configureRuntimeNetwork(p);
@@ -382,8 +383,10 @@ export class SessionHub {
     }
     const remote = this.mode === "remote-agent";
     // Rust resolves the desktop proxy chain and passes its loopback forward proxy here;
-    // web search and MCP servers must never fall back to a direct connection behind it.
-    const webFetch = runtimeFetch(proxyConfig?.fetchProxyUrl);
+    // web_fetch fails closed when fetchProxyUrl is missing so SSRF checks cannot be bypassed.
+    const fetchProxyUrl = proxyConfig?.fetchProxyUrl?.trim() || null;
+    const webFetch = runtimeFetch(fetchProxyUrl);
+    const webFetchTransport = fetchProxyUrl ? webFetch : null;
     const runtime = await this.runtime(proxyConfig);
     syncCustomModels(runtime, params.customModelGateway ?? null);
     const modelName = params.effectiveModel !== undefined ? params.effectiveModel : session.model || context.project.defaultModel;
@@ -510,8 +513,8 @@ export class SessionHub {
       tools.push(artifactTool(this.host, session, guarded));
       const browser = new SessionBrowser(proxyConfig?.fetchProxyUrl);
       tools.push(browserTool(browser, guarded, { cwd: params.cwd, canRead: allowed("read") }));
-      tools.push(webFetchTool(this.host, session, guarded));
       if (params.webSearchProvider) tools.push(webSearchTool(params.webSearchProvider, guarded, webFetch));
+      tools.push(webFetchTool(guarded, webFetchTransport));
       tools.push(questions.tool(this.host, {
         sessionId: session.id, rootSessionId, cwd, nodeHost: session.nodeHost,
       }, currentTurn));

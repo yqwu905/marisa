@@ -581,6 +581,13 @@ pub(crate) fn capture(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) -> bool 
     take < bytes.len()
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RemoteAgentCapabilities {
+    pub context_usage: bool,
+    pub remote_mcp_bridge: bool,
+    pub inline_skills: bool,
+}
+
 pub struct Remote {
     transport_closed: CancellationToken,
     client: Arc<client::Handle<ClientHandler>>,
@@ -593,6 +600,8 @@ pub struct Remote {
     pub proxy: Option<RemoteProxyConfig>,
     pub custom_models: bool,
     pub context_usage: bool,
+    pub remote_mcp_bridge: bool,
+    pub inline_skills: bool,
     pub version: String,
     pub os: String,
     pub arch: String,
@@ -931,6 +940,8 @@ impl Remote {
                             proxy,
                             custom_models: ping["customModels"] == true,
                             context_usage: ping["contextUsage"] == true,
+                            remote_mcp_bridge: ping["remoteMcpBridge"] == true,
+                            inline_skills: ping["inlineSkills"] == true,
                             version: ping["version"].as_str().unwrap().to_owned(),
                             os,
                             arch,
@@ -993,7 +1004,7 @@ impl Remote {
         &self,
         handler: Handler,
         stop: &CancellationToken,
-    ) -> Result<(Peer, SetupChannel, bool)> {
+    ) -> Result<(Peer, SetupChannel, RemoteAgentCapabilities)> {
         let (peer, channel, ping) =
             start_agent(&self.client, handler, stop)
                 .await
@@ -1003,7 +1014,15 @@ impl Remote {
                         self.peer.close();
                     }
                 })?;
-        Ok((peer, channel, ping["contextUsage"] == true))
+        Ok((
+            peer,
+            channel,
+            RemoteAgentCapabilities {
+                context_usage: ping["contextUsage"] == true,
+                remote_mcp_bridge: ping["remoteMcpBridge"] == true,
+                inline_skills: ping["inlineSkills"] == true,
+            },
+        ))
     }
 
     pub async fn channel(&self) -> Result<Channel<client::Msg>> {

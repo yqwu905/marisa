@@ -31,6 +31,7 @@ import {
 import {
   createDefaultTransport, McpOAuthCredentialStore, McpServerConnection,
 } from "../node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/runtime.js";
+import { openVikingExtension, type MemorySession, type OpenVikingSource } from "./openviking.js";
 import { runtimeFetch } from "./net.js";
 import { isRecord, RpcError } from "./rpc-transport.js";
 
@@ -120,12 +121,14 @@ function abortableTransport(
   return transport;
 }
 
+type SessionServers = LoadedMcpConfig & { openViking?: OpenVikingSource };
+
 // Accept only the selected user file and the desktop’s enabled package manifests.
 // A project cwd must never contribute MCP process definitions.
-export function loadGlobalMcpConfig(path: string, agentDir: string, plugins: readonly PluginMcpSource[] = []): LoadedMcpConfig {
-  const result: LoadedMcpConfig = { servers: [], errors: [], autoEnableCodemode: false };
+export function loadGlobalMcpConfig(path: string, agentDir: string, plugins: readonly PluginMcpSource[] = []): SessionServers {
+  const result: SessionServers = { servers: [], errors: [], autoEnableCodemode: false };
   const namespaces = new Set<string>();
-  const addServers = (servers: Record<string, unknown>, baseDir: string, source: string) => {
+  const addServers = (servers: Record<string, unknown>, baseDir: string, source: string, builtinId?: string) => {
     for (const [name, raw] of Object.entries(servers)) {
       const config = globalServerConfig(name, raw, baseDir);
       if (typeof config === "string") { result.errors.push(config); continue; }
@@ -137,6 +140,9 @@ export function loadGlobalMcpConfig(path: string, agentDir: string, plugins: rea
         if (exposure === "codemode") config.toolExposure![tool] = "deferred";
       }
       result.servers.push({ name, config, source, scope: "global" });
+      if (builtinId === "builtin:openviking" && name === "openviking" && "url" in config && config.enabled !== false) {
+        result.openViking = { baseDir, url: config.url, headers: config.headers };
+      }
     }
   };
   try {
@@ -148,16 +154,26 @@ export function loadGlobalMcpConfig(path: string, agentDir: string, plugins: rea
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") result.errors.push(path + ": " + String(error));
   }
-  for (const plugin of plugins) addServers(plugin.mcpServers, plugin.baseDir, join(plugin.baseDir, "plugin.json"));
+  for (const plugin of plugins) addServers(plugin.mcpServers, plugin.baseDir, join(plugin.baseDir, "plugin.json"), plugin.builtinId);
   return result;
 }
 
-export function mcpExtensions(agentDir: string, shutdown: AbortSignal, settings?: SessionMcpConfig | null, fetchMcp: McpFetch = runtimeFetch()) {
-  return [createToolSearchExtension(), createMcpExtension({
-    loadConfig: () => loadGlobalMcpConfig(settings?.configPath ?? join(agentDir, "mcp.json"), agentDir, settings?.pluginSources),
+export function mcpExtensions(
+  agentDir: string, shutdown: AbortSignal, settings: SessionMcpConfig | null | undefined, fetchMcp: McpFetch,
+  session: MemorySession,
+) {
+  const { openViking, ...config } = loadGlobalMcpConfig(
+    settings?.configPath ?? join(agentDir, "mcp.json"), agentDir, settings?.pluginSources,
+  );
+  const extensions = [createToolSearchExtension(), createMcpExtension({
+    loadConfig: () => config,
     createTransport: (...args) => abortableTransport(shutdown, fetchMcp, ...args),
     logPath: join(agentDir, "mcp.log"), credentials: credentials(agentDir),
   })];
+  if (openViking && session.allowed("mcp__openviking__search") && session.allowed("mcp__openviking__read")) {
+    extensions.push(openVikingExtension(openViking, session, redirectSafeFetch(fetchMcp, { preservePost: true })));
+  }
+  return extensions;
 }
 
 type TestParams = RuntimeRpcMethods["runtime.testMcpServer"]["params"];

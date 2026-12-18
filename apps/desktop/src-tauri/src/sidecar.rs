@@ -98,7 +98,7 @@ async fn spawn_candidates(
         }
     }
     anyhow::bail!(
-        "Install an updated local marisa-agent with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs, pluginMcp, sideChatTools, sideChatHistory and historyChunks support. Attempts: {}",
+        "Install an updated local marisa-agent with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs, pluginMcp, openVikingMemory, sideChatTools, sideChatHistory and historyChunks support. Attempts: {}",
         failures.join(", ")
     )
 }
@@ -171,6 +171,7 @@ async fn start(
                 && r["networkSettings"] == true
                 && r["marisaDocs"] == true
                 && r["pluginMcp"] == true
+                && r["openVikingMemory"] == true
                 && r["sideChatTools"] == true
                 && r["sideChatHistory"] == true
                 && r["historyChunks"] == true
@@ -182,7 +183,7 @@ async fn start(
                 };
                 return Ok((guard.0.take().unwrap(), exited, capabilities));
             }
-            "Update the local marisa-agent binary to a version with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs, pluginMcp, sideChatTools, sideChatHistory and historyChunks support and reconnect"
+            "Update the local marisa-agent binary to a version with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs, pluginMcp, openVikingMemory, sideChatTools, sideChatHistory and historyChunks support and reconnect"
         }
         _ => "local sidecar failed runtime.ping",
     };
@@ -211,10 +212,12 @@ mod tests {
         let missing_login = root.path().join("missing-login");
         let missing_recheck = root.path().join("missing-recheck");
         let missing_skills = root.path().join("missing-skills");
+        let missing_viking = root.path().join("missing-openviking-memory");
         let missing_chunks = root.path().join("missing-history-chunks");
         let missing_side_chat = root.path().join("missing-side-chat-tools");
         for (path, server_bash, codex_login, recheck) in [
             (&cached, true, true, true),
+            (&missing_viking, true, true, true),
             (&missing_chunks, true, true, true),
             (&missing_side_chat, true, true, true),
             (&missing_skills, true, true, true),
@@ -227,6 +230,9 @@ mod tests {
             if path != &cached {
                 reply["result"]["modelProxy"] = json!(true);
                 reply["result"]["mcp"] = json!(true);
+            }
+            if path != &missing_viking {
+                reply["result"]["openVikingMemory"] = json!(true);
             }
             if path != &missing_chunks {
                 reply["result"]["historyChunks"] = json!(true);
@@ -261,6 +267,7 @@ mod tests {
             (missing_login, 1),
             (missing_skills, 1),
             (missing_side_chat, 1),
+            (missing_viking, 1),
             (missing_chunks, 1),
             (missing_recheck, 1),
             (root.path().join("missing"), 0),

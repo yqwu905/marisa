@@ -1324,6 +1324,7 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
             .unwrap_or(0))
     }
 
+    #[cfg(test)]
     pub fn record_side_chat_reply_context(
         &self,
         session_id: &str,

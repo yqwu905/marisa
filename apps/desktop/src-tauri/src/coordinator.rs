@@ -164,8 +164,8 @@ struct Binding {
     closing_for_archive: bool,
     notification_turn: Option<NotificationTurn>,
     deferred_abort_notification: Option<DeferredAbortNotification>,
-    unambiguous_side_context: Option<String>,
-    known_side_contexts: HashSet<String>,
+    parent_history_bytes: u64,
+    side_append: Option<(String, String)>,
 }
 #[derive(Default)]
 struct LiveMessages {
@@ -2675,17 +2675,17 @@ impl Core {
         if !roles.is_empty() {
             params["context"]["roles"] = json!(roles);
         }
-        let initial_side_context = if side_chat {
+        let parent_history_bytes = if side_chat {
             let capabilities = node.peer.request("runtime.ping", json!({})).await?;
             ensure!(
-                capabilities["sideChatTools"] == true,
-                "Update marisa-agent to use Side Chat tools"
+                capabilities["sideChatTools"] == true && capabilities["sideChatHistory"] == true,
+                "Update marisa-agent to use Side Chat tools and history"
             );
-            let ctx = self.parent_transcript(&s)?;
-            params["mainSessionContext"] = json!(&ctx);
-            Some(ctx)
+            let end = self.history.history_bytes(field(&s, "parentSessionId")?)?;
+            params["parentHistoryBytes"] = json!(end);
+            end
         } else {
-            None
+            0
         };
         ensure!(!stop.is_cancelled(), "Delegation aborted");
         // Serve exactly the snapshot we hashed. Only this open owns it, including
@@ -2731,8 +2731,8 @@ impl Core {
                 closing_for_archive: false,
                 notification_turn: None,
                 deferred_abort_notification: None,
-                known_side_contexts: initial_side_context.iter().cloned().collect(),
-                unambiguous_side_context: initial_side_context,
+                parent_history_bytes,
+                side_append: None,
             },
         );
         let (smart_model, model_gen) = self.approval_model_snapshot();
@@ -3019,8 +3019,11 @@ impl Core {
         let custom_gateway = self.model_gateway(&n, &model).await?;
         let (smart_model, model_gen) = self.approval_model_snapshot();
         let side_chat = session["sessionKind"] == "side_chat";
-        let main_context = side_chat
-            .then(|| self.parent_transcript(&session))
+        let parent_end = side_chat
+            .then(|| {
+                self.history
+                    .history_bytes(field(&session, "parentSessionId")?)
+            })
             .transpose()?;
         let has_prior_user_msg = mail.is_none()
             && self
@@ -3058,6 +3061,9 @@ impl Core {
                 })
                 .context("session disconnected")?;
             let already_running = binding.busy;
+            if let Some(end) = parent_end {
+                binding.parent_history_bytes = end;
+            }
             binding.prompt_admission = Arc::downgrade(&turn_lock);
             binding.turn_lock = Some(turn_lock.clone());
             drop(bindings);
@@ -3086,21 +3092,8 @@ impl Core {
         if let Some(v) = behavior {
             p["streamingBehavior"] = json!(v)
         }
-        let mut prev_side_context: Option<Option<String>> = None;
-        if let Some(context) = main_context {
-            p["mainSessionContext"] = json!(&context);
-            if let Some(binding) = self.bindings.lock().get_mut(id) {
-                binding.known_side_contexts.insert(context.clone());
-                if already_running {
-                    // A queued steer or follow-up mutates the runtime's live mainSessionContext
-                    // while an earlier reply is still in flight, so an older runtime that omits
-                    // `entrySideContexts` must fall back to the timestamp cutoff instead of
-                    // attaching the steer's newer snapshot to the earlier reply.
-                    binding.unambiguous_side_context = None;
-                } else {
-                    prev_side_context = Some(binding.unambiguous_side_context.replace(context));
-                }
-            }
+        if let Some(end) = parent_end {
+            p["parentHistoryBytes"] = json!(end);
         }
         let method = if let Some(mail) = mail {
             p["message"] = mail.clone();
@@ -3121,13 +3114,6 @@ impl Core {
             return Ok(false);
         }
         let accepted = r.as_ref().is_ok_and(|r| r["accepted"] == true);
-        if !accepted {
-            if let Some(prev) = prev_side_context {
-                if let Some(binding) = self.bindings.lock().get_mut(id) {
-                    binding.unambiguous_side_context = prev;
-                }
-            }
-        }
         if accepted {
             self.confirm_model(id, &n, model_gen);
             if self.db.confirm_session_prompt(id)? {
@@ -6375,7 +6361,39 @@ impl Core {
             }
         }
         if method == "event.jsonlAppend" {
-            let lines: Vec<String> = serde_json::from_value(p["lines"].clone())?;
+            let lines: Vec<String> = if let Some(chunk) = p.get("sideHistoryChunk") {
+                let batch = field(&p, "batchId")?;
+                let text = field(chunk, "text")?;
+                let mut bindings = self.bindings.lock();
+                let binding = bindings
+                    .get_mut(id)
+                    .filter(|b| b.side_chat && b.generation == gen)
+                    .context("Invalid Side Chat batch")?;
+                // Don't allow a remote peer to buffer an unbounded stream of
+                // fragments. Allow for per-entry wrappers on legacy messages
+                // and a full ordinary notification alongside the inherited log.
+                let limit = binding
+                    .parent_history_bytes
+                    .saturating_mul(8)
+                    .saturating_add(32 * 1024 * 1024);
+                let (current, contents) = binding
+                    .side_append
+                    .get_or_insert_with(|| (batch.to_owned(), String::new()));
+                ensure!(current == batch, "Interleaved Side Chat batches");
+                ensure!(
+                    contents.len().saturating_add(text.len()) as u64 <= limit,
+                    "Side Chat batch exceeds the parent history budget"
+                );
+                contents.push_str(text);
+                if chunk["last"] != true {
+                    return Ok(Value::Null);
+                }
+                let (_, contents) = binding.side_append.take().unwrap();
+                drop(bindings);
+                contents.split('\n').map(str::to_owned).collect()
+            } else {
+                serde_json::from_value(p["lines"].clone())?
+            };
             let legacy_binding = self
                 .bindings
                 .lock()
@@ -6405,56 +6423,6 @@ impl Core {
                 b.history_digest.append(&lines);
                 b.live_messages
                     .record_persisted_entries(&entries.assistant_ids);
-            }
-            if s["sessionKind"] == "side_chat" && !entries.assistant_ids.is_empty() {
-                let reported: HashMap<&str, &str> = p["entrySideContexts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|item| {
-                        Some((item["entryId"].as_str()?, item["mainContext"].as_str()?))
-                    })
-                    .collect();
-                let has_reported = p.get("entrySideContexts").is_some();
-                let verified: Vec<(String, String)> = {
-                    let bindings = self.bindings.lock();
-                    bindings
-                        .get(id)
-                        .map(|binding| {
-                            entries
-                                .assistant_ids
-                                .iter()
-                                .filter_map(|entry_id| {
-                                    if let Some(&ctx) = reported.get(entry_id.as_str()) {
-                                        if binding.known_side_contexts.contains(ctx) {
-                                            Some((entry_id.clone(), ctx.to_owned()))
-                                        } else {
-                                            log::warn!(
-                                                "Ignoring unverified Side Chat context for {id}/{entry_id}"
-                                            );
-                                            None
-                                        }
-                                    } else if !has_reported {
-                                        binding
-                                            .unambiguous_side_context
-                                            .as_ref()
-                                            .map(|ctx| (entry_id.clone(), ctx.clone()))
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                for (entry_id, ctx) in verified {
-                    if let Err(error) = self.db.record_side_chat_reply_context(id, &entry_id, &ctx)
-                    {
-                        log::warn!(
-                            "Could not record Side Chat reply context for {id}/{entry_id}: {error:#}"
-                        );
-                    }
-                }
             }
             let result = serde::Deserialize::deserialize(&p)
                 .map_err(anyhow::Error::from)
@@ -6838,6 +6806,33 @@ impl Core {
         }
         if matches!(m, "event.session" | "event.jsonlAppend") {
             return self.incoming(gen, m, p);
+        }
+        if m == "host.session.parentHistoryChunk" {
+            let id = field(&p, "sessionId")?;
+            let offset = p["offset"]
+                .as_u64()
+                .context("Invalid parent history offset")?;
+            let end = p["end"].as_u64().context("Invalid parent history limit")?;
+            ensure!(
+                self.bindings
+                    .lock()
+                    .get(id)
+                    .is_some_and(|b| b.generation == gen
+                        && b.side_chat
+                        && !b.closing
+                        && !b.retiring
+                        && end <= b.parent_history_bytes),
+                "No parent history for this session and peer"
+            );
+            let side = self.db.get(Sessions, id)?;
+            ensure!(side["sessionKind"] == "side_chat", "Side Chat detached");
+            let text = self.history.history_chunk(
+                field(&side, "parentSessionId")?,
+                offset,
+                end,
+                HISTORY_CHUNK_BYTES,
+            )?;
+            return Ok(json!({"text": text}));
         }
         if m == "host.session.historyChunk" {
             let id = field(&p, "sessionId")?;
@@ -7329,7 +7324,7 @@ pub(super) mod tests {
                 async move {
                     tx.send((m.clone(), p.clone()))?;
                     Ok(match m.as_str() {
-                        "runtime.ping" => json!({"sideChatTools":true}),
+                        "runtime.ping" => json!({"sideChatTools":true,"sideChatHistory":true}),
                         "session.open" => json!({"sessionId":p["session"]["id"],"model":null}),
                         "session.prompt" | "session.teamMessage" | "session.steer" => {
                             json!({"accepted":true})
@@ -7412,7 +7407,7 @@ pub(super) mod tests {
             root.path().into(),
             Arc::new(|_, _| Ok(())),
         )?;
-        let (_peer, mut calls) = attach_role(&core, "local", true);
+        let (peer, mut calls) = attach_role(&core, "local", true);
         let provider = format!("{CUSTOM_PREFIX}{}", uuid::Uuid::new_v4());
         let model_b = format!("{provider}/b");
         let model_c = format!("{provider}/c");
@@ -7460,11 +7455,20 @@ pub(super) mod tests {
         assert_eq!(prompt["effectiveModel"], model_c);
         assert_eq!(prompt["effectiveThinkingLevel"], "high");
         assert_eq!(prompt["customModelGateway"], open["customModelGateway"]);
-        let transcript = field(&prompt, "mainSessionContext")?;
+        assert!(prompt.get("mainSessionContext").is_none());
+        let chunk = peer
+            .request(
+                "host.session.parentHistoryChunk",
+                json!({
+                    "sessionId":side.id, "offset":0, "end":prompt["parentHistoryBytes"]
+                }),
+            )
+            .await?;
+        let transcript = field(&chunk, "text")?;
         assert!(
             transcript.contains(r#"{"path":"notes"}"#) && transcript.contains("completed output")
         );
-        assert!(!transcript.contains("END"));
+        assert!(transcript.contains("END"));
         Ok(())
     }
     #[tokio::test]
@@ -7629,7 +7633,7 @@ pub(super) mod tests {
                     let confirm = confirm.clone();
                     async move {
                         Ok(match method.as_str() {
-                            "runtime.ping" => json!({"sideChatTools":true}),
+                            "runtime.ping" => json!({"sideChatTools":true,"sideChatHistory":true}),
                             "session.open" => json!({"sessionId":params["session"]["id"]}),
                             "session.prompt" => return std::future::pending().await,
                             "session.close" => {
@@ -8158,7 +8162,7 @@ pub(super) mod tests {
                     exec sleep 30
                 "#,
                     "runtime",
-                    &json!({"jsonrpc":"2.0","id":"host-1","result":{"sideChatTools":true}})
+                    &json!({"jsonrpc":"2.0","id":"host-1","result":{"sideChatTools":true,"sideChatHistory":true}})
                         .to_string(),
                     &json!({"jsonrpc":"2.0","id":"host-2","result":{"sessionId":id}}).to_string(),
                 ])
@@ -8787,7 +8791,7 @@ pub(super) mod tests {
                     let other = other.clone();
                     async move {
                         Ok(match method.as_str() {
-                            "runtime.ping" => json!({"sideChatTools":true}),
+                            "runtime.ping" => json!({"sideChatTools":true,"sideChatHistory":true}),
                             "session.open" => json!({"sessionId":params["session"]["id"]}),
                             "session.close" => {
                                 other
@@ -9017,7 +9021,11 @@ pub(super) mod tests {
         let id = &side.id;
         assert_eq!(calls.try_recv()?.0, "runtime.ping");
         let (_, open) = calls.try_recv()?;
-        assert_eq!(open["mainSessionContext"], "User: original");
+        assert_eq!(
+            open["parentHistoryBytes"],
+            core.history.history_bytes(main_id)?
+        );
+        assert!(open.get("mainSessionContext").is_none());
         assert_eq!(open["initialJsonlLines"], json!([]));
         assert!(open.get("readOnly").is_none());
         assert_eq!(open["rootSessionId"], id.as_str());
@@ -9059,10 +9067,24 @@ pub(super) mod tests {
         );
         let (method, p) = calls.try_recv()?;
         assert_eq!(method, "session.prompt");
-        assert_eq!(
-            p["mainSessionContext"],
-            "User: original\n\nAssistant: latest"
-        );
+        let read = |offset: Value, end: Value| {
+            peer.request(
+                "host.session.parentHistoryChunk",
+                json!({"sessionId":id, "offset":offset, "end":end}),
+            )
+        };
+        let start = open["parentHistoryBytes"].clone();
+        let end = p["parentHistoryBytes"].clone();
+        let chunk = read(start.clone(), end.clone()).await?;
+        assert_eq!(chunk["text"], format!("{}\n", msg("assistant", "latest")));
+        assert!(read(start, json!(end.as_u64().unwrap() + 1)).await.is_err());
+        assert!(standard
+            .request(
+                "host.session.parentHistoryChunk",
+                json!({"sessionId":id,"offset":0,"end":end})
+            )
+            .await
+            .is_err());
         assert_eq!(core.db.get(Sessions, id)?["title"], "first side question");
         assert!(core
             .promote_side_chat(id, None)
@@ -9070,8 +9092,17 @@ pub(super) mod tests {
             .unwrap_err()
             .to_string()
             .contains("busy"));
-        let frame = json!({"sessionId":id,"lines":[msg("user","first side question")]});
-        peer.request("event.jsonlAppend", frame).await?;
+        let line = msg("user", "first side question");
+        let frame = |batch: &str, text: &str, last: bool| json!({"sessionId":id, "lines":[], "batchId":batch, "sideHistoryChunk":{"text":text,"last":last}});
+        peer.request("event.jsonlAppend", frame("a", &line[..5], false))
+            .await?;
+        assert!(core.history.lines(id)?.is_empty());
+        assert!(peer
+            .request("event.jsonlAppend", frame("b", &line[5..], true))
+            .await
+            .is_err());
+        peer.request("event.jsonlAppend", frame("a", &line[5..], true))
+            .await?;
         assert_eq!(core.history.messages(id)?.len(), 1);
         assert_eq!(core.history.messages(main_id)?.len(), 2);
 
@@ -9168,8 +9199,8 @@ pub(super) mod tests {
         core.prompt(id, "second side question", None, Default::default())
             .await?;
         let (_, p) = calls.try_recv()?;
-        let context = field(&p, "mainSessionContext")?;
-        assert!(context.starts_with("User: 文") && context.chars().count() <= 28_000);
+        let delta = read(end, p["parentHistoryBytes"].clone()).await?;
+        assert_eq!(field(&delta, "text")?.matches('文').count(), 30_000);
         assert_eq!(core.db.get(Sessions, id)?["title"], "first side question");
         assert!(core.abort(id).await?);
         calls.try_recv()?;
@@ -9222,7 +9253,7 @@ pub(super) mod tests {
         core.prompt(id, "new task", None, Default::default())
             .await?;
         let (_, p) = main_calls.try_recv()?;
-        assert!(p["readOnly"].is_null() && p["mainSessionContext"].is_null());
+        assert!(p["readOnly"].is_null() && p["parentHistoryBytes"].is_null());
         assert_eq!(p["initialJsonlLines"].as_array().unwrap().len(), 1);
         let removed = core.delete_session(main_id).await?;
         assert!(

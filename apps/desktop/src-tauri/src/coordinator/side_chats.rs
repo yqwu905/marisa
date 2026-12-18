@@ -101,6 +101,7 @@ impl Core {
         Ok(serde_json::from_value(promoted)?)
     }
 
+    #[cfg(test)]
     pub(super) fn parent_transcript(&self, session: &Value) -> Result<String> {
         self.parent_transcript_until(session, None)
     }

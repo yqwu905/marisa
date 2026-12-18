@@ -17,7 +17,7 @@ import { it, expect, vi } from "vitest";
 import { openParams } from "./fixtures.js";
 import type { HostCallbackRpcMethods, RuntimeRpcMethods, RuntimeToHostNotifications, SessionStreamEvent } from "@marisa/shared";
 
-function start(mode: string, home: string, extra: Record<string, string> = {}, autoApprove = true) {
+function start(mode: string, home: string, extra: Record<string, string> = {}, autoApprove = true, parent?: { text: string; offsets: number[] }) {
   const bin = process.env.MARISA_TEST_BINARY;
   const child = spawn(bin ?? process.execPath, [...(bin ? [] : ["--import", "tsx", resolve("src/cli.ts")]), "--mode", mode], {
     env: { HOME: home, PATH: bin ? "/usr/bin:/bin" : process.env.PATH, TMPDIR: home, ...extra }, stdio: ["pipe", "pipe", "pipe"],
@@ -42,6 +42,10 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
     if (f.method === "event.jsonlAppend") {
       batches.push(f.params);
       lines.push(...f.params.lines);
+    } else if (f.method === "host.session.parentHistoryChunk" && parent) {
+      const { offset, end } = f.params;
+      parent.offsets.push(offset);
+      send({ id: f.id, result: { text: Buffer.from(parent.text).subarray(offset, end).toString() } });
     } else if (f.method === "event.session") {
       events.push(f.params);
       if (f.params.payload.kind === "agent_end") completed();
@@ -1794,7 +1798,125 @@ it.each(["folder", "project"] as const)("projects fresh %s Side Chat context and
   }
 });
 
-it("reports exact projected Side Chat mainSessionContext per assistant entry when multiple steers queue in one turn", async () => {
+it.each(["local-sidecar", "remote-agent"])("forks the effective Pi context and appends only new parent messages on %s", async mode => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-side-history-"));
+  const requests: any[] = [];
+  const gateway = createServer(async (req, res) => {
+    req.setEncoding("utf8");
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    requests.push(JSON.parse(data));
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end(anthropicStream(undefined, "side answer " + requests.length, 12000));
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const url = "http://127.0.0.1:" + (gateway.address() as AddressInfo).port;
+  const history = { text: "", offsets: [] as number[] };
+  const append = (...entries: object[]) => {
+    for (const e of entries) history.text += JSON.stringify({ timestamp: new Date().toISOString(), ...e }) + "\n";
+    return Buffer.byteLength(history.text);
+  };
+  const user = (id: string, parentId: string | null, text: string) => ({
+    type: "message", id, parentId, message: { role: "user", content: text, timestamp: 1 },
+  });
+  const call = { type: "message", id: "call", parentId: "edit", message: {
+    role: "assistant", provider: "anthropic", api: "anthropic-messages", model, timestamp: 2, stopReason: "toolUse",
+    content: [{ type: "toolCall", id: "toolu_1", name: "read", arguments: { path: "example.ts" } }],
+    usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { total: 0 } },
+  } };
+  const result = { type: "message", id: "result", parentId: "call", message: {
+    role: "toolResult", toolCallId: "toolu_1", toolName: "read", isError: false, timestamp: 3,
+    content: [{ type: "text", text: "result:" + "文".repeat(30000) + "END" },
+      { type: "image", mimeType: "image/png", data: "QUJD" }],
+  } };
+  const forkEnd = append(
+    { type: "session", id: "main", version: 3, cwd: home },
+    user("old", null, "already summarized"),
+    user("other", "old", "different branch"),
+    user("q", "old", "before edit"),
+    { type: "compaction", id: "summary", parentId: "q", summary: "initial summary", firstKeptEntryId: "q", tokensBefore: 100 },
+    { type: "context_edit", id: "edit", parentId: "summary", targetId: "q", replacement: { content: "after edit" } },
+    call, result,
+  );
+  const local = mode === "local-sidecar";
+  const p = openParams(local ? "project" : "folder");
+  if (local) {
+    const dir = join(home, ".pi", "agent");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
+    await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl: url } } }));
+  } else p.cwd = home;
+  p.session.model = "anthropic/" + model;
+  p.session.sessionKind = "side_chat";
+  p.session.parentSessionId = "main";
+  p.parentHistoryBytes = forkEnd;
+  p.emitContextUpdates = true;
+  if (!local) p.proxyConfig = { llmGatewayUrl: url, llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+  const rt = start(mode, home, { PI_OFFLINE: "1" }, true, history);
+  const ask = async (text: string, end?: number) => {
+    const prior = rt.events.filter(e => e.payload.kind === "status_changed" && e.payload.status === "idle" && e.payload.turnId).length;
+    await rt.call("session.prompt", { sessionId: "s", text, parentHistoryBytes: end });
+    await vi.waitFor(() => expect(rt.events.filter(e => e.payload.kind === "status_changed" &&
+      e.payload.status === "idle" && e.payload.turnId)).toHaveLength(prior + 1));
+    return requests.at(-1);
+  };
+  try {
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ sideChatHistory: true });
+    await rt.call("session.open", p);
+    expect(history.offsets).toEqual([0]);
+    expect(rt.lines.some(line => JSON.parse(line).customType === "marisa-side-message")).toBe(true);
+    expect(rt.lines.some(line => JSON.parse(line).type === "message" && JSON.parse(line).message.role === "assistant")).toBe(false);
+    const first = await ask("question one", forkEnd);
+    const body = JSON.stringify(first.messages);
+    expect(body).toContain("initial summary");
+    expect(body).toContain("after edit");
+    expect(body).not.toMatch(/different branch|before edit|already summarized/);
+    expect(body).toContain("tool_use");
+    expect(body).toContain("tool_result");
+    expect(body).toContain("QUJD");
+    expect(body.includes("文".repeat(30000) + "END")).toBe(true);
+    expect(JSON.stringify(first.system)).not.toContain("after edit");
+    const update = append(user("new", "result", "new-parent-data"));
+    const second = await ask("question two", update);
+    expect(history.offsets).toEqual([0, forkEnd]);
+    const prefix = (messages: unknown) => JSON.parse(JSON.stringify(messages, (key, v) => key === "cache_control" ? undefined : v));
+    if (local) {
+      expect(second.system).toEqual(first.system);
+      expect(second.tools).toEqual(first.tools);
+      expect(prefix(second.messages.slice(0, first.messages.length))).toEqual(prefix(first.messages));
+      expect(JSON.stringify(second.messages)).toMatch(/question one.*side answer 1.*new-parent-data.*question two/);
+      expect(JSON.stringify(second.messages).match(/after edit/g)).toHaveLength(1);
+    } else {
+      // Pi selects continuation only if its hash of tools, system and prior messages matches.
+      expect(second.thread).toEqual({ type: "continue", previous_message_id: "msg" });
+      expect(JSON.stringify(second.messages)).toMatch(/new-parent-data.*question two/);
+      expect(JSON.stringify(second.messages)).not.toMatch(/after edit|question one/);
+    }
+    const after = append({ type: "compaction", id: "summary2", parentId: "new",
+      firstKeptEntryId: "new", summary: "duplicate main summary", tokensBefore: 100 },
+    user("q3", "summary2", "third-parent-data"));
+    await rt.call("session.close", { sessionId: "s" });
+    await rt.call("session.open", { ...p, initialJsonlLines: [...rt.lines], parentHistoryBytes: after });
+    const third = await ask("question three", after);
+    expect(history.offsets).toEqual([0, forkEnd, update]);
+    expect(JSON.stringify(third.messages)).toMatch(/third-parent-data.*question three/);
+    expect(JSON.stringify(third.messages)).not.toContain("duplicate main summary");
+    if (local) expect(prefix(third.messages.slice(0, second.messages.length))).toEqual(prefix(second.messages));
+    await rt.call("session.close", { sessionId: "s" });
+    await rt.call("session.open", { ...p, initialJsonlLines: [...rt.lines], parentHistoryBytes: undefined,
+      session: { ...p.session, sessionKind: "standard", parentSessionId: null } });
+    const promoted = await ask("independent");
+    expect(JSON.stringify(promoted.messages)).toMatch(/after edit.*third-parent-data.*independent/);
+    expect(history.offsets).toEqual([0, forkEnd, update]);
+  } finally {
+    await rt.end();
+    gateway.close();
+    await rm(home, { recursive: true, force: true });
+  }
+}, 30000);
+
+it.each(["history", "legacy"])("preserves the Side Chat context at each reply when multiple steers queue (%s)", async protocol => {
   const home = await mkdtemp(join(tmpdir(), "marisa-side-chat-steers-"));
   const requests: any[] = [];
   let releaseFirst!: () => void;
@@ -1814,31 +1936,51 @@ it("reports exact projected Side Chat mainSessionContext per assistant entry whe
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
   await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl: url } } }));
-  const rt = start("local-sidecar", home, { PI_OFFLINE: "1" });
+  const history = { text: "", offsets: [] as number[] };
+  const snapshot = (content: string) => {
+    if (protocol === "legacy") return { mainSessionContext: content };
+    history.text += JSON.stringify({ type: "message", message: { role: "user", content, timestamp: 1 } }) + "\n";
+    return { parentHistoryBytes: Buffer.byteLength(history.text) };
+  };
+  const rt = start("local-sidecar", home, { PI_OFFLINE: "1" }, true, history);
   try {
     const p = openParams("project");
     p.session.model = "anthropic/" + model;
     p.session.sessionKind = "side_chat";
     p.session.parentSessionId = "main";
-    p.mainSessionContext = "snap-A";
-    await rt.call("session.open", p);
+    const a = snapshot("snap-A");
+    await rt.call("session.open", { ...p, ...a });
 
     // Turn 1 starts with snap-A and waits at the gateway.
-    await rt.call("session.prompt", { sessionId: "s", text: "first", mainSessionContext: "snap-A" });
+    await rt.call("session.prompt", { sessionId: "s", text: "first", ...a });
     await vi.waitFor(() => expect(requests).toHaveLength(1));
 
     // Queue two steers (B with snap-B, then C with snap-C) while request 1 is still in flight.
-    // C overwrites live params.mainSessionContext before Pi consumes B.
-    await rt.call("session.prompt", { sessionId: "s", text: "steer-B", streamingBehavior: "steer", mainSessionContext: "snap-B" });
-    await rt.call("session.prompt", { sessionId: "s", text: "steer-C", streamingBehavior: "steer", mainSessionContext: "snap-C" });
+    const b = snapshot("snap-B");
+    await rt.call("session.prompt", { sessionId: "s", text: "steer-B", streamingBehavior: "steer", ...b });
+    const c = snapshot("snap-C");
+    await rt.call("session.prompt", { sessionId: "s", text: "steer-C", streamingBehavior: "steer", ...c });
     releaseFirst();
 
     await vi.waitFor(() => expect(rt.events.some(e =>
       e.payload.kind === "status_changed" && e.payload.status === "idle" && e.payload.turnId)).toBe(true));
 
     const sideContexts = rt.batches.flatMap(batch => batch.entrySideContexts ?? []);
-    expect(sideContexts).toHaveLength(requests.length);
     expect(requests.length).toBeGreaterThanOrEqual(2);
+    if (protocol === "history") {
+      expect(sideContexts).toHaveLength(0);
+      expect(history.offsets).toEqual([0, a.parentHistoryBytes, b.parentHistoryBytes]);
+      expect(JSON.stringify(requests[0].messages)).not.toMatch(/snap-B|snap-C/);
+      expect(requests[1].system).toEqual(requests[0].system);
+      expect(JSON.stringify(requests[1].messages)).toMatch(/snap-A.*first.*reply-1.*snap-B.*snap-C.*steer-B/);
+      const entries = rt.lines.map(line => JSON.parse(line));
+      expect(entries.filter(e => e.customType === "marisa-side-sync").map(e => e.details.offset))
+        .toEqual([a.parentHistoryBytes, c.parentHistoryBytes]);
+      expect(entries.filter(e => e.customType === "marisa-side-message").map(e => e.data.content))
+        .toEqual(["snap-A", "snap-B", "snap-C"]);
+      return;
+    }
+    expect(sideContexts).toHaveLength(requests.length);
     // Every reported entrySideContexts item must match the exact snapshot projected into that request's system prompt.
     for (let i = 0; i < requests.length; i++) {
       const system = JSON.stringify(requests[i].system);

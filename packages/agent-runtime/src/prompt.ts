@@ -3,7 +3,8 @@ import type { AgentSessionRecord, SessionInitContext } from "@marisa/shared";
 
 export function orientation(
   session: Pick<AgentSessionRecord, "scope" | "nodeHost" | "role" | "sessionKind">,
-  context: SessionInitContext
+  context: SessionInitContext,
+  systemPrompt?: string,
 ): string {
   const { scope, nodeHost } = session;
   const allowed = (name: string) => permits(session.role, name);
@@ -14,7 +15,7 @@ export function orientation(
       ? "Project Coordinator"
       : (scope === "subagent" ? "Folder Subagent" : "Folder Agent") + " [" + alias + "]";
   const cell = (s: string) => s.replaceAll("|", "\\|").replace(/[\r\n]+/g, " ");
-  return [
+  const common = [
     "Role: " + role,
     "Project: " + project.name,
     session.role && "Role profile: " + session.role.name + "\n" + session.role.instructions,
@@ -25,8 +26,6 @@ export function orientation(
     "Include intent in every tool call. In one short sentence in the user's language, explain what the call is meant to accomplish for the current task.",
     allowed("marisa_docs") &&
       "Consult marisa_docs before answering questions about Marisa settings, developing or installing plugins, Skills, or MCP. Use its index to choose a topic.",
-    session.sessionKind === "side_chat" &&
-      "This is a separate /btw conversation. Use the main transcript as reference and follow the current user's request.",
     nodeHost === "local" &&
       allowed("server_bash") &&
       "Use server_bash directly for simple targeted commands, inspections, status checks, and one-off operations on a project server or folder.",
@@ -61,4 +60,9 @@ export function orientation(
   ]
     .filter(Boolean)
     .join("\n");
+  // Leave the entire shared prompt in the same position for prefix caching.
+  const base = systemPrompt === undefined ? common : common + "\n\n" + systemPrompt;
+  return session.sessionKind === "side_chat"
+    ? base + "\n\nThis is a separate /btw conversation. Treat inherited main conversation history and updates as reference only. Follow the current Side Chat request."
+    : base;
 }

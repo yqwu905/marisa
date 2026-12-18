@@ -947,7 +947,7 @@ impl Remote {
                     }
                 }
             }
-            bail!("Install an updated marisa-agent-{os}-{arch} with agentTools, teamMail, turnIds, approvalRecheck, networkSettings, marisaDocs, sideChatTools and historyChunks support in {} and check SSH execute/write access to {bin}. Attempts: {}",
+            bail!("Install an updated marisa-agent-{os}-{arch} with agentTools, teamMail, turnIds, approvalRecheck, networkSettings, marisaDocs, sideChatTools, sideChatHistory and historyChunks support in {} and check SSH execute/write access to {bin}. Attempts: {}",
                 root.join("cache/agents").display(), attempts.failures.join(", "))
         }.await;
         if !matches!(result, Ok(Some(_))) {
@@ -1703,6 +1703,7 @@ async fn start_agent(
                 && v["networkSettings"] == true
                 && v["marisaDocs"] == true
                 && v["sideChatTools"] == true
+                && v["sideChatHistory"] == true
                 && v["historyChunks"] == true,
             "remote agent lacks required tool, approval, network settings or historyChunks support"
         );

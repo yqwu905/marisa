@@ -17,7 +17,7 @@ impl Core {
         let root = self.root.to_string_lossy();
         let cwd = folder.as_ref().map(|f| f.path.as_str()).unwrap_or(&root);
         let id = db::id();
-        let inherited_context = if source["sessionKind"] == "side_chat" {
+        let legacy_context = || -> Result<Option<String>> {
             let transcript = match self
                 .db
                 .side_chat_reply_context(&input.source_session_id, message_id)?
@@ -33,16 +33,14 @@ impl Core {
                     None => String::new(),
                 },
             };
-            (!transcript.trim().is_empty()).then_some(transcript)
-        } else {
-            None
+            Ok(Some(transcript))
         };
         let lines = self.history.fork_lines(
             &input.source_session_id,
             message_id,
             &id,
             cwd,
-            inherited_context.as_deref(),
+            (source["sessionKind"] == "side_chat").then_some(&legacy_context),
         )?;
         let manual_title = input
             .title

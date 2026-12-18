@@ -25,7 +25,7 @@ The [feature guide](docs/agent/workbench.md) covers tool permissions, isolated w
 
 ## Plugins and Agent documentation
 
-Marisa ships with an [OpenViking plugin](docs/agent/plugins.md#内置-openviking). In **设置 → 插件 → OpenViking**, test the default local server at `http://127.0.0.1:1933/mcp` or save your server URL and user API key. Enable the plugin to search, read and save context from local sessions, including Side Chats.
+Marisa ships with an [OpenViking plugin](docs/agent/plugins.md#内置-openviking). In **设置 → 插件 → OpenViking**, test the default local server at `http://127.0.0.1:1933/mcp` or save your server URL and user API key. Enabling the plugin also enables the bundled official Pi extension. It recalls context before model requests, sends new messages and tool activity from local sessions (including Side Chats) to the configured service, and commits on compaction and session close. Marisa project memory stays separate.
 
 Install a plugin under `~/.marisa/plugins/<id>/`, then enable it in **设置 → 插件**. Each package can provide Skills, MCP servers and IM channels. The [plugin guide](docs/agent/plugins.md) includes a two-file starter and a working MCP tool example.
 

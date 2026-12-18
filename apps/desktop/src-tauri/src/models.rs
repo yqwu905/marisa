@@ -1849,6 +1849,8 @@ pub struct SessionSkillsConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginMcpSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_id: Option<String>,
     pub base_dir: std::path::PathBuf,
     pub mcp_servers: serde_json::Map<String, serde_json::Value>,
 }

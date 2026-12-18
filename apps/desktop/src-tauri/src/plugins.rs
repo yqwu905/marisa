@@ -180,6 +180,7 @@ fn load_contributions(root: &Path, include_mcp: bool) -> Result<Contributions> {
         }
         if include_mcp && !plugin.mcp_servers.is_empty() {
             result.mcp_sources.push(PluginMcpSource {
+                builtin_id: None,
                 base_dir,
                 mcp_servers: plugin.mcp_servers,
             });

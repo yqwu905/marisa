@@ -164,6 +164,7 @@ export class SessionHub {
         roles: true,
         marisaDocs: true,
         pluginMcp: mode === "local-sidecar",
+        openVikingMemory: mode === "local-sidecar",
         customModels: true,
         modelProxy: mode === "local-sidecar",
         agentTools: true,
@@ -527,6 +528,11 @@ export class SessionHub {
         !remote &&
         (!session.role?.tools ||
           session.role.tools.some((name) => isExtensionTool(name) && allowed(name)));
+      const extensions = mcp
+        ? mcpExtensions(this.agentDir, this.mcpShutdown.signal, params.mcpConfig, webFetch, {
+            manager, allowed, isImported: sideHistory?.isImported.bind(sideHistory),
+          })
+        : [];
       const skillsConfig = !remote ? params.skillsConfig : undefined;
       const globalAgents = remote ? params.globalAgentsContent?.replace(/^\uFEFF/, "") : undefined;
       const projectPrompt = context.project.systemPrompt;
@@ -584,7 +590,7 @@ export class SessionHub {
           return { skills: [...merged.values()], diagnostics };
         },
         noExtensions: true, noThemes: true, noSkills: remote || !!skillsConfig, noPromptTemplates: remote,
-        extensionFactories: [...(mcp ? mcpExtensions(this.agentDir, this.mcpShutdown.signal, params.mcpConfig, webFetch).map(factory=>background.mcp(factory,allowed)) : []), extension => {
+        extensionFactories: [...extensions.map(factory => background.mcp(factory, allowed)), extension => {
           const todos = todoTool(initialTodos, details => {
             extension.appendEntry("rpiv-todo-state", details);
             flush();
@@ -989,7 +995,7 @@ export class SessionHub {
       await this.sessions.get(id)?.browser.dispose();
       await this.sessions.get(id)?.background.close();
       // Pi's synchronous dispose invalidates the runner but does not fire shutdown.
-      // MCP handlers need that event to close their transports and reap stdio children.
+      // Commit pending OpenViking turns and let MCP close transports and reap stdio children.
       try { await pi.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
       finally { pi.dispose(); }
     }

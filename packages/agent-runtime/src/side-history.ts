@@ -179,8 +179,14 @@ export class SideHistory {
     }
   }
 
+  // Keep provenance after JSONL projection. Memory capture reads the branch
+  // again at turn end, compaction and shutdown.
+  isImported(id: string): boolean {
+    return this.imported.has(id);
+  }
+
   hide(entry: SessionEntry): SessionEntry {
-    if (entry.type !== "message" || !this.imported.delete(entry.id)) return entry;
+    if (entry.type !== "message" || !this.isImported(entry.id)) return entry;
     const { id, parentId, timestamp, message } = entry;
     return { type: "custom", customType: MESSAGE, id, parentId, timestamp, data: message };
   }

@@ -2226,6 +2226,122 @@ it("follows bounded same-origin MCP redirects with HTTP method and body semantic
   }
 }, 15000);
 
+it("runs OpenViking Pi recall, incremental capture and commit alongside project memory and MCP", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-viking-"));
+  const agent = join(home, "agent");
+  await mkdir(agent);
+  const models: { system: unknown; messages: unknown[]; tools: { name: string }[] }[] = [];
+  const requests: { path: string; body: any; auth?: string }[] = [];
+  const server = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    const body = text ? JSON.parse(text) : {};
+    const path = req.url!.split("?")[0];
+    if (!path.startsWith("/team/")) {
+      models.push(body);
+      res.writeHead(200, { "content-type": "text/event-stream" }).end(anthropicStream(undefined, "reply " + models.length));
+      return;
+    }
+    requests.push({ path, body, auth: req.headers.authorization });
+    if (path === "/team/mcp") {
+      if (body.id == null) return res.writeHead(202).end();
+      const result = body.method === "initialize"
+        ? { protocolVersion: body.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "ov", version: "1" } }
+        : { tools: ["read", "search", "remember"].map(name => ({ name, inputSchema: { type: "object" } })) };
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+      return;
+    }
+    const result = path.endsWith("/content/read") ? "OV user profile"
+      : path.endsWith("/search/search") ? { rendered: "<openviking-context>memory for " + body.query + "</openviking-context>" }
+      : path.endsWith("/fs/ls") ? [] : {};
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ status: "ok", result }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const url = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  await writeFile(join(agent, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl: url } } }));
+  await writeFile(join(agent, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
+  const parent = { text: "", offsets: [] as number[] };
+  const rt = start("local-sidecar", home, {
+    PI_OFFLINE: "1", PI_CODING_AGENT_DIR: agent, OPENVIKING_API_KEY: "other-key",
+    OPENVIKING_URL: url + "/wrong", OPENVIKING_EXTRA_HEADERS: '{"Authorization":"other-header"}',
+  }, true, parent);
+  const source = {
+    builtinId: "builtin:openviking", baseDir: join(home, "builtins", "openviking"),
+    mcpServers: { openviking: { type: "http", url: url + "/team/mcp", headers: { Authorization: "Bearer test-$$KEY" },
+      exposure: "deferred", toolExposure: { search: "direct", read: "direct", remember: "direct" } } },
+  };
+  const matching = (suffix: string) => requests.filter(r => r.path.endsWith(suffix));
+  try {
+    const p = openParams("project");
+    p.session.model = "anthropic/" + model;
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ openVikingMemory: true });
+    p.context.memoryIndexContent = "existing project facts";
+    p.mcpConfig = { pluginSources: [source] };
+    const timestamp = new Date().toISOString();
+    p.initialJsonlLines = [
+      JSON.stringify({ type: "session", id: "s", version: 3, cwd: agent, timestamp }),
+      JSON.stringify({ type: "message", id: "prior", parentId: null, timestamp,
+        message: { role: "user", content: "before opt-in", timestamp: Date.now() } }),
+    ];
+    await rt.call("session.open", p);
+    for (const [i, text] of ["first question", "second question"].entries()) {
+      await rt.call("session.prompt", { sessionId: "s", text });
+      await vi.waitFor(() => expect(rt.events.filter(e => e.payload.kind === "agent_end")).toHaveLength(i + 1), { timeout: 5000 });
+      expect(JSON.stringify(models[i].system)).toContain("existing project facts");
+      expect(JSON.stringify(models[i].system)).toContain("OV user profile");
+      expect(JSON.stringify(models[i].messages.at(-1))).toContain("memory for " + text);
+      expect(models[i].tools.map(t => t.name)).toEqual(expect.arrayContaining([
+        "memory_write", "mcp__openviking__read", "mcp__openviking__search", "mcp__openviking__remember",
+      ]));
+    }
+    expect(matching("/search/search").map(r => r.body.query)).toEqual(["first question", "second question"]);
+    expect(matching("/commit")).toHaveLength(0);
+    expect(matching("/sessions/pi-s/config")).toHaveLength(1);
+    await rt.call("session.close", { sessionId: "s" });
+    expect(matching("/sessions/pi-s/commit")).toHaveLength(1);
+    const captured = matching("/sessions/pi-s/messages/batch").flatMap(r => r.body.messages);
+    expect(captured.map(m => m.parts[0].text)).toEqual(["first question", "reply 1", "second question", "reply 2"]);
+    expect(requests.every(r => r.auth === "Bearer test-$KEY")).toBe(true);
+    expect(matching("/mcp").some(r => r.body.method === "tools/call")).toBe(false);
+    expect(JSON.stringify([models, rt.lines, rt.stderr])).not.toContain("test-$KEY");
+    expect(rt.lines.join("")).not.toContain("memory for ");
+    expect(rt.lines.join("")).not.toContain("OV user profile");
+
+    // Side Chat has an independent session. Exiting the sidecar also commits.
+    p.session = { ...p.session, id: "side", sessionKind: "side_chat", parentSessionId: "s" };
+    p.initialJsonlLines = [];
+    const appendParent = (id: string, parentId: string | null) => {
+      parent.text += JSON.stringify({ type: "message", id, parentId, timestamp,
+        message: { role: "user", content: "private parent " + id, timestamp: Date.now() } }) + "\n";
+      return Buffer.byteLength(parent.text);
+    };
+    parent.text = JSON.stringify({ type: "session", version: 3, cwd: agent, id: "s", timestamp }) + "\n";
+    p.parentHistoryBytes = appendParent("initial", null);
+    await rt.call("session.open", p);
+    for (const [i, text] of ["side question", "side follow-up"].entries()) {
+      const parentHistoryBytes = i ? appendParent("delta", "initial") : p.parentHistoryBytes;
+      await rt.call("session.prompt", { sessionId: "side", text, parentHistoryBytes });
+      await vi.waitFor(() => expect(rt.events.filter(e => e.payload.kind === "agent_end")).toHaveLength(3 + i), { timeout: 5000 });
+      expect(JSON.stringify(models[2 + i].messages)).toContain(i ? "private parent delta" : "private parent initial");
+      expect(JSON.stringify(models[2 + i].messages.at(-1))).toContain("memory for " + text);
+    }
+    await rt.end();
+    expect(matching("/sessions/pi-side/commit")).toHaveLength(1);
+    expect(JSON.stringify(requests)).not.toContain("private parent");
+
+    // A directory package of the same name and a shadowed built-in are both MCP-only.
+    const configPath = join(agent, "mcp.json");
+    expect(loadGlobalMcpConfig(configPath, agent, [{ ...source, builtinId: undefined }]).openViking).toBeUndefined();
+    await writeFile(configPath, JSON.stringify({ mcpServers: source.mcpServers }));
+    expect(loadGlobalMcpConfig(configPath, agent, [source]).openViking).toBeUndefined();
+  } finally {
+    if (!rt.child.stdin.writableEnded) await rt.end();
+    server.close();
+    await rm(home, { recursive: true, force: true });
+  }
+}, 20000);
+
 it("activates user and plugin MCP tools in standard and Side Chat sessions and respects roles", async () => {
   const home = await mkdtemp(join(tmpdir(), "marisa-mcp-session-"));
   const agent = join(home, ".pi", "agent"), cwd = join(home, "workspace");

@@ -96,7 +96,7 @@ impl Config {
         let mut server = json!({
             "type": "http",
             "url": endpoint(&self.url)?,
-            "description": "OpenViking memories, resources and skills. Search and read viking:// URIs, and remember information on request.",
+            "description": "OpenViking automatically recalls and captures conversation context. Search for more detail, read viking:// URIs and remember explicit save requests.",
             "exposure": "deferred",
             "toolExposure": { "search": "direct", "read": "direct", "remember": "direct" }
         });
@@ -116,6 +116,7 @@ impl Config {
 
     pub(super) fn source(&self, root: &Path) -> Result<PluginMcpSource> {
         Ok(PluginMcpSource {
+            builtin_id: Some(ID.into()),
             base_dir: root.join("builtins/openviking"),
             mcp_servers: [(SERVER.to_owned(), self.server(root, None)?)]
                 .into_iter()
@@ -203,6 +204,7 @@ mod tests {
         assert!(contributions(root, false).mcp_sources.is_empty());
         let sources = contributions(root, true).mcp_sources;
         assert_eq!(sources.len(), 1);
+        assert_eq!(json!(sources[0])["builtinId"], ID);
         let server = &sources[0].mcp_servers[SERVER];
         assert_eq!(server["url"], "http://127.0.0.1:1933/mcp");
         assert!(server.get("headers").is_none());
@@ -227,6 +229,7 @@ mod tests {
         assert!(info.iter().any(|p| p.id == ID && !p.enabled));
         let sources = contributions(root, true).mcp_sources;
         assert_eq!(sources.len(), 1);
+        assert!(json!(sources[0]).get("builtinId").is_none());
         assert_eq!(sources[0].mcp_servers["other"]["command"], "tool");
         Ok(())
     }

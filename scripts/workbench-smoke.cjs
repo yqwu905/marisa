@@ -16,6 +16,16 @@ const git = (...args) =>
 const requests = [],
   scripted = new Map();
 const vikingKey = "fixture-$OPENVIKING";
+const vikingCalls = [];
+function vikingMemory(req, res, body) {
+  if (req.headers.authorization !== "Bearer " + vikingKey) return res.writeHead(401).end();
+  const input = body ? JSON.parse(body) : {};
+  vikingCalls.push({ path: req.url, input });
+  const result = req.url === "/api/v1/search/search"
+    ? { rendered: "<openviking-context>Viking recall fixture</openviking-context>" }
+    : req.url.startsWith("/api/v1/fs/ls") ? [] : {};
+  res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ status: "ok", result }));
+}
 function openViking(req, res, body) {
   if (req.method !== "POST") return res.writeHead(405).end();
   if (req.headers.authorization !== "Bearer " + vikingKey) return res.writeHead(401).end();
@@ -49,6 +59,7 @@ const model = http.createServer(async (req, res) => {
   let body = "";
   for await (const chunk of req) body += chunk;
   if (req.url === "/mcp") return openViking(req, res, body);
+  if (req.url.startsWith("/api/v1/")) return vikingMemory(req, res, body);
   const input = JSON.parse(body);
   requests.push(input);
   res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -513,10 +524,15 @@ async function test() {
       { name: "mcp__openviking__read", args: { uri: "viking://resources/check.md" } },
     ]);
     assert.ok(read.includes("Fixture content from viking://resources/check.md"));
+    assert.ok(JSON.stringify(requests.at(-1).messages).includes("Viking recall fixture"));
     const sideRead = await callTools("SideVikingCase", [
       { name: "mcp__openviking__read", args: { uri: "viking://resources/side.md" } },
     ], "/btw ");
     assert.ok(sideRead.includes("Fixture content from viking://resources/side.md"));
+    for (const prompt of ["OpenVikingCase", "SideVikingCase"]) {
+      assert.ok(vikingCalls.some(c => c.path.endsWith("/search/search") && c.input.query.includes(prompt)));
+      await verify(() => vikingCalls.some(c => c.path.endsWith("/messages/batch") && JSON.stringify(c.input).includes(prompt)), "capture " + prompt);
+    }
     await close();
     assert.ok(!JSON.stringify(requests).includes(vikingKey));
     await enter("插件");
@@ -531,7 +547,9 @@ async function test() {
     ]);
     assert.match(fetchResult, /Marisa sample/);
     assert.ok(!requests.at(-1).tools.some((t) => t.function.name.startsWith("mcp__openviking__")));
-    console.log("PASS built-in OpenViking credentials, connection, tool call and deactivation");
+    assert.ok(!vikingCalls.some(c => JSON.stringify(c.input).includes("FetchCase")));
+    await verify(() => vikingCalls.some(c => c.path.endsWith("/commit")), "OpenViking commit");
+    console.log("PASS built-in OpenViking credentials, recall, capture, commit, tool call and deactivation");
     assert.doesNotMatch(fetchResult, /private/);
     await page.locator("summary").filter({ hasText: "Offline page" }).click();
     await page.locator("details[open] pre").getByText("Marisa sample", { exact: true }).waitFor();

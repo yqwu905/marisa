@@ -4,15 +4,24 @@ Marisa 在「设置 → 插件」统一管理内置插件和用户安装的目�
 
 ## 内置 OpenViking
 
-Marisa 随应用提供 OpenViking 客户端插件，默认关闭。准备好[支持 MCP 的 OpenViking 服务](https://github.com/volcengine/OpenViking/blob/main/docs/zh/agent-integrations/06-mcp-clients.md)后，打开「设置 → 插件 → OpenViking」。
+Marisa 随应用打包 [OpenViking 官方 Pi 扩展](https://github.com/volcengine/OpenViking/tree/4bd1721df2f5dec9b64b9df5859a9da3e07b7dfa/examples/pi-coding-agent-extension)，默认关闭。启用后，本地会话和侧聊自动召回、捕获并提交上下文。已有用户沿用原开关、地址和密钥。启用前请确认所选服务可以接收对话和工具内容。
 
-1. 本机默认地址为 `http://127.0.0.1:1933/mcp`。使用其他服务时，填入服务根地址或带 `/mcp` 的地址。使用 Web Host 时，地址以桌面主机为准。
-2. 认证模式下填写用户 API Key，开发模式下留空。点击「测试连接」核对工具数量。测试使用当前输入，修改后点击「保存」。
-3. 勾选「启用」。在本地会话或侧聊中发送「用 OpenViking 搜索项目的发布流程，读取最相关的文档并引用原始 URI」。
+1. 打开「设置 → 插件 → OpenViking」。本机默认地址为 `http://127.0.0.1:1933/mcp`，也可填服务根地址。使用 Web Host 时，地址以桌面主机为准。反向代理需要同时转发同一前缀下的 `/mcp` 和 `/api/v1/`。
+2. 认证模式下填写用户 API Key，开发模式下留空。「测试连接」检查当前输入的 MCP 握手和工具列表，修改后点击「保存」。
+3. 勾选「启用」。在本地会话中提问，查看服务端对应的 `pi-<Marisa 会话 ID>` 会话。可在服务端查看新增消息和提交记录，也可在记忆提取完成后新建会话验证召回。
 
-服务端提供的 `mcp__openviking__search`、`mcp__openviking__read` 和 `mcp__openviking__remember` 直接供 Agent 使用。其他工具可用 `tool_search` 搜索 `openviking`。读写按会话工具权限和审批模式执行。插件按工具调用传递数据，项目的 `MEMORY.md` 和会话历史继续由 Marisa 管理。
+### 自动记忆
 
-API Key 存在桌面凭据库中，通过 `Authorization: Bearer` 发送。更换地址时重填密钥，或选择「清除密钥」再保存。停用插件会保留配置。内置插件随应用更新，独立于 `~/.marisa/plugins/` 目录。全局 MCP 中同名的 `openviking` 配置优先，使用内置插件时可先为同名服务改名。
+- 会话打开时加载用户画像。每次用户提问时，扩展在模型请求前检索相关内容，把命中结果放入本轮上下文。注入内容只用于模型请求，Marisa 的原始消息和项目 `MEMORY.md` 保持独立。
+- 每轮结束后增量同步新消息，包括用户输入、助手回复和对话中的工具调用及结果。首次启用、重新启用或切换服务时，已存在的历史消息留在本地。每个侧聊使用独立的 OpenViking 会话。侧聊引用的主会话历史和后续更新只用于模型上下文，捕获时跳过。SSH 运行时不加载此扩展。
+- 上下文压缩前和运行时关闭会话时提交新增内容，服务端随后提取记忆。会话期间沿用官方提交策略，默认阈值为 100,000 tokens，空闲提交为 30 分钟，后者需要服务端开启空闲提交功能。
+- 服务暂时不可用时，扩展将可重试的写入保存在 `~/.marisa/builtins/openviking/` 下，在后续会话重试。待发送内容、召回缓存和同步进度按服务地址及凭据隔离。关闭插件会保留配置和本地状态。
+
+### 工具和权限
+
+`mcp__openviking__search`、`mcp__openviking__read` 和 `mcp__openviking__remember` 直接供 Agent 使用。其他工具可用 `tool_search` 搜索 `openviking`。显式调用沿用会话工具权限和审批模式。自动同步由插件开关控制，不触发逐次工具审批。角色须同时允许 `search` 和 `read` 才会加载扩展，允许 `remember` 后才能自动捕获。
+
+API Key 存在桌面凭据库中，通过 `Authorization: Bearer` 发送。更换地址时重填密钥，或选择「清除密钥」再保存。全局 MCP 中同名的 `openviking` 配置优先，此时只加载全局服务的工具。使用内置自动记忆时可先为同名服务改名。目录插件和外部 Pi 扩展无法通过声明同名服务启用自动同步。
 
 ## 最小可运行示例
 

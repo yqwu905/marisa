@@ -77,8 +77,8 @@ fn session(
             closing_for_archive: false,
             notification_turn: None,
             deferred_abort_notification: None,
-            unambiguous_side_context: None,
-            known_side_contexts: HashSet::new(),
+            side_append: None,
+            parent_history_bytes: 0,
         },
     );
     Ok(s)

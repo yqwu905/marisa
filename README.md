@@ -14,7 +14,7 @@ Multi-host Pi Agent desktop workbench built with **Tauri v2**, **Rust (`russh` /
 
 ## Agent tools
 
-- Open **Side Chat** or send `/btw /skill-name task` to use tools and enabled skills in a separate conversation with the main transcript as context. Select **转为正式对话** when idle to keep its history and draft as an independent session.
+- Open **Side Chat** or send `/btw /skill-name task` to use tools and enabled skills in a separate conversation that inherits the active main context and appends new main messages on each follow-up. Select **转为正式对话** when idle to keep its history and draft as an independent session.
 - Search titles and messages from the left sidebar with `Ctrl/Cmd + Shift + F`. Switch to **项目目录** to filter the project tree.
 - Use the list and topology toggle in **子 Agent** at the top right. Select a node to open its details.
 - In the right panel, **Git** includes changes, branches and worktrees. **文件目录** includes file activity, **记忆** searches project and server notes, and **终端** includes background jobs. **定时任务** and **产物** have their own tabs.

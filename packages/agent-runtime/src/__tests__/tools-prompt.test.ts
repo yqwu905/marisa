@@ -130,7 +130,8 @@ it("places optional public servers before folders and directs simple work to ser
   context.servers = [{ name: "build|box", id: "ssh-1", host: "build.test" } as NonNullable<typeof context.servers>[number]];
   const prompt = orientation(session, context);
   const remotePrompt = orientation({ scope: "subagent", nodeHost: "ssh-1" }, context);
-  const sidePrompt = orientation({ ...session, sessionKind: "side_chat" }, context);
+  const sidePrompt = orientation({ ...session, sessionKind: "side_chat" }, context, "Pi instructions");
+  expect(sidePrompt.startsWith(orientation(session, context, "Pi instructions") + "\n\n")).toBe(true);
   expect(remotePrompt).not.toContain("server_bash");
   expect(remotePrompt).not.toContain("Servers\n");
   expect(sidePrompt).toContain("server_bash");

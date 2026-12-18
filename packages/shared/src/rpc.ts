@@ -274,7 +274,7 @@ export interface RuntimeRpcMethods {
   };
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; historyChunks?: boolean; remoteMcpBridge?: boolean; inlineSkills?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; sideChatHistory?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; historyChunks?: boolean; remoteMcpBridge?: boolean; inlineSkills?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -377,6 +377,9 @@ export interface RuntimeRpcMethods {
       /** Legacy hosts can request read-only access. New agents reject it before opening. */
       readOnly?: boolean;
       emitContextUpdates?: boolean;
+      /** Exclusive UTF-8 byte offset in the append-only parent log, captured at admission. */
+      parentHistoryBytes?: number;
+      /** Legacy desktop transcript. */
       mainSessionContext?: string | null;
       effectiveModel?: string | null;
       effectiveThinkingLevel?: string | null;
@@ -405,6 +408,9 @@ export interface RuntimeRpcMethods {
       images?: import("./models.js").PromptImage[];
       sessionId: string;
       text: string;
+      /** Exclusive UTF-8 byte offset in the append-only parent log, captured at admission. */
+      parentHistoryBytes?: number;
+      /** Legacy desktop transcript. */
       mainSessionContext?: string | null;
       effectiveModel?: string | null;
       effectiveThinkingLevel?: string | null;
@@ -547,6 +553,10 @@ export interface HostCallbackRpcMethods {
   "host.docs.read": {
     params: { projectId: string; topic?: string };
     result: { topic: string; content: string };
+  };
+  "host.session.parentHistoryChunk": {
+    params: { sessionId: string; offset: number; end: number };
+    result: { text: string };
   };
   "host.session.historyChunk": {
     params: { sessionId: string; offset: number };
@@ -787,6 +797,8 @@ export interface RuntimeToHostNotifications {
   "event.jsonlAppend": {
     sessionId: string;
     lines: string[];
+    /** Bounded fragments of an inherited batch. Only the final frame commits its cursor. */
+    sideHistoryChunk?: { text: string; last: boolean };
     /** Optional stable batch identifier so replaying an ID-less batch deduplicates without colliding across distinct batches. */
     batchId?: string;
     /** Optional exact entry-level timing enrichments bound to newly appended JSONL entry IDs. */

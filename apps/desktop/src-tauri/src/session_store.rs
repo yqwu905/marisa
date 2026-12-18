@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, ErrorKind, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 mod context_estimate;
@@ -189,6 +189,43 @@ impl SessionStore {
             snapshot,
         ))
     }
+    pub fn history_bytes(&self, id: &str) -> Result<u64> {
+        let _guard = self.line_counts.lock();
+        match fs::metadata(self.path(id)?) {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "Invalid session history");
+                Ok(meta.len())
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    // Parent JSONL is append-only. Bound every read to the size captured when the
+    // side prompt was submitted, even if the parent is still streaming.
+    pub fn history_chunk(&self, id: &str, offset: u64, end: u64, limit: usize) -> Result<String> {
+        ensure!(offset < end, "Invalid parent history offset");
+        let _guard = self.line_counts.lock();
+        let mut file = fs::File::open(self.path(id)?)?;
+        ensure!(
+            end <= file.metadata()?.len(),
+            "Parent history was truncated"
+        );
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = vec![0; (end - offset).min(limit as u64) as usize];
+        file.read_exact(&mut bytes)?;
+        if let Err(error) = std::str::from_utf8(&bytes) {
+            ensure!(
+                error.error_len().is_none()
+                    && error.valid_up_to() > 0
+                    && offset + (bytes.len() as u64) < end,
+                "Invalid UTF-8 in parent history"
+            );
+            bytes.truncate(error.valid_up_to());
+        }
+        Ok(String::from_utf8(bytes)?)
+    }
+
     pub fn contents(&self, id: &str) -> Result<String> {
         let _g = self.line_counts.lock();
         match fs::read_to_string(self.path(id)?) {
@@ -210,7 +247,7 @@ impl SessionStore {
         message_id: &str,
         new_id: &str,
         fallback_cwd: &str,
-        inherited_context: Option<&str>,
+        legacy_context: Option<&dyn Fn() -> Result<Option<String>>>,
     ) -> Result<Vec<String>> {
         let lines = self.lines(source_id)?;
         let entries = lines
@@ -253,7 +290,15 @@ impl SessionStore {
         let mut snapshot = vec![serde_json::json!({
             "type":"session","version":version,"id":new_id,"timestamp":crate::db::now(),"cwd":cwd,"parentSession":source_id
         }).to_string()];
-        let extra_ctx = inherited_context.filter(|s| !s.trim().is_empty());
+        // New Side Chats already contain the exact reference messages visible at
+        // this reply. An old reply in a migrated chat can still need its snapshot.
+        let has_history = path
+            .iter()
+            .any(|&i| entries[i]["customType"] == "marisa-side-sync");
+        let extra_ctx = match legacy_context {
+            Some(load) if !has_history => load()?.filter(|s| !s.trim().is_empty()),
+            _ => None,
+        };
         if let Some(ctx) = extra_ctx {
             let used_ids: HashSet<&str> = path
                 .iter()

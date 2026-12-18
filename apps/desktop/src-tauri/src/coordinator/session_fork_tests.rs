@@ -494,89 +494,26 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
     )?;
     let snap_c = core.parent_transcript(&side)?;
 
-    // Register a live Side Chat binding that observed snapshots A, B, and C (e.g., two steers B & C
-    // queued while reply 1 ran so reply 2 actually saw C rather than FIFO B).
-    let mut known_side_contexts = HashSet::new();
-    known_side_contexts.insert(snap_a.clone());
-    known_side_contexts.insert(snap_b.clone());
-    known_side_contexts.insert(snap_c.clone());
-    core.bindings.lock().insert(
-        side_id.into(),
-        Binding {
-            owner: Weak::new(),
-            runtime_project_prompt_gen: 0,
-            runtime_global_agents_gen: 1,
-            runtime_skills_gen: Some(1),
-            runtime_mcp_gen: Some(1),
-            runtime_web_search_gen: None,
-            live_messages: LiveMessages::default(),
-            history_digest: HistoryDigest::new(""),
-            opening_history: Weak::new(),
-            retiring: false,
-            retire_error: false,
-            side_chat: true,
-            uses_mcp_bridge: false,
-            supports_context_usage: true,
-            latest_live_context: None,
-            live_context_seq: 0,
-            live_context_frame_seq: 0,
-            generation: "peer".into(),
-            project: field(&parent, "projectId")?.into(),
-            active_turn: None,
-            latest_turn: 0,
-            policy_unconfirmed: false,
-            smart_approval_model_gen: 1,
-            busy: false,
-            turn_lock: None,
-            prompt_admission: Weak::new(),
-            closing: false,
-            closing_for_archive: false,
-            notification_turn: None,
-            deferred_abort_notification: None,
-            unambiguous_side_context: Some(snap_c.clone()),
-            known_side_contexts,
-        },
-    );
-
-    // Live runtime reports exact projected contexts via event.jsonlAppend:
-    // - r1 saw snap_a
-    // - r2 (for steer B, overwritten by queued steer C) actually saw snap_c
-    // - r3 attempts to report an unverified/forged context (must be ignored)
-    core.incoming(
-        "peer",
-        "event.jsonlAppend",
-        json!({
-            "sessionId": side_id,
-            "lines": [
-                json!({"type":"session","version":3,"id":side_id}).to_string(),
-                json!({"type":"message","id":"r1","parentId":null,"timestamp":"2026-12-07T01:01:00Z","message":{"role":"assistant","content":"side-1"}}).to_string(),
-            ],
-            "entrySideContexts": [{"entryId":"r1","mainContext":snap_a}],
-        }),
+    // Pre-upgrade replies have separately recorded text snapshots. New replies
+    // inherit typed history directly on the selected branch, with no re-snapshot.
+    core.db
+        .record_side_chat_reply_context(side_id, "r1", &snap_a)?;
+    core.db
+        .record_side_chat_reply_context(side_id, "r2", &snap_c)?;
+    append(
+        &core,
+        side_id,
+        &[
+            json!({"type":"session","version":3,"id":side_id}),
+            json!({"type":"message","id":"r1","parentId":null,"timestamp":"2026-12-07T01:01:00Z","message":{"role":"assistant","content":"side-1"}}),
+            json!({"type":"message","id":"r2","parentId":"r1","timestamp":"2026-12-07T02:01:00Z","message":{"role":"assistant","content":"side-2"}}),
+            json!({"type":"custom","customType":"marisa-side-message","id":"h","parentId":"r2","data":{"role":"user","content":"TYPED-QUESTION"}}),
+            json!({"type":"custom_message","customType":"marisa-side-sync","id":"sync","parentId":"h","details":{"offset":58},"display":false,"content":"boundary"}),
+            json!({"type":"message","id":"r3","parentId":"sync","timestamp":"2026-12-07T03:00:00Z","message":{"role":"assistant","content":"side-3"}}),
+            json!({"type":"custom","customType":"marisa-side-message","id":"later","parentId":"r3","data":{"role":"user","content":"LATER-DELTA"}}),
+        ],
     )?;
-    core.incoming(
-        "peer",
-        "event.jsonlAppend",
-        json!({
-            "sessionId": side_id,
-            "lines": [
-                json!({"type":"message","id":"r2","parentId":"r1","timestamp":"2026-12-07T02:01:00Z","message":{"role":"assistant","content":"side-2"}}).to_string(),
-            ],
-            "entrySideContexts": [{"entryId":"r2","mainContext":snap_c}],
-        }),
-    )?;
-    core.incoming(
-        "peer",
-        "event.jsonlAppend",
-        json!({
-            "sessionId": side_id,
-            "lines": [
-                json!({"type":"message","id":"r3","parentId":"r2","message":{"role":"assistant","content":"side-3"}}).to_string(),
-            ],
-            "entrySideContexts": [{"entryId":"r3","mainContext":"FORGED-UNVERIFIED-CONTEXT"}],
-        }),
-    )?;
-
+    assert!(snap_b.contains("LATE-TOOL-RESULT-SECRET"));
     // Fork at reply 1 must include MAIN-TURN-1 and exclude later tool result and MAIN-TURN-2-FUTURE.
     let fork1 = core.fork_session(&input(side_id, "r1")).await?;
     let fork1_text = core.history.lines(&fork1.id)?.join("\n");
@@ -591,38 +528,14 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
     assert!(fork2_text.contains("LATE-TOOL-RESULT-SECRET"));
     assert!(fork2_text.contains("MAIN-TURN-2-FUTURE"));
 
-    // Reply 3's forged context was rejected and its missing timestamp prevents unbounded parent leak.
-    assert_eq!(core.db.side_chat_reply_context(side_id, "r3")?, None);
     let fork3 = core.fork_session(&input(side_id, "r3")).await?;
     let fork3_text = core.history.lines(&fork3.id)?.join("\n");
-    assert!(!fork3_text.contains("FORGED-UNVERIFIED-CONTEXT"));
+    assert!(fork3_text.contains("TYPED-QUESTION"));
+    assert!(!fork3_text.contains("LATER-DELTA"));
     assert!(!fork3_text.contains("marisa-fork-context"));
     assert!(!fork3_text.contains("MAIN-TURN-2-FUTURE"));
-
-    // Older runtime omitting `entrySideContexts` after a steer invalidated `unambiguous_side_context`
-    // must NOT record the steer's newer snapshot onto the earlier reply; fork uses timestamp cutoff.
-    if let Some(binding) = core.bindings.lock().get_mut(side_id) {
-        binding.unambiguous_side_context = None;
-    }
-    core.incoming(
-        "peer",
-        "event.jsonlAppend",
-        json!({
-            "sessionId": side_id,
-            "lines": [
-                json!({"type":"message","id":"r4-old-steered","parentId":"r3","timestamp":"2026-12-07T01:30:00Z","message":{"role":"assistant","content":"old-runtime-steered"}}).to_string(),
-            ],
-        }),
-    )?;
-    assert_eq!(
-        core.db.side_chat_reply_context(side_id, "r4-old-steered")?,
-        None
-    );
-    let fork4 = core.fork_session(&input(side_id, "r4-old-steered")).await?;
-    let fork4_text = core.history.lines(&fork4.id)?.join("\n");
-    assert!(fork4_text.contains("MAIN-TURN-1"));
-    assert!(!fork4_text.contains("LATE-TOOL-RESULT-SECRET"));
-    assert!(!fork4_text.contains("MAIN-TURN-2-FUTURE"));
+    assert_eq!(core.history.messages(&fork3.id)?.len(), 3);
+    assert_eq!(core.history.usage_entries(side_id)?.assistant_ids.len(), 3);
 
     // Legacy fallback (no recorded DB snapshot) uses the target reply's timestamp cutoff BEFORE
     // attaching tool results so neither late toolResults nor late user turns leak.
@@ -734,6 +647,76 @@ async fn real_pi_opens_forked_jsonl() -> Result<()> {
         node.peer.request("runtime.ping", json!({})).await?["activeSessions"],
         0
     );
+    core.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires built Marisa Pi runtime or a development Node installation"]
+async fn real_pi_side_chat_stores_large_parent_history_once() -> Result<()> {
+    let (_dir, core, source) = setup()?;
+    let id = field(&source, "id")?;
+    let model = crate::tests::offline_model(&core, 1)?;
+    core.db
+        .update::<AgentSessionRecord>(Sessions, id, json!({"model":model}), &["model"])?;
+    let large = "历史🖼".repeat(230_000);
+    append(
+        &core,
+        id,
+        &[
+            json!({"type":"session","version":3,"id":id,"cwd":core.root}),
+            json!({"type":"message","id":"question","parentId":null,"message":{
+            "role":"user","content":large,"timestamp":123}}),
+        ],
+    )?;
+    let side = core
+        .create_side_chat(&serde_json::from_value(json!({"parentSessionId":id}))?)
+        .await?;
+    let snapshot = core.history.contents(&side.id)?;
+    assert!(snapshot.contains(&large));
+    assert!(snapshot.contains("marisa-side-sync"));
+    assert!(core.history.messages(&side.id)?.is_empty());
+    assert!(core
+        .history
+        .usage_entries(&side.id)?
+        .assistant_ids
+        .is_empty());
+    core.set_session_archived(id, true).await?;
+    core.set_session_archived(id, false).await?;
+    core.open(&side.id).await?;
+    assert_eq!(core.history.contents(&side.id)?.matches(&large).count(), 1);
+    append(
+        &core,
+        id,
+        &[json!({"type":"message","id":"later","parentId":"question",
+        "message":{"role":"user","content":"NEW-PARENT-TEXT","timestamp":456}})],
+    )?;
+    assert!(
+        core.prompt(&side.id, "follow up", None, Default::default())
+            .await?
+    );
+    // Pi can persist its own system update before the first user message.
+    let prompts = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let prompts: Vec<_> = core
+                .history
+                .messages(&side.id)?
+                .into_iter()
+                .filter(|m| m.role == ChatMessageViewRole::User)
+                .map(|m| m.content)
+                .collect();
+            if !prompts.is_empty() {
+                return Ok::<_, anyhow::Error>(prompts);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    let history = core.history.contents(&side.id)?;
+    assert!(history.starts_with(&snapshot));
+    assert_eq!(history.matches("NEW-PARENT-TEXT").count(), 1);
+    assert_eq!(history.matches(&large).count(), 1);
+    assert_eq!(prompts, ["follow up"]);
     core.shutdown().await;
     Ok(())
 }

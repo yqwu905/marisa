@@ -98,7 +98,7 @@ async fn spawn_candidates(
         }
     }
     anyhow::bail!(
-        "Install an updated local marisa-agent with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs, pluginMcp, sideChatTools and historyChunks support. Attempts: {}",
+        "Install an updated local marisa-agent with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs, pluginMcp, sideChatTools, sideChatHistory and historyChunks support. Attempts: {}",
         failures.join(", ")
     )
 }
@@ -172,6 +172,7 @@ async fn start(
                 && r["marisaDocs"] == true
                 && r["pluginMcp"] == true
                 && r["sideChatTools"] == true
+                && r["sideChatHistory"] == true
                 && r["historyChunks"] == true
             {
                 let capabilities = SidecarCapabilities {
@@ -181,7 +182,7 @@ async fn start(
                 };
                 return Ok((guard.0.take().unwrap(), exited, capabilities));
             }
-            "Update the local marisa-agent binary to a version with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs, pluginMcp, sideChatTools and historyChunks support and reconnect"
+            "Update the local marisa-agent binary to a version with agentTools, teamMail, turnIds, approvalRecheck, codexLogin, serverBash, mcp, skillsConfig, modelProxy, networkSettings, marisaDocs, pluginMcp, sideChatTools, sideChatHistory and historyChunks support and reconnect"
         }
         _ => "local sidecar failed runtime.ping",
     };
@@ -232,6 +233,7 @@ mod tests {
             }
             if path != &missing_side_chat {
                 reply["result"]["sideChatTools"] = json!(true);
+                reply["result"]["sideChatHistory"] = json!(true);
             }
             if path != &missing_skills {
                 reply["result"]["skillsConfig"] = json!(true);

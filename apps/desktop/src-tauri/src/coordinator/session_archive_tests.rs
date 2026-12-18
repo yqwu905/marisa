@@ -657,7 +657,7 @@ async fn archive_during_side_chat_ping(supported: bool) -> Result<()> {
                         "runtime.ping" => {
                             ping.cancel();
                             allow_open.cancelled().await;
-                            Ok(json!({"sideChatTools":supported}))
+                            Ok(json!({"sideChatTools":supported,"sideChatHistory":supported}))
                         }
                         "session.open" => {
                             calls.lock().push((method, params["session"]["id"].clone()));

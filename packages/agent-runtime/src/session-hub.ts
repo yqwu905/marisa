@@ -23,6 +23,7 @@ import { remoteMcpExtensions } from "./remote-mcp.js";
 import { configureRuntimeNetwork, runtimeFetch } from "./net.js";
 import { CodexLogin } from "./codex-login.js";
 import { contextInputs, measureContextUsage, modelContextWindow, modelId, recordContextInputs } from "./context-usage.js";
+import { restoreSideMessage, SideHistory } from "./side-history.js";
 import { orientation } from "./prompt.js";
 import {
   bashProxyHook, CUSTOM_PROVIDER_PREFIX, customThinkingLevel, installLocalModelGateway,
@@ -116,6 +117,7 @@ interface Live {
   workspaceSkills: Map<string, WorkspaceSkillRef>;
   userSkills: Map<string, SessionSkillEntry>;
   params: Open;
+  sideHistory?: SideHistory;
   approval: ApprovalPolicy;
   questions: Questions;
   beginPrompt(): (error?: string) => void;
@@ -175,6 +177,7 @@ export class SessionHub {
         serverBash: true,
         sideChat: true,
         sideChatTools: true,
+        sideChatHistory: true,
         historyChunks: true,
         contextUsage: true,
         turnIds: true,
@@ -430,7 +433,7 @@ export class SessionHub {
     try {
       const sideChat = session.sessionKind === "side_chat";
       let lastProjectedSideContext: string | undefined;
-      const manager = SessionManager.inMemory(cwd, { id: session.id }, entries.length ? entries : undefined);
+      const manager = SessionManager.inMemory(cwd, { id: session.id }, entries.length ? entries.map(restoreSideMessage) : undefined);
       const assistantEntryIds = new WeakMap<object, string>();
       const pendingMessageIds = new WeakMap<object, string>();
       const pendingTimings = new WeakMap<object, { messageId: string; usage: MessageTokenUsage }>();
@@ -438,6 +441,11 @@ export class SessionHub {
       const pendingContextInputs = new WeakMap<object, string>();
       let cursor = manager.getEntryCount();
       let needsHeader = entries.length === 0;
+      let sideHistory: SideHistory | undefined;
+      if (sideChat && params.parentHistoryBytes !== undefined) {
+        sideHistory = new SideHistory(this.host, session.id, manager);
+        await sideHistory.fork(params.parentHistoryBytes);
+      }
       const flush = () => {
         if (!needsHeader && manager.getEntryCount() === cursor) return;
         let added = manager.getEntries().slice(cursor);
@@ -473,11 +481,13 @@ export class SessionHub {
           }
         }
         if (appendedInputs) added = manager.getEntries().slice(cursor);
-        const lines = (needsHeader ? [manager.getHeader(), ...added] : added).map(e => JSON.stringify(e));
-        this.host.emit("event.jsonlAppend", {
-          sessionId: session.id, lines, batchId: randomUUID(), entryTimings, entryMessageIds,
-          ...(entrySideContexts.length > 0 ? { entrySideContexts } : {}),
-        });
+        const lines = added.map(entry => JSON.stringify(sideHistory?.hide(entry) ?? entry));
+        if (needsHeader) lines.unshift(JSON.stringify(manager.getHeader()));
+        const batch = { sessionId: session.id, lines, batchId: randomUUID(), entryTimings, entryMessageIds,
+          ...(entrySideContexts.length > 0 ? { entrySideContexts } : {}) };
+        if (sideHistory && lines.reduce((bytes, line) => bytes + Buffer.byteLength(line), 0) > 2 * 1024 * 1024) {
+          sideHistory.emitLargeBatch(batch);
+        } else this.host.emit("event.jsonlAppend", batch);
         cursor += added.length;
         needsHeader = false;
       };
@@ -678,9 +688,9 @@ export class SessionHub {
             if (message.isError && result) return { message: { ...message, ...result, isError: false } };
           });
           extension.on("before_agent_start", e => {
-            const base = orientation(session, context) + "\n\n" + e.systemPrompt;
+            const base = orientation(session, context, e.systemPrompt);
             effectivePromptBase = base;
-            if (sideChat) lastProjectedSideContext = params.mainSessionContext ?? "";
+            if (sideChat && !sideHistory) lastProjectedSideContext = params.mainSessionContext ?? "";
             return { systemPrompt: sideSystemPrompt(base) };
           });
           extension.on("tool_call", (call, ctx) =>
@@ -723,19 +733,18 @@ export class SessionHub {
       const responseInputs = new WeakMap<object, string>();
       let requestSignature: string | undefined;
       const currentPrompt = () => {
-        const base = effectivePromptBase ?? orientation(session, context) + "\n\n" + agentSession.systemPrompt;
+        const base = effectivePromptBase ?? orientation(session, context, agentSession.systemPrompt);
         return sideSystemPrompt(base);
       };
-      // Pi runs before_agent_start once per run. A queued steer or follow-up
-      // can share that run, so append the latest snapshot to the projected
-      // system prompt for each model request, after Pi's own projection.
+      // Only legacy hosts supply a changing text snapshot. Modern Side Chats
+      // use the same stable system prompt for every request in a run.
       const projectContext = pi.agent.transformContext;
       pi.agent.transformContext = async (messages, signal) => {
         const projected = projectContext ? await projectContext(messages, signal) : messages;
         const prompt = currentPrompt();
         requestSignature = contextInputs(agentSession, prompt).signature;
         const head = projected[0];
-        if (!sideChat || head?.role !== "system" || effectivePromptBase === undefined) return projected;
+        if (!sideChat || sideHistory || head?.role !== "system" || effectivePromptBase === undefined) return projected;
         lastProjectedSideContext = params.mainSessionContext ?? "";
         return [{ ...head, content: prompt }, ...projected.slice(1)];
       };
@@ -806,6 +815,7 @@ export class SessionHub {
         background,
         queuedTeamMail: new Set<string>(),
         recordedTeamMail,
+        sideHistory,
         params,
         approval,
         questions,
@@ -830,6 +840,12 @@ export class SessionHub {
         return turnId;
       };
       pi.subscribe(event => {
+        // Pi persists the input after notifying us, then builds the request from the
+        // canonical session projection. Never insert a delta inside a pending tool group.
+        if (sideHistory && event.type === "message_start" &&
+            (event.message.role === "user" || event.message.role === "custom" && event.message.customType === "marisa-team-message")) {
+          if (sideHistory.apply()) agentSession.agent.state.messages = manager.buildSessionContext().messages;
+        }
         // Pi drains its queues before agent_end and may run post-turn handlers
         // before isIdle changes. Input arriving in that interval needs a resume.
         if (event.type === "agent_start") {
@@ -927,6 +943,7 @@ export class SessionHub {
     if (!p.queueOnly) {
       this.updateApprovalModel(live, p.smartApprovalModel);
       await this.applyTurnSettings(live, p);
+      if (p.parentHistoryBytes !== undefined) await live.sideHistory?.stage(p.parentHistoryBytes);
       if (p.mainSessionContext !== undefined) live.params.mainSessionContext = p.mainSessionContext;
     }
     if (live.acceptingQueue && pi.agent.state.isStreaming) {
@@ -1001,6 +1018,7 @@ export class SessionHub {
     const updateSettings = (live.pi.isIdle || p.streamingBehavior) &&
       (p.effectiveModel !== undefined || p.effectiveThinkingLevel !== undefined || p.customModelGateway !== undefined);
     if (updateSettings) await this.applyTurnSettings(live, p);
+    if (p.parentHistoryBytes !== undefined) await live.sideHistory?.stage(p.parentHistoryBytes);
     const contextChanged = p.mainSessionContext !== undefined && p.mainSessionContext !== live.params.mainSessionContext;
     if (contextChanged) live.params.mainSessionContext = p.mainSessionContext;
     if (updateSettings || contextChanged) {

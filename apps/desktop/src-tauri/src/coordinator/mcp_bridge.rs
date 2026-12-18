@@ -380,7 +380,9 @@ mod tests {
                 let side_cap = side_cap.clone();
                 async move {
                     if m == "runtime.ping" {
-                        return Ok(json!({"sideChat": true, "sideChatTools": true}));
+                        return Ok(
+                            json!({"sideChat": true, "sideChatTools": true, "sideChatHistory": true}),
+                        );
                     }
                     if m == "session.open" {
                         side_cap.lock().push(p.clone());
@@ -558,7 +560,9 @@ mod tests {
             Arc::new(|m, p| {
                 async move {
                     if m == "runtime.ping" {
-                        return Ok(json!({"sideChat": true, "sideChatTools": true}));
+                        return Ok(
+                            json!({"sideChat": true, "sideChatTools": true, "sideChatHistory": true}),
+                        );
                     }
                     if m == "session.open" {
                         return Ok(json!({"sessionId": p["session"]["id"]}));

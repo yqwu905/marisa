@@ -572,6 +572,9 @@ pub(super) fn from_entries(
                 size.text(e["summary"].as_str().unwrap_or_default())
             }
             Some("branch_summary") => size.text(e["summary"].as_str().unwrap_or_default()),
+            Some("custom") if e["customType"] == "marisa-side-message" => {
+                size.content(content.unwrap_or(&e["data"]["content"]));
+            }
             Some("custom_message") => size.content(content.unwrap_or(&e["content"])),
             Some("message") => match m["role"].as_str().unwrap_or_default() {
                 "system" => {

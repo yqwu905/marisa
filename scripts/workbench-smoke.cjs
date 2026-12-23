@@ -839,6 +839,30 @@ async function test() {
     console.log(
       "PASS message navigation, light and narrow layout across sidebar, settings and right panels"
     );
+
+    await left.getByText("任务", { exact: true }).click();
+    await click("新任务", page);
+    await field("任务标题", page).fill("Kanban layout");
+    await click("创建", page);
+    const taskCard = page.locator("[data-task-card-id]:visible").filter({ hasText: "Kanban layout" });
+    await taskCard.click();
+    const taskDetail = page.getByRole("region", { name: "任务详情" });
+    await taskDetail.getByRole("heading", { name: "Kanban layout" }).waitFor();
+    const desktopSize = page.viewportSize();
+    for (const size of [desktopSize, { width: 480, height: 730 }]) {
+      await page.setViewportSize(size);
+      const bounds = await taskDetail.boundingBox();
+      assert.ok(
+        bounds && bounds.x >= 0 && bounds.x + bounds.width <= size.width,
+        `Task detail must fit in the ${size.width}px viewport without scrolling`
+      );
+    }
+    await click("关闭", taskDetail);
+    await taskDetail.waitFor({ state: "hidden" });
+    await taskCard.waitFor();
+    await page.setViewportSize(desktopSize);
+    console.log("PASS Kanban task detail opens within the viewport");
+
     await enter("IM 通道");
     await field("通道范围").selectOption("project");
     await field("通道项目").waitFor();

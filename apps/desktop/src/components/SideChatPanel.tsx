@@ -175,6 +175,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
     [projectSessions]
   );
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const messagesRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<ComposerInputHandle | null>(null);
   const inFlightStatsRef = useRef<Set<string>>(new Set());
   const sessionStatsBySessionRef = useRef(sessionStatsBySession);
@@ -449,7 +450,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
       )}
 
       {/* Messages Stream */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+      <div ref={messagesRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
         {activeSideChat && (
           <div className="flex flex-col gap-3">
             <MiniTodoStrip todoState={todosBySession[activeSideChat.id]} />
@@ -474,6 +475,9 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                 );
               }
               if (msg.role === "system") {
+                if (msg.isNotice) {
+                  return <div key={msg.id} role="status" className="text-center text-xs text-[var(--fg-3)]">{msg.content}</div>;
+                }
                 return (
                   <div
                     key={msg.id} data-chat-session={activeSideChat?.id} data-chat-message={msg.id}
@@ -582,6 +586,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
         <div className="rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] p-2 transition focus-within:border-[var(--fg-3)]">
           <ComposerInput
             ref={composerRef}
+            messagesRef={messagesRef}
             projectId={mainSession.projectId}
             sessionId={activeSideChat?.id ?? mainSession.id}
             preferredFolderId={activeSideChat?.folderId ?? mainSession.folderId}
@@ -591,6 +596,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
             tasks={tasks}
             draft={currentDraft}
             onChangeDraft={(next) => onChangeDraft(draftKey, next)}
+            allowCompact={Boolean(activeSideChat)}
             compact
             rows={2}
             disabled={promoting}

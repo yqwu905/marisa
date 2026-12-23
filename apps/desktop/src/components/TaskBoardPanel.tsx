@@ -1262,7 +1262,7 @@ const TaskBoardBody: React.FC<TaskBoardPanelProps> = ({
     const columns = getKanbanColumns();
 
     return (
-      <div className="flex h-full min-h-0 flex-1 flex-col bg-[var(--bg)]">
+      <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg)]">
         {/* Kanban Toolbar */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-4 py-2.5">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -1305,11 +1305,13 @@ const TaskBoardBody: React.FC<TaskBoardPanelProps> = ({
 
         {renderCreateForm()}
 
-        <div className="flex min-h-0 flex-1">
+        <div className="@container flex min-h-0 flex-1">
           {/* Kanban Columns */}
           <div
             ref={scrollContainerRef}
-            className="flex min-h-0 flex-1 gap-3 overflow-x-auto p-4"
+            className={`flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-4 ${
+              selectedTask ? "@max-[520px]:hidden" : ""
+            }`}
           >
             {columns.map((status) => {
               const colTasks = rootTasks.filter((t) => t.status === status);
@@ -1452,7 +1454,11 @@ const TaskBoardBody: React.FC<TaskBoardPanelProps> = ({
 
           {/* Right Slide-Over Task Detail inside Kanban */}
           {selectedTask && (
-            <div className="w-80 shrink-0 overflow-y-auto border-l border-[var(--border)] bg-[var(--bg-drawer)] p-3.5">
+            <div
+              role="region"
+              aria-label="任务详情"
+              className="w-80 overflow-y-auto border-l border-[var(--border)] bg-[var(--bg-drawer)] p-3.5 @max-[520px]:w-full @max-[520px]:border-l-0"
+            >
               {renderTaskDetail(selectedTask, false)}
             </div>
           )}

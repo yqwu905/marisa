@@ -77,6 +77,12 @@ fn side_chat_title(prompt: &str) -> String {
     }
 }
 
+enum SessionInput<'a> {
+    Prompt(ExpandedPrompt),
+    Mail(&'a Value),
+    Compact(Option<&'a str>),
+}
+
 pub struct Node {
     pub peer: Peer,
     pub remote: Option<Arc<Remote>>,
@@ -2966,12 +2972,31 @@ impl Core {
         }
         let expected = ExpectedRole::observed(&session);
         let permit = self.admit_work().await?;
-        self.prompt_expanded_admitted(
+        self.submit_admitted(
             id,
-            expanded,
+            SessionInput::Prompt(expanded),
             behavior,
             expected,
+            &Default::default(),
+            permit,
+        )
+        .await
+    }
+    pub async fn compact_session(
+        self: &Arc<Self>,
+        id: &str,
+        instructions: Option<&str>,
+        expected: ExpectedRole,
+    ) -> Result<bool> {
+        let permit = self.admit_work().await?;
+        let session = self.db.get(Sessions, id)?;
+        expected.check(&session)?;
+        ensure!(session["scope"] != "subagent", "子 Agent 不支持手动压缩");
+        self.submit_admitted(
+            id,
+            SessionInput::Compact(instructions),
             None,
+            ExpectedRole::observed(&session),
             &Default::default(),
             permit,
         )
@@ -2986,36 +3011,31 @@ impl Core {
         stop: &CancellationToken,
         permit: OwnedRwLockReadGuard<()>,
     ) -> Result<bool> {
-        let prompt = ExpandedPrompt {
-            images,
-            text: text.to_owned(),
-            title_source: text.to_owned(),
+        let input = match mail {
+            Some(mail) => SessionInput::Mail(mail),
+            None => SessionInput::Prompt(ExpandedPrompt {
+                images,
+                text: text.to_owned(),
+                title_source: text.to_owned(),
+            }),
         };
-        self.prompt_expanded_admitted(
-            id,
-            prompt,
-            None,
-            ExpectedRole::default(),
-            mail,
-            stop,
-            permit,
-        )
-        .await
+        self.submit_admitted(id, input, None, ExpectedRole::default(), stop, permit)
+            .await
     }
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "The admission guard must stay held through prompt submission"
-    )]
-    async fn prompt_expanded_admitted(
+    async fn submit_admitted(
         self: &Arc<Self>,
         id: &str,
-        prompt: ExpandedPrompt,
+        input: SessionInput<'_>,
         behavior: Option<&str>,
         expected: ExpectedRole,
-        mail: Option<&Value>,
         stop: &CancellationToken,
         _permit: OwnedRwLockReadGuard<()>,
     ) -> Result<bool> {
+        let compact = matches!(input, SessionInput::Compact(_));
+        let mail = match input {
+            SessionInput::Mail(mail) => Some(mail),
+            _ => None,
+        };
         ensure!(
             behavior.is_none_or(|b| matches!(b, "steer" | "followUp")),
             "invalid streaming behavior"
@@ -3029,13 +3049,26 @@ impl Core {
             _ = stop.cancelled() => bail!("Delegation aborted"),
             guard = serial.lock() => guard
         };
-        // A steer/follow-up shares this runtime's existing turn. Pin the same lock
-        // through admission even if a terminal event arrives while opening.
-        let turn_lock = self.try_session_turn(id)?.context("Session is busy")?;
+        // Only prompts and mail can join an existing turn. Pi's manual compaction
+        // would abort it, so require a fresh exclusive lock even on this host.
+        let turn_lock = if compact {
+            Arc::new(
+                self.db
+                    .try_turn_lock(id)?
+                    .context("会话运行中，暂时无法压缩")?,
+            )
+        } else {
+            self.try_session_turn(id)?.context("Session is busy")?
+        };
         let n = self
             .open_admitted(id, &expected, stop, Some(&turn_lock))
             .await?;
-        if !prompt.images.is_empty() {
+        if compact {
+            ensure!(
+                n.peer.request("runtime.ping", json!({})).await?["manualCompaction"] == true,
+                "请更新 marisa-agent 以使用 /compact"
+            );
+        } else if matches!(&input, SessionInput::Prompt(p) if !p.images.is_empty()) {
             ensure!(
                 n.peer.request("runtime.ping", json!({})).await?["images"] == true,
                 "Update marisa-agent to send images"
@@ -3066,29 +3099,27 @@ impl Core {
         let custom_gateway = self.model_gateway(&n, &model).await?;
         let (smart_model, model_gen) = self.approval_model_snapshot();
         let side_chat = session["sessionKind"] == "side_chat";
-        let parent_end = side_chat
+        let parent_end = (side_chat && !compact)
             .then(|| {
                 self.history
                     .history_bytes(field(&session, "parentSessionId")?)
             })
             .transpose()?;
-        let has_prior_user_msg = mail.is_none()
-            && self
+        let first_prompt = matches!(input, SessionInput::Prompt(_))
+            && !self
                 .history
                 .messages(id)?
                 .iter()
                 .any(|m| m.role == ChatMessageViewRole::User);
-        let auto_title = mail.is_none()
+        let auto_title = first_prompt
             && side_chat
             && session["title"]
                 .as_str()
-                .is_some_and(|t| t.trim().is_empty() || t == "Side Chat")
-            && !has_prior_user_msg;
-        let auto_name_standard = mail.is_none()
+                .is_some_and(|t| t.trim().is_empty() || t == "Side Chat");
+        let auto_name_standard = first_prompt
             && !side_chat
             && session["scope"] != "subagent"
-            && session["titleSource"] == "default"
-            && !has_prior_user_msg;
+            && session["titleSource"] == "default";
         let already_running = {
             let _pausing = self.pausing.lock();
             let aborting = self.aborting.lock();
@@ -3123,7 +3154,7 @@ impl Core {
                     }
                     return Err(error);
                 }
-                if session["scope"] != "subagent" {
+                if !compact && session["scope"] != "subagent" {
                     if let Some(binding) = self.bindings.lock().get_mut(id) {
                         binding.deferred_abort_notification = None;
                         binding.notification_turn = Some(NotificationTurn::default());
@@ -3135,22 +3166,34 @@ impl Core {
             already_running
         };
         let mut p = json!({"sessionId":id,"customModelGateway":custom_gateway,
-            "effectiveModel":model,"effectiveThinkingLevel":thinking,"smartApprovalModel":smart_model});
+            "effectiveModel":model,"effectiveThinkingLevel":thinking});
+        if !compact {
+            p["smartApprovalModel"] = json!(smart_model);
+        }
         if let Some(v) = behavior {
             p["streamingBehavior"] = json!(v)
         }
         if let Some(end) = parent_end {
             p["parentHistoryBytes"] = json!(end);
         }
-        let method = if let Some(mail) = mail {
-            p["message"] = mail.clone();
-            "session.teamMessage"
-        } else {
-            p["text"] = json!(prompt.text);
-            if !prompt.images.is_empty() {
-                p["images"] = json!(prompt.images);
+        let method = match &input {
+            SessionInput::Mail(mail) => {
+                p["message"] = json!(mail);
+                "session.teamMessage"
             }
-            "session.prompt"
+            SessionInput::Compact(instructions) => {
+                if let Some(text) = instructions {
+                    p["customInstructions"] = json!(text);
+                }
+                "session.compact"
+            }
+            SessionInput::Prompt(prompt) => {
+                p["text"] = json!(prompt.text);
+                if !prompt.images.is_empty() {
+                    p["images"] = json!(prompt.images);
+                }
+                "session.prompt"
+            }
         };
         let r = n.peer.request(method, p).await;
         if let Some(mail) = mail.filter(|_| r.as_ref().is_ok_and(|v| v["recorded"] == true)) {
@@ -3161,7 +3204,7 @@ impl Core {
             return Ok(false);
         }
         let accepted = r.as_ref().is_ok_and(|r| r["accepted"] == true);
-        if accepted {
+        if accepted && !compact {
             self.confirm_model(id, &n, model_gen);
             if self.db.confirm_session_prompt(id)? {
                 self.emit_state_changed(
@@ -3256,6 +3299,9 @@ impl Core {
         drop(_acceptance);
         self.notify(notification);
         r?;
+        let SessionInput::Prompt(prompt) = input else {
+            return Ok(accepted);
+        };
         if accepted && auto_title {
             let title = side_chat_title(&prompt.title_source);
             self.db.update::<AgentSessionRecord>(
@@ -6760,7 +6806,9 @@ impl Core {
                 }
             }
         }
-        if turn_id.is_some()
+        // Manual compaction owns a session lock without starting an agent turn.
+        // Retry mail that arrived while the session was summarizing.
+        if (turn_id.is_some() || (outcome.is_some() && !opening_idle))
             && matches!(status, SessionStatus::Running | SessionStatus::Idle)
             && *outcome != Some(TurnOutcome::Aborted)
         {
@@ -7381,9 +7429,9 @@ pub(super) mod tests {
                 async move {
                     tx.send((m.clone(), p.clone()))?;
                     Ok(match m.as_str() {
-                        "runtime.ping" => json!({"sideChatTools":true,"sideChatHistory":true}),
+                        "runtime.ping" => json!({"sideChatTools":true,"sideChatHistory":true,"manualCompaction":true}),
                         "session.open" => json!({"sessionId":p["session"]["id"],"model":null}),
-                        "session.prompt" | "session.teamMessage" | "session.steer" => {
+                        "session.prompt" | "session.teamMessage" | "session.steer" | "session.compact" => {
                             json!({"accepted":true})
                         }
                         "session.followUp" => json!({"accepted":false}),
@@ -7754,6 +7802,45 @@ pub(super) mod tests {
             .project(None, &json!({"name":"p"}), &ApprovalMode::Auto)?;
         core.db
             .session(&json!({"scope":"project","projectId":project["id"]}), None)
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_owns_an_idle_session_without_sending_a_prompt() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let other = shared_instance(root.path())?;
+        let session = project_session(&core)?;
+        let id = field(&session, "id")?;
+        let (_peer, mut calls) = attach(&core, "local");
+        let compact = || core.compact_session(id, Some("保留测试结果"), Default::default());
+        assert!(compact().await?);
+        assert_eq!(calls.try_recv()?.0, "session.open");
+        assert_eq!(calls.try_recv()?.0, "runtime.ping");
+        let (method, params) = calls.try_recv()?;
+        assert_eq!(method, "session.compact");
+        assert_eq!(params["customInstructions"], "保留测试结果");
+        assert!(params.get("text").is_none());
+        assert_eq!(core.db.get(Sessions, id)?["status"], "running");
+        assert!(other.db.try_turn_lock(id)?.is_none());
+        assert!(compact().await.is_err());
+        assert!(calls.try_recv().is_err());
+        let generation = core.live_node(id).unwrap().generation.clone();
+        core.incoming(
+            &generation,
+            "event.session",
+            json!({
+                "sessionId": id, "rootSessionId": id, "timestamp": "now",
+                "payload": {"kind":"status_changed", "status":"idle", "outcome":"completed"}
+            }),
+        )?;
+        assert!(other.db.try_turn_lock(id)?.is_some());
+        assert_eq!(core.db.get(Sessions, id)?["title"], session["title"]);
+        assert!(core.history.messages(id)?.is_empty());
+        assert!(core.prompt(id, "继续", None, Default::default()).await?);
+        assert_eq!(calls.try_recv()?.0, "session.prompt");
+        assert!(compact().await.is_err());
+        assert!(calls.try_recv().is_err());
+        Ok(())
     }
 
     #[tokio::test]

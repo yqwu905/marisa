@@ -19,6 +19,7 @@ import {
   ImagePlus,
   Loader2,
   MessageSquare,
+  Minimize2,
   RefreshCw,
   Server,
   Sparkles,
@@ -53,6 +54,7 @@ import {
   type ComposerTrigger,
   type MentionCategory,
 } from "../lib/composer";
+import { useComposerResize } from "../lib/useComposerResize";
 import { ReferenceKindIcon } from "./UserMessageContent";
 
 export interface ComposerInputHandle {
@@ -63,6 +65,7 @@ export interface ComposerInputHandle {
 }
 
 export interface ComposerInputProps {
+  messagesRef: React.RefObject<HTMLDivElement | null>;
   projectId: string | null;
   sessionId: string | null;
   preferredFolderId: string | null;
@@ -74,6 +77,7 @@ export interface ComposerInputProps {
   onChangeDraft: (next: ComposerDraft) => void;
   allowBtw?: boolean;
   allowRecap?: boolean;
+  allowCompact?: boolean;
   disabled?: boolean;
   compact?: boolean;
   rows?: number;
@@ -112,6 +116,7 @@ const MENTION_TABS: Array<{ id: MentionCategory; label: string }> = [
 export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>(
   function ComposerInput(
     {
+      messagesRef,
       projectId,
       sessionId,
       preferredFolderId,
@@ -123,6 +128,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
       onChangeDraft: updateDraft,
       allowBtw = false,
       allowRecap = false,
+      allowCompact = false,
       disabled = false,
       compact = false,
       rows = 2,
@@ -179,6 +185,10 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     };
 
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+    const { textareaId, textareaStyle, handleProps } = useComposerResize(
+      textareaRef,
+      messagesRef
+    );
     const popupRef = useRef<HTMLDivElement | null>(null);
     const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
     const isComposingRef = useRef(false);
@@ -417,8 +427,9 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
         skills,
         allowBtw: allowBtw && !inSidePrompt,
         allowRecap: allowRecap && !inSidePrompt,
+        allowCompact: allowCompact && !inSidePrompt,
       });
-    }, [trigger, skills, allowBtw, allowRecap, value]);
+    }, [trigger, skills, allowBtw, allowRecap, allowCompact, value]);
 
     const optionCount =
       trigger?.kind === "mention"
@@ -471,7 +482,14 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
         window.removeEventListener("resize", position);
         document.removeEventListener("scroll", position, true);
       };
-    }, [trigger, compact, optionCount, mentionCategory]);
+    }, [
+      trigger,
+      compact,
+      optionCount,
+      mentionCategory,
+      textareaStyle.height,
+      textareaStyle.maxHeight,
+    ]);
 
     useEffect(() => {
       if (!trigger) return;
@@ -717,6 +735,12 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
           }
         }}
       >
+        <div
+          {...handleProps}
+          className="group absolute inset-x-0 bottom-full flex h-3 cursor-row-resize touch-none select-none items-center justify-center outline-none"
+        >
+          <span className="pointer-events-none h-[3px] w-9 rounded-full bg-[var(--border-strong)] transition-colors group-hover:bg-[var(--fg-4)] group-focus-visible:bg-[var(--fg-3)] group-active:bg-[var(--fg-3)]" />
+        </div>
         <input
           ref={imagePicker}
           type="file"
@@ -834,6 +858,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
         )}
 
         <textarea
+          id={textareaId}
           ref={textareaRef}
           rows={rows}
           value={value}
@@ -845,7 +870,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
           onBlur={() => {
             setFocused(false);
           }}
-          style={{paddingRight:30}}
+          style={{ paddingRight: 30, ...textareaStyle }}
           onChange={handleTextChange}
           onSelect={syncCaret}
           onKeyUp={syncCaret}
@@ -1044,6 +1069,8 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
                               <CornerDownRight className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
                             ) : item.kind === "recap" ? (
                               <RefreshCw className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+                            ) : item.kind === "compact" ? (
+                              <Minimize2 className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
                             ) : (
                               <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--violet)]" />
                             )}

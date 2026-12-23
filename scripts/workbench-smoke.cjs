@@ -70,7 +70,7 @@ const model = http.createServer(async (req, res) => {
       : undefined;
   const planned = scripted.get(key);
   scripted.delete(key);
-  const choices = planned
+  const choices = Array.isArray(planned)
     ? [
         {
           delta: {
@@ -87,7 +87,7 @@ const model = http.createServer(async (req, res) => {
         { delta: {}, finish_reason: "tool_calls" },
       ]
     : [
-        { delta: { role: "assistant", content: "Offline reply" }, finish_reason: null },
+        { delta: { role: "assistant", content: planned ?? "Offline reply" }, finish_reason: null },
         { delta: {}, finish_reason: "stop" },
       ];
   res.end(
@@ -198,6 +198,32 @@ async function test() {
     };
     const input = page.getByPlaceholder("输入消息", { exact: true }).first();
 
+    const grip = page.getByRole("separator", { name: "调整输入框高度" }).first();
+    const inputHeight = () => input.evaluate((el) => el.offsetHeight);
+    const dragGrip = async (dy) => {
+      const { x, y, width, height } = await grip.boundingBox();
+      await page.mouse.move(x + width / 2, y + height / 2);
+      await page.mouse.down();
+      await page.mouse.move(x + width / 2, y + height / 2 + dy, { steps: 4 });
+      await page.mouse.up();
+    };
+    await input.fill("Resize draft");
+    const initialHeight = await inputHeight();
+    await dragGrip(-100);
+    await verify(async () => (await inputHeight()) === initialHeight + 100, "grow composer");
+    await dragGrip(40);
+    await verify(async () => (await inputHeight()) === initialHeight + 60, "shrink composer");
+    assert.equal(await input.inputValue(), "Resize draft");
+    assert.ok(await input.evaluate((el) => document.activeElement === el));
+    await grip.dblclick();
+    await verify(async () => (await inputHeight()) === initialHeight, "reset composer");
+    await grip.press("ArrowUp");
+    await verify(async () => (await inputHeight()) > initialHeight, "resize composer by keyboard");
+    await grip.press("Enter");
+    await verify(async () => (await inputHeight()) === initialHeight, "reset composer by keyboard");
+    assert.equal(await input.inputValue(), "Resize draft");
+    await input.fill("");
+
     const floating = page.getByRole("region", { name: "子 Agent", exact: true });
     await click("切换到拓扑", floating);
     const compactTree = floating.getByRole("region", { name: "协作拓扑" });
@@ -249,20 +275,33 @@ async function test() {
     assert.equal(await field("记忆正文").inputValue(), "unsaved server note");
     await click("取消");
     await enter("定时任务");
-    for (const mode of ["interval", "cron"]) {
-      await field("重复方式").selectOption(mode);
-      await field("唤醒消息").fill("smoke-" + mode);
-      await click("创建");
-      await panel.getByText("smoke-" + mode).waitFor();
-      await shot(mode);
-      await click("暂停");
-      await panel.getByText("已暂停", { exact: true }).waitFor();
-      await click("恢复");
-      await button("暂停").waitFor();
+    const cancelSchedule = async (message) => {
+      await click(message);
       await click("取消任务");
-      await button("取消任务").waitFor({ state: "hidden" });
+      await click("确认取消");
+      await button(message).waitFor({ state: "hidden" });
+    };
+    const editor = page.getByRole("dialog", { name: "新建定时任务" });
+    for (const [mode, label] of [["interval", "固定间隔"], ["weekly", "按周"], ["cron", "Cron"]]) {
+      await click("新建");
+      await click(label, editor);
+      if (mode === "weekly") {
+        await click("周日", editor);
+        await field("主机时间", editor).fill("08:30");
+      }
+      await field("唤醒消息", editor).fill("smoke-" + mode);
+      await click("创建", editor);
+      await button("smoke-" + mode).waitFor();
+      if (mode === "weekly") await panel.getByText("每周一、二、三、四、五、日 08:30").waitFor();
+      await shot(mode);
+      const toggle = (checked) => panel.getByRole("switch", { name: "启用任务 smoke-" + mode, checked });
+      await toggle(true).click();
+      await panel.getByText("已暂停", { exact: true }).waitFor();
+      await toggle(false).click();
+      await toggle(true).waitFor();
+      await cancelSchedule("smoke-" + mode);
     }
-    await panel.getByLabel("显示历史").check();
+    await click("历史");
     await panel.getByText("smoke-cron").waitFor();
     await close();
     console.log("PASS topology, session search, scoped memory, scheduler");
@@ -303,6 +342,16 @@ async function test() {
       )
     );
     await button("查看图片 2", page).first().waitFor();
+    await input.fill("/comp");
+    await page.getByRole("option", { name: "/compact", exact: true }).click();
+    await input.press("End");
+    await page.keyboard.insertText("保留图片检查结果");
+    await input.press("Enter");
+    await page.getByText("当前上下文无需压缩", { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), "");
+    assert.equal(await page.locator("[data-chat-message]").filter({ hasText: "/compact" }).count(), 0);
+    assert.ok(!requests.some((r) => JSON.stringify(r.messages).includes("保留图片检查结果")));
+    console.log("PASS /compact autocomplete and short conversation");
     await page.reload();
     await page.getByText("Smoke main", { exact: true }).first().click();
     await button("查看图片 2", page).first().waitFor();
@@ -635,8 +684,7 @@ async function test() {
     assert.match(recurring, /intervalSeconds/);
     await enter("定时任务");
     await panel.getByText("Scheduled by tool", { exact: true }).waitFor();
-    await click("取消任务");
-    await button("取消任务").waitFor({ state: "hidden" });
+    await cancelSchedule("Scheduled by tool");
     await close();
     await callTools("WriteCase", [
       { name: "write", args: { path: "created.md", content: "new material" } },
@@ -813,6 +861,30 @@ async function test() {
     console.log(
       "PASS message navigation, light and narrow layout across sidebar, settings and right panels"
     );
+
+    await left.getByText("任务", { exact: true }).click();
+    await click("新任务", page);
+    await field("任务标题", page).fill("Kanban layout");
+    await click("创建", page);
+    const taskCard = page.locator("[data-task-card-id]:visible").filter({ hasText: "Kanban layout" });
+    await taskCard.click();
+    const taskDetail = page.getByRole("region", { name: "任务详情" });
+    await taskDetail.getByRole("heading", { name: "Kanban layout" }).waitFor();
+    const desktopSize = page.viewportSize();
+    for (const size of [desktopSize, { width: 480, height: 730 }]) {
+      await page.setViewportSize(size);
+      const bounds = await taskDetail.boundingBox();
+      assert.ok(
+        bounds && bounds.x >= 0 && bounds.x + bounds.width <= size.width,
+        `Task detail must fit in the ${size.width}px viewport without scrolling`
+      );
+    }
+    await click("关闭", taskDetail);
+    await taskDetail.waitFor({ state: "hidden" });
+    await taskCard.waitFor();
+    await page.setViewportSize(desktopSize);
+    console.log("PASS Kanban task detail opens within the viewport");
+
     await enter("IM 通道");
     await field("通道范围").selectOption("project");
     await field("通道项目").waitFor();
@@ -858,6 +930,8 @@ async function test() {
     await input.fill("Keep main draft");
     await enter("Side Chat");
     await click("新建 Side Chat");
+    await right.locator('[tabindex="0"][title="Side Chat"]').waitFor();
+    await right.locator("[data-chat-message]").first().waitFor({ state: "hidden" });
     await click("侧聊审批规则: 自动执行");
     await page.getByRole("option", { name: "人工审批" }).click();
     await button("侧聊审批规则: 人工审批").waitFor();
@@ -884,6 +958,9 @@ async function test() {
     const sideId = await right.locator("[data-chat-session]").first().getAttribute("data-chat-session");
     const sideRequest = requests.find((r) => JSON.stringify(r.messages.at(-1)).includes("SideWriteCase"));
     assert.match(JSON.stringify(sideRequest.messages.at(-1)), /Use the side skill fixture/);
+    const systemPrompt = (request) =>
+      request.messages.filter((m) => m.role === "system").map((m) => m.content).join("\n");
+    assert.match(systemPrompt(sideRequest), /This is a separate \/btw conversation/);
     await sideSkill("SideFollowUp");
     const draft = await sideInput.inputValue();
     await click("转为正式对话");
@@ -899,7 +976,8 @@ async function test() {
     );
     const followUp = requests.find((r) => JSON.stringify(r.messages.at(-1)).includes("SideFollowUp"));
     assert.match(JSON.stringify(followUp.messages), /SideWriteCase/);
-    assert.doesNotMatch(JSON.stringify(followUp.messages), /separate \/btw conversation/);
+    assert.match(JSON.stringify(followUp.messages), /End of main conversation history/);
+    assert.doesNotMatch(systemPrompt(followUp), /separate \/btw conversation/);
     await left.getByText("Smoke main", { exact: true }).first().click();
     await verify(async () => (await input.inputValue()) === "Keep main draft");
     console.log("PASS Side Chat skill, approval, write, promotion, drafts and continued history");
@@ -934,6 +1012,32 @@ async function test() {
     assert.ok(requests.some((r) => r.messages.at(-1).role === "tool" &&
       JSON.stringify(r.messages.at(-1)).includes("One file")));
     console.log("PASS /btw user skill picker and Side Chat question");
+
+    // Exceed Pi's 20k-token retained tail with one recent turn.
+    scripted.set("LongSideChatCase", "RetainedSideTail\n\n" + "Review the project notes. ".repeat(3200));
+    await verify(() => button("转为正式对话", right).isEnabled());
+    await sideInput.fill("LongSideChatCase");
+    await sideInput.press("Enter");
+    await right.getByText("RetainedSideTail", { exact: true }).waitFor({ timeout: 18000 });
+    await verify(() => button("转为正式对话", right).isEnabled());
+    const compactAt = requests.length;
+    const history = right.locator("[data-chat-message]");
+    const visibleMessages = await history.count();
+    await sideInput.fill("/compact 保留侧聊结论");
+    await sideInput.press("Enter");
+    await right.getByText("上下文已压缩", { exact: true }).waitFor({ timeout: 18000 });
+    assert.ok(requests.slice(compactAt).some((r) => JSON.stringify(r.messages).includes("保留侧聊结论")));
+    assert.equal(await history.count(), visibleMessages);
+    assert.equal(await history.filter({ hasText: "/compact" }).count(), 0);
+    await sideInput.fill("AfterCompactCase");
+    await sideInput.press("Enter");
+    const resumed = () => requests.find((r) => JSON.stringify(r.messages.at(-1)).includes("AfterCompactCase"));
+    await verify(resumed, "post-compaction follow-up", 18000);
+    const context = JSON.stringify(resumed().messages);
+    assert.ok(context.includes("<summary>"));
+    assert.ok(context.includes("RetainedSideTail"));
+    assert.ok(!context.includes("SideQuestionCase"));
+    console.log("PASS /compact Side Chat summary, retained tail and follow-up");
     assert.deepEqual(errors, []);
   } catch (e) {
     console.error((await page.locator("body").innerText()).slice(-680), errors);

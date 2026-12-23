@@ -148,13 +148,7 @@ export type ComposerMentionOption = {
 export type ComposerSlashOption =
   | {
       key: string;
-      kind: "btw";
-      command: string;
-      label: string;
-    }
-  | {
-      key: string;
-      kind: "recap";
+      kind: "btw" | "recap" | "compact";
       command: string;
       label: string;
     }
@@ -167,6 +161,12 @@ export type ComposerSlashOption =
       scopeLabel: string;
       skill: SkillCatalogItem;
     };
+
+/** An empty focus is a bare /compact. A non-command returns null. */
+export function parseCompactCommand(input: string): string | null {
+  const match = /^\/compact(?:\s+([\s\S]*))?$/i.exec(input.trim());
+  return match ? (match[1] ?? "").trim() : null;
+}
 
 export function parseRecapCommand(input: string): {
   isRecap: boolean;
@@ -796,11 +796,13 @@ export function buildSlashOptions({
   skills,
   allowBtw,
   allowRecap = false,
+  allowCompact = false,
 }: {
   query: string;
   skills: readonly SkillCatalogItem[];
   allowBtw: boolean;
   allowRecap?: boolean;
+  allowCompact?: boolean;
 }): ComposerSlashOption[] {
   const q = query.trim();
   const normalizedSkillQuery = q.toLowerCase().startsWith("skill:")
@@ -809,38 +811,24 @@ export function buildSlashOptions({
 
   const scored: Array<{ score: number; option: ComposerSlashOption }> = [];
 
-  if (allowBtw) {
-    const btwScore = scoreFuzzyMatch("btw", q);
-    if (!q || btwScore >= 0) {
-      scored.push({
-        score: q ? btwScore + 20 : 1200,
-        option: {
-          key: "cmd:btw",
-          kind: "btw",
-          command: "/btw",
-          label: "/btw",
-        },
-      });
-    }
-  }
-
-  if (allowRecap) {
-    const recapScore = scoreFuzzyMatch("recap", q);
-    if (!q || recapScore >= 0) {
-      scored.push({
-        score: q ? recapScore + 20 : 1190,
-        option: {
-          key: "cmd:recap",
-          kind: "recap",
-          command: "/recap",
-          label: "/recap",
-        },
-      });
-    }
+  for (const [kind, enabled, rank] of [
+    ["btw", allowBtw, 1200],
+    ["recap", allowRecap, 1190],
+    ["compact", allowCompact, 1180],
+  ] as const) {
+    if (!enabled) continue;
+    const score = scoreFuzzyMatch(kind, q);
+    if (score < 0) continue;
+    const command = "/" + kind;
+    scored.push({
+      score: q ? score + 20 : rank,
+      option: { key: "cmd:" + kind, kind, command, label: command },
+    });
   }
 
   for (const skill of skills) {
-    const nameScore = scoreFuzzyMatch(skill.name, normalizedSkillQuery);
+    const command = (skill.name.toLowerCase() === "compact" ? "/skill:" : "/") + skill.name;
+    const nameScore = scoreFuzzyMatch(command.slice(1), normalizedSkillQuery);
     const prefixedScore = adjustMatchScore(
       scoreFuzzyMatch(`skill:${skill.name}`, q),
       -10
@@ -862,8 +850,8 @@ export function buildSlashOptions({
       option: {
         key: `skill:${skill.id}`,
         kind: "skill",
-        command: `/${skill.name}`,
-        label: `/${skill.name}`,
+        command,
+        label: command,
         description: skill.description,
         scopeLabel,
         skill,

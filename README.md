@@ -14,6 +14,7 @@ Multi-host Pi Agent desktop workbench built with **Tauri v2**, **Rust (`russh` /
 
 ## Agent tools
 
+- Run `/compact` in an idle main session or Side Chat to summarize earlier context while keeping recent messages and the full chat history. Add a focus, for example `/compact Keep the API decisions and open bugs`.
 - Open **Side Chat** or send `/btw /skill-name task` to use tools and enabled skills in a separate conversation that inherits the active main context and appends new main messages on each follow-up. Select **转为正式对话** when idle to keep its history and draft as an independent session.
 - Search titles and messages from the left sidebar with `Ctrl/Cmd + Shift + F`. Switch to **项目目录** to filter the project tree.
 - Use the list and topology toggle in **子 Agent** at the top right. Select a node to open its details.

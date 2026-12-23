@@ -1798,6 +1798,96 @@ it.each(["folder", "project"] as const)("projects fresh %s Side Chat context and
   }
 });
 
+it.each(["local-sidecar", "remote-agent"])("manually compacts Pi history and resumes it on %s", async mode => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-compact-"));
+  const requests: string[] = [];
+  const gateway = createServer(async (req, res) => {
+    req.setEncoding("utf8");
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    requests.push(body);
+    if (requests.length === 1) return; // Leave the first summary in flight for cancellation.
+    if (requests.length === 2) {
+      res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({
+        type: "error", error: { type: "invalid_request_error", message: "summary unavailable" },
+      }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/event-stream" }).end(anthropicStream(undefined, "saved checkpoint"));
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const url = "http://127.0.0.1:" + (gateway.address() as AddressInfo).port;
+  const local = mode === "local-sidecar";
+  const p = openParams(local ? "project" : "folder");
+  if (local) {
+    const dir = join(home, ".pi", "agent");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "fixture" } }));
+    await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl: url } } }));
+  } else {
+    p.cwd = home;
+    p.proxyConfig = { llmGatewayUrl: url, llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+  }
+  p.session.model = "anthropic/" + model;
+  p.emitContextUpdates = true;
+  const timestamp = new Date().toISOString();
+  p.initialJsonlLines = [
+    JSON.stringify({ type: "session", version: 3, id: "s", cwd: home, timestamp }),
+    JSON.stringify({ type: "message", id: "old", parentId: null, timestamp,
+      message: { role: "user", content: "early work " + "a".repeat(4000), timestamp: 1 } }),
+    JSON.stringify({ type: "message", id: "recent", parentId: "old", timestamp,
+      message: { role: "user", content: "keep this " + "b".repeat(81000), timestamp: 2 } }),
+  ];
+  const rt = start(mode, home, { PI_OFFLINE: "1" });
+  const compact = () => rt.call("session.compact", { sessionId: "s", customInstructions: "保留关键决策" });
+  const settlements = () => rt.events.flatMap(({ payload }) =>
+    payload.kind === "status_changed" && payload.outcome ? [payload] : []);
+  const usage = () => rt.events.flatMap(({ payload }) =>
+    payload.kind === "context_updated" ? [payload.contextUsage.conversationTokens] : []).at(-1)!;
+  try {
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ manualCompaction: true });
+    await rt.call("session.open", p);
+    const before = usage();
+    expect(await compact()).toEqual({ accepted: true });
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    await expect(compact()).rejects.toThrow("运行中");
+    await expect(rt.call("session.prompt", { sessionId: "s", text: "interrupt" })).rejects.toThrow("正在压缩");
+    expect(await rt.call("session.abort", { sessionId: "s" })).toEqual({ aborted: true });
+    await vi.waitFor(() => expect(settlements()[0]?.outcome).toBe("aborted"));
+    await compact();
+    await vi.waitFor(() => expect(settlements()[1]?.outcome).toBe("failed"));
+    expect(rt.events.filter(e => e.payload.kind === "error")).toHaveLength(1);
+    expect(rt.lines.some(line => JSON.parse(line).type === "compaction")).toBe(false);
+
+    await compact();
+    await vi.waitFor(() => expect(settlements()[2]?.outcome).toBe("completed"));
+    expect(requests[2]).toContain("保留关键决策");
+    expect(requests[2]).toContain("early work");
+    expect(requests[2]).not.toContain("keep this");
+    expect(usage()).toBeLessThan(before);
+    expect(rt.lines.map(line => JSON.parse(line)).filter(e => e.type === "compaction")).toEqual([
+      expect.objectContaining({ summary: "saved checkpoint", firstKeptEntryId: "recent" }),
+    ]);
+    await compact();
+    await vi.waitFor(() => expect(settlements()[3]?.detail).toContain("无需压缩"));
+    expect(requests).toHaveLength(3);
+    expect(rt.events.some(e => e.payload.kind === "message_start")).toBe(false);
+    await rt.call("session.close", { sessionId: "s" });
+    await rt.call("session.open", { ...p, initialJsonlLines: [...p.initialJsonlLines, ...rt.lines] });
+    await rt.call("session.prompt", { sessionId: "s", text: "continue" });
+    await vi.waitFor(() => expect(settlements()[4]?.outcome).toBe("completed"));
+    expect(requests[3]).toContain("saved checkpoint");
+    expect(requests[3]).toContain("keep this");
+    expect(requests[3]).not.toContain("early work");
+  } finally {
+    await rt.end();
+    gateway.closeAllConnections();
+    await new Promise<void>(resolve => gateway.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+}, 15000);
+
 it.each(["local-sidecar", "remote-agent"])("forks the effective Pi context and appends only new parent messages on %s", async mode => {
   const home = await mkdtemp(join(tmpdir(), "marisa-side-history-"));
   const requests: any[] = [];

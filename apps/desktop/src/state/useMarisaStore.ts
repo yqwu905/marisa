@@ -79,7 +79,7 @@ import {
   readUnreadSessionIds,
   writeUnreadSessionIds,
 } from "../lib/sessionUnread";
-import { stripMessageDecorationsForTitle } from "../lib/composer";
+import { parseCompactCommand, stripMessageDecorationsForTitle } from "../lib/composer";
 import { createSerializedSettingsUpdater } from "../lib/settingsDraft";
 import { pickNewerContextUsage } from "../lib/contextStatus";
 import { estimateTokensFromText } from "../lib/tokenFormat";
@@ -2113,6 +2113,18 @@ export function useMarisaStore(): MarisaStore {
           break;
         }
         case "status_changed": {
+          // Session operations can finish without an assistant turn or a persisted message.
+          const detail = payload.detail;
+          if (payload.status === "idle" && payload.turnId == null && detail &&
+              (payload.outcome === "completed" || payload.outcome === "aborted")) {
+            setMessagesBySession((prev) => ({
+              ...prev,
+              [sessionId]: [
+                ...(prev[sessionId] ?? []),
+                { id: `notice-${timestamp}`, role: "system", isNotice: true, content: detail, timestamp },
+              ],
+            }));
+          }
           recordSessionStatusEvent(statusTracker, sessionId);
           liveSessionStatusRef.current[sessionId] = payload.status;
           setSessions((prev) =>
@@ -4295,6 +4307,21 @@ export function useMarisaStore(): MarisaStore {
       }
     ) =>
       wrapErr(async () => {
+        const instructions = options?.skill ? null : parseCompactCommand(text);
+        if (instructions !== null) {
+          if (streamingBehavior) throw new Error("会话运行中，暂时无法压缩");
+          if (options?.images?.length || options?.references?.length) {
+            throw new Error("/compact 仅支持文本");
+          }
+          const accepted = await invokeCmd("compact_session", {
+            sessionId,
+            customInstructions: instructions || undefined,
+            expectedSessionKind: options?.expectedSessionKind ?? "standard",
+            expectedParentSessionId: options?.expectedParentSessionId,
+          });
+          if (!accepted) throw new Error("无法开始压缩");
+          return;
+        }
         const optimisticId = `optimistic-user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         if (hasLiveBackend()) {
           // Optimistically append user message; reconciled in-place when runtime emits message_start(user)

@@ -50,6 +50,8 @@ On `session.open`, `session.prompt` and non-queued `session.teamMessage`, `paren
 
 In the Side Chat JSONL, `marisa-side-message` entries store typed messages outside the visible conversation and its usage index. `marisa-side-sync` records the committed byte offset. Large batches use ordered `event.jsonlAppend.sideHistoryChunk` frames with a shared batch ID and commit on the final fragment. Reopening, promoting and forking restore those messages at their original positions. Pre-upgrade replies use the saved text snapshot or timestamp cutoff when forked.
 
+For `/compact`, the desktop acquires an exclusive session lock and checks `manualCompaction: true` in `runtime.ping`. It calls `session.compact` with the session ID, current model settings and optional `customInstructions`. The runtime acknowledges admission with `{ accepted: true }`. Pi persists a successful summary through `event.jsonlAppend` and refreshes context usage. An idle `status_changed` event with an outcome and no `turnId` releases the lock. `session.abort` cancels an in-flight summary.
+
 Host RPC callbacks authenticate the runtime peer by its connection generation. Sessions sharing a runtime process share that trust boundary. The host uses `owned(gen, sessionId)` and `input_turn(gen, sessionId, turnId)` to bind execution to the active turn of a session hosted on that peer.
 
 Each Pi `agent_start` allocates a strictly increasing numeric `turnId` within its runtime process. The runtime includes it in the running and settled `status_changed` payloads and alongside `request` in `host.question.request` and `host.approval.request`. The host accepts these callbacks only for the active turn of the bound session and peer. Opening and closing an idle session can emit status without a turn ID.

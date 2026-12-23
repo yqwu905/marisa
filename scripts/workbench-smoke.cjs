@@ -869,7 +869,7 @@ async function test() {
     await click("角色源码");
     assert.match(await role.inputValue(), /Review only the selected files/);
     await click("保存");
-    await panel.getByText("Offline reviewer").waitFor();
+    await button("inspector Offline reviewer").waitFor();
     await click("工具权限");
     await field("允许 read").waitFor();
     await shot("permissions");

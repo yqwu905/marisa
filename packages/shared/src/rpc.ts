@@ -248,7 +248,8 @@ export interface SessionInitContext {
   servers?: SshServerPublicInfo[];
   currentFolder: ProjectFolder | null;
   linkedTask: ProjectTask | null;
-  memoryIndexContent: string;
+  /** Omitted when the built-in Memory plugin is off. An empty index still enables its tools. */
+  memoryIndexContent?: string;
 }
 
 /**
@@ -276,7 +277,7 @@ export interface RuntimeRpcMethods {
   };
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; sideChatHistory?: boolean; contextUsage?: boolean; manualCompaction?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; openVikingMemory?: boolean; historyChunks?: boolean; remoteMcpBridge?: boolean; inlineSkills?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; sideChatHistory?: boolean; contextUsage?: boolean; manualCompaction?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; memoryPlugin?: boolean; openVikingMemory?: boolean; historyChunks?: boolean; remoteMcpBridge?: boolean; inlineSkills?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {

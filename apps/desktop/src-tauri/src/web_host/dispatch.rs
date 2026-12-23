@@ -22,6 +22,39 @@ pub async fn invoke(
     command: &str,
     args: &Value,
 ) -> Result<Dispatch> {
+    let _call = host.calls.read().await;
+    host.core.ensure_accepting_work()?;
+    dispatch(host, Some((identity, client_id)), command, args).await
+}
+
+pub(crate) async fn desktop(
+    host: &std::sync::Arc<WebHostManager>,
+    command: &str,
+    args: &Value,
+) -> Result<Value> {
+    let c = App(&host.core);
+    match command {
+        "get_web_host_status" => return Ok(json!(host.status())),
+        "save_web_host_config" => return Ok(json!(host.configure(arg(args, "input")?).await?)),
+        "codex_login" => {
+            return commands::codex_login(c, arg(args, "request")?)
+                .await
+                .map_err(|e| e.0)
+        }
+        _ => {}
+    }
+    match dispatch(host, None, command, args).await? {
+        Dispatch::Data(value) => Ok(value),
+        _ => anyhow::bail!("Unknown desktop command: {command}"),
+    }
+}
+
+async fn dispatch(
+    host: &WebHostManager,
+    web: Option<(&Identity, &str)>,
+    command: &str,
+    args: &Value,
+) -> Result<Dispatch> {
     let c = App(&host.core);
     macro_rules! call {
         ($name:ident $(, $key:literal)*) => {
@@ -189,6 +222,9 @@ pub async fn invoke(
 
         "get_web_host_status"
         | "save_web_host_config"
+        | "desktop_connect"
+        | "list_desktop_terminals"
+        | "attach_desktop_terminal"
         | "download_update"
         | "cancel_update_download"
         | "install_update"
@@ -203,6 +239,7 @@ pub async fn invoke(
         "open_terminal" | "open_subscription_terminal" => {
             let cols = arg(args, "cols")?;
             let rows = arg(args, "rows")?;
+            let (identity, client_id) = web.context("Missing web client")?;
             let reservation = host.reserve_terminal(client_id, identity)?;
             let id = reservation.terminal.clone();
             let resync_seq = reservation.resync_seq;
@@ -222,11 +259,13 @@ pub async fn invoke(
             return Ok(Dispatch::DataWithResyncSeq(json!(info), resync_seq));
         }
         "write_terminal" | "resize_terminal" | "close_terminal" => {
-            let id: String = arg(args, "terminalId")?;
-            ensure!(
-                host.authorized_client(client_id, identity, Some(&id)),
-                "终端不属于当前网页连接"
-            );
+            if let Some((identity, client_id)) = web {
+                let id: String = arg(args, "terminalId")?;
+                ensure!(
+                    host.authorized_client(client_id, identity, Some(&id)),
+                    "终端不属于当前网页连接"
+                );
+            }
             match command {
                 "write_terminal" => call!(write_terminal, "terminalId", "data"),
                 "resize_terminal" => call!(resize_terminal, "terminalId", "cols", "rows"),

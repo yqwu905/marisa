@@ -650,6 +650,61 @@ impl Core {
     pub async fn check_for_updates(&self, silent: bool) -> Result<UpdateState> {
         self.updater.check(&self.settings, silent).await
     }
+}
+
+pub(crate) struct DesktopUpdates {
+    root: PathBuf,
+    pub updater: Updater,
+    pub settings: Mutex<AppSettings>,
+    instance_lock: Mutex<fs::File>,
+}
+
+impl DesktopUpdates {
+    pub fn new(root: PathBuf, version: String, events: Events) -> Result<Arc<Self>> {
+        private_dir(&root)?;
+        let instance_lock = Mutex::new(register_instance(&root, &version)?);
+        let updates = Arc::new(Self {
+            updater: Updater::new(&root, version, events),
+            settings: Mutex::new(crate::coordinator::defaults()),
+            root,
+            instance_lock,
+        });
+        updates.refresh_settings()?;
+        Ok(updates)
+    }
+
+    pub fn refresh_settings(&self) -> Result<()> {
+        let mut settings = self.settings.lock();
+        let next: AppSettings = match fs::read(self.root.join("settings.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => crate::coordinator::defaults(),
+            Err(e) => return Err(e.into()),
+        };
+        if settings.include_prerelease_updates != next.include_prerelease_updates
+            || settings.default_upstream_proxy_mode != next.default_upstream_proxy_mode
+            || settings.default_upstream_proxy_url != next.default_upstream_proxy_url
+            || settings.proxy_no_proxy != next.proxy_no_proxy
+            || settings.verify_ssl != next.verify_ssl
+        {
+            self.updater.on_settings_updated(&next);
+        }
+        *settings = next;
+        Ok(())
+    }
+
+    pub fn installer(&self) -> Installer<'_> {
+        Installer {
+            root: &self.root,
+            updater: &self.updater,
+            settings: &self.settings,
+            instance_lock: &self.instance_lock,
+        }
+    }
+
+    pub async fn check_for_updates(&self, silent: bool) -> Result<UpdateState> {
+        self.refresh_settings()?;
+        self.updater.check(&self.settings, silent).await
+    }
 
     pub fn start_update_checker(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
@@ -666,18 +721,24 @@ impl Core {
             }
         });
     }
+}
 
+pub(crate) struct Installer<'a> {
+    root: &'a Path,
+    updater: &'a Updater,
+    settings: &'a Mutex<AppSettings>,
+    instance_lock: &'a Mutex<fs::File>,
+}
+impl Installer<'_> {
     pub async fn install_update(
         &self,
-        force: bool,
         expected_tag: Option<&str>,
         expected_sha256: Option<&str>,
-        shutdown: impl std::future::Future<Output = Result<()>>,
     ) -> Result<InstallUpdateResult> {
         let mut claim =
             self.updater
                 .claim_install(&self.settings.lock(), expected_tag, expected_sha256)?;
-        let result = self.launch_update(&mut claim, force, shutdown).await;
+        let result = self.launch_update(&mut claim).await;
         let settings = self.settings.lock();
         let mut inner = self.updater.inner.lock();
         if inner.state.revision == claim.revision {
@@ -698,12 +759,7 @@ impl Core {
         result
     }
 
-    async fn launch_update(
-        &self,
-        claim: &mut InstallClaim,
-        force: bool,
-        shutdown: impl std::future::Future<Output = Result<()>>,
-    ) -> Result<InstallUpdateResult> {
+    async fn launch_update(&self, claim: &mut InstallClaim) -> Result<InstallUpdateResult> {
         use UpdateInstallKind::*;
         let _cache_guard = self.updater.lock_cache().await?;
         let path = &claim.path;
@@ -741,22 +797,24 @@ impl Core {
             }
             Manual => anyhow::bail!("This release requires manual installation"),
         };
-        self.handoff_update(claim, force, command, shutdown).await
+        self.handoff_update(claim, command).await
     }
 
     async fn handoff_update(
         &self,
         claim: &mut InstallClaim,
-        force: bool,
         command: Result<Command>,
-        shutdown: impl std::future::Future<Output = Result<()>>,
     ) -> Result<InstallUpdateResult> {
         let will_restart = matches!(
             claim.asset.install_kind,
             UpdateInstallKind::WindowsNsis | UpdateInstallKind::WindowsMsi
         );
         let mut restart = if will_restart {
-            Some(self.pause_work_for_update().await)
+            Some(DesktopLock {
+                instance_lock: self.instance_lock,
+                exclusive_instance: false,
+                committed: false,
+            })
         } else {
             None
         };
@@ -777,16 +835,6 @@ impl Core {
                 anyhow::bail!("Install superseded by update settings");
             }
             if let Some(gate) = &mut restart {
-                let active = self.active_work_count();
-                if !force && active > 0 {
-                    return Ok(InstallUpdateResult {
-                        started: false,
-                        will_restart: false,
-                        blocked_by_active_work: true,
-                        active_work_count: active as u64,
-                        blocked_by_other_instance: false,
-                    });
-                }
                 if !gate.try_exclusive_instance()? {
                     return Ok(InstallUpdateResult {
                         started: false,
@@ -803,8 +851,7 @@ impl Core {
             command
         };
         if let Some(gate) = restart {
-            shutdown.await?;
-            spawn_guarded_installer(&self.root, claim, command).await?;
+            spawn_guarded_installer(self.root, claim, command).await?;
             gate.keep_until_exit();
         } else {
             command
@@ -818,6 +865,55 @@ impl Core {
             active_work_count: 0,
             blocked_by_other_instance: false,
         })
+    }
+}
+
+// The cache lock serializes lock upgrades across installers. Each desktop keeps
+// its own open file description, so another desktop in this process also counts.
+pub(crate) struct DesktopLock<'a> {
+    instance_lock: &'a Mutex<fs::File>,
+    exclusive_instance: bool,
+    committed: bool,
+}
+
+impl DesktopLock<'_> {
+    pub(crate) fn try_exclusive_instance(&mut self) -> Result<bool> {
+        use std::fs::TryLockError;
+        let file = self.instance_lock.lock();
+        // A forked child may still hold a duplicate until exec. Unlock this
+        // instance's file description explicitly before acquiring exclusive access.
+        file.unlock()?;
+        match file.try_lock() {
+            Ok(()) => {
+                self.exclusive_instance = true;
+                Ok(true)
+            }
+            Err(error) => {
+                file.lock_shared()?;
+                match error {
+                    TryLockError::WouldBlock => Ok(false),
+                    TryLockError::Error(error) => Err(error.into()),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn keep_until_exit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for DesktopLock<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if self.exclusive_instance {
+            let file = self.instance_lock.lock();
+            if let Err(error) = file.unlock().and_then(|()| file.lock_shared()) {
+                log::error!("Could not restore shared instance lock: {error}");
+            }
+        }
     }
 }
 

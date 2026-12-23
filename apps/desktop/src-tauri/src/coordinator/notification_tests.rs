@@ -93,8 +93,10 @@ impl Fixture {
     }
 
     fn watch_disconnect(&self, host: &str) -> tokio::task::JoinHandle<()> {
-        self.core
-            .watch_node_disconnect(host, &self.core.nodes.lock()[&(host.to_owned(), false)])
+        self.core.watch_node_disconnect(
+            host,
+            &self.core.nodes.lock().current[&(host.to_owned(), false)],
+        )
     }
 
     fn empty(&mut self) {

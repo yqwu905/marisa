@@ -417,7 +417,7 @@ async fn restart_backfill_counts_only_new_usage_at_each_fork_level() -> Result<(
         dir.path().into(),
         Arc::new(|_, _| Ok(())),
     )?;
-    reopened.db.backfill_usage(&reopened.history)?;
+    reopened.db.backfill_history(&reopened.history)?;
     for (sid, tokens) in [(id, 5), (&fork.id, 7), (&nested.id, 9)] {
         let stats = reopened.db.session_token_stats(sid)?;
         assert_eq!(
@@ -535,7 +535,13 @@ async fn side_chat_fork_snapshots_main_context_only_up_to_target_reply() -> Resu
     assert!(!fork3_text.contains("marisa-fork-context"));
     assert!(!fork3_text.contains("MAIN-TURN-2-FUTURE"));
     assert_eq!(core.history.messages(&fork3.id)?.len(), 3);
-    assert_eq!(core.history.usage_entries(side_id)?.assistant_ids.len(), 3);
+    assert_eq!(
+        core.history
+            .history_entries(side_id, 0)?
+            .assistant_ids
+            .len(),
+        3
+    );
 
     // Legacy fallback (no recorded DB snapshot) uses the target reply's timestamp cutoff BEFORE
     // attaching tool results so neither late toolResults nor late user turns leak.
@@ -678,7 +684,7 @@ async fn real_pi_side_chat_stores_large_parent_history_once() -> Result<()> {
     assert!(core.history.messages(&side.id)?.is_empty());
     assert!(core
         .history
-        .usage_entries(&side.id)?
+        .history_entries(&side.id, 0)?
         .assistant_ids
         .is_empty());
     core.set_session_archived(id, true).await?;

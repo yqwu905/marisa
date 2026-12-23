@@ -111,3 +111,17 @@ it.each(["exa", "you", "parallel"] as const)("reports only origins when %s is re
   );
   expect(fetchMcp).toHaveBeenCalledTimes(1);
 });
+
+it("stops before sending the Exa query when a proxy redirects initialization to an HTTP IP", async () => {
+  const location = "http://114.114.114.114:9421/login?token=secret";
+  const fetchMcp = vi.fn<McpFetch>(async () => new Response(null, { status: 302, headers: { location } }));
+  await expect(searchWeb("exa", query, undefined, fetchMcp)).rejects.toThrow(
+    /Refused cross-origin MCP redirect \(HTTP 302, https:\/\/mcp\.exa\.ai → http:\/\/114\.114\.114\.114:9421\)\. Check the proxy or network sign-in\.$/,
+  );
+  expect(fetchMcp).toHaveBeenCalledTimes(1);
+  const [input, init] = fetchMcp.mock.calls[0];
+  expect(String(input)).toBe("https://mcp.exa.ai/mcp");
+  expect(init?.redirect).toBe("manual");
+  expect(JSON.parse(String(init?.body)).method).toBe("initialize");
+  expect(String(init?.body)).not.toContain(query);
+});

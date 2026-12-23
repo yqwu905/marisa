@@ -115,7 +115,7 @@ async fn archive_persists_old_records_and_restores_offline_ssh_idempotently() ->
             .archive_revision,
         Some(3)
     );
-    assert!(f.core.nodes.lock().is_empty() && other.nodes.lock().is_empty());
+    assert!(f.core.nodes.lock().current.is_empty() && other.nodes.lock().current.is_empty());
     for archived in [true, false] {
         assert!(f
             .core
@@ -768,6 +768,7 @@ async fn recover_after_late_exit(child: bool) -> Result<()> {
         f.core
             .nodes
             .lock()
+            .current
             .get_mut(&("local".into(), false))
             .unwrap(),
     )
@@ -931,7 +932,7 @@ async fn archive_holds_disconnected_binding_until_runtime_exit() -> Result<()> {
         let (exit, exited) = watch::channel(false);
         {
             let mut nodes = f.core.nodes.lock();
-            Arc::get_mut(nodes.get_mut(&("local".into(), false)).unwrap())
+            Arc::get_mut(nodes.current.get_mut(&("local".into(), false)).unwrap())
                 .unwrap()
                 .exited = Some(exited);
         }

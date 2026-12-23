@@ -279,7 +279,12 @@ impl Core {
             };
 
             let local_node = {
-                let existing = core.nodes.lock().get(&("local".into(), false)).cloned();
+                let existing = core
+                    .nodes
+                    .lock()
+                    .current
+                    .get(&("local".into(), false))
+                    .cloned();
                 match existing {
                     Some(node) if node.peer.alive() => node,
                     _ => {
@@ -383,7 +388,7 @@ mod tests {
         let (r, w) = tokio::io::split(desktop);
         let generation = db::id();
         let peer = Peer::spawn(r, w, core.handler(generation.clone()));
-        core.nodes.lock().insert(
+        core.nodes.lock().current.insert(
             ("local".into(), false),
             Arc::new(Node {
                 side_chat: false,

@@ -134,6 +134,7 @@ export const TerminalDockPanel: React.FC<TerminalDockPanelProps> = ({
               >
                 <LazyTerminalTab
                   folder={term.folder}
+                  restoredId={term.restoredId}
                   compact
                   visible={isTermVisible}
                 />

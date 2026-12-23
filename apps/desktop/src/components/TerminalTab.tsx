@@ -4,13 +4,13 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { TAURI_EVENTS, type ProjectFolder, type SubscriptionCli } from "@marisa/shared";
-import { invokeCmd, isWebHostRuntime, listenEvent } from "../lib/tauri";
+import { invokeCmd, isTauriRuntime, isWebHostRuntime, listenEvent } from "../lib/tauri";
 import { subscribeWebTerminalError } from "../lib/webClient";
 import { canReadClipboard, copyMenuItem, offerContextMenu, readClipboardText, type ContextMenuItem } from "../lib/contextMenu";
 
 type TerminalTabProps =
-  | { folder: ProjectFolder; subscription?: never; compact?: boolean; visible?: boolean }
-  | { subscription: SubscriptionCli; folder?: never; compact?: boolean; visible?: boolean };
+  | { folder: ProjectFolder; subscription?: never; compact?: boolean; visible?: boolean; restoredId?: string }
+  | { subscription: SubscriptionCli; folder?: never; compact?: boolean; visible?: boolean; restoredId?: string };
 
 function getTerminalTheme() {
   const isDark =
@@ -34,6 +34,7 @@ function getTerminalTheme() {
 const TerminalTab: React.FC<TerminalTabProps> = ({
   folder,
   subscription,
+  restoredId,
   compact = false,
   visible = true,
 }) => {
@@ -57,7 +58,17 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
     let closed = false;
     let disposed = false;
     const unlisteners: Array<() => void> = [];
-    const pendingOutputById = new Map<string, string[]>();
+    const pendingOutputById = new Map<string, { data: string; sequence?: number }[]>();
+    let syncGeneration = 0;
+    let syncing = false;
+    let lastSequence = 0;
+    const append = ({ data, sequence }: { data: string; sequence?: number }) => {
+      if (sequence !== undefined) {
+        if (sequence <= lastSequence) return;
+        lastSequence = sequence;
+      }
+      term.write(data);
+    };
     const pendingCloseById = new Map<string, number | null>();
 
     const term = new Terminal({
@@ -168,12 +179,12 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
         await registerListener(
           listenEvent(TAURI_EVENTS.TERMINAL_OUTPUT, (evt) => {
             if (disposed) return;
-            if (terminalId === null) {
+            if (terminalId === null || (syncing && terminalId === evt.terminalId)) {
               const buf = pendingOutputById.get(evt.terminalId) ?? [];
-              buf.push(evt.data);
+              buf.push(evt);
               pendingOutputById.set(evt.terminalId, buf);
             } else if (evt.terminalId === terminalId) {
-              term.write(evt.data);
+              append(evt);
             }
           })
         );
@@ -199,12 +210,46 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
 
         if (disposed) return;
 
+        if (isTauriRuntime()) {
+          await registerListener(listenEvent(TAURI_EVENTS.DAEMON_SYNC, ({ terminals }) => {
+            const id = terminalId;
+            if (disposed || closed || !id) return;
+            if (!terminals.includes(id)) {
+              closed = true;
+              setTerminalClosed(true);
+              setStatusText("已断开");
+              return;
+            }
+            // Queue output until the snapshot establishes a new sequence boundary.
+            const generation = ++syncGeneration;
+            syncing = true;
+            void invokeCmd("attach_desktop_terminal", { terminalId: id }).then((snapshot) => {
+              if (disposed || closed || generation !== syncGeneration) return;
+              if (lastSequence >= snapshot.sequence) return;
+              term.reset();
+              append({ data: snapshot.output, sequence: snapshot.sequence });
+            }).catch(() => {}).finally(() => {
+              if (disposed || generation !== syncGeneration) return;
+              syncing = false;
+              for (const chunk of pendingOutputById.get(id) ?? []) append(chunk);
+              pendingOutputById.delete(id);
+            });
+          }));
+        }
+        if (disposed) return;
         const size = { cols: term.cols || 80, rows: term.rows || 24 };
-        const info = subscription
+        let restored = restoredId && reconnectNonce === 0
+          ? await invokeCmd("attach_desktop_terminal", { terminalId: restoredId })
+          : null;
+        const info = restored?.info ?? (subscription
           ? await invokeCmd("open_subscription_terminal", { provider: subscription, ...size })
-          : await invokeCmd("open_terminal", { folderId: folder.id, ...size });
+          : await invokeCmd("open_terminal", { folderId: folder.id, ...size }));
+        const opened = !restored;
+        if (opened && isTauriRuntime()) {
+          restored = await invokeCmd("attach_desktop_terminal", { terminalId: info.id }).catch(() => null);
+        }
         if (disposed) {
-          void invokeCmd("close_terminal", { terminalId: info.id }).catch(() => {});
+          if (opened) void invokeCmd("close_terminal", { terminalId: info.id }).catch(() => {});
           return;
         }
         terminalId = info.id;
@@ -212,9 +257,13 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
           `${info.locationType === "ssh" ? "SSH" : "local"} · ${info.cwd}`
         );
 
+        if (restored) {
+          append({ data: restored.output, sequence: restored.sequence });
+          syncFit();
+        }
         const earlyOut = pendingOutputById.get(info.id);
         if (earlyOut) {
-          for (const chunk of earlyOut) term.write(chunk);
+          for (const chunk of earlyOut) append(chunk);
         }
         pendingOutputById.clear();
 
@@ -264,6 +313,7 @@ const TerminalTab: React.FC<TerminalTabProps> = ({
     folder?.sshServerId,
     folder?.path,
     subscription,
+    restoredId,
     compact,
     reconnectNonce,
   ]);

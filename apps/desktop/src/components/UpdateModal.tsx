@@ -15,16 +15,8 @@ import type { UpdateState } from "@marisa/shared";
 import { LightweightMarkdown } from "../lib/markdown";
 import { formatBytes, installActionLabel } from "./UpdateBanner";
 
-export interface BlockedActiveWorkState {
-  count: number;
-  tagName: string;
-  sha256: string | null;
-}
-
 interface UpdateModalProps {
   updateState: UpdateState;
-  activeSessionCount: number;
-  blockedActiveWork: BlockedActiveWorkState | null;
   blockedByOtherInstance: boolean;
   onClose: () => void;
   onCheckForUpdates: () => Promise<void>;
@@ -32,7 +24,6 @@ interface UpdateModalProps {
   onDownloadAndInstall: () => Promise<void>;
   onCancelDownload: () => Promise<void>;
   onInstall: (options?: {
-    force?: boolean;
     expectedTag?: string;
     expectedSha256?: string;
   }) => Promise<void>;
@@ -59,8 +50,6 @@ function shortHash(hash: string): string {
 
 export const UpdateModal: React.FC<UpdateModalProps> = ({
   updateState,
-  activeSessionCount,
-  blockedActiveWork,
   blockedByOtherInstance,
   onClose,
   onCheckForUpdates,
@@ -80,15 +69,6 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     canAutoInstall,
     error,
   } = updateState;
-
-  const confirmedActiveWorkCount =
-    blockedActiveWork &&
-    release &&
-    blockedActiveWork.tagName === release.tagName &&
-    (blockedActiveWork.sha256 ?? "").toLowerCase() ===
-      (release.asset?.sha256 ?? "").toLowerCase()
-      ? blockedActiveWork.count
-      : null;
 
   const percent =
     progress?.percent !== null && progress?.percent !== undefined
@@ -268,20 +248,6 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             </div>
           )}
 
-          {!blockedByOtherInstance &&
-            (activeSessionCount > 0 ||
-              (confirmedActiveWorkCount !== null && confirmedActiveWorkCount > 0)) &&
-            release &&
-            canAutoInstall &&
-            (status === "available" || status === "ready") && (
-              <div className="flex items-center gap-2 rounded-[9px] bg-[var(--warning-bg)] px-3 py-2 text-[12.5px] text-[var(--warning-text)]">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                <span>
-                  活跃任务：
-                  {confirmedActiveWorkCount ?? activeSessionCount}
-                </span>
-              </div>
-            )}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] px-5 py-3 text-[12.5px]">
@@ -329,34 +295,23 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
             {status === "available" &&
               (canAutoInstall ? (
-                activeSessionCount > 0 ? (
+                <>
                   <button
                     type="button"
                     onClick={() => void onDownloadOnly()}
+                    className="orca-btn-ghost h-8 px-3"
+                  >
+                    仅下载
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void onDownloadAndInstall()}
                     className="orca-btn-primary h-8 px-3.5"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    下载
+                    下载并更新
                   </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => void onDownloadOnly()}
-                      className="orca-btn-ghost h-8 px-3"
-                    >
-                      仅下载
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void onDownloadAndInstall()}
-                      className="orca-btn-primary h-8 px-3.5"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      下载并更新
-                    </button>
-                  </>
-                )
+                </>
               ) : (
                 <button
                   type="button"
@@ -390,10 +345,6 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 type="button"
                 onClick={() =>
                   void onInstall({
-                    force:
-                      !blockedByOtherInstance &&
-                      confirmedActiveWorkCount !== null &&
-                      confirmedActiveWorkCount > 0,
                     expectedTag: release?.tagName,
                     expectedSha256: release?.asset?.sha256 ?? undefined,
                   })
@@ -403,8 +354,6 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 {blockedByOtherInstance
                   ? `重试${installActionLabel(release?.asset?.installKind)}`
-                  : confirmedActiveWorkCount !== null && confirmedActiveWorkCount > 0
-                  ? `终止并${installActionLabel(release?.asset?.installKind)}`
                   : installActionLabel(release?.asset?.installKind)}
               </button>
             )}

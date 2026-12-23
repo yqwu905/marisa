@@ -1660,7 +1660,7 @@ it.each(["folder", "project"] as const)("projects fresh %s Side Chat context and
     if (!project) p.proxyConfig = { llmGatewayUrl: url,
       llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
     p.mainSessionContext = "parent snapshot one";
-    expect(await rt.call("runtime.ping", {})).toMatchObject({ sideChatTools: true, contextUsage: true });
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ sideChatTools: true, contextUsage: true, memoryPlugin: true });
     p.emitContextUpdates = true;
     await expect(rt.call("session.open", { ...p, readOnly: true })).rejects.toThrow("Update Marisa");
     await rt.call("session.open", p);
@@ -2365,7 +2365,7 @@ it("runs OpenViking Pi recall, incremental capture and commit alongside project 
   try {
     const p = openParams("project");
     p.session.model = "anthropic/" + model;
-    expect(await rt.call("runtime.ping", {})).toMatchObject({ openVikingMemory: true });
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ openVikingMemory: true, memoryPlugin: true });
     p.context.memoryIndexContent = "existing project facts";
     p.mcpConfig = { pluginSources: [source] };
     const timestamp = new Date().toISOString();
@@ -2398,7 +2398,8 @@ it("runs OpenViking Pi recall, incremental capture and commit alongside project 
     expect(rt.lines.join("")).not.toContain("memory for ");
     expect(rt.lines.join("")).not.toContain("OV user profile");
 
-    // Side Chat has an independent session. Exiting the sidecar also commits.
+    // Side Chat can use OpenViking on its own. Exiting the sidecar also commits.
+    delete p.context.memoryIndexContent;
     p.session = { ...p.session, id: "side", sessionKind: "side_chat", parentSessionId: "s" };
     p.initialJsonlLines = [];
     const appendParent = (id: string, parentId: string | null) => {
@@ -2413,6 +2414,9 @@ it("runs OpenViking Pi recall, incremental capture and commit alongside project 
       const parentHistoryBytes = i ? appendParent("delta", "initial") : p.parentHistoryBytes;
       await rt.call("session.prompt", { sessionId: "side", text, parentHistoryBytes });
       await vi.waitFor(() => expect(rt.events.filter(e => e.payload.kind === "agent_end")).toHaveLength(3 + i), { timeout: 5000 });
+      expect(JSON.stringify(models[2 + i].system)).not.toMatch(/MEMORY\.md|existing project facts|memory_(list|search|read|write|edit)/);
+      expect(models[2 + i].tools.some(t => t.name.startsWith("memory_"))).toBe(false);
+      expect(models[2 + i].tools.map(t => t.name)).toContain("mcp__openviking__search");
       expect(JSON.stringify(models[2 + i].messages)).toContain(i ? "private parent delta" : "private parent initial");
       expect(JSON.stringify(models[2 + i].messages.at(-1))).toContain("memory for " + text);
     }

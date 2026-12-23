@@ -80,8 +80,8 @@ impl Core {
                 .insert(request_id.clone(), session_id.clone(), stop.clone());
             self.nodes
                 .lock()
-                .get(&(host.clone(), side_chat))
-                .filter(|n| n.generation == gen)
+                .find(gen)
+                .filter(|n| n.side_chat == side_chat)
                 .map(|n| n.peer.closed())
         };
         let _guard = ActiveCallGuard {
@@ -197,8 +197,12 @@ mod tests {
         let peer =
             attach_role_with_timeout(core, host, side_chat, handler, Duration::from_secs(30));
         let mut nodes = core.nodes.lock();
-        let node = nodes.get(&(host.into(), side_chat)).unwrap().clone();
-        nodes.insert(
+        let node = nodes
+            .current
+            .get(&(host.into(), side_chat))
+            .unwrap()
+            .clone();
+        nodes.current.insert(
             (host.into(), side_chat),
             Arc::new(Node {
                 side_chat: node.side_chat,

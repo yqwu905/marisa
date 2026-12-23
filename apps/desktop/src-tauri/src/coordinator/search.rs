@@ -55,6 +55,7 @@ impl Core {
     }
 
     pub fn scoped_memory(&self, p: &Value) -> Result<Value> {
+        crate::plugins::require_memory(&self.root)?;
         let project = field(p, "projectId")?;
         self.db.get(Projects, project)?;
         let (store, id) = match p.get("serverId") {

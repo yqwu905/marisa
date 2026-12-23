@@ -22,7 +22,7 @@ interface RightPanelTriggerBarProps {
   gitDirtyCount: number;
   sideChatCount: number;
   sideChatRunning: boolean;
-  memoryCount: number;
+  memoryCount: number | undefined;
   subagentCount?: number;
   subagentRunning?: boolean;
   onSelectPanel: (panel: RightPanelId) => void;
@@ -103,7 +103,7 @@ export const RightPanelTriggerBar: React.FC<RightPanelTriggerBarProps> = ({
       title: "记忆",
       icon: <BookOpen className="h-3.5 w-3.5 shrink-0" />,
       badge:
-        memoryCount > 0 ? (
+        memoryCount !== undefined && memoryCount > 0 ? (
           <span className="font-mono-code rounded-full bg-[var(--surface-2)] px-1 text-[10px] leading-[15px] text-[var(--fg-3)]">
             {memoryCount}
           </span>
@@ -133,6 +133,7 @@ export const RightPanelTriggerBar: React.FC<RightPanelTriggerBarProps> = ({
       aria-label="右面板工具"
     >
       {items.map((item) => {
+        if (item.id === "memory" && memoryCount === undefined) return null;
         const isActive = open && activePanel === item.id;
         return (
           <button

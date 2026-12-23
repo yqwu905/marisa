@@ -35,7 +35,7 @@ export function installActionLabel(kind?: UpdateInstallKind): string {
   switch (kind) {
     case "windows_nsis":
     case "windows_msi":
-      return "安装并重启";
+      return "安装并重启桌面端";
     case "macos_dmg":
       return "打开安装包";
     case "linux_appimage":

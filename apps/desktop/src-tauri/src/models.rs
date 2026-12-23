@@ -296,6 +296,10 @@ pub struct ProjectTask {
     pub blocked_by: Vec<String>,
     pub folder_ids: Vec<String>,
     pub session_ids: Vec<String>,
+    #[serde(default)]
+    pub mentioned_session_ids: Vec<String>,
+    #[serde(default)]
+    pub updated_session_ids: Vec<String>,
     pub notes: Vec<TaskNote>,
     pub created_at: String,
     pub updated_at: String,
@@ -1333,7 +1337,8 @@ pub struct SessionInitContext {
     pub folders: Vec<ProjectFolder>,
     pub current_folder: Option<ProjectFolder>,
     pub linked_task: Option<ProjectTask>,
-    pub memory_index_content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_index_content: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1557,6 +1562,7 @@ pub enum StateChangeScope {
     Models,
     Skills,
     Mcp,
+    Memory,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -198,6 +198,32 @@ async function test() {
     };
     const input = page.getByPlaceholder("输入消息", { exact: true }).first();
 
+    const grip = page.getByRole("separator", { name: "调整输入框高度" }).first();
+    const inputHeight = () => input.evaluate((el) => el.offsetHeight);
+    const dragGrip = async (dy) => {
+      const { x, y, width, height } = await grip.boundingBox();
+      await page.mouse.move(x + width / 2, y + height / 2);
+      await page.mouse.down();
+      await page.mouse.move(x + width / 2, y + height / 2 + dy, { steps: 4 });
+      await page.mouse.up();
+    };
+    await input.fill("Resize draft");
+    const initialHeight = await inputHeight();
+    await dragGrip(-100);
+    await verify(async () => (await inputHeight()) === initialHeight + 100, "grow composer");
+    await dragGrip(40);
+    await verify(async () => (await inputHeight()) === initialHeight + 60, "shrink composer");
+    assert.equal(await input.inputValue(), "Resize draft");
+    assert.ok(await input.evaluate((el) => document.activeElement === el));
+    await grip.dblclick();
+    await verify(async () => (await inputHeight()) === initialHeight, "reset composer");
+    await grip.press("ArrowUp");
+    await verify(async () => (await inputHeight()) > initialHeight, "resize composer by keyboard");
+    await grip.press("Enter");
+    await verify(async () => (await inputHeight()) === initialHeight, "reset composer by keyboard");
+    assert.equal(await input.inputValue(), "Resize draft");
+    await input.fill("");
+
     const floating = page.getByRole("region", { name: "子 Agent", exact: true });
     await click("切换到拓扑", floating);
     const compactTree = floating.getByRole("region", { name: "协作拓扑" });

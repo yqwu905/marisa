@@ -1317,6 +1317,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         <div className="mx-auto w-full max-w-[780px] rounded-[14px] border border-[var(--border-strong)] bg-[var(--surface)] p-2.5 shadow-[var(--shadow-card)] transition focus-within:border-[var(--fg-3)]">
           <ComposerInput
             ref={composerRef}
+            messagesRef={messagesScrollRef}
             projectId={session.projectId}
             sessionId={session.id}
             preferredFolderId={session.folderId}

@@ -475,6 +475,9 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
                 );
               }
               if (msg.role === "system") {
+                if (msg.isNotice) {
+                  return <div key={msg.id} role="status" className="text-center text-xs text-[var(--fg-3)]">{msg.content}</div>;
+                }
                 return (
                   <div
                     key={msg.id} data-chat-session={activeSideChat?.id} data-chat-message={msg.id}
@@ -593,6 +596,7 @@ export const SideChatPanel: React.FC<SideChatPanelProps> = ({
             tasks={tasks}
             draft={currentDraft}
             onChangeDraft={(next) => onChangeDraft(draftKey, next)}
+            allowCompact={Boolean(activeSideChat)}
             compact
             rows={2}
             disabled={promoting}

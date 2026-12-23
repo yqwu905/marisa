@@ -126,6 +126,15 @@ pub async fn invoke(
         )
         .await
         .map_err(|e| e.0)?),
+        "compact_session" => json!(commands::compact_session(
+            c,
+            arg(args, "sessionId")?,
+            arg(args, "customInstructions")?,
+            arg(args, "expectedSessionKind")?,
+            JsonArgs(args)
+        )
+        .await
+        .map_err(|e| e.0)?),
         "browser_action" => call!(browser_action, "sessionId", "input"),
         "abort_session" => call!(abort_session, "sessionId"),
         "rename_session" => call!(rename_session, "sessionId", "title"),

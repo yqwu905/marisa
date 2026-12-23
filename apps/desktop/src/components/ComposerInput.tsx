@@ -19,6 +19,7 @@ import {
   ImagePlus,
   Loader2,
   MessageSquare,
+  Minimize2,
   RefreshCw,
   Server,
   Sparkles,
@@ -76,6 +77,7 @@ export interface ComposerInputProps {
   onChangeDraft: (next: ComposerDraft) => void;
   allowBtw?: boolean;
   allowRecap?: boolean;
+  allowCompact?: boolean;
   disabled?: boolean;
   compact?: boolean;
   rows?: number;
@@ -126,6 +128,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
       onChangeDraft: updateDraft,
       allowBtw = false,
       allowRecap = false,
+      allowCompact = false,
       disabled = false,
       compact = false,
       rows = 2,
@@ -424,8 +427,9 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
         skills,
         allowBtw: allowBtw && !inSidePrompt,
         allowRecap: allowRecap && !inSidePrompt,
+        allowCompact: allowCompact && !inSidePrompt,
       });
-    }, [trigger, skills, allowBtw, allowRecap, value]);
+    }, [trigger, skills, allowBtw, allowRecap, allowCompact, value]);
 
     const optionCount =
       trigger?.kind === "mention"
@@ -1065,6 +1069,8 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
                               <CornerDownRight className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
                             ) : item.kind === "recap" ? (
                               <RefreshCw className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
+                            ) : item.kind === "compact" ? (
+                              <Minimize2 className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
                             ) : (
                               <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--violet)]" />
                             )}

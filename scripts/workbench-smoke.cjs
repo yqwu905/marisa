@@ -70,7 +70,7 @@ const model = http.createServer(async (req, res) => {
       : undefined;
   const planned = scripted.get(key);
   scripted.delete(key);
-  const choices = planned
+  const choices = Array.isArray(planned)
     ? [
         {
           delta: {
@@ -87,7 +87,7 @@ const model = http.createServer(async (req, res) => {
         { delta: {}, finish_reason: "tool_calls" },
       ]
     : [
-        { delta: { role: "assistant", content: "Offline reply" }, finish_reason: null },
+        { delta: { role: "assistant", content: planned ?? "Offline reply" }, finish_reason: null },
         { delta: {}, finish_reason: "stop" },
       ];
   res.end(
@@ -342,6 +342,16 @@ async function test() {
       )
     );
     await button("查看图片 2", page).first().waitFor();
+    await input.fill("/comp");
+    await page.getByRole("option", { name: "/compact", exact: true }).click();
+    await input.press("End");
+    await page.keyboard.insertText("保留图片检查结果");
+    await input.press("Enter");
+    await page.getByText("当前上下文无需压缩", { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), "");
+    assert.equal(await page.locator("[data-chat-message]").filter({ hasText: "/compact" }).count(), 0);
+    assert.ok(!requests.some((r) => JSON.stringify(r.messages).includes("保留图片检查结果")));
+    console.log("PASS /compact autocomplete and short conversation");
     await page.reload();
     await page.getByText("Smoke main", { exact: true }).first().click();
     await button("查看图片 2", page).first().waitFor();
@@ -920,6 +930,8 @@ async function test() {
     await input.fill("Keep main draft");
     await enter("Side Chat");
     await click("新建 Side Chat");
+    await right.locator('[tabindex="0"][title="Side Chat"]').waitFor();
+    await right.locator("[data-chat-message]").first().waitFor({ state: "hidden" });
     await click("侧聊审批规则: 自动执行");
     await page.getByRole("option", { name: "人工审批" }).click();
     await button("侧聊审批规则: 人工审批").waitFor();
@@ -946,6 +958,9 @@ async function test() {
     const sideId = await right.locator("[data-chat-session]").first().getAttribute("data-chat-session");
     const sideRequest = requests.find((r) => JSON.stringify(r.messages.at(-1)).includes("SideWriteCase"));
     assert.match(JSON.stringify(sideRequest.messages.at(-1)), /Use the side skill fixture/);
+    const systemPrompt = (request) =>
+      request.messages.filter((m) => m.role === "system").map((m) => m.content).join("\n");
+    assert.match(systemPrompt(sideRequest), /This is a separate \/btw conversation/);
     await sideSkill("SideFollowUp");
     const draft = await sideInput.inputValue();
     await click("转为正式对话");
@@ -961,7 +976,8 @@ async function test() {
     );
     const followUp = requests.find((r) => JSON.stringify(r.messages.at(-1)).includes("SideFollowUp"));
     assert.match(JSON.stringify(followUp.messages), /SideWriteCase/);
-    assert.doesNotMatch(JSON.stringify(followUp.messages), /separate \/btw conversation/);
+    assert.match(JSON.stringify(followUp.messages), /End of main conversation history/);
+    assert.doesNotMatch(systemPrompt(followUp), /separate \/btw conversation/);
     await left.getByText("Smoke main", { exact: true }).first().click();
     await verify(async () => (await input.inputValue()) === "Keep main draft");
     console.log("PASS Side Chat skill, approval, write, promotion, drafts and continued history");
@@ -996,6 +1012,32 @@ async function test() {
     assert.ok(requests.some((r) => r.messages.at(-1).role === "tool" &&
       JSON.stringify(r.messages.at(-1)).includes("One file")));
     console.log("PASS /btw user skill picker and Side Chat question");
+
+    // Exceed Pi's 20k-token retained tail with one recent turn.
+    scripted.set("LongSideChatCase", "RetainedSideTail\n\n" + "Review the project notes. ".repeat(3200));
+    await verify(() => button("转为正式对话", right).isEnabled());
+    await sideInput.fill("LongSideChatCase");
+    await sideInput.press("Enter");
+    await right.getByText("RetainedSideTail", { exact: true }).waitFor({ timeout: 18000 });
+    await verify(() => button("转为正式对话", right).isEnabled());
+    const compactAt = requests.length;
+    const history = right.locator("[data-chat-message]");
+    const visibleMessages = await history.count();
+    await sideInput.fill("/compact 保留侧聊结论");
+    await sideInput.press("Enter");
+    await right.getByText("上下文已压缩", { exact: true }).waitFor({ timeout: 18000 });
+    assert.ok(requests.slice(compactAt).some((r) => JSON.stringify(r.messages).includes("保留侧聊结论")));
+    assert.equal(await history.count(), visibleMessages);
+    assert.equal(await history.filter({ hasText: "/compact" }).count(), 0);
+    await sideInput.fill("AfterCompactCase");
+    await sideInput.press("Enter");
+    const resumed = () => requests.find((r) => JSON.stringify(r.messages.at(-1)).includes("AfterCompactCase"));
+    await verify(resumed, "post-compaction follow-up", 18000);
+    const context = JSON.stringify(resumed().messages);
+    assert.ok(context.includes("<summary>"));
+    assert.ok(context.includes("RetainedSideTail"));
+    assert.ok(!context.includes("SideQuestionCase"));
+    console.log("PASS /compact Side Chat summary, retained tail and follow-up");
     assert.deepEqual(errors, []);
   } catch (e) {
     console.error((await page.locator("body").innerText()).slice(-680), errors);

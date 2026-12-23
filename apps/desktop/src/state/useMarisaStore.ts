@@ -208,7 +208,7 @@ export interface MarisaStore {
   folders: ProjectFolder[];
   foldersByProject: Record<string, ProjectFolder[]>;
   tasks: ProjectTask[];
-  memoryFiles: MemoryFileEntry[];
+  memoryFiles: MemoryFileEntry[] | null;
   sessions: AgentSessionRecord[];
   sessionsByProject: Record<string, AgentSessionRecord[]>;
   activeSessionId: string | null;
@@ -396,7 +396,7 @@ export function useMarisaStore(): MarisaStore {
   const [folders, setFolders] = useState<ProjectFolder[]>([]);
   const [foldersByProject, setFoldersByProject] = useState<Record<string, ProjectFolder[]>>({});
   const [tasks, setTasks] = useState<ProjectTask[]>([]);
-  const [memoryFiles, setMemoryFiles] = useState<MemoryFileEntry[]>([]);
+  const [memoryFiles, setMemoryFiles] = useState<MemoryFileEntry[] | null>(null);
   const [sessions, setSessions] = useState<AgentSessionRecord[]>([]);
   const [sessionsByProject, setSessionsByProject] = useState<Record<string, AgentSessionRecord[]>>({});
   const [activeSessionId, setActiveSessionIdState] = useState<string | null>(null);
@@ -581,6 +581,16 @@ export function useMarisaStore(): MarisaStore {
     }
   }, []);
 
+  const memoryRefreshSeq = useRef(0);
+  const refreshMemoryFiles = useCallback(async (projectId: string) => {
+    if (activeProjectRef.current !== projectId) return;
+    const seq = ++memoryRefreshSeq.current;
+    const files = await invokeCmd("list_memory_files", { projectId });
+    if (activeProjectRef.current === projectId && memoryRefreshSeq.current === seq) {
+      setMemoryFiles(files);
+    }
+  }, []);
+
   const refreshProjectData = useCallback(
     async (projectId: string, sharedBatchSeq?: number) => {
       if (activeProjectRef.current !== projectId) {
@@ -598,7 +608,7 @@ export function useMarisaStore(): MarisaStore {
         const [fldsRes, tksRes, memsRes, sessRes] = await Promise.allSettled([
           invokeCmd("list_folders", { projectId }),
           invokeCmd("list_tasks", { projectId }),
-          invokeCmd("list_memory_files", { projectId }),
+          refreshMemoryFiles(projectId),
           invokeCmd("list_sessions", { projectId }).then((sessions) => ({
             sessions,
             resolvedSeq: ++sessionFetchSeqRef.current,
@@ -658,9 +668,7 @@ export function useMarisaStore(): MarisaStore {
           );
         }
 
-        if (memsRes.status === "fulfilled") {
-          setMemoryFiles(memsRes.value);
-        } else {
+        if (memsRes.status === "rejected") {
           errors.push(
             memsRes.reason instanceof Error
               ? memsRes.reason.message
@@ -811,7 +819,7 @@ export function useMarisaStore(): MarisaStore {
         endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
       }
     }
-  }, [scheduleCommitBoundRelease]);
+  }, [refreshMemoryFiles, scheduleCommitBoundRelease]);
 
   const refreshAllProjectsTree = useCallback(
     async (projs: Project[], sharedBatchSeq?: number) => {
@@ -1311,7 +1319,7 @@ export function useMarisaStore(): MarisaStore {
         setFolders([]);
         setFoldersByProject({});
         setTasks([]);
-        setMemoryFiles([]);
+        setMemoryFiles(null);
         sessionsRef.current = [];
         setSessions([]);
         setSessionsByProject({});
@@ -1362,7 +1370,7 @@ export function useMarisaStore(): MarisaStore {
       setProjectDataError(null);
       setFolders([]);
       setTasks([]);
-      setMemoryFiles([]);
+      setMemoryFiles(null);
       setSessions([]);
       setSubagentsByParent({});
       setActiveSessionId(null);
@@ -1377,7 +1385,7 @@ export function useMarisaStore(): MarisaStore {
     setProjectDataError(null);
     setFolders(foldersByProjectRef.current[activeProjectId] ?? []);
     setTasks([]);
-    setMemoryFiles([]);
+    setMemoryFiles(null);
     setSessions(sessionsByProjectRef.current[activeProjectId] ?? []);
     setSubagentsByParent({});
     if (preserveSession) {
@@ -2814,15 +2822,7 @@ export function useMarisaStore(): MarisaStore {
       ),
       register(
         listenEvent(TAURI_EVENTS.MEMORY_UPDATED, (evt) => {
-          const targetProjectId = evt.projectId;
-          if (targetProjectId !== activeProjectRef.current) return;
-          void invokeCmd("list_memory_files", { projectId: targetProjectId }).then(
-            (files) => {
-              if (activeProjectRef.current === targetProjectId) {
-                setMemoryFiles(files);
-              }
-            }
-          );
+          void refreshMemoryFiles(evt.projectId).catch(() => {});
         })
       ),
       register(
@@ -2896,7 +2896,7 @@ export function useMarisaStore(): MarisaStore {
         fn?.();
       }
     };
-  }, [applyUpdateState, loadSessionMessages, loadSessionTokenStats]);
+  }, [applyUpdateState, loadSessionMessages, loadSessionTokenStats, refreshMemoryFiles]);
 
   // Debounced multi-client state synchronization (Desktop <-> Web clients)
   const queueStateSyncRef = useRef<
@@ -2968,7 +2968,7 @@ export function useMarisaStore(): MarisaStore {
             setFolders([]);
             setFoldersByProject({});
             setTasks([]);
-            setMemoryFiles([]);
+            setMemoryFiles(null);
             sessionsRef.current = [];
             setSessions([]);
             setSessionsByProject({});
@@ -3115,7 +3115,12 @@ export function useMarisaStore(): MarisaStore {
         setSkillsRevision((r) => r + 1);
       }
 
-      if (scopes.has("mcp")) {
+      if (scopes.has("memory") && activeProjectRef.current) {
+        void refreshMemoryFiles(activeProjectRef.current).catch(() => {});
+      }
+
+      // The plugin panel shares the MCP revision for cross-client updates.
+      if (scopes.has("mcp") || scopes.has("memory")) {
         setMcpRevision((r) => r + 1);
       }
     };
@@ -3195,6 +3200,7 @@ export function useMarisaStore(): MarisaStore {
     refreshAllInternal,
     refreshAllProjectsTree,
     refreshProjectData,
+    refreshMemoryFiles,
     sweepDeletedProjectsTurnState,
   ]);
 
@@ -3763,24 +3769,18 @@ export function useMarisaStore(): MarisaStore {
     (projectId: string, path: string, content: string) =>
       wrapErr(async () => {
         await invokeCmd("write_memory_file", { projectId, path, content });
-        const files = await invokeCmd("list_memory_files", { projectId });
-        if (activeProjectRef.current === projectId) {
-          setMemoryFiles(files);
-        }
+        await refreshMemoryFiles(projectId);
       }),
-    [wrapErr]
+    [refreshMemoryFiles, wrapErr]
   );
 
   const deleteMemoryFile = useCallback(
     (projectId: string, path: string) =>
       wrapErr(async () => {
         await invokeCmd("delete_memory_file", { projectId, path });
-        const files = await invokeCmd("list_memory_files", { projectId });
-        if (activeProjectRef.current === projectId) {
-          setMemoryFiles(files);
-        }
+        await refreshMemoryFiles(projectId);
       }),
-    [wrapErr]
+    [refreshMemoryFiles, wrapErr]
   );
 
   const createSession = useCallback(

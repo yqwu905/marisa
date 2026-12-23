@@ -4,7 +4,7 @@ use crate::{
     files,
     models::*,
     notifications::{NotificationClick, PendingNotificationClick},
-    plugins::{openviking, PluginsOverview},
+    plugins::{self, openviking, PluginsOverview},
 };
 use anyhow::Context;
 use serde::Serialize;
@@ -215,9 +215,11 @@ pub async fn create_project(c: App<'_>, input: ProjectInput) -> Reply<Project> {
         &c.settings.lock().default_approval_mode,
     )?;
     let id = field(&p, "id")?;
-    if let Err(e) = c.memory.list(id) {
-        c.db.delete(Projects, id)?;
-        return Err(e.into());
+    if plugins::memory_enabled(&c.root) {
+        if let Err(e) = c.memory.list(id) {
+            c.db.delete(Projects, id)?;
+            return Err(e.into());
+        }
     }
     let result: Project = take(p)?;
     c.emit_state_changed(StateChangeScope::Projects, Some(result.id.clone()));
@@ -301,12 +303,19 @@ pub async fn delete_task(c: App<'_>, task_id: String) -> Reply<bool> {
     Ok(result)
 }
 #[tauri::command]
-pub async fn list_memory_files(c: App<'_>, project_id: String) -> Reply<Vec<MemoryFileEntry>> {
+pub async fn list_memory_files(
+    c: App<'_>,
+    project_id: String,
+) -> Reply<Option<Vec<MemoryFileEntry>>> {
     c.db.get(Projects, &project_id)?;
-    Ok(c.memory.list(&project_id)?)
+    if !plugins::memory_enabled(&c.root) {
+        return Ok(None);
+    }
+    Ok(Some(c.memory.list(&project_id)?))
 }
 #[tauri::command]
 pub async fn read_memory_file(c: App<'_>, project_id: String, path: String) -> Reply<String> {
+    plugins::require_memory(&c.root)?;
     c.db.get(Projects, &project_id)?;
     Ok(c.memory
         .read(&project_id, &path)?
@@ -319,6 +328,7 @@ pub async fn write_memory_file(
     path: String,
     content: String,
 ) -> Reply<MemoryFileEntry> {
+    plugins::require_memory(&c.root)?;
     c.db.get(Projects, &project_id)?;
     let e = c.memory.write(&project_id, &path, &content)?;
     c.memory_event(&project_id, &path)?;
@@ -326,6 +336,7 @@ pub async fn write_memory_file(
 }
 #[tauri::command]
 pub async fn delete_memory_file(c: App<'_>, project_id: String, path: String) -> Reply<bool> {
+    plugins::require_memory(&c.root)?;
     c.db.get(Projects, &project_id)?;
     let removed = c.memory.delete(&project_id, &path)?;
     if removed {
@@ -769,6 +780,10 @@ pub async fn set_plugin_enabled(c: App<'_>, id: String, enabled: bool) -> Reply<
         tokio::task::spawn_blocking(move || crate::plugins::set_enabled(&root, &id, enabled))
             .await
             .context("Plugin settings task failed")??;
+    if plugin == plugins::MEMORY_ID {
+        c.emit_state_changed(StateChangeScope::Memory, None);
+        return Ok(result);
+    }
     if plugin != openviking::ID {
         if !enabled {
             c.stop_plugin_channels(&plugin);

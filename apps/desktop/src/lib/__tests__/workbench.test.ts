@@ -88,3 +88,28 @@ it("supports project search and isolated memory in standalone preview and gates 
     invokeCmd("git_operation", { input: { action: "push", folderId: "preview" } })
   ).rejects.toThrow("Web Host");
 });
+
+it("switches Memory independently of OpenViking and restores saved notes", async () => {
+  const [{ id: projectId }] = await invokeCmd("list_projects", {});
+  const id = "builtin:memory";
+  const viking = "builtin:openviking";
+  const note = { projectId, path: "MEMORY.md" };
+  const original = await invokeCmd("read_memory_file", note);
+  expect(original).toContain("# Project Memory");
+  const toggle = (id: string, enabled: boolean) => invokeCmd("set_plugin_enabled", { id, enabled });
+  try {
+    await toggle(viking, true);
+    const { plugins } = await toggle(id, false);
+    expect(plugins.find(p => p.id === viking)?.enabled).toBe(true);
+    expect(plugins.find(p => p.id === id)).toMatchObject({ builtIn: true, enabled: false });
+    expect(await invokeCmd("list_memory_files", { projectId })).toBeNull();
+    await expect(invokeCmd("scoped_memory", { input: { ...note, action: "read" } })).rejects.toThrow("Memory");
+    await expect(invokeCmd("delete_memory_file", note)).rejects.toThrow("Memory");
+    await toggle(viking, false);
+    await expect(invokeCmd("read_memory_file", note)).rejects.toThrow("Memory");
+  } finally {
+    await toggle(id, true);
+    await toggle(viking, false);
+  }
+  expect(await invokeCmd("read_memory_file", note)).toBe(original);
+});

@@ -195,7 +195,11 @@ mod tests {
     fn builtin_needs_no_package_and_does_not_take_over_external_plugins() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        let info = overview(root)?.plugins.pop().unwrap();
+        let info = overview(root)?
+            .plugins
+            .into_iter()
+            .find(|p| p.id == ID)
+            .unwrap();
         assert_eq!(info.id, ID);
         assert!(info.built_in && !info.enabled);
         assert!(!root.join("plugins").exists());
@@ -225,7 +229,7 @@ mod tests {
             r#"{"enabled":["openviking"]}"#,
         )?;
         let info = overview(root)?.plugins;
-        assert_eq!(info.len(), 2);
+        assert_eq!(info.len(), 3);
         assert!(info.iter().any(|p| p.id == ID && !p.enabled));
         let sources = contributions(root, true).mcp_sources;
         assert_eq!(sources.len(), 1);
@@ -242,7 +246,12 @@ mod tests {
         let key = "fixture-$KEY";
         let public = json!(save(root, input(url, Some(key)))?);
         assert_eq!(
-            public["plugins"][0]["openViking"],
+            public["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == ID)
+                .unwrap()["openViking"],
             json!({
                 "url": "https://example.org/team/mcp", "hasApiKey": true
             })

@@ -143,7 +143,7 @@ struct UnconfirmedExit {
 struct Binding {
     owner: Weak<Core>,
     runtime_project_prompt_gen: u64,
-    runtime_global_agents_gen: u64,
+    runtime_global_prompt_gen: u64,
     runtime_skills_gen: Option<u64>,
     runtime_mcp_gen: Option<u64>,
     runtime_web_search_gen: Option<u64>,
@@ -453,7 +453,7 @@ pub struct Core {
     pub skills_settings: Arc<SkillsSettings>,
     pub mcp_settings: Arc<McpSettings>,
     project_prompt_gens: Mutex<HashMap<String, u64>>,
-    runtime_global_agents_gen: AtomicU64,
+    runtime_global_prompt_gen: AtomicU64,
     runtime_skills_gen: AtomicU64,
     runtime_mcp_gen: AtomicU64,
     runtime_web_search_gen: AtomicU64,
@@ -665,7 +665,7 @@ impl Core {
             )),
             skills_settings,
             project_prompt_gens: Mutex::new(HashMap::new()),
-            runtime_global_agents_gen: AtomicU64::new(1),
+            runtime_global_prompt_gen: AtomicU64::new(1),
             runtime_skills_gen: AtomicU64::new(1),
             runtime_mcp_gen: AtomicU64::new(1),
             runtime_web_search_gen: AtomicU64::new(1),
@@ -769,7 +769,7 @@ impl Core {
                 &content,
                 &expected_content,
             )?;
-            core.runtime_global_agents_gen
+            core.runtime_global_prompt_gen
                 .fetch_add(1, Ordering::AcqRel);
             core.retire_stale_extensions();
             Ok(())
@@ -799,7 +799,7 @@ impl Core {
         if binding.runtime_project_prompt_gen != self.project_prompt_gen(&binding.project) {
             return true;
         }
-        binding.runtime_global_agents_gen != self.runtime_global_agents_gen.load(Ordering::Acquire)
+        binding.runtime_global_prompt_gen != self.runtime_global_prompt_gen.load(Ordering::Acquire)
             || binding
                 .runtime_skills_gen
                 .is_some_and(|gen| gen != self.runtime_skills_gen.load(Ordering::Acquire))
@@ -862,6 +862,7 @@ impl Core {
 
     pub fn emit_state_changed(&self, scope: StateChangeScope, project_id: Option<String>) {
         let generation = match scope {
+            StateChangeScope::Memory => Some(&self.runtime_global_prompt_gen),
             StateChangeScope::Skills => Some(&self.runtime_skills_gen),
             StateChangeScope::Mcp => Some(&self.runtime_mcp_gen),
             _ => None,
@@ -2479,7 +2480,7 @@ impl Core {
         let host = field(&s, "nodeHost")?.to_owned();
         let side_chat = s["sessionKind"] == "side_chat";
         let lifecycle = self.lock(format!("node/{host}"));
-        let runtime_global_agents_gen = self.runtime_global_agents_gen.load(Ordering::Acquire);
+        let runtime_global_prompt_gen = self.runtime_global_prompt_gen.load(Ordering::Acquire);
         let runtime_skills_gen =
             (host == "local").then(|| self.runtime_skills_gen.load(Ordering::Acquire));
         let runtime_mcp_gen =
@@ -2637,13 +2638,13 @@ impl Core {
             "session": s,
             "rootSessionId": self.db.root_session_id(id)?,
             "cwd": folder.as_ref().and_then(|f|f["path"].as_str()),
-            "context": {"project":project_record,"servers":self.db.public_servers(project)?,"folders":self.db.list(Folders,Some(project))?,"currentFolder":folder,"linkedTask":task,"memoryIndexContent":self.memory.read(project,"MEMORY.md")?.unwrap_or_default()},
+            "context": {"project":project_record,"servers":self.db.public_servers(project)?,"folders":self.db.list(Folders,Some(project))?,"currentFolder":folder,"linkedTask":task},
             "emitContextUpdates": true,
             "proxyConfig": proxy,
             "customModelGateway": custom_gateway,
             "effectiveModel": model, "effectiveThinkingLevel": thinking,
         });
-        if host == "local" {
+        let memory_enabled = if host == "local" {
             let plugins = crate::plugins::contributions(&self.root, true);
             params["skillsConfig"] = json!(self
                 .skills_settings
@@ -2652,6 +2653,7 @@ impl Core {
                 plugin_sources: plugins.mcp_sources,
                 config_path: Some(self.mcp_settings.path.to_string_lossy().into_owned())
             });
+            plugins.memory_enabled
         } else {
             // The SSH agent cannot read the desktop's Pi profile.
             match global_agents::read(&self.global_agents_path()) {
@@ -2661,6 +2663,11 @@ impl Core {
                 Err(error) => log::warn!("Could not load global AGENTS.md: {error:#}"),
                 _ => {}
             }
+            crate::plugins::memory_enabled(&self.root)
+        };
+        if memory_enabled {
+            params["context"]["memoryIndexContent"] =
+                json!(self.memory.read(project, "MEMORY.md")?.unwrap_or_default());
         }
         let runtime_web_search_gen = {
             let settings = self.settings.lock();
@@ -2709,7 +2716,7 @@ impl Core {
             Binding {
                 owner: Arc::downgrade(self),
                 runtime_project_prompt_gen,
-                runtime_global_agents_gen,
+                runtime_global_prompt_gen,
                 runtime_mcp_gen,
                 runtime_web_search_gen,
                 runtime_skills_gen,
@@ -8110,6 +8117,84 @@ pub(super) mod tests {
         let text = field(&prompt, "text")?;
         assert!(text.starts_with(r#"<skill name="fixture""#));
         assert!(text.ends_with("body\n</skill>\n\nrun it"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_toggle_refreshes_local_and_ssh_sessions_and_preserves_notes() -> Result<()> {
+        use crate::commands::{self, App};
+        use crate::plugins::{openviking, set_enabled, MEMORY_ID};
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let local = remote_child_fixture(&core)?;
+        let project = field(&local, "projectId")?;
+        let folder = core.db.list(Folders, Some(project))?.remove(0);
+        let remote = core.db.session(
+            &json!({"scope":"folder","projectId":project,"folderId":folder["id"]}),
+            None,
+        )?;
+        let local_id = field(&local, "id")?;
+        let remote_id = field(&remote, "id")?;
+        let (_local, mut local_calls) = attach(&core, "local");
+        let (peer, mut remote_calls) = attach(&core, "remote");
+        set_enabled(root.path(), openviking::ID, true)?;
+        core.memory.write(project, "MEMORY.md", "saved notes")?;
+        let read = json!({"projectId":project,"path":"MEMORY.md"});
+        for (enabled, next) in [(true, Some(false)), (false, Some(true)), (true, None)] {
+            core.open(local_id).await?;
+            core.open(remote_id).await?;
+            let local_open = local_calls.try_recv()?.1;
+            let remote_open = remote_calls.try_recv()?.1;
+            for open in [&local_open, &remote_open] {
+                assert_eq!(
+                    open["context"]
+                        .get("memoryIndexContent")
+                        .and_then(Value::as_str),
+                    enabled.then_some("saved notes")
+                );
+                assert_eq!(open.to_string().contains("saved notes"), enabled);
+            }
+            assert_eq!(
+                local_open["mcpConfig"]["pluginSources"][0]["builtinId"],
+                openviking::ID
+            );
+            assert!(remote_open.get("mcpConfig").is_none());
+            assert_eq!(
+                peer.request("host.memory.read", read.clone()).await.is_ok(),
+                enabled
+            );
+            if !enabled {
+                assert!(core
+                    .scoped_memory(&json!({"projectId":project, "serverId":"remote",
+                    "action":"write","path":"blocked.md","content":"blocked"}))
+                    .is_err());
+                assert!(!root.path().join("servers/remote/memory").exists());
+                assert!(commands::list_memory_files(App(&core), project.into())
+                    .await
+                    .map_err(|e| e.0)?
+                    .is_none());
+                assert!(commands::delete_memory_file(
+                    App(&core),
+                    project.into(),
+                    "MEMORY.md".into()
+                )
+                .await
+                .is_err());
+            }
+            let Some(next) = next else { break };
+            commands::set_plugin_enabled(App(&core), MEMORY_ID.into(), next)
+                .await
+                .map_err(|e| e.0)?;
+            for calls in [&mut local_calls, &mut remote_calls] {
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                        .await?
+                        .context("runtime ended")?
+                        .0,
+                    "session.close"
+                );
+            }
+        }
         Ok(())
     }
 

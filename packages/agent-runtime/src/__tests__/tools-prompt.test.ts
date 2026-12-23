@@ -12,9 +12,9 @@ const guard = guardedTools({
 });
 
 it("routes every tool through its typed host callback and supplies session-owned IDs", async () => {
-  const session = openParams("project").session;
+  const { session, context } = openParams("project");
   const call = vi.fn(async () => ({ reply: true }));
-  const tools = marisaTools({ call } as unknown as HostClient, session, turn, guard);
+  const tools = marisaTools({ call } as unknown as HostClient, session, turn, guard, context);
   const project = { projectId: "p" }, owner = { ...project, sessionId: "s" };
   const fields = { parentTaskId: "t1", blockedBy: ["t2"], folderIds: ["f"] };
   const note = { author: "agent", sessionId: "s", content: "progress" };
@@ -56,13 +56,13 @@ it("routes every tool through its typed host callback and supplies session-owned
   await expect(sessionReadTool.execute("tc", { sessionId: "   " }, undefined, undefined, {} as never)).rejects.toThrow("blank");
   expect(tools.find(t => t.name === "subagent")?.executionMode).toBe("parallel");
   for (const scope of ["folder", "subagent"] as const) {
-    const { session } = openParams(scope);
-    const names = (nodeHost: string) => marisaTools({} as HostClient, { ...session, nodeHost }, turn, guard).map(t => t.name);
+    const { session, context } = openParams(scope);
+    const names = (nodeHost: string) => marisaTools({} as HostClient, { ...session, nodeHost }, turn, guard, context).map(t => t.name);
     expect(names("local")).toEqual([...cases.map(c => c[0]), "server_bash", "subagent", "schedule_task"]);
     expect(names("ssh-1")).toEqual([...cases.map(c => c[0]), "subagent", "schedule_task"]);
     if (scope === "folder") {
       const side = { ...session, sessionKind: "side_chat" as const, parentSessionId: "main", nodeHost: "local" };
-      expect(marisaTools({} as HostClient, side, turn, guard).map(t => t.name)).toEqual(names("local"));
+      expect(marisaTools({} as HostClient, side, turn, guard, context).map(t => t.name)).toEqual(names("local"));
     }
   }
 });
@@ -80,13 +80,26 @@ it("orients every role with linked task, folder info and at most 200 memory line
   }
 });
 
+it.each(["project", "folder", "subagent"] as const)("omits Memory tools and prompt in a %s session when disabled", scope => {
+  const { session, context } = openParams(scope);
+  const names = () => marisaTools({} as HostClient, session, turn, guard, context).map(t => t.name);
+  const enabled = names();
+  expect(enabled.filter(name => name.startsWith("memory_"))).toHaveLength(5);
+  delete context.memoryIndexContent;
+  expect(names()).toEqual(enabled.filter(name => !name.startsWith("memory_")));
+  const prompt = orientation(session, context, "Pi instructions");
+  expect(prompt).not.toContain("MEMORY.md");
+  expect(prompt).toContain("Folders");
+  expect(prompt).toContain("Pi instructions");
+});
+
 it("publishes server_bash in a local session and formats command results for the agent", async () => {
-  const session = openParams("project").session;
+  const { session, context } = openParams("project");
   const base = { nodeHost: "ssh-1", serverName: "build", folderAlias: "source", cwd: "/work",
     truncated: false, timedOut: false, exitCode: 0, output: "", durationMs: 4 };
   const call = vi.fn().mockResolvedValue(base);
   const registerTool = vi.fn();
-  registerTools({ registerTool } as never, marisaTools({ call } as unknown as HostClient, session, turn, guard));
+  registerTools({ registerTool } as never, marisaTools({ call } as unknown as HostClient, session, turn, guard, context));
   const tool = registerTool.mock.calls.find(([t]) => t.name === "server_bash")![0];
   expect(tool.executionMode).toBeUndefined();
   expect(tool.parameters).toMatchObject({

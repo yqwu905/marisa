@@ -14,6 +14,7 @@ use std::{
 };
 
 pub mod openviking;
+pub const MEMORY_ID: &str = "builtin:memory";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +68,7 @@ pub struct PluginsOverview {
 
 #[derive(Default)]
 pub struct Contributions {
+    pub memory_enabled: bool,
     pub skill_dirs: Vec<PathBuf>,
     pub mcp_sources: Vec<PluginMcpSource>,
 }
@@ -128,11 +130,23 @@ fn manifest(directory: &Path, id: &str) -> Result<Manifest> {
     Ok(manifest)
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Settings {
     enabled: BTreeSet<String>,
-    #[serde(default, rename = "openViking")]
+    memory_enabled: bool,
     open_viking: openviking::Config,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: BTreeSet::new(),
+            // Memory was always active before it became a plugin.
+            memory_enabled: true,
+            open_viking: openviking::Config::default(),
+        }
+    }
 }
 
 fn settings(root: &Path) -> Result<Settings> {
@@ -141,6 +155,22 @@ fn settings(root: &Path) -> Result<Settings> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Settings::default()),
         Err(e) => Err(e.into()),
     }
+}
+
+pub fn memory_enabled(root: &Path) -> bool {
+    // SSH sessions and memory commands only need the switch, never MCP credentials.
+    credentials::settings_lock(&root.join("plugin-settings.lock"), false)
+        .and_then(|_lock| settings(root))
+        .map(|settings| settings.memory_enabled)
+        .unwrap_or_else(|error| {
+            log::warn!("Skipping Memory: {error:#}");
+            false
+        })
+}
+
+pub fn require_memory(root: &Path) -> Result<()> {
+    ensure!(memory_enabled(root), "Memory 插件未启用");
+    Ok(())
 }
 
 pub fn contributions(root: &Path, include_mcp: bool) -> Contributions {
@@ -153,9 +183,15 @@ pub fn contributions(root: &Path, include_mcp: bool) -> Contributions {
 fn load_contributions(root: &Path, include_mcp: bool) -> Result<Contributions> {
     let _lock = credentials::settings_lock(&root.join("plugin-settings.lock"), false)?;
     let directory = directory(root)?;
-    let mut result = Contributions::default();
     let settings = settings(root)?;
+    let mut result = Contributions {
+        memory_enabled: settings.memory_enabled,
+        ..Contributions::default()
+    };
     for id in settings.enabled {
+        if id == MEMORY_ID {
+            continue;
+        }
         if id == openviking::ID {
             // Skill discovery alone does not require the saved API key.
             if !include_mcp {
@@ -209,6 +245,7 @@ fn overview_with(root: &Path, settings: &Settings) -> Result<PluginsOverview> {
         Err(e) => return Err(e.into()),
     }
     ids.remove(openviking::ID);
+    ids.remove(MEMORY_ID);
     let plugins = ids
         .into_iter()
         .map(|id| {
@@ -242,9 +279,24 @@ fn overview_with(root: &Path, settings: &Settings) -> Result<PluginsOverview> {
                 },
             }
         })
-        .chain([settings
-            .open_viking
-            .info(settings.enabled.contains(openviking::ID))])
+        .chain([
+            PluginInfo {
+                id: MEMORY_ID.into(),
+                name: "Memory".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                description: String::new(),
+                built_in: true,
+                enabled: settings.memory_enabled,
+                skills: false,
+                server_names: vec![],
+                im_channels: vec![],
+                error: None,
+                open_viking: None,
+            },
+            settings
+                .open_viking
+                .info(settings.enabled.contains(openviking::ID)),
+        ])
         .collect();
     Ok(PluginsOverview { directory, plugins })
 }
@@ -268,7 +320,9 @@ pub fn overview(root: &Path) -> Result<PluginsOverview> {
 pub fn set_enabled(root: &Path, id: &str, enabled: bool) -> Result<PluginsOverview> {
     let _lock = credentials::settings_lock(&root.join("plugin-settings.lock"), true)?;
     let mut settings = settings(root)?;
-    if enabled {
+    if id == MEMORY_ID {
+        settings.memory_enabled = enabled;
+    } else if enabled {
         if id == openviking::ID {
             settings.open_viking.source(root)?;
         } else {
@@ -295,6 +349,38 @@ mod tests {
     use super::*;
     use crate::{models::SkillSourceKind, skills_settings::SkillsSettings};
     use serde_json::json;
+
+    #[test]
+    fn memory_is_on_for_legacy_settings_and_independent_of_openviking() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let check = |memory: bool, viking: bool| -> Result<()> {
+            let info = overview(root)?.plugins;
+            let builtin = |id: &str| info.iter().find(|p| p.id == id && p.built_in).unwrap();
+            assert_eq!(builtin(MEMORY_ID).enabled, memory);
+            assert_eq!(builtin(openviking::ID).enabled, viking);
+            assert_eq!(memory_enabled(root), memory);
+            let local = contributions(root, true);
+            assert_eq!(local.memory_enabled, memory);
+            assert_eq!(local.mcp_sources.len(), usize::from(viking));
+            assert!(local.skill_dirs.is_empty());
+            Ok(())
+        };
+        check(true, false)?;
+        fs::write(
+            root.join("plugin-settings.json"),
+            r#"{"enabled":["builtin:openviking"]}"#,
+        )?;
+        check(true, true)?;
+        set_enabled(root, MEMORY_ID, false)?;
+        check(false, true)?;
+        set_enabled(root, openviking::ID, false)?;
+        check(false, false)?;
+        set_enabled(root, MEMORY_ID, true)?;
+        check(true, false)?;
+        assert!(!root.join("plugins").exists());
+        Ok(())
+    }
 
     #[test]
     fn invalid_packages_are_isolated_and_settings_survive_reopen() -> Result<()> {

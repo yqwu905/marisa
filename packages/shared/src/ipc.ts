@@ -237,7 +237,8 @@ export interface TauriCommandMap {
   delete_task: { args: { taskId: string }; result: boolean };
 
   // Project Memory
-  list_memory_files: { args: { projectId: string }; result: MemoryFileEntry[] };
+  /** null while Memory is disabled, [] for an enabled but empty project. */
+  list_memory_files: { args: { projectId: string }; result: MemoryFileEntry[] | null };
   read_memory_file: { args: { projectId: string; path: string }; result: string };
   write_memory_file: {
     args: { projectId: string; path: string; content: string };

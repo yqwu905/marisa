@@ -937,6 +937,7 @@ export type StateChangeScope =
   | "settings"
   | "models"
   | "skills"
+  | "memory"
   | "mcp";
 
 export interface StateChangedEvent {

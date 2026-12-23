@@ -557,8 +557,22 @@ async function test() {
         .map((m) => JSON.stringify(m.content))
         .join("\n");
     };
+    const systemPrompt = ({ messages }) => {
+      const instructions = messages.filter(m => m.role === "system" || m.role === "developer");
+      assert.ok(instructions.length, "missing model instructions");
+      return JSON.stringify(instructions);
+    };
+    const checkMemory = (active) => {
+      const request = requests.at(-1);
+      const prompt = systemPrompt(request);
+      assert.equal(prompt.includes("MEMORY.md"), active);
+      if (!active) assert.doesNotMatch(prompt, /memory_(list|search|read|write|edit)/);
+      assert.equal(request.tools.filter(t => t.function.name.startsWith("memory_")).length, active ? 5 : 0);
+    };
     await enter("插件");
+    const memory = field("启用 Memory");
     const enabled = field("启用 OpenViking");
+    assert.equal(await memory.isChecked(), true);
     assert.equal(await enabled.isChecked(), false);
     assert.equal(await field("服务地址").inputValue(), "http://127.0.0.1:1933/mcp");
     await field("服务地址").fill("http://127.0.0.1:" + port);
@@ -575,10 +589,18 @@ async function test() {
     ]);
     assert.ok(read.includes("Fixture content from viking://resources/check.md"));
     assert.ok(JSON.stringify(requests.at(-1).messages).includes("Viking recall fixture"));
+    checkMemory(true);
+    await enter("插件");
+    await memory.click();
+    await verify(async () => !(await memory.isChecked()));
+    assert.equal(await enabled.isChecked(), true);
+    await close();
+    await button("记忆", toolbar).waitFor({ state: "hidden" });
     const sideRead = await callTools("SideVikingCase", [
       { name: "mcp__openviking__read", args: { uri: "viking://resources/side.md" } },
     ], "/btw ");
     assert.ok(sideRead.includes("Fixture content from viking://resources/side.md"));
+    checkMemory(false);
     for (const prompt of ["OpenVikingCase", "SideVikingCase"]) {
       assert.ok(vikingCalls.some(c => c.path.endsWith("/search/search") && c.input.query.includes(prompt)));
       await verify(() => vikingCalls.some(c => c.path.endsWith("/messages/batch") && JSON.stringify(c.input).includes(prompt)), "capture " + prompt);
@@ -596,6 +618,7 @@ async function test() {
       { name: "web_fetch", args: { url: "http://1.1.1.1/fixture" } },
     ]);
     assert.match(fetchResult, /Marisa sample/);
+    checkMemory(false);
     assert.ok(!requests.at(-1).tools.some((t) => t.function.name.startsWith("mcp__openviking__")));
     assert.ok(!vikingCalls.some(c => JSON.stringify(c.input).includes("FetchCase")));
     await verify(() => vikingCalls.some(c => c.path.endsWith("/commit")), "OpenViking commit");
@@ -652,6 +675,12 @@ async function test() {
     await close();
     console.log("PASS Side Chat updates without inherited mentions and navigation");
 
+    await enter("插件");
+    await memory.click();
+    await verify(() => memory.isChecked());
+    assert.equal(await enabled.isChecked(), false);
+    await close();
+    await button("记忆", toolbar).waitFor();
     const artifact = await callTools("ArtifactCase", [
       {
         name: "artifact",
@@ -664,6 +693,8 @@ async function test() {
       },
     ]);
     assert.match(artifact, /Model artifact/);
+    checkMemory(true);
+    console.log("PASS independent Memory and OpenViking switches, model prompts and tools");
     await page
       .getByRole("button", { name: /Model artifact/ })
       .first()
@@ -1007,8 +1038,6 @@ async function test() {
     const sideId = await right.locator("[data-chat-session]").first().getAttribute("data-chat-session");
     const sideRequest = requests.find((r) => JSON.stringify(r.messages.at(-1)).includes("SideWriteCase"));
     assert.match(JSON.stringify(sideRequest.messages.at(-1)), /Use the side skill fixture/);
-    const systemPrompt = (request) =>
-      request.messages.filter((m) => m.role === "system").map((m) => m.content).join("\n");
     assert.match(systemPrompt(sideRequest), /This is a separate \/btw conversation/);
     await sideSkill("SideFollowUp");
     const draft = await sideInput.inputValue();

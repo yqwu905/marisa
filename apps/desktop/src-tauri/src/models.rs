@@ -1337,7 +1337,8 @@ pub struct SessionInitContext {
     pub folders: Vec<ProjectFolder>,
     pub current_folder: Option<ProjectFolder>,
     pub linked_task: Option<ProjectTask>,
-    pub memory_index_content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_index_content: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1561,6 +1562,7 @@ pub enum StateChangeScope {
     Models,
     Skills,
     Mcp,
+    Memory,
 }
 
 #[derive(Serialize, Deserialize)]

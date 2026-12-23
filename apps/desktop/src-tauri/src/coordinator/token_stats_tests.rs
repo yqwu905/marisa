@@ -49,7 +49,7 @@ fn session(
         Binding {
             owner: Weak::new(),
             runtime_project_prompt_gen: 0,
-            runtime_global_agents_gen: 1,
+            runtime_global_prompt_gen: 1,
             runtime_skills_gen: Some(1),
             runtime_mcp_gen: Some(1),
             runtime_web_search_gen: None,

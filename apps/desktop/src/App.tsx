@@ -870,7 +870,7 @@ export const App: React.FC = () => {
       serverStatusById.get(targetFolder.sshServerId) === "connected");
 
   const showRightDrawer = shouldShowRightPanel(
-    rightPanelState.open,
+    rightPanelState.open && (rightPanelState.panel !== "memory" || store.memoryFiles !== null),
     Boolean(activeProject),
     activeTabId
   );
@@ -1757,7 +1757,7 @@ export const App: React.FC = () => {
               }
               sideChatCount={activeSideChats.length}
               sideChatRunning={sideChatRunning}
-              memoryCount={store.memoryFiles.length}
+              memoryCount={store.memoryFiles?.length}
               subagentCount={panelSubagents.length}
               subagentRunning={subagentRunning}
               onSelectPanel={handleSelectRightPanel}

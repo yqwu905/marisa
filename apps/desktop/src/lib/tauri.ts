@@ -333,6 +333,7 @@ const mockState: {
   >;
   globalAgentsContent: string;
   skillExtraPaths: string[];
+  memoryPlugin: PluginInfo;
   openViking: PluginInfo;
   mcpServers: McpServerEntryConfig[];
 } = {
@@ -374,6 +375,10 @@ const mockState: {
   ],
   globalAgentsContent: "",
   skillExtraPaths: [],
+  memoryPlugin: {
+    id: "builtin:memory", name: "Memory", version: "dev", description: "",
+    builtIn: true, enabled: true, skills: false, serverNames: [], error: null,
+  },
   openViking: {
     id: "builtin:openviking", name: "OpenViking", version: "dev", description: "",
     builtIn: true, enabled: false, skills: false, serverNames: ["openviking"], error: null,
@@ -1623,7 +1628,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         updatedAt: nowIso(),
       };
       mockState.projects.push(proj);
-      mockState.memory[proj.id] = { "MEMORY.md": `# ${proj.name} Memory\n` };
+      if (mockState.memoryPlugin.enabled) mockState.memory[proj.id] = { "MEMORY.md": `# ${proj.name} Memory\n` };
       return proj as TauriCommandMap[K]["result"];
     }
     case "update_project": {
@@ -1805,6 +1810,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       return hits.slice(offset, offset + 50) as TauriCommandMap[K]["result"];
     }
     case "scoped_memory": {
+      if (!mockState.memoryPlugin.enabled) throw new Error("Memory 插件未启用");
       const p = (args as TauriCommandMap["scoped_memory"]["args"]).input;
       const key = p.serverId ? "server/" + p.serverId : p.projectId;
       const memory = (mockState.memory[key] ??= {});
@@ -1852,8 +1858,9 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       throw new Error("请使用桌面应用或 Web Host");
     }
     case "list_memory_files": {
+      if (!mockState.memoryPlugin.enabled) return null as TauriCommandMap[K]["result"];
       const projectId = String(a.projectId);
-      const dir = mockState.memory[projectId] ?? {};
+      const dir = (mockState.memory[projectId] ??= { "MEMORY.md": "# Memory\n" });
       const entries: MemoryFileEntry[] = Object.entries(dir).map(([path, content]) => ({
         path,
         sizeBytes: new TextEncoder().encode(content).length,
@@ -1862,11 +1869,13 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       return entries as TauriCommandMap[K]["result"];
     }
     case "read_memory_file": {
+      if (!mockState.memoryPlugin.enabled) throw new Error("Memory 插件未启用");
       const projectId = String(a.projectId);
       const path = String(a.path);
       return (mockState.memory[projectId]?.[path] ?? "") as TauriCommandMap[K]["result"];
     }
     case "write_memory_file": {
+      if (!mockState.memoryPlugin.enabled) throw new Error("Memory 插件未启用");
       const projectId = String(a.projectId);
       const path = String(a.path);
       const content = String(a.content);
@@ -1880,6 +1889,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       return entry as TauriCommandMap[K]["result"];
     }
     case "delete_memory_file": {
+      if (!mockState.memoryPlugin.enabled) throw new Error("Memory 插件未启用");
       const projectId = String(a.projectId);
       const path = String(a.path);
       if (mockState.memory[projectId]) {
@@ -2736,11 +2746,14 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     case "set_plugin_enabled":
     case "save_openviking":
     case "test_openviking": {
-      const plugin = mockState.openViking;
+      const plugins = [mockState.memoryPlugin, mockState.openViking];
       if (command === "set_plugin_enabled") {
-        if (a.id !== plugin.id) throw new Error("未找到插件");
+        const plugin = plugins.find(p => p.id === a.id);
+        if (!plugin) throw new Error("未找到插件");
         plugin.enabled = Boolean(a.enabled);
+        emitMockEvent(TAURI_EVENTS.STATE_CHANGED, { scope: plugin === mockState.memoryPlugin ? "memory" : "mcp" });
       } else if (command === "save_openviking" || command === "test_openviking") {
+        const plugin = mockState.openViking;
         const { url, apiKey } = a.input as OpenVikingInput;
         const parsed = new URL(url);
         if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
@@ -2755,7 +2768,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         if (command === "test_openviking") return 3 as TauriCommandMap[K]["result"];
         plugin.openViking = { url: endpoint, hasApiKey: apiKey === undefined ? saved.hasApiKey : !!apiKey.trim() };
       }
-      return { directory: "~/.marisa/plugins", plugins: [{ ...plugin }] } as TauriCommandMap[K]["result"];
+      return { directory: "~/.marisa/plugins", plugins: plugins.map(plugin => ({ ...plugin })) } as TauriCommandMap[K]["result"];
     }
     case "get_skills_overview": {
       const overview: SkillsOverview = {

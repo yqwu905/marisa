@@ -49,7 +49,7 @@ fn session(
         Binding {
             owner: Weak::new(),
             runtime_project_prompt_gen: 0,
-            runtime_global_agents_gen: 1,
+            runtime_global_prompt_gen: 1,
             runtime_skills_gen: Some(1),
             runtime_mcp_gen: Some(1),
             runtime_web_search_gen: None,
@@ -532,7 +532,7 @@ fn pending_equal_output_counts_follow_fifo_and_idless_history_keeps_line_keys() 
     append(&core, &s, &entries)?;
     append(&core, &s, &entries)?;
     assert_eq!(core.db.session_token_stats(id(&s))?.total_response_count, 2);
-    core.db.backfill_usage(&core.history)?;
+    core.db.backfill_history(&core.history)?;
     let mut messages = core.history.messages(id(&s))?;
     core.db.enrich_messages(id(&s), &mut messages)?;
     assert_eq!(messages[0].id, "line-1");
@@ -564,7 +564,7 @@ fn idless_usage_deduplicates_replays_by_batch_and_original_line_position() -> Re
         )?;
         assert_eq!(global(&core, json!({}))?.summary.event_count, expected);
     }
-    core.db.backfill_usage(&core.history)?;
+    core.db.backfill_history(&core.history)?;
     let conn = core.db.0.lock();
     let mut stmt = conn.prepare("SELECT id FROM token_usage_events ORDER BY rowid")?;
     let keys = stmt
@@ -702,7 +702,7 @@ fn timing_waits_for_exact_reply_despite_identical_recent_usage() -> Result<()> {
     let mut old = assistant("old", TIME, 10);
     old["message"]["timestamp"] = json!(ts);
     core.history.append(id(&s), &[old.to_string()])?;
-    core.db.backfill_usage(&core.history)?;
+    core.db.backfill_history(&core.history)?;
     let mut new = assistant("new", "2026-01-31T16:10:03.000Z", 10);
     new["message"]["timestamp"] = json!(ts + 3000);
     let mut event = end_params(&s, &new, 200, 80, None);
@@ -954,7 +954,7 @@ fn append_timing_targets_only_the_exact_entry_among_identical_replies() -> Resul
     let mut old = assistant("old", TIME, 10);
     old["message"]["timestamp"] = json!(DateTime::parse_from_rfc3339(TIME)?.timestamp_millis());
     core.history.append(id(&s), &[old.to_string()])?;
-    core.db.backfill_usage(&core.history)?;
+    core.db.backfill_history(&core.history)?;
     let mut other = old.clone();
     other["id"] = json!("other");
     let mut new = old.clone();
@@ -1200,7 +1200,7 @@ fn tool_durations_notify_without_usage_and_survive_replay_and_backfill() -> Resu
     let old = tool(json!(7)).to_string();
     core.history.append(id(&sub), &[old.clone(), old])?;
     for _ in 0..2 {
-        core.db.backfill_usage(&core.history)?;
+        core.db.backfill_history(&core.history)?;
         assert_eq!(core.db.session_token_stats(id(&sub))?.tool_duration_ms, 27);
     }
     let mut capped = tool(json!(1e40));
@@ -2365,7 +2365,7 @@ async fn config_reply_does_not_overwrite_newer_live_context_arriving_before_resu
         let (dr, dw) = tokio::io::split(desktop);
         let generation = db::id();
         let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-        core.nodes.lock().insert(
+        core.nodes.lock().current.insert(
             ("local".into(), false),
             Arc::new(Node {
                 side_chat: false,
@@ -2651,7 +2651,7 @@ async fn delayed_stats_read_cannot_overwrite_live_snapshot_after_config_reconcil
     let (dr, dw) = tokio::io::split(desktop);
     let generation = db::id();
     let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-    core.nodes.lock().insert(
+    core.nodes.lock().current.insert(
         ("local".into(), false),
         Arc::new(Node {
             side_chat: false,
@@ -2811,7 +2811,7 @@ async fn unsequenced_old_model_event_in_flight_does_not_suppress_new_model_confi
     let (dr, dw) = tokio::io::split(desktop);
     let generation = db::id();
     let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-    core.nodes.lock().insert(
+    core.nodes.lock().current.insert(
         ("local".into(), false),
         Arc::new(Node {
             side_chat: false,
@@ -2955,7 +2955,7 @@ async fn stats_reads_around_model_commit_cannot_displace_live_snapshot() -> Resu
     let (dr, dw) = tokio::io::split(desktop);
     let generation = db::id();
     let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-    core.nodes.lock().insert(
+    core.nodes.lock().current.insert(
         ("local".into(), false),
         Arc::new(Node {
             side_chat: false,
@@ -3135,7 +3135,7 @@ async fn config_reconciliation_preserves_newer_history_cursor() -> Result<()> {
         let (dr, dw) = tokio::io::split(desktop);
         let generation = db::id();
         let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-        core.nodes.lock().insert(
+        core.nodes.lock().current.insert(
             ("local".into(), false),
             Arc::new(Node {
                 side_chat: false,
@@ -3323,7 +3323,7 @@ async fn unsequenced_same_model_events_follow_rpc_receive_order() -> Result<()> 
         let (dr, dw) = tokio::io::split(desktop);
         let generation = db::id();
         let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-        core.nodes.lock().insert(
+        core.nodes.lock().current.insert(
             ("local".into(), false),
             Arc::new(Node {
                 side_chat: false,
@@ -6703,7 +6703,7 @@ async fn legacy_reopen_uses_reported_default_model_and_rejects_delayed_old_model
     let (dr, dw) = tokio::io::split(desktop);
     let generation = db::id();
     let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-    core.nodes.lock().insert(
+    core.nodes.lock().current.insert(
         ("local".into(), false),
         Arc::new(Node {
             side_chat: false,

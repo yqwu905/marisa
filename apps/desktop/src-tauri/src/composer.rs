@@ -1290,19 +1290,36 @@ struct ReferenceComment {
     refs: Vec<PromptReference>,
 }
 
-pub(crate) fn compact_prompt_text(text: &str) -> String {
+fn skill_wire_block(text: &str) -> Option<(&str, &str)> {
     static SKILL: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r#"\A<skill name="([^"\r\n]+)" location="[^"\r\n]+">\r?\nReferences are relative to "#,
         )
         .expect("valid skill header pattern")
     });
+    let name = SKILL.captures(text)?.get(1)?.as_str();
+    Some((name, wire_suffix(text, "</skill>")?))
+}
+
+pub(crate) fn mentioned_task_ids(text: &str) -> impl Iterator<Item = String> {
+    let remaining = skill_wire_block(text)
+        .map(|(_, suffix)| &suffix[wire_separator_len(suffix)..])
+        .unwrap_or(text);
+    reference_wire_block(remaining)
+        .map(|(manifest, _)| manifest.refs)
+        .unwrap_or_default()
+        .into_iter()
+        .take(REFERENCE_LIMIT)
+        .filter_map(|reference| match reference {
+            PromptReference::Task { task_id, .. } => Some(task_id),
+            _ => None,
+        })
+}
+
+pub(crate) fn compact_prompt_text(text: &str) -> String {
     let mut prefix = String::new();
     let mut remaining = text;
-    if let Some((name, suffix)) = SKILL
-        .captures(text)
-        .and_then(|header| Some((header.get(1)?.as_str(), wire_suffix(text, "</skill>")?)))
-    {
+    if let Some((name, suffix)) = skill_wire_block(text) {
         prefix = format!("[/{}]", compact_label(name));
         let (separator, tail) = suffix.split_at(wire_separator_len(suffix));
         prefix.push_str(separator);
@@ -1656,6 +1673,10 @@ mod tests {
             .expand_prompt(&session, text, &references, None)
             .await?;
         assert_eq!(expanded.title_source, text);
+        assert_eq!(
+            mentioned_task_ids(&expanded.text).collect::<Vec<_>>(),
+            [task_id]
+        );
         assert!(expanded
             .text
             .starts_with("<skill name=\"review\" location=\""));

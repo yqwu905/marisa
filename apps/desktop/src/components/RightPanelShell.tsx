@@ -132,7 +132,7 @@ interface RightPanelShellProps {
   onOpenFullTasksBoard: () => void;
 
   // Memory
-  memoryFiles: MemoryFileEntry[];
+  memoryFiles: MemoryFileEntry[] | null;
 
   // Files
   filesRefreshNonce: number;
@@ -700,7 +700,7 @@ export const RightPanelShell: React.FC<RightPanelShellProps> = ({
           />
         </div>
 
-        {project && (active("memory") || dirtyMemory) && (
+        {project && memoryFiles && (active("memory") || dirtyMemory) && (
           <div className="pane panel-body" hidden={!active("memory")}>
             <MemoryPanel key={project.id} ctx={ctx} files={memoryFiles} dirtyChanged={setDirtyMemory} />
           </div>

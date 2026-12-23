@@ -903,7 +903,7 @@ mod tests {
                 .boxed()
             }),
         );
-        core.nodes.lock().insert(
+        core.nodes.lock().current.insert(
             ("local".into(), false),
             Arc::new(Node {
                 peer: core_peer,
@@ -1168,7 +1168,7 @@ mod tests {
                 .boxed()
             }),
         );
-        core.nodes.lock().insert(
+        core.nodes.lock().current.insert(
             ("local".into(), false),
             Arc::new(Node {
                 peer: core_peer,
@@ -1193,7 +1193,7 @@ mod tests {
                 runtime_mcp_gen: None,
                 runtime_web_search_gen: None,
                 runtime_project_prompt_gen: 0,
-                runtime_global_agents_gen: 1,
+                runtime_global_prompt_gen: 1,
                 live_messages: LiveMessages::default(),
                 history_digest: HistoryDigest::new(""),
                 opening_history: Weak::new(),

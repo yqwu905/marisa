@@ -922,25 +922,7 @@ fn legacy_settings_and_ip_literals() -> Result<()> {
 
 #[test]
 fn web_dispatch_covers_the_registered_desktop_commands() {
-    let handlers = include_str!("../lib.rs")
-        .split_once("tauri::generate_handler![")
-        .unwrap()
-        .1
-        .split_once(']')
-        .unwrap()
-        .0;
-    let registered: BTreeSet<_> = regex::Regex::new(r"commands::(\w+)")
-        .unwrap()
-        .captures_iter(handlers)
-        .map(|c| c[1].to_owned())
-        .collect();
-    let commands: BTreeSet<_> = regex::Regex::new(
-        r"(?s)#\[tauri::command\]\s*(?:#\[allow\([^\]]*\)\]\s*)?pub (?:async )?fn (\w+)",
-    )
-    .unwrap()
-    .captures_iter(include_str!("../commands.rs"))
-    .map(|c| c[1].to_owned())
-    .collect();
+    let registered: BTreeSet<_> = crate::COMMANDS.iter().map(|s| s.to_string()).collect();
     let code = include_str!("dispatch.rs");
     let mut dispatched = BTreeSet::new();
     let arms = regex::Regex::new(r#"(?m)^\s*("[a-z_]+"(?:\s*\|\s*"[a-z_]+")*)\s*=>"#).unwrap();
@@ -950,7 +932,7 @@ fn web_dispatch_covers_the_registered_desktop_commands() {
             dispatched.insert(name[1].to_owned());
         }
     }
-    assert_eq!(registered, commands);
+
     assert_eq!(registered, dispatched);
 }
 

@@ -196,6 +196,14 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
                               ALTER TABLE scheduled_tasks ADD COLUMN cron TEXT;",
             )?;
         }
+        // A task may be created in a session or linked to one without ever
+        // being mentioned or updated there. Track both actions independently.
+        if !tx.column_exists(None, "task_sessions", "mentioned")? {
+            tx.execute_batch(
+                "ALTER TABLE task_sessions ADD COLUMN mentioned INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE task_sessions ADD COLUMN updated INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
         tx.commit()?;
         if let Err(e) = crate::token_usage::init(&c) {
             log::warn!("Could not initialize token usage index: {e:#}");
@@ -394,6 +402,14 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
                 (
                     "sessionIds",
                     "SELECT id FROM sessions WHERE doc->>'linkedTaskId'=?1 OR id IN (SELECT session FROM task_sessions WHERE task=?1) ORDER BY rowid",
+                ),
+                (
+                    "mentionedSessionIds",
+                    "SELECT session FROM task_sessions WHERE task=?1 AND mentioned=1 ORDER BY rowid",
+                ),
+                (
+                    "updatedSessionIds",
+                    "SELECT session FROM task_sessions WHERE task=?1 AND updated=1 ORDER BY rowid",
                 ),
             ] {
                 v[key] = json!(strings(c, sql, id)?);
@@ -920,13 +936,45 @@ CREATE TABLE IF NOT EXISTS side_chat_reply_contexts(
                 "foreign task session"
             );
             tx.execute(
-                "INSERT OR IGNORE INTO task_sessions(task,session) VALUES (?1,?2)",
-                params![t.id, session],
+                "INSERT INTO task_sessions(task,session,updated) VALUES (?1,?2,?3)
+                 ON CONFLICT(task,session) DO UPDATE SET updated=1 WHERE excluded.updated=1",
+                params![t.id, session, existing.is_some()],
             )?;
         }
         let result = Self::read(&tx, Tasks, &t.id)?;
         tx.commit()?;
         Ok(result)
+    }
+    pub(crate) fn index_task_activity(
+        &self,
+        session: &str,
+        entries: &crate::session_store::HistoryEntries,
+    ) -> Result<bool> {
+        if entries.mentioned_tasks.is_empty() && entries.updated_tasks.is_empty() {
+            return Ok(false);
+        }
+        let mut c = self.0.lock();
+        let tx = c.transaction()?;
+        let mut changed = false;
+        for task in &entries.mentioned_tasks {
+            changed |= tx.execute(
+                "INSERT INTO task_sessions(task,session,mentioned)
+                 SELECT t.id,s.id,1 FROM tasks t JOIN sessions s ON s.project=t.project
+                 WHERE t.id=?1 AND s.id=?2
+                 ON CONFLICT(task,session) DO UPDATE SET mentioned=1 WHERE mentioned=0",
+                params![task, session],
+            )? > 0;
+        }
+        // Before the flags were added, successful creates and updates both
+        // wrote the same row. Only upgrade an existing host-recorded relation.
+        for task in &entries.updated_tasks {
+            changed |= tx.execute(
+                "UPDATE task_sessions SET updated=1 WHERE task=?1 AND session=?2 AND updated=0",
+                params![task, session],
+            )? > 0;
+        }
+        tx.commit()?;
+        Ok(changed)
     }
     fn approval_mode(c: &Connection, host: &str, requested: &Value) -> Result<ApprovalMode> {
         let mode: ApprovalMode = serde_json::from_value(requested.clone())?;

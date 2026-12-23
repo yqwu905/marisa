@@ -476,7 +476,7 @@ describe("rightPanel helpers", () => {
   });
 
   it("keeps Git, memory, schedules, artifacts and agents accessible without active runs", () => {
-    const html = renderToStaticMarkup(
+    const render = (memoryCount: number | undefined) => renderToStaticMarkup(
       createElement(RightPanelTriggerBar, {
         open: true,
         activePanel: "artifacts",
@@ -485,10 +485,12 @@ describe("rightPanel helpers", () => {
         gitDirtyCount: 0,
         sideChatCount: 0,
         sideChatRunning: false,
-        memoryCount: 0,
+        memoryCount,
         onSelectPanel: () => {},
       })
     );
+    expect(render(undefined)).not.toContain('aria-label="记忆"');
+    const html = render(0);
     for (const title of ["文件目录", "Git", "记忆", "定时任务", "产物", "子 Agent"]) {
       expect(html).toContain(`aria-label="${title}"`);
     }

@@ -2,6 +2,14 @@
 
 Marisa 在「设置 → 插件」统一管理内置插件和用户安装的目录包。一个插件可提供 Skills、MCP 服务和 IM 通道。启用后，插件向会话提供相应能力。
 
+## 内置 Memory
+
+「设置 → 插件」中的 Memory 和 OpenViking 可以分别开关。Memory 默认开启，OpenViking 默认关闭。只用 OpenViking 时，启用 OpenViking 并关闭 Memory 即可。
+
+Memory 在桌面主机上保存项目和服务器的 Markdown 记忆。开启后，右面板「记忆」可[检索和编辑文件](workbench.md#找回会话和记忆)。本地和 SSH 会话打开时，将项目 `MEMORY.md` 的前 200 行加入系统提示词，并按角色权限提供 `memory_search`、`memory_list`、`memory_read`、`memory_write`、`memory_edit`。
+
+关闭后，右面板隐藏「记忆」，主机停止提供记忆读写。主会话、侧聊和子 Agent 在下一轮移除记忆工具和整个 `MEMORY.md` 提示段。切换时正在执行的轮次会先完成。重新开启后可继续使用已有文件。
+
 ## 内置 OpenViking
 
 Marisa 随应用打包 [OpenViking 官方 Pi 扩展](https://github.com/volcengine/OpenViking/tree/4bd1721df2f5dec9b64b9df5859a9da3e07b7dfa/examples/pi-coding-agent-extension)，默认关闭。启用后，本地会话和侧聊自动召回、捕获并提交上下文。已有用户沿用原开关、地址和密钥。启用前请确认所选服务可以接收对话和工具内容。

@@ -121,37 +121,32 @@ impl Assets {
         })
     }
 
-    pub fn desktop(app: tauri::AppHandle) -> Result<Self> {
-        let url = app
+    pub fn bundled(context: tauri::Context<tauri::Wry>) -> Result<Self> {
+        let url = context
             .config()
             .build
             .dev_url
             .clone()
             .filter(|_| tauri::is_dev());
-        // Tauri dev mode reads individual files from frontendDist. Its bundled
-        // resolver instead falls back to index.html for every unknown path.
-        let from_disk = url.is_some()
-            && matches!(
-                app.config().build.frontend_dist,
-                Some(tauri::utils::config::FrontendDist::Directory(_))
-            );
-        let bundled_paths = (!from_disk).then(|| {
-            app.asset_resolver()
+        let embedded = context.assets;
+        let paths = url.is_none().then(|| {
+            embedded
                 .iter()
                 .map(|(key, _)| key.trim_start_matches('/').to_owned())
-                .collect::<HashSet<_>>()
+                .collect()
         });
         let mut assets = Self::new(
             Arc::new(move |path: &str| {
-                let asset = app.asset_resolver().get(path.to_owned())?;
+                let bytes = embedded.get(&path.into())?.into_owned();
+                let mime = tauri::utils::mime_type::MimeType::parse(&bytes, path);
                 Some(Asset {
-                    bytes: Bytes::from(asset.bytes),
-                    mime: asset.mime_type,
+                    bytes: Bytes::from(bytes),
+                    mime,
                 })
             }),
             url,
         )?;
-        assets.bundled_paths = bundled_paths;
+        assets.bundled_paths = paths;
         Ok(assets)
     }
 

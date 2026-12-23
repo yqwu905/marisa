@@ -1,5 +1,5 @@
 import { type ToolDefinition, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { AgentSessionRecord } from "@marisa/shared";
+import type { AgentSessionRecord, SessionInitContext } from "@marisa/shared";
 import { Type } from "typebox";
 import type { HostClient } from "../host-client.js";
 
@@ -9,6 +9,7 @@ import { serverBashTool } from "./server-bash.js";
 import { scheduleTaskTool } from "./schedule-task.js";
 import { sessionTools } from "./sessions.js";
 import { subagentTool } from "./subagent.js";
+import { memoryTools } from "./memory.js";
 import { taskTools } from "./tasks.js";
 import { withToolIntent } from "./intent.js";
 
@@ -16,17 +17,12 @@ export function marisaTools(
   host: HostClient,
   session: AgentSessionRecord,
   currentTurn: () => number,
-  guarded: ReturnType<typeof guardedTools>
+  guarded: ReturnType<typeof guardedTools>,
+  context: SessionInitContext
 ): ToolDefinition<any>[] {
   const project = { projectId: session.projectId };
   const empty = Type.Object({}, { additionalProperties: false });
   const str = Type.String();
-  const scope = {
-    serverId: Type.Optional(
-      Type.String({ description: "SSH server ID for shared server memory. Omit for project memory." })
-    ),
-  };
-  const memory = (serverId?: string) => (serverId === undefined ? project : { ...project, serverId });
   const tools = [
     tool(
       "marisa_docs",
@@ -57,42 +53,7 @@ export function marisaTools(
     ),
     ...sessionTools(host, session),
     ...taskTools(host, session),
-    tool(
-      "memory_search",
-      "Search project or SSH server memory by literal text.",
-      Type.Object({ ...scope, query: str }, { additionalProperties: false }),
-      ({ serverId, query }, s) => host.call("host.memory.search", { ...memory(serverId), query }, s)
-    ),
-    tool(
-      "memory_list",
-      "List memory files.",
-      Type.Object(scope, { additionalProperties: false }),
-      ({ serverId }, s) => host.call("host.memory.list", memory(serverId), s)
-    ),
-    tool(
-      "memory_read",
-      "Read a project-relative memory file.",
-      Type.Object({ ...scope, path: str }, { additionalProperties: false }),
-      ({ serverId, path }, s) => host.call("host.memory.read", { ...memory(serverId), path }, s)
-    ),
-    tool(
-      "memory_write",
-      "Write a project-relative memory file.",
-      Type.Object({ ...scope, path: str, content: str }, { additionalProperties: false }),
-      ({ serverId, path, content }, s) =>
-        host.call("host.memory.write", { ...memory(serverId), sessionId: session.id, path, content }, s)
-    ),
-    tool(
-      "memory_edit",
-      "Replace matching text in project memory.",
-      Type.Object({ ...scope, path: str, oldText: str, newText: str }, { additionalProperties: false }),
-      ({ serverId, path, oldText, newText }, s) =>
-        host.call(
-          "host.memory.edit",
-          { ...memory(serverId), sessionId: session.id, path, oldText, newText },
-          s
-        )
-    ),
+    ...(context.memoryIndexContent === undefined ? [] : memoryTools(host, session)),
   ];
   return [
     ...tools,

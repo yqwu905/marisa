@@ -56,7 +56,7 @@ export function orientation(
       (f) =>
         "| " + [f.alias, f.sshServerId ?? "local", f.path, f.description].map(cell).join(" | ") + " |"
     ),
-    "MEMORY.md\n" + memoryIndexContent.split("\n", 200).join("\n"),
+    memoryIndexContent !== undefined && "MEMORY.md\n" + memoryIndexContent.split("\n", 200).join("\n"),
   ]
     .filter(Boolean)
     .join("\n");

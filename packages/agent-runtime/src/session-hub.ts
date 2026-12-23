@@ -164,6 +164,7 @@ export class SessionHub {
         images: true,
         roles: true,
         marisaDocs: true,
+        memoryPlugin: true,
         pluginMcp: mode === "local-sidecar",
         openVikingMemory: mode === "local-sidecar",
         customModels: true,
@@ -511,7 +512,7 @@ export class SessionHub {
       const questions = new Questions();
       const initialTodos = replayFromBranch(entries);
       const inheritedMainContext = replayForkMainContext(manager.getBranch());
-      const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn, guarded)];
+      const tools = [...nativeTools, ...marisaTools(this.host, session, currentTurn, guarded, context)];
       if (canBackground) tools.push(background.control());
       if (!session.parentSessionId) tools.push(imSendTool(this.host, session, guarded));
       tools.push(artifactTool(this.host, session, guarded));

@@ -60,6 +60,9 @@ pub(super) struct BashState {
 }
 
 impl BashState {
+    pub(super) fn running(&self) -> bool {
+        !self.active.is_empty()
+    }
     pub fn cancel_session(&mut self, id: &str, settled: bool) {
         self.receipts.retain(|(session, _, _), _| session != id);
         for active in self
@@ -266,8 +269,10 @@ impl Core {
                 && self
                     .nodes
                     .lock()
-                    .get(&("local".to_owned(), session["sessionKind"] == "side_chat"))
-                    .is_some_and(|node| node.generation == gen && node.peer.alive()),
+                    .find(gen)
+                    .is_some_and(|node| node.remote.is_none()
+                        && node.side_chat == (session["sessionKind"] == "side_chat")
+                        && node.peer.alive()),
             "server_bash is only available from local sessions"
         );
         Ok(())
@@ -535,6 +540,7 @@ impl Core {
                 .and_then(|_guard| {
                     self.nodes
                         .lock()
+                        .current
                         .get(&(target.node_host.clone(), false))
                         .filter(|n| n.peer.alive())
                         .and_then(|n| n.remote.clone())
@@ -713,7 +719,7 @@ mod tests {
         let id = field(&session, "id")?;
         let (_peer, _rx) = crate::coordinator::tests::attach(&core, "local");
         core.open(id).await?;
-        let generation = core.nodes.lock()[&("local".to_owned(), false)]
+        let generation = core.nodes.lock().current[&("local".to_owned(), false)]
             .generation
             .clone();
         let resolve = |mut args: Value| {

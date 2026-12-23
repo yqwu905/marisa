@@ -53,3 +53,13 @@ pub fn native_target() -> (&'static str, &'static str) {
         },
     )
 }
+
+// Packaged daemons pin new work to their staged release. For development
+// builds preserve the existing user-cache override and fallback order.
+pub fn agent_dirs(root: &Path, resources: &Path) -> [PathBuf; 2] {
+    let mut dirs = [root.join("cache/agents"), resources.join("agents")];
+    if resources.join("bundle.json").is_file() {
+        dirs.swap(0, 1);
+    }
+    dirs
+}

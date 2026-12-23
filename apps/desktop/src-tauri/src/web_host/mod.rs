@@ -1,6 +1,6 @@
 pub mod assets;
 mod auth;
-mod dispatch;
+pub(crate) mod dispatch;
 mod net;
 mod server;
 #[cfg(test)]
@@ -8,7 +8,7 @@ mod tests;
 
 use crate::{
     coordinator::Core,
-    models::{InstallUpdateResult, UpdateWebHostConfigInput, WebHostStatus},
+    models::{UpdateWebHostConfigInput, WebHostStatus},
     Events,
 };
 use anyhow::{ensure, Context, Result};
@@ -71,6 +71,7 @@ const LOGIN_WORKERS: usize = 4;
 const LOGIN_WAITERS: usize = 16;
 
 pub struct WebHostManager {
+    pub(crate) calls: tokio::sync::RwLock<()>,
     core: Arc<Core>,
     hub: EventHub,
     assets: assets::Assets,
@@ -98,6 +99,7 @@ impl WebHostManager {
             Err(error) => state.last_error = Some(format!("{error:#}")),
         }
         Arc::new(Self {
+            calls: Default::default(),
             core,
             hub,
             assets,
@@ -319,26 +321,6 @@ impl WebHostManager {
         }
         Ok(())
     }
-    pub async fn install_update(
-        self: &Arc<Self>,
-        force: bool,
-        tag: Option<&str>,
-        sha256: Option<&str>,
-    ) -> Result<InstallUpdateResult> {
-        let mut stopped = false;
-        let result = self
-            .core
-            .install_update(force, tag, sha256, async {
-                stopped = self.shutdown().await;
-                self.core.shutdown_services().await
-            })
-            .await;
-        if stopped && result.is_err() {
-            self.start_if_enabled().await;
-        }
-        result
-    }
-
     pub async fn shutdown(&self) -> bool {
         let mut runtime = self.runtime.lock().await;
         let was_running = runtime.is_some();

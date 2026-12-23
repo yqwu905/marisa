@@ -214,6 +214,8 @@ export interface ProjectTask {
   blockedBy: string[];
   folderIds: string[];
   sessionIds: string[];
+  mentionedSessionIds: string[];
+  updatedSessionIds: string[];
   notes: TaskNote[];
   createdAt: string;
   updatedAt: string;
@@ -791,6 +793,7 @@ export interface TerminalSessionInfo {
 }
 
 export interface TerminalOutputEvent {
+  sequence?: number;
   terminalId: string;
   data: string;
 }
@@ -935,6 +938,7 @@ export type StateChangeScope =
   | "settings"
   | "models"
   | "skills"
+  | "memory"
   | "mcp";
 
 export interface StateChangedEvent {

@@ -2,12 +2,11 @@
 mod macos;
 
 use crate::{
-    coordinator::Core,
     db::{Db, Table::Sessions},
     models::{ApprovalRequest, AskUserQuestionRequest},
 };
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -20,7 +19,7 @@ const CLICKED: &str = "marisa://notification-clicked";
 
 pub type Notify = Arc<dyn Fn(DesktopNotification) + Send + Sync>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DesktopNotificationKind {
     ApprovalRequired,
     QuestionRequired,
@@ -28,7 +27,7 @@ pub enum DesktopNotificationKind {
     SessionFailed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationTarget {
     pub project_id: String,
@@ -57,7 +56,7 @@ impl NotificationTarget {
         )
     }
 
-    fn is_current(&self, db: &Db) -> bool {
+    pub fn is_current(&self, db: &Db) -> bool {
         db.get(Sessions, &self.session_id).is_ok_and(|session| {
             session["scope"] != "subagent" && session["projectId"] == self.project_id
         })
@@ -69,7 +68,7 @@ impl NotificationTarget {
 pub struct NotificationClick {
     id: u64,
     #[serde(flatten)]
-    target: NotificationTarget,
+    pub target: NotificationTarget,
 }
 
 #[derive(Default)]
@@ -91,6 +90,11 @@ impl PendingNotificationClick {
         self.0.lock().take_if(|click| click.id <= id).is_some()
     }
 
+    pub fn current(&self) -> Option<NotificationClick> {
+        self.0.lock().clone()
+    }
+
+    #[cfg(test)]
     pub fn peek(&self, db: &Db) -> Option<NotificationClick> {
         let mut pending = self.0.lock();
         pending.take_if(|click| !click.target.is_current(db));
@@ -98,7 +102,7 @@ impl PendingNotificationClick {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopNotification {
     pub kind: DesktopNotificationKind,
     pub body: String,
@@ -316,23 +320,29 @@ pub fn register_clicks(app: &AppHandle) {
 
 fn dispatch_click(app: &AppHandle, target: NotificationTarget) {
     let handle = app.clone();
-    warn_result(
-        app.run_on_main_thread(move || {
-            if let Some(window) = handle.get_webview_window("main") {
-                warn_result(window.unminimize(), "unminimize main window");
-                warn_result(window.show(), "show main window");
-                warn_result(window.set_focus(), "focus main window");
-            } else {
-                log::warn!("Could not focus notification target: main window missing");
-            }
-            let core = handle.state::<Arc<Core>>();
-            if target.is_current(&core.db) {
-                let click = handle.state::<PendingNotificationClick>().store(target);
-                warn_result(handle.emit(CLICKED, click), "emit notification click");
-            }
-        }),
-        "dispatch notification click",
-    );
+    tauri::async_runtime::spawn(async move {
+        if !handle
+            .state::<crate::daemon::Client>()
+            .valid_target(&target)
+            .await
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let app = handle.clone();
+        warn_result(
+            handle.run_on_main_thread(move || {
+                if let Some(window) = app.get_webview_window("main") {
+                    warn_result(window.unminimize(), "unminimize main window");
+                    warn_result(window.show(), "show main window");
+                    warn_result(window.set_focus(), "focus main window");
+                }
+                let click = app.state::<PendingNotificationClick>().store(target);
+                warn_result(app.emit(CLICKED, click), "emit notification click");
+            }),
+            "dispatch notification click",
+        );
+    });
 }
 
 pub fn clear_attention(window: &tauri::Window) {

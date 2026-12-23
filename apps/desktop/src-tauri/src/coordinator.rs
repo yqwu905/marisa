@@ -143,7 +143,7 @@ struct UnconfirmedExit {
 struct Binding {
     owner: Weak<Core>,
     runtime_project_prompt_gen: u64,
-    runtime_global_agents_gen: u64,
+    runtime_global_prompt_gen: u64,
     runtime_skills_gen: Option<u64>,
     runtime_mcp_gen: Option<u64>,
     runtime_web_search_gen: Option<u64>,
@@ -435,6 +435,29 @@ struct SftpBrowserCache {
 }
 const SSH_BROWSER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
+// A host has one primary and one Side Chat peer per runtime release. Only
+// current peers accept new sessions. Existing bindings route by generation.
+type Peers = HashMap<(String, bool), Arc<Node>>;
+#[derive(Default)]
+struct Nodes {
+    current: Peers,
+    draining: HashMap<String, (String, Arc<Node>)>,
+}
+impl Nodes {
+    fn all(&self) -> impl Iterator<Item = &Arc<Node>> {
+        self.current
+            .values()
+            .chain(self.draining.values().map(|(_, n)| n))
+    }
+    fn find(&self, generation: &str) -> Option<Arc<Node>> {
+        self.all().find(|n| n.generation == generation).cloned()
+    }
+    fn has_host(&self, host: &str) -> bool {
+        self.current.keys().any(|(h, _)| h == host)
+            || self.draining.values().any(|(h, _)| h == host)
+    }
+}
+
 pub struct Core {
     pub db: Db,
     pub memory: Memory,
@@ -453,7 +476,7 @@ pub struct Core {
     pub skills_settings: Arc<SkillsSettings>,
     pub mcp_settings: Arc<McpSettings>,
     project_prompt_gens: Mutex<HashMap<String, u64>>,
-    runtime_global_agents_gen: AtomicU64,
+    runtime_global_prompt_gen: AtomicU64,
     runtime_skills_gen: AtomicU64,
     runtime_mcp_gen: AtomicU64,
     runtime_web_search_gen: AtomicU64,
@@ -465,15 +488,14 @@ pub struct Core {
     notification_gate: Mutex<()>,
     shutting_down_for_update: AtomicBool,
     exiting: AtomicBool,
-    instance_lock: Mutex<std::fs::File>,
     credentials_gate: Mutex<()>,
     ssh_imports: AsyncMutex<()>,
     pub(crate) root: PathBuf,
     pub(crate) composer_paths: PathCache,
-    resources: PathBuf,
+    resources: Mutex<PathBuf>,
     events: Events,
     notify: Option<Notify>,
-    nodes: Mutex<HashMap<(String, bool), Arc<Node>>>,
+    nodes: Mutex<Nodes>,
     unconfirmed_exits: Mutex<HashMap<String, UnconfirmedExit>>,
     sftp_browsers: Mutex<SftpBrowserCache>,
     transport_admission: RwLock<()>,
@@ -647,7 +669,6 @@ impl Core {
         notify: Option<Notify>,
     ) -> Result<Arc<Self>> {
         credentials::private_dir(&root)?;
-        let instance_lock = crate::updater::register_instance(&root, &version)?;
         let settings = match std::fs::read(root.join("settings.json")) {
             Ok(b) => serde_json::from_slice(&b)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => defaults(),
@@ -655,8 +676,8 @@ impl Core {
         };
         let db = Db::open(&root.join("marisa.db"))?;
         let history = SessionStore::new(&root)?;
-        if let Err(e) = db.backfill_usage(&history) {
-            log::warn!("Could not backfill token usage: {e:#}");
+        if let Err(e) = db.backfill_history(&history) {
+            log::warn!("Could not backfill history: {e:#}");
         }
         let skills_settings = Arc::new(SkillsSettings::new(&root));
         Ok(Arc::new(Self {
@@ -665,7 +686,7 @@ impl Core {
             )),
             skills_settings,
             project_prompt_gens: Mutex::new(HashMap::new()),
-            runtime_global_agents_gen: AtomicU64::new(1),
+            runtime_global_prompt_gen: AtomicU64::new(1),
             runtime_skills_gen: AtomicU64::new(1),
             runtime_mcp_gen: AtomicU64::new(1),
             runtime_web_search_gen: AtomicU64::new(1),
@@ -692,11 +713,10 @@ impl Core {
             notification_gate: Default::default(),
             shutting_down_for_update: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
-            instance_lock: Mutex::new(instance_lock),
             credentials_gate: Default::default(),
             ssh_imports: Default::default(),
             root,
-            resources,
+            resources: Mutex::new(resources),
             events,
             notify,
             nodes: Default::default(),
@@ -769,7 +789,7 @@ impl Core {
                 &content,
                 &expected_content,
             )?;
-            core.runtime_global_agents_gen
+            core.runtime_global_prompt_gen
                 .fetch_add(1, Ordering::AcqRel);
             core.retire_stale_extensions();
             Ok(())
@@ -799,7 +819,7 @@ impl Core {
         if binding.runtime_project_prompt_gen != self.project_prompt_gen(&binding.project) {
             return true;
         }
-        binding.runtime_global_agents_gen != self.runtime_global_agents_gen.load(Ordering::Acquire)
+        binding.runtime_global_prompt_gen != self.runtime_global_prompt_gen.load(Ordering::Acquire)
             || binding
                 .runtime_skills_gen
                 .is_some_and(|gen| gen != self.runtime_skills_gen.load(Ordering::Acquire))
@@ -862,6 +882,7 @@ impl Core {
 
     pub fn emit_state_changed(&self, scope: StateChangeScope, project_id: Option<String>) {
         let generation = match scope {
+            StateChangeScope::Memory => Some(&self.runtime_global_prompt_gen),
             StateChangeScope::Skills => Some(&self.runtime_skills_gen),
             StateChangeScope::Mcp => Some(&self.runtime_mcp_gen),
             _ => None,
@@ -986,6 +1007,23 @@ impl Core {
             async move { c.context("desktop closed")?.callback(&g, &method, p).await }.boxed()
         })
     }
+    pub(crate) async fn switch_runtime(&self, resources: PathBuf) -> Result<()> {
+        // Serialize with node creation so an old spawn cannot publish into the
+        // new map. No running process, connection or session is stopped here.
+        let _transport = self.transport_admission.write().await;
+        self.ensure_accepting_work()?;
+        let mut current = self.resources.lock();
+        if *current == resources {
+            return Ok(());
+        }
+        *current = resources;
+        let mut nodes = self.nodes.lock();
+        for ((host, _), node) in std::mem::take(&mut nodes.current) {
+            nodes.draining.insert(node.generation.clone(), (host, node));
+        }
+        Ok(())
+    }
+
     pub async fn node(self: &Arc<Self>, host: &str, force: bool) -> Result<Arc<Node>> {
         self.node_unless_cancelled(host, false, force, &CancellationToken::new())
             .await
@@ -1031,7 +1069,7 @@ impl Core {
         primary: Option<&Node>,
     ) -> Result<Arc<Node>> {
         let key = (host.to_owned(), side_chat);
-        let existing = self.nodes.lock().get(&key).cloned();
+        let existing = self.nodes.lock().current.get(&key).cloned();
         if let Some(n) = existing {
             if n.peer.alive()
                 && !force
@@ -1048,12 +1086,13 @@ impl Core {
             self.stop_peer_and_dependents(host, side_chat, reason)
                 .await?;
         }
+        let resources = self.resources.lock().clone();
         let generation = db::id();
         let handler = self.handler(generation.clone());
         let (peer, remote, remote_channel, exited, supports_session_title, supports_context_usage) =
             if host == "local" {
                 let (peer, exited, caps) =
-                    sidecar::spawn(&self.root, &self.resources, handler, |started_exit| {
+                    sidecar::spawn(&self.root, &resources, handler, |started_exit| {
                         let mut list = self.local_sidecar_exits.lock();
                         list.retain(|rx| !*rx.borrow());
                         list.push(started_exit);
@@ -1087,7 +1126,7 @@ impl Core {
                     &s,
                     secret,
                     &self.root,
-                    &self.resources,
+                    &resources,
                     self.settings.clone(),
                     handler,
                     force,
@@ -1151,7 +1190,7 @@ impl Core {
             }
             return Err(error);
         }
-        self.nodes.lock().insert(key, n.clone());
+        self.nodes.lock().current.insert(key, n.clone());
         self.watch_node_disconnect(host, &n);
         Ok(n)
     }
@@ -1161,8 +1200,6 @@ impl Core {
         host: &str,
         node: &Node,
     ) -> tokio::task::JoinHandle<()> {
-        let side_chat = node.side_chat;
-        let key = (host.to_owned(), side_chat);
         let weak = Arc::downgrade(self);
         let closed = node.peer.closed();
         let gen = node.generation.clone();
@@ -1172,12 +1209,7 @@ impl Core {
             if let Some(c) = weak.upgrade() {
                 let lock = c.lock(format!("node/{h}"));
                 let guard = lock.lock().await;
-                let current = c
-                    .nodes
-                    .lock()
-                    .get(&key)
-                    .filter(|n| n.generation == gen)
-                    .cloned();
+                let current = c.nodes.lock().find(&gen);
                 if let Some(node) = current {
                     if node.exited.is_some() {
                         // A local process has an independent exit signal. Waiting
@@ -1189,9 +1221,7 @@ impl Core {
                             c.finish_node_exit(&exit);
                         }
                     } else {
-                        let _ = c
-                            .stop_peer_and_dependents(&h, side_chat, NodeStop::Disconnected)
-                            .await;
+                        let _ = c.stop_generation(&h, &node, NodeStop::Disconnected).await;
                     }
                 }
             }
@@ -1240,6 +1270,7 @@ impl Core {
                     let remote = self
                         .nodes
                         .lock()
+                        .current
                         .get(&(server_id.to_owned(), false))
                         .filter(|node| node.peer.alive())
                         .and_then(|node| node.remote.clone());
@@ -1350,6 +1381,7 @@ impl Core {
                     let reap = timeout > 0
                         && c.nodes
                             .lock()
+                            .current
                             .get(&("local".into(), side_chat))
                             .is_some_and(|n| {
                                 Arc::strong_count(n) == 1
@@ -1370,9 +1402,59 @@ impl Core {
     }
     async fn stop_node(&self, host: &str, reason: NodeStop) -> Result<()> {
         self.close_sftp_browser(host).await;
+        let mut old: Vec<_> = self
+            .nodes
+            .lock()
+            .draining
+            .values()
+            .filter(|(h, _)| h == host)
+            .map(|(_, n)| n.clone())
+            .collect();
+        old.sort_by_key(|n| !n.side_chat);
+        for node in old {
+            self.stop_exact(host, node, reason).await?;
+        }
+        self.stop_current(host, reason).await
+    }
+
+    async fn stop_current(&self, host: &str, reason: NodeStop) -> Result<()> {
         let side = self.stop_peer(host, true, reason).await;
         let primary = self.stop_peer(host, false, reason).await;
         side.and(primary)
+    }
+
+    async fn stop_generation(&self, host: &str, node: &Node, reason: NodeStop) -> Result<()> {
+        let retired = self.nodes.lock().draining.get(&node.generation).cloned();
+        if let Some((_, old)) = retired {
+            if !old.side_chat {
+                if let Some(remote) = &old.remote {
+                    let side = self
+                        .nodes
+                        .lock()
+                        .draining
+                        .values()
+                        .find(|(_, n)| {
+                            n.side_chat && n.remote.as_ref().is_some_and(|r| Arc::ptr_eq(remote, r))
+                        })
+                        .map(|(_, n)| n.clone());
+                    if let Some(side) = side {
+                        self.stop_exact(host, side, reason).await?;
+                    }
+                }
+            }
+            return self.stop_exact(host, old, reason).await;
+        }
+        if self
+            .nodes
+            .lock()
+            .current
+            .get(&(host.to_owned(), node.side_chat))
+            .is_some_and(|n| n.generation == node.generation)
+        {
+            self.stop_peer_and_dependents(host, node.side_chat, reason)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn stop_peer_and_dependents(
@@ -1382,7 +1464,8 @@ impl Core {
         reason: NodeStop,
     ) -> Result<()> {
         if !side_chat && host != "local" {
-            let stopped = self.stop_node(host, reason).await;
+            self.close_sftp_browser(host).await;
+            let stopped = self.stop_current(host, reason).await;
             if matches!(reason, NodeStop::Disconnected) {
                 let _ = self.server_state(
                     host,
@@ -1397,8 +1480,15 @@ impl Core {
 
     async fn stop_peer(&self, host: &str, side_chat: bool, reason: NodeStop) -> Result<()> {
         let key = (host.to_owned(), side_chat);
-        let n = self.nodes.lock().get(&key).cloned();
+        let n = self.nodes.lock().current.get(&key).cloned();
         if let Some(n) = n {
+            self.stop_exact(host, n, reason).await?;
+        }
+        Ok(())
+    }
+
+    async fn stop_exact(&self, host: &str, n: Arc<Node>, reason: NodeStop) -> Result<()> {
+        {
             let _attempt = self
                 .lock(format!("node-exit/{}", n.generation))
                 .lock_owned()
@@ -1435,9 +1525,13 @@ impl Core {
     // Called under the host lifecycle lock, after this particular process exited.
     fn finish_node_exit(&self, exit: &UnconfirmedExit) {
         let n = &exit.node;
-        self.nodes
-            .lock()
-            .retain(|_, current| current.generation != n.generation);
+        {
+            let mut nodes = self.nodes.lock();
+            nodes
+                .current
+                .retain(|_, current| current.generation != n.generation);
+            nodes.draining.remove(&n.generation);
+        }
         let detail = match exit.reason {
             NodeStop::Requested => None,
             NodeStop::Disconnected if exit.host == "local" => Some("本地 Agent 进程意外退出"),
@@ -1521,7 +1615,7 @@ impl Core {
                 }
             }
         }
-        Box::pin(self.stop_peer_and_dependents(host, n.side_chat, NodeStop::Requested)).await?;
+        Box::pin(self.stop_generation(host, n, NodeStop::Requested)).await?;
         Ok(false)
     }
 
@@ -1727,7 +1821,7 @@ impl Core {
                 ]
                 .iter()
                 .any(|key| old[key] != saved[key]);
-            if invalidate && self.nodes.lock().contains_key(&(id.to_owned(), false)) {
+            if invalidate && self.nodes.lock().has_host(id) {
                 self.stop_node(id, NodeStop::Requested).await?;
                 return Ok(Some(self.server_state(
                     id,
@@ -1868,15 +1962,31 @@ impl Core {
         Ok(permit)
     }
 
+    pub(crate) async fn pause_if_idle(&self) -> Option<UpdateShutdown<'_>> {
+        let _exclusive = self.work_admission.try_write().ok()?;
+        if self.active_work_count() != 0
+            || self.background.lock().running()
+            || self.bash.lock().running()
+            || self.channels.lock().running()
+            || !self.auto_naming_sessions.lock().is_empty()
+        {
+            return None;
+        }
+        Some(self.pause_admission())
+    }
+
+    #[cfg(test)]
     pub(crate) async fn pause_work_for_update(&self) -> UpdateShutdown<'_> {
         // Drain admissions through registration before inspecting sessions and terminals.
         let _exclusive = self.work_admission.write().await;
+        self.pause_admission()
+    }
+    fn pause_admission(&self) -> UpdateShutdown<'_> {
         let stop = self.prompt_expansion_stop.lock();
         self.shutting_down_for_update.store(true, Ordering::SeqCst);
         stop.cancel();
         UpdateShutdown {
             core: self,
-            exclusive_instance: false,
             committed: false,
         }
     }
@@ -1915,7 +2025,7 @@ impl Core {
                 sessions.len() + terminals
             }
             Err(error) => {
-                // Require confirmation when the persisted workload cannot be inspected.
+                // Defer daemon replacement until the persisted workload can be inspected.
                 log::warn!("Could not count persisted sessions before update: {error}");
                 (sessions.len() + terminals).max(1)
             }
@@ -1964,12 +2074,15 @@ impl Core {
                 }
             }
         }
-        let hosts: HashSet<_> = self
-            .nodes
-            .lock()
-            .keys()
-            .map(|(host, _)| host.clone())
-            .collect();
+        let hosts: HashSet<_> = {
+            let nodes = self.nodes.lock();
+            nodes
+                .current
+                .keys()
+                .map(|(host, _)| host.clone())
+                .chain(nodes.draining.values().map(|(host, _)| host.clone()))
+                .collect()
+        };
         for h in hosts {
             let lock = self.lock(format!("node/{h}"));
             let _lifecycle = lock.lock().await;
@@ -2061,7 +2174,15 @@ impl Core {
         };
         let nodes = self.nodes.lock();
         let remote = nodes
+            .current
             .get(&(host.to_owned(), false))
+            .or_else(|| {
+                nodes
+                    .draining
+                    .values()
+                    .find(|(h, n)| h == host && !n.side_chat)
+                    .map(|(_, n)| n)
+            })
             .filter(|n| n.peer.alive())
             .and_then(|n| n.remote.as_ref())
             .filter(|r| !r.closing.is_cancelled())
@@ -2480,7 +2601,7 @@ impl Core {
         let host = field(&s, "nodeHost")?.to_owned();
         let side_chat = s["sessionKind"] == "side_chat";
         let lifecycle = self.lock(format!("node/{host}"));
-        let runtime_global_agents_gen = self.runtime_global_agents_gen.load(Ordering::Acquire);
+        let runtime_global_prompt_gen = self.runtime_global_prompt_gen.load(Ordering::Acquire);
         let runtime_skills_gen =
             (host == "local").then(|| self.runtime_skills_gen.load(Ordering::Acquire));
         let runtime_mcp_gen =
@@ -2488,9 +2609,32 @@ impl Core {
         let mut refresh_turn = turn.cloned();
         let (node, _connected, contents) = loop {
             self.close_archived_binding(id).await?;
-            let node = self
-                .node_unless_cancelled(&host, side_chat, false, stop)
-                .await?;
+            let pinned = self
+                .bound_node(id)
+                .filter(|n| self.nodes.lock().draining.contains_key(&n.generation));
+            let node = if let Some(old) = pinned {
+                let busy = self
+                    .bindings
+                    .lock()
+                    .get(id)
+                    .is_some_and(|b| b.busy || b.retiring || b.closing);
+                if busy || self.background.lock().running_in_session(id) {
+                    old
+                } else {
+                    let _lifecycle = lifecycle.lock().await;
+                    if self.bound_node(id).is_some_and(|n| Arc::ptr_eq(&n, &old))
+                        && self
+                            .close_session_or_retire(&host, &old, id, refresh_turn.as_ref())
+                            .await?
+                    {
+                        self.release(id);
+                    }
+                    continue;
+                }
+            } else {
+                self.node_unless_cancelled(&host, side_chat, false, stop)
+                    .await?
+            };
             let _connected = tokio::select! { biased;
                 _ = stop.cancelled() => bail!("Delegation aborted"),
                 guard = lifecycle.lock() => guard,
@@ -2498,8 +2642,8 @@ impl Core {
             ensure!(
                 self.nodes
                     .lock()
-                    .get(&(host.clone(), side_chat))
-                    .is_some_and(|n| Arc::ptr_eq(n, &node) && n.side_chat == side_chat),
+                    .find(&node.generation)
+                    .is_some_and(|n| Arc::ptr_eq(&n, &node) && n.side_chat == side_chat),
                 "session disconnected"
             );
             let (contents, cached_policy) = {
@@ -2638,13 +2782,13 @@ impl Core {
             "session": s,
             "rootSessionId": self.db.root_session_id(id)?,
             "cwd": folder.as_ref().and_then(|f|f["path"].as_str()),
-            "context": {"project":project_record,"servers":self.db.public_servers(project)?,"folders":self.db.list(Folders,Some(project))?,"currentFolder":folder,"linkedTask":task,"memoryIndexContent":self.memory.read(project,"MEMORY.md")?.unwrap_or_default()},
+            "context": {"project":project_record,"servers":self.db.public_servers(project)?,"folders":self.db.list(Folders,Some(project))?,"currentFolder":folder,"linkedTask":task},
             "emitContextUpdates": true,
             "proxyConfig": proxy,
             "customModelGateway": custom_gateway,
             "effectiveModel": model, "effectiveThinkingLevel": thinking,
         });
-        if host == "local" {
+        let memory_enabled = if host == "local" {
             let plugins = crate::plugins::contributions(&self.root, true);
             params["skillsConfig"] = json!(self
                 .skills_settings
@@ -2653,6 +2797,7 @@ impl Core {
                 plugin_sources: plugins.mcp_sources,
                 config_path: Some(self.mcp_settings.path.to_string_lossy().into_owned())
             });
+            plugins.memory_enabled
         } else {
             // The SSH agent cannot read the desktop's Pi profile.
             match global_agents::read(&self.global_agents_path()) {
@@ -2662,6 +2807,11 @@ impl Core {
                 Err(error) => log::warn!("Could not load global AGENTS.md: {error:#}"),
                 _ => {}
             }
+            crate::plugins::memory_enabled(&self.root)
+        };
+        if memory_enabled {
+            params["context"]["memoryIndexContent"] =
+                json!(self.memory.read(project, "MEMORY.md")?.unwrap_or_default());
         }
         let runtime_web_search_gen = {
             let settings = self.settings.lock();
@@ -2710,7 +2860,7 @@ impl Core {
             Binding {
                 owner: Arc::downgrade(self),
                 runtime_project_prompt_gen,
-                runtime_global_agents_gen,
+                runtime_global_prompt_gen,
                 runtime_mcp_gen,
                 runtime_web_search_gen,
                 runtime_skills_gen,
@@ -3177,14 +3327,9 @@ impl Core {
             let host = field(&session, "nodeHost")?;
             let lifecycle = self.lock(format!("node/{host}"));
             let _connected = lifecycle.lock().await;
-            if self
-                .nodes
-                .lock()
-                .get(&(host.into(), n.side_chat))
-                .is_some_and(|current| Arc::ptr_eq(current, &n))
-            {
+            if self.nodes.lock().find(&n.generation).is_some() {
                 if !n.peer.alive() {
-                    self.stop_peer_and_dependents(host, n.side_chat, NodeStop::Disconnected)
+                    self.stop_generation(host, &n, NodeStop::Disconnected)
                         .await?;
                 } else {
                     {
@@ -3285,11 +3430,7 @@ impl Core {
     }
     fn bound_node(&self, id: &str) -> Option<Arc<Node>> {
         let gen = self.bindings.lock().get(id)?.generation.clone();
-        self.nodes
-            .lock()
-            .values()
-            .find(|n| n.generation == gen)
-            .cloned()
+        self.nodes.lock().find(&gen)
     }
     pub async fn browser_action(self: &Arc<Self>, id: &str, input: Value) -> Result<Value> {
         let node = match self.live_node(id) {
@@ -3356,7 +3497,7 @@ impl Core {
             let nodes = self.nodes.lock();
             if let Some(binding) = self.bindings.lock().get_mut(sid) {
                 let pending_disconnect = nodes
-                    .values()
+                    .all()
                     .any(|n| n.generation == binding.generation && !n.peer.alive());
                 if !pending_disconnect {
                     binding.notification_turn = None;
@@ -3605,12 +3746,7 @@ impl Core {
         let host = field(&row, "nodeHost")?;
         let lifecycle = self.lock(format!("node/{host}"));
         let _connected = lifecycle.lock().await;
-        if self
-            .nodes
-            .lock()
-            .get(&(host.to_owned(), node.side_chat))
-            .is_none_or(|n| n.generation != node.generation)
-        {
+        if self.nodes.lock().find(&node.generation).is_none() {
             return Ok(());
         }
         let busy = {
@@ -4107,7 +4243,7 @@ impl Core {
             let nodes: Vec<_> = self
                 .nodes
                 .lock()
-                .values()
+                .all()
                 .filter(|node| node.supports_network_settings && node.peer.alive())
                 .cloned()
                 .collect();
@@ -4440,12 +4576,7 @@ impl Core {
                         .bound_node(child)
                         .is_some_and(|current| Arc::ptr_eq(&current, &n))
                     {
-                        Box::pin(self.stop_peer_and_dependents(
-                            host,
-                            n.side_chat,
-                            NodeStop::Requested,
-                        ))
-                        .await?;
+                        Box::pin(self.stop_generation(host, &n, NodeStop::Requested)).await?;
                     }
                     self.restore_preserved_sessions(&closed);
                     return Err(e);
@@ -6462,6 +6593,14 @@ impl Core {
             } else {
                 self.history.append(id, &lines)?
             };
+            match self.db.index_task_activity(id, &entries) {
+                Ok(true) => self.emit_state_changed(
+                    StateChangeScope::Tasks,
+                    Some(field(&s, "projectId")?.to_owned()),
+                ),
+                Ok(false) => {}
+                Err(error) => log::warn!("Could not index task activity for {id}: {error:#}"),
+            }
             for mail in &entries.team_mail_ids {
                 self.ack_team_mail(id, mail)?;
             }
@@ -7187,36 +7326,12 @@ impl Core {
             .collect())
     }
 }
-// The cache lock serializes lock upgrades across installers. Each live Core keeps
-// its own open file description, so another Core in this process also counts.
 pub(crate) struct UpdateShutdown<'a> {
     core: &'a Core,
-    exclusive_instance: bool,
     committed: bool,
 }
 
 impl UpdateShutdown<'_> {
-    pub(crate) fn try_exclusive_instance(&mut self) -> Result<bool> {
-        use std::fs::TryLockError;
-        let file = self.core.instance_lock.lock();
-        // A forked child may still hold a duplicate until exec. Unlock this
-        // instance's file description explicitly before acquiring exclusive access.
-        file.unlock()?;
-        match file.try_lock() {
-            Ok(()) => {
-                self.exclusive_instance = true;
-                Ok(true)
-            }
-            Err(error) => {
-                file.lock_shared()?;
-                match error {
-                    TryLockError::WouldBlock => Ok(false),
-                    TryLockError::Error(error) => Err(error.into()),
-                }
-            }
-        }
-    }
-
     pub(crate) fn keep_until_exit(mut self) {
         self.committed = true;
     }
@@ -7226,12 +7341,6 @@ impl Drop for UpdateShutdown<'_> {
     fn drop(&mut self) {
         if self.committed {
             return;
-        }
-        if self.exclusive_instance {
-            let file = self.core.instance_lock.lock();
-            if let Err(error) = file.unlock().and_then(|()| file.lock_shared()) {
-                log::error!("Could not restore shared instance lock: {error}");
-            }
         }
         let mut stop = self.core.prompt_expansion_stop.lock();
         if !self.core.exiting.load(Ordering::SeqCst) {
@@ -7301,23 +7410,6 @@ pub(super) mod tests {
     use super::*;
     use serde_json::json;
     use tokio::sync::mpsc;
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn inherited_copy_of_instance_fd_does_not_block_update() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let core = Core::new(
-            dir.path().into(),
-            dir.path().into(),
-            Arc::new(|_, _| Ok(())),
-        )?;
-        let _inherited = core.instance_lock.lock().try_clone()?;
-        assert!(core
-            .pause_work_for_update()
-            .await
-            .try_exclusive_instance()?);
-        Ok(())
-    }
-
     // Exercise both directions of a real byte stream while the runtimes are deterministic.
     pub(crate) fn attach(
         core: &Arc<Core>,
@@ -7415,7 +7507,7 @@ pub(super) mod tests {
         let (r, w) = tokio::io::split(desktop);
         let generation = db::id();
         let peer = Peer::spawn_with_timeout(r, w, core.handler(generation.clone()), timeout);
-        core.nodes.lock().insert(
+        core.nodes.lock().current.insert(
             (host.into(), side_chat),
             Arc::new(Node {
                 side_chat,
@@ -7945,7 +8037,7 @@ pub(super) mod tests {
         );
         {
             let mut nodes = core.nodes.lock();
-            let node = nodes.get_mut(&("local".into(), false)).unwrap();
+            let node = nodes.current.get_mut(&("local".into(), false)).unwrap();
             Arc::get_mut(node).unwrap().supports_network_settings = true;
         }
         let selected = core.save_runtime_settings(&json!({
@@ -8130,6 +8222,84 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn memory_toggle_refreshes_local_and_ssh_sessions_and_preserves_notes() -> Result<()> {
+        use crate::commands::{self, App};
+        use crate::plugins::{openviking, set_enabled, MEMORY_ID};
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let local = remote_child_fixture(&core)?;
+        let project = field(&local, "projectId")?;
+        let folder = core.db.list(Folders, Some(project))?.remove(0);
+        let remote = core.db.session(
+            &json!({"scope":"folder","projectId":project,"folderId":folder["id"]}),
+            None,
+        )?;
+        let local_id = field(&local, "id")?;
+        let remote_id = field(&remote, "id")?;
+        let (_local, mut local_calls) = attach(&core, "local");
+        let (peer, mut remote_calls) = attach(&core, "remote");
+        set_enabled(root.path(), openviking::ID, true)?;
+        core.memory.write(project, "MEMORY.md", "saved notes")?;
+        let read = json!({"projectId":project,"path":"MEMORY.md"});
+        for (enabled, next) in [(true, Some(false)), (false, Some(true)), (true, None)] {
+            core.open(local_id).await?;
+            core.open(remote_id).await?;
+            let local_open = local_calls.try_recv()?.1;
+            let remote_open = remote_calls.try_recv()?.1;
+            for open in [&local_open, &remote_open] {
+                assert_eq!(
+                    open["context"]
+                        .get("memoryIndexContent")
+                        .and_then(Value::as_str),
+                    enabled.then_some("saved notes")
+                );
+                assert_eq!(open.to_string().contains("saved notes"), enabled);
+            }
+            assert_eq!(
+                local_open["mcpConfig"]["pluginSources"][0]["builtinId"],
+                openviking::ID
+            );
+            assert!(remote_open.get("mcpConfig").is_none());
+            assert_eq!(
+                peer.request("host.memory.read", read.clone()).await.is_ok(),
+                enabled
+            );
+            if !enabled {
+                assert!(core
+                    .scoped_memory(&json!({"projectId":project, "serverId":"remote",
+                    "action":"write","path":"blocked.md","content":"blocked"}))
+                    .is_err());
+                assert!(!root.path().join("servers/remote/memory").exists());
+                assert!(commands::list_memory_files(App(&core), project.into())
+                    .await
+                    .map_err(|e| e.0)?
+                    .is_none());
+                assert!(commands::delete_memory_file(
+                    App(&core),
+                    project.into(),
+                    "MEMORY.md".into()
+                )
+                .await
+                .is_err());
+            }
+            let Some(next) = next else { break };
+            commands::set_plugin_enabled(App(&core), MEMORY_ID.into(), next)
+                .await
+                .map_err(|e| e.0)?;
+            for calls in [&mut local_calls, &mut remote_calls] {
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                        .await?
+                        .context("runtime ended")?
+                        .0,
+                    "session.close"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn plugin_activation_reaches_sessions_and_docs_are_available_in_side_chats() -> Result<()>
     {
         use crate::commands::{self, App};
@@ -8266,7 +8436,7 @@ pub(super) mod tests {
             );
             let disconnected = peer.closed();
             let (exit, exited) = watch::channel(false);
-            owner.nodes.lock().insert(
+            owner.nodes.lock().current.insert(
                 ("local".into(), true),
                 Arc::new(Node {
                     generation,
@@ -8636,7 +8806,7 @@ pub(super) mod tests {
         let (exit, exited) = watch::channel(false);
         if failure == ConfigFailure::UpdateAndCloseTimeout {
             let mut nodes = a.nodes.lock();
-            let node = nodes.get_mut(&("local".into(), false)).unwrap();
+            let node = nodes.current.get_mut(&("local".into(), false)).unwrap();
             Arc::get_mut(node).unwrap().exited = Some(exited);
         }
         let (peer_b, _calls) = attach(&b, "local");
@@ -10196,7 +10366,11 @@ pub(super) mod tests {
             if key != "secret" {
                 assert_eq!(row[key], changed);
             }
-            assert!(!core.nodes.lock().contains_key(&(id.to_owned(), false)));
+            assert!(!core
+                .nodes
+                .lock()
+                .current
+                .contains_key(&(id.to_owned(), false)));
             tokio::time::timeout(Duration::from_secs(2), remote.closed().cancelled()).await?;
         }
         Ok(())
@@ -11516,7 +11690,9 @@ pub(super) mod tests {
             } else {
                 close.send(Err(anyhow::anyhow!("close failed"))).unwrap();
                 tokio::time::timeout(Duration::from_secs(2), runtime.closed().cancelled()).await?;
-                assert!(!core.nodes.lock()[&("local".into(), false)].peer.alive());
+                assert!(!core.nodes.lock().current[&("local".into(), false)]
+                    .peer
+                    .alive());
             }
         }
         Ok(())

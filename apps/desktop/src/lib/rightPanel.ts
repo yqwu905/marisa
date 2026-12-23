@@ -34,6 +34,7 @@ export type CenterPopoutTab =
     };
 
 export interface TerminalInstance {
+  restoredId?: string;
   id: string;
   folder: ProjectFolder;
   label: string;

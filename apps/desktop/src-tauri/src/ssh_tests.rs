@@ -524,7 +524,7 @@ impl server::Handler for Host {
                                 _ => anyhow::bail!("unknown mock method {m}"),
                             }
                             let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true,"agentTools":true,"turnIds":true});
-                            if !legacy { result["marisaDocs"] = json!(true); result["networkSettings"] = json!(true); result["teamMail"] = json!(true); result["approvalRecheck"] = json!(true); result["sideChatTools"] = json!(true); result["sideChatHistory"] = json!(true); result["historyChunks"] = json!(true); }
+                            if !legacy { result["memoryPlugin"] = json!(true); result["marisaDocs"] = json!(true); result["networkSettings"] = json!(true); result["teamMail"] = json!(true); result["approvalRecheck"] = json!(true); result["sideChatTools"] = json!(true); result["sideChatHistory"] = json!(true); result["historyChunks"] = json!(true); }
                             Ok(result)
                         }.boxed()
                     }),
@@ -1619,6 +1619,34 @@ async fn unproxied_ssh_server(
         .await?;
     let id = row["id"].as_str().unwrap();
     Ok((id.to_owned(), state, server))
+}
+
+#[tokio::test]
+async fn runtime_upgrade_keeps_a_live_ssh_turn_on_its_original_channel() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let root = tempfile::tempdir()?;
+        let core = coordinator::Core::new(
+            root.path().into(),
+            root.path().into(),
+            Arc::new(|_, _| Ok(())),
+        )?;
+        let (host, state, server) = unproxied_ssh_server(&core).await?;
+        let project = core.db.project(None, &json!({"name":"Phase two"}), &models::ApprovalMode::Auto)?;
+        let folder = core.db.folder(None, &json!({"projectId":project["id"],"alias":"ssh","locationType":"ssh","sshServerId":host,"path":"/work"}))?;
+        let session = core.db.session(&json!({"projectId":project["id"],"scope":"folder","folderId":folder["id"]}), None)?;
+        let id = db::field(&session, "id")?;
+        assert!(core.prompt(id, "start", None, Default::default()).await?);
+        let original = core.node(&host, false).await?;
+        core.switch_runtime(root.path().join("next")).await?;
+        assert!(core.pause_if_idle().await.is_none());
+        assert!(core.prompt(id, "keep going", Some("steer"), Default::default()).await?);
+        assert!(original.peer.alive());
+        assert_eq!(state.lock().launches, 1);
+        assert_eq!(state.lock().session_calls, ["session.open", "session.prompt", "session.prompt"]);
+        core.shutdown().await;
+        check_fixture_disconnect(server.await?)?;
+        Ok(())
+    }).await?
 }
 
 #[tokio::test]

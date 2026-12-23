@@ -793,6 +793,7 @@ export interface TerminalSessionInfo {
 }
 
 export interface TerminalOutputEvent {
+  sequence?: number;
   terminalId: string;
   data: string;
 }

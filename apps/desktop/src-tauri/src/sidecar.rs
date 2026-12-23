@@ -64,9 +64,10 @@ async fn spawn_candidates(
     } else {
         "marisa-agent"
     };
+    let [first, second] = crate::binaries::agent_dirs(root, resources);
     let mut commands: Vec<_> = [
-        root.join("cache/agents").join(&name),
-        resources.join("agents").join(&name),
+        first.join(&name),
+        second.join(&name),
         resources.join(unqualified),
     ]
     .into_iter()

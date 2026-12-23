@@ -26,7 +26,7 @@ import {
   type ThemeMode,
   type UpdateState,
 } from "@marisa/shared";
-import { invokeCmd, isWebHostRuntime, listenEvent } from "./lib/tauri";
+import { invokeCmd, isTauriRuntime, isWebHostRuntime, listenEvent } from "./lib/tauri";
 import {
   getWebAuthSnapshot,
   getWebConnectionSnapshot,
@@ -55,7 +55,7 @@ import { ProjectModal } from "./components/ProjectModal";
 import { SettingsView, type SettingsTabId } from "./components/SettingsView";
 import { TokenStatsPanel } from "./components/TokenStatsPanel";
 import { UpdateBanner } from "./components/UpdateBanner";
-import { UpdateModal, type BlockedActiveWorkState } from "./components/UpdateModal";
+import { UpdateModal } from "./components/UpdateModal";
 import {
   folderCacheKey,
   isSideChatDetachedError,
@@ -167,6 +167,22 @@ export const App: React.FC = () => {
 
   const [popoutTabs, setPopoutTabs] = useState<CenterPopoutTab[]>([]);
   const [terminals, setTerminals] = useState<TerminalInstance[]>([]);
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    void invokeCmd("list_desktop_terminals", {}).then((sessions) => {
+      if (disposed) return;
+      setTerminals((current) => {
+        const next = [...current];
+        for (const { info, folder } of sessions) {
+          if (next.some((term) => term.restoredId === info.id)) continue;
+          next.push({ id: info.id, restoredId: info.id, folder, label: nextTerminalLabel(next, folder) });
+        }
+        return next;
+      });
+    }).catch(() => {});
+    return () => { disposed = true; };
+  }, []);
   const [activeTerminalByFolder, setActiveTerminalByFolder] = useState<
     Record<string, string>
   >({});
@@ -259,8 +275,6 @@ export const App: React.FC = () => {
   } | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [dismissedUpdateTag, setDismissedUpdateTag] = useState<string | null>(null);
-  const [blockedActiveWork, setBlockedActiveWork] =
-    useState<BlockedActiveWorkState | null>(null);
   const [blockedByOtherInstance, setBlockedByOtherInstance] = useState(false);
 
   const themeMode: ThemeMode = store.settings?.themeMode ?? readStoredThemeMode();
@@ -272,15 +286,6 @@ export const App: React.FC = () => {
     ...Object.values(store.sessionsByProject).flat(),
     ...store.sessions,
   ]), [store.sessionsByProject, store.sessions]);
-  const activeSessionCount = store.sessions.filter(
-    (s) =>
-      s.status === "running" ||
-      s.status === "starting" ||
-      s.status === "waiting_approval" ||
-      s.status === "waiting_input"
-  ).length;
-  const activeSessionCountRef = useRef(activeSessionCount);
-  activeSessionCountRef.current = activeSessionCount;
   const latestUpdateStateRef = useRef(store.updateState);
   latestUpdateStateRef.current = store.updateState;
   const lastBlockedArtifactRef = useRef<string | null>(null);
@@ -495,7 +500,6 @@ export const App: React.FC = () => {
     const artifactChanged = artifactKey !== lastBlockedArtifactRef.current;
     lastBlockedArtifactRef.current = artifactKey;
     if (artifactChanged || (status !== "ready" && status !== "verifying")) {
-      setBlockedActiveWork(null);
       setBlockedByOtherInstance(false);
     }
   }, [
@@ -505,7 +509,6 @@ export const App: React.FC = () => {
   ]);
 
   const handleInstallUpdate = async (options?: {
-    force?: boolean;
     expectedTag?: string;
     expectedSha256?: string;
   }) => {
@@ -513,7 +516,6 @@ export const App: React.FC = () => {
     const reqSha256 =
       options?.expectedSha256 ?? store.updateState?.release?.asset?.sha256 ?? null;
     const result = await store.installUpdate({
-      force: options?.force ?? false,
       expectedTag: reqTag,
       expectedSha256: reqSha256 ?? undefined,
     });
@@ -524,44 +526,25 @@ export const App: React.FC = () => {
       current.release?.tagName === reqTag &&
       (current.release?.asset?.sha256 ?? "").toLowerCase() ===
         (reqSha256 ?? "").toLowerCase();
-    if (
-      !matchesCurrentArtifact &&
-      (result.blockedByOtherInstance || result.blockedByActiveWork)
-    ) {
-      return;
-    }
     if (result.blockedByOtherInstance) {
+      if (!matchesCurrentArtifact) return;
       setBlockedByOtherInstance(true);
-      setBlockedActiveWork(null);
-      setUpdateModalOpen(true);
-      return;
-    }
-    if (result.blockedByActiveWork && reqTag) {
-      setBlockedByOtherInstance(false);
-      setBlockedActiveWork({
-        count: result.activeWorkCount,
-        tagName: reqTag,
-        sha256: reqSha256,
-      });
       setUpdateModalOpen(true);
       return;
     }
     if (result.started) {
       setBlockedByOtherInstance(false);
-      setBlockedActiveWork(null);
     }
   };
 
   const handleDownloadOnlyUpdate = async () => {
     downloadInstallIntentRef.current += 1;
-    setBlockedActiveWork(null);
     setBlockedByOtherInstance(false);
     await store.downloadUpdate();
   };
 
   const handleCancelUpdateDownload = async () => {
     downloadInstallIntentRef.current += 1;
-    setBlockedActiveWork(null);
     setBlockedByOtherInstance(false);
     await store.cancelUpdateDownload();
   };
@@ -569,13 +552,12 @@ export const App: React.FC = () => {
   const handleDownloadAndInstallUpdate = async () => {
     const targetTag = store.updateState?.release?.tagName;
     const targetSha256 = store.updateState?.release?.asset?.sha256 ?? undefined;
-    if (!targetTag || activeSessionCountRef.current > 0) {
+    if (!targetTag) {
       await handleDownloadOnlyUpdate();
       setUpdateModalOpen(true);
       return;
     }
     const intentId = ++downloadInstallIntentRef.current;
-    setBlockedActiveWork(null);
     setBlockedByOtherInstance(false);
     const next = await store.downloadUpdate();
     if (
@@ -585,11 +567,9 @@ export const App: React.FC = () => {
       next.sha256Verified &&
       next.release?.tagName === targetTag &&
       (!targetSha256 ||
-        next.release?.asset?.sha256?.toLowerCase() === targetSha256.toLowerCase()) &&
-      activeSessionCountRef.current === 0
+        next.release?.asset?.sha256?.toLowerCase() === targetSha256.toLowerCase())
     ) {
       await handleInstallUpdate({
-        force: false,
         expectedTag: targetTag,
         expectedSha256: targetSha256,
       });
@@ -1540,7 +1520,6 @@ export const App: React.FC = () => {
               onDownloadAndInstall={() => void handleDownloadAndInstallUpdate()}
               onInstall={() =>
                 void handleInstallUpdate({
-                  force: false,
                   expectedTag: store.updateState?.release?.tagName,
                   expectedSha256:
                     store.updateState?.release?.asset?.sha256 ?? undefined,
@@ -2339,8 +2318,6 @@ export const App: React.FC = () => {
               error: null,
             } satisfies UpdateState)
           }
-          activeSessionCount={activeSessionCount}
-          blockedActiveWork={blockedActiveWork}
           blockedByOtherInstance={blockedByOtherInstance}
           onClose={() => setUpdateModalOpen(false)}
           onCheckForUpdates={async () => {

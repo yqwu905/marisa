@@ -12,6 +12,12 @@ Multi-host Pi Agent desktop workbench built with **Tauri v2**, **Rust (`russh` /
 - **Project Tasks & Shared Memory**: Human + Agent collaborative 2-level task board (read/create/update via tools, physical delete in UI) and centralized `~/.marisa/projects/<id>/memory/` (`MEMORY.md` + topic files) shared across local and SSH sessions.
 - **Model Auto-Approve & Low-Memory Workbench**: Three approval modes (`auto`, Codex-style `smart` LLM classifier with escalation cards, `ask`), plus a lazy-loaded CodeMirror editor and embedded local/SSH PTY terminal tabs.
 
+## Updating while agents run
+
+The per-user Marisa daemon owns local and SSH agents, terminals, scheduled work and Web Host. You can close or update the desktop during a turn. Reopening the desktop reconnects to the same daemon and restores the selected session, partial replies and pending approvals. A running turn keeps its runtime. New sessions use the runtime supplied by the updated desktop, and the daemon upgrades when idle.
+
+For the first upgrade from v0.7.11 or an earlier desktop-only release, finish active work before installing. Those releases still own their agents in the desktop process. See the [daemon protocol](docs/protocol.md#desktop-and-daemon) for handoff and compatibility details.
+
 ## Agent tools
 
 - Run `/compact` in an idle main session or Side Chat to summarize earlier context while keeping recent messages and the full chat history. Add a focus, for example `/compact Keep the API decisions and open bugs`.

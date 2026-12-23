@@ -582,6 +582,7 @@ pub(crate) fn capture(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) -> bool 
 }
 
 pub struct Remote {
+    agent_name: String,
     transport_closed: CancellationToken,
     client: Arc<client::Handle<ClientHandler>>,
     pub sftp: SftpSession,
@@ -850,14 +851,17 @@ impl Remote {
         let sftp_channel = Arc::new(sftp_channel);
         let result = async {
             let (sftp, home) = during_setup(stop, init_sftp(stream, 30)).await?;
-            let bin = format!("{home}/.marisa/bin/marisa-agent");
+            // Staged releases have immutable names. Side Chat channels on an
+            // older transport must continue launching that transport's binary.
+            let agent_name = remote_agent_name(resources, &os, &arch);
+            let bin = format!("{home}/.marisa/bin/{agent_name}");
             if attempts.remaining.is_empty() {
                 let mut candidates = Vec::new();
                 for arch_name in [&arch, &raw] {
                     let name = format!("marisa-agent-{os}-{arch_name}");
+                    let [first,second] = crate::binaries::agent_dirs(root,resources);
                     for dir in [
-                        root.join("cache/agents"),
-                        resources.join("agents"),
+                        first,second,
                         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                             .join("../../../packages/agent-runtime/dist/bin"),
                         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -914,12 +918,13 @@ impl Remote {
                     if let Some(path) = &artifact {
                         install_agent(client, &sftp, &bin, path, stop).await?;
                     }
-                    start_agent(client, handler.clone(), stop).await
+                    start_agent(client, handler.clone(), stop, &agent_name).await
                 }
                 .await;
                 match attempt {
                     Ok((peer, process, ping)) => {
                         return Ok(Some(Self {
+                            agent_name,
                             transport_closed,
                             client: client.clone(),
                             sftp,
@@ -994,15 +999,14 @@ impl Remote {
         handler: Handler,
         stop: &CancellationToken,
     ) -> Result<(Peer, SetupChannel, bool)> {
-        let (peer, channel, ping) =
-            start_agent(&self.client, handler, stop)
-                .await
-                .inspect_err(|error| {
-                    if error.is::<UnconfirmedChannel>() {
-                        // A channel may still be running. Retire the connection that owns it.
-                        self.peer.close();
-                    }
-                })?;
+        let (peer, channel, ping) = start_agent(&self.client, handler, stop, &self.agent_name)
+            .await
+            .inspect_err(|error| {
+                if error.is::<UnconfirmedChannel>() {
+                    // A channel may still be running. Retire the connection that owns it.
+                    self.peer.close();
+                }
+            })?;
         Ok((peer, channel, ping["contextUsage"] == true))
     }
 
@@ -1663,17 +1667,36 @@ async fn install_agent(
     deploy
 }
 
+fn remote_agent_name(resources: &Path, os: &str, arch: &str) -> String {
+    if resources.join("bundle.json").is_file()
+        && resources
+            .join("agents")
+            .join(crate::binaries::binary_name(os, arch))
+            .is_file()
+    {
+        if let Some(id) = resources
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return format!("marisa-agent-{id}");
+        }
+    }
+    "marisa-agent".into()
+}
+
 async fn start_agent(
     client: &client::Handle<ClientHandler>,
     handler: Handler,
     stop: &CancellationToken,
+    agent_name: &str,
 ) -> Result<(Peer, SetupChannel, serde_json::Value)> {
     let ch = open_setup_channel(client, stop, COMMAND_TIMEOUT).await?;
     if let Err(error) = during_setup(
         stop,
         ch.exec(
             true,
-            "exec \"$HOME/.marisa/bin/marisa-agent\" --mode remote-agent",
+            format!("exec \"$HOME/.marisa/bin/{agent_name}\" --mode remote-agent"),
         ),
     )
     .await
@@ -1770,6 +1793,23 @@ mod tests {
     use super::*;
     const KEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILIG2T/B0l0gaqj3puu510tu9N1OkQ4znY3LYuEm5zCF";
+
+    #[test]
+    fn remote_runtime_names_are_scoped_to_packaged_versions() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = "a".repeat(64);
+        let dir = root.path().join(&id);
+        std::fs::create_dir_all(dir.join("agents"))?;
+        std::fs::write(dir.join("bundle.json"), "{}")?;
+        let name = crate::binaries::binary_name("linux", "x64");
+        std::fs::write(dir.join("agents").join(name), "runtime")?;
+        assert_eq!(
+            remote_agent_name(&dir, "linux", "x64"),
+            format!("marisa-agent-{id}")
+        );
+        assert_eq!(remote_agent_name(&dir, "linux", "arm64"), "marisa-agent");
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

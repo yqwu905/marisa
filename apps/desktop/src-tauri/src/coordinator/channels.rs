@@ -61,6 +61,9 @@ impl Channel {
 #[derive(Default)]
 pub(super) struct Channels(BTreeMap<String, Channel>);
 impl Channels {
+    pub(super) fn running(&self) -> bool {
+        self.0.values().any(Channel::active)
+    }
     pub(super) fn stop_session(&mut self, sid: &str) {
         self.0.retain(|_, c| {
             for route in c.routes.values_mut() {

@@ -301,6 +301,7 @@ impl Mock {
 }
 
 struct Fixture {
+    instance_lock: Mutex<fs::File>,
     core: Arc<Core>,
     server: Mock,
     events: Arc<Mutex<Vec<UpdateState>>>,
@@ -309,15 +310,20 @@ struct Fixture {
     _root: TempDir,
 }
 impl Fixture {
+    fn installer(&self) -> Installer<'_> {
+        Installer {
+            root: self._root.path(),
+            updater: &self.core.updater,
+            settings: &self.core.settings,
+            instance_lock: &self.instance_lock,
+        }
+    }
     async fn install_update(
         &self,
-        force: bool,
         tag: Option<&str>,
         sha: Option<&str>,
     ) -> Result<InstallUpdateResult> {
-        self.core
-            .install_update(force, tag, sha, self.core.shutdown_services())
-            .await
+        self.installer().install_update(tag, sha).await
     }
 
     async fn new() -> Self {
@@ -365,6 +371,7 @@ impl Fixture {
         );
         server.route("/installer", Response::text(CONTENT));
         Self {
+            instance_lock: Mutex::new(register_instance(root.path(), "0.1.0").unwrap()),
             _root: root,
             core,
             server,
@@ -428,7 +435,7 @@ async fn download_verify_cache_hit_recheck_and_install_tamper() {
     )
     .unwrap();
     assert!(f
-        .install_update(false, None, None)
+        .install_update(None, None)
         .await
         .unwrap_err()
         .to_string()
@@ -672,8 +679,7 @@ async fn accepts_ten_redirects_and_rejects_an_eleventh() {
 }
 
 #[tokio::test]
-async fn windows_install_counts_sessions_across_projects_and_preserves_verified_file() -> Result<()>
-{
+async fn desktop_restart_preserves_active_sessions_across_projects() -> Result<()> {
     let f = Fixture::new().await;
     let db = &f.core.db;
     for (project_name, statuses) in [
@@ -695,35 +701,18 @@ async fn windows_install_counts_sessions_across_projects_and_preserves_verified_
         }
     }
     f.check().await?;
-    let ready = f.download().await?;
-    let blocked = f.install_update(false, None, None).await?;
-    assert_eq!(
-        serde_json::to_value(blocked)?,
-        json!({"started":false, "willRestart":false, "blockedByActiveWork":true, "activeWorkCount":3, "blockedByOtherInstance":false})
-    );
-    let state = f.core.updater.state();
-    assert_eq!(state.status, Ready);
-    assert_eq!(state.downloaded_path, ready.downloaded_path);
-    assert!(state.sha256_verified && state.error.is_none());
-    // This fixture is plain text, so forcing reaches the platform check or fails at OS spawn.
-    let error = f
-        .install_update(true, None, None)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert_eq!(f.core.updater.state().status, Error);
+    f.download().await?;
+    assert_eq!(f.core.active_work_count(), 3);
+    *f.core.updater.installer_command.lock() = Some(harmless_command()?);
+    assert!(f.install_update(None, None).await?.will_restart);
+    assert_eq!(f.core.active_work_count(), 3);
     f.core.ensure_accepting_work()?;
-    assert!(error.contains(if cfg!(windows) {
-        "Could not launch"
-    } else {
-        "requires Windows"
-    }));
     Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn open_terminal_alone_blocks_windows_handoff() -> Result<()> {
+async fn desktop_handoff_preserves_terminal() -> Result<()> {
     let f = Fixture::new().await;
     let project = f
         .core
@@ -736,11 +725,10 @@ async fn open_terminal_alone_blocks_windows_handoff() -> Result<()> {
         .await?;
     f.check().await?;
     f.download().await?;
-    let blocked = f.install_update(false, None, None).await?;
-    assert!(blocked.blocked_by_active_work && !blocked.will_restart);
-    assert_eq!(blocked.active_work_count, 1);
+    *f.core.updater.installer_command.lock() = Some(harmless_command()?);
+    assert!(f.install_update(None, None).await?.will_restart);
+    assert!(f.core.has_terminal(&info.id));
     assert_eq!(f.core.active_work_count(), 1);
-    assert_eq!(f.core.updater.state().status, Ready);
     f.core.close_terminal(&info.id).await?;
     assert_eq!(f.core.active_work_count(), 0);
     Ok(())
@@ -798,7 +786,7 @@ async fn prerelease_opt_out_clears_ready_state_and_both_entry_points_enforce_cha
     );
     assert!(!idle.sha256_verified && !idle.can_auto_install);
     assert_eq!(f.events.lock().last(), Some(&idle));
-    assert!(f.install_update(false, None, None).await.is_err());
+    assert!(f.install_update(None, None).await.is_err());
 
     // Exercise each entry point independently with a ready, cached prerelease.
     for install in [false, true] {
@@ -1078,7 +1066,7 @@ async fn opting_out_during_install_verification_invalidates_claim() -> Result<()
     f.check().await?;
     f.core.updater.download(&enabled).await?;
     let locked = f.core.updater.lock_cache().await?;
-    let install = f.install_update(true, None, None);
+    let install = f.install_update(None, None);
     tokio::pin!(install);
     assert!(futures_util::poll!(&mut install).is_pending());
     assert_eq!(f.core.updater.state().status, Verifying);
@@ -1289,17 +1277,13 @@ fn instance_probe(root: &Path) -> Result<fs::File> {
 }
 
 #[tokio::test]
-async fn windows_restart_requires_exclusive_instance_even_when_forced() -> Result<()> {
+async fn windows_restart_requires_exclusive_desktop() -> Result<()> {
     let f = Fixture::new().await;
-    let second = Core::new(
-        f._root.path().into(),
-        f._root.path().into(),
-        Arc::new(|_, _| Ok(())),
-    )?;
+    let second = Mutex::new(register_instance(f._root.path(), "0.1.0")?);
     f.check().await?;
     let ready = f.download().await?;
-    for force in [false, true] {
-        let result = f.install_update(force, None, None).await?;
+    for _ in 0..2 {
+        let result = f.install_update(None, None).await?;
         assert_eq!(
             json!(result),
             json!({"started":false,"willRestart":false,
@@ -1310,22 +1294,19 @@ async fn windows_restart_requires_exclusive_instance_even_when_forced() -> Resul
         assert_eq!(state.downloaded_path, ready.downloaded_path);
         assert!(state.sha256_verified);
         f.core.ensure_accepting_work()?;
-        // The other instance still sees our restored shared lock.
-        assert!(!second
-            .pause_work_for_update()
-            .await
-            .try_exclusive_instance()?);
+        let mut gate = DesktopLock {
+            instance_lock: &second,
+            exclusive_instance: false,
+            committed: false,
+        };
+        assert!(!gate.try_exclusive_instance()?);
     }
     drop(second);
+    let _inherited = f.instance_lock.lock().try_clone()?;
     let mut claim = f.core.updater.claim_install(&f.settings, None, None)?;
     let result = f
-        .core
-        .handoff_update(
-            &mut claim,
-            true,
-            harmless_command(),
-            f.core.shutdown_services(),
-        )
+        .installer()
+        .handoff_update(&mut claim, harmless_command())
         .await?;
     assert!(result.started && result.will_restart);
     assert!(!result.blocked_by_other_instance);
@@ -1333,7 +1314,7 @@ async fn windows_restart_requires_exclusive_instance_even_when_forced() -> Resul
         instance_probe(f._root.path())?.try_lock_shared(),
         Err(fs::TryLockError::WouldBlock)
     ));
-    assert!(f.core.ensure_accepting_work().is_err());
+    f.core.ensure_accepting_work()?;
     Ok(())
 }
 
@@ -1409,21 +1390,13 @@ async fn inherited_installer_guard_rejects_old_and_delays_target_after_core_exit
     let mut child = Command::new(fixture_binary(&root)?);
     child.arg("hold-guard");
     *f.core.updater.installer_command.lock() = Some(child);
-    assert!(f.install_update(true, None, None).await?.will_restart);
-    drop(f.core);
+    assert!(f.install_update(None, None).await?.will_restart);
+    drop(f.instance_lock);
     assert_eq!(fs::read_to_string(root.join(INSTALL_VERSION))?, "0.2.0");
 
     let launch = |version: &'static str| {
         let root = root.clone();
-        tokio::task::spawn_blocking(move || {
-            Core::new_with_version(
-                root.clone(),
-                root,
-                version.into(),
-                Arc::new(|_, _| Ok(())),
-                None,
-            )
-        })
+        tokio::task::spawn_blocking(move || register_instance(&root, version))
     };
     let old = tokio::time::timeout(Duration::from_secs(2), launch("0.1.0")).await??;
     assert_eq!(
@@ -1459,16 +1432,16 @@ async fn inherited_installer_guard_rejects_old_and_delays_target_after_core_exit
 }
 
 #[tokio::test]
-async fn install_update_spawns_only_after_local_sidecar_is_reaped() -> Result<()> {
-    check_sidecar_shutdown(false).await
+async fn desktop_install_preserves_running_local_sidecar() -> Result<()> {
+    check_sidecar_survival(false).await
 }
 
 #[tokio::test]
-async fn install_update_reaps_an_unresponsive_local_sidecar() -> Result<()> {
-    check_sidecar_shutdown(true).await
+async fn desktop_install_does_not_signal_an_unresponsive_sidecar() -> Result<()> {
+    check_sidecar_survival(true).await
 }
 
-async fn check_sidecar_shutdown(unresponsive: bool) -> Result<()> {
+async fn check_sidecar_survival(unresponsive: bool) -> Result<()> {
     let f = Fixture::new().await;
     let root = f._root.path();
     if unresponsive {
@@ -1482,7 +1455,7 @@ async fn check_sidecar_shutdown(unresponsive: bool) -> Result<()> {
     let mut installer = Command::new(binary);
     installer.arg("check-sidecar");
     *f.core.updater.installer_command.lock() = Some(installer);
-    assert!(f.install_update(true, None, None).await?.will_restart);
+    assert!(f.install_update(None, None).await?.will_restart);
     let observation = root.join("observed");
     let observed = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -1495,7 +1468,8 @@ async fn check_sidecar_shutdown(unresponsive: bool) -> Result<()> {
         }
     })
     .await?;
-    assert_eq!(observed, "exited");
+    assert_eq!(observed, "alive");
+    f.core.shutdown().await;
     Ok(())
 }
 
@@ -1507,8 +1481,8 @@ async fn spawn_failure_reopens_work_and_restores_shared_instance_lock() -> Resul
     let mut claim = f.core.updater.claim_install(&f.settings, None, None)?;
     let missing = Command::new(f._root.path().join("missing-installer"));
     let err = f
-        .core
-        .handoff_update(&mut claim, true, Ok(missing), f.core.shutdown_services())
+        .installer()
+        .handoff_update(&mut claim, Ok(missing))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("Could not launch"));
@@ -1533,20 +1507,15 @@ async fn prerelease_opt_out_during_committed_shutdown_still_launches() -> Result
     f.core.updater.download(&enabled).await?;
     let mut claim = f.core.updater.claim_install(&enabled, None, None)?;
     let result = f
-        .core
-        .handoff_update(&mut claim, false, harmless_command(), async {
-            let committed = f.core.updater.state();
-            assert_eq!(committed.status, Installing);
-            f.core.shutdown_services().await?;
-            let disabled = f
-                .core
-                .update_settings(&json!({"includePrereleaseUpdates":false}))
-                .unwrap();
-            assert!(f.core.updater.download(&disabled).await.is_err());
-            assert_eq!(f.core.updater.state(), committed);
-            Ok(())
-        })
+        .installer()
+        .handoff_update(&mut claim, harmless_command())
         .await?;
+    let committed = f.core.updater.state();
+    let disabled = f
+        .core
+        .update_settings(&json!({"includePrereleaseUpdates":false}))?;
+    assert!(f.core.updater.download(&disabled).await.is_err());
+    assert_eq!(f.core.updater.state(), committed);
     assert!(result.started && result.will_restart);
     assert_eq!(f.core.updater.state().status, Installing);
     Ok(())
@@ -1558,7 +1527,7 @@ async fn changed_settings_epoch_before_commit_leaves_verified_install_retryable(
     f.check().await?;
     let ready = f.download().await?;
     let guard = f.core.updater.lock_cache().await?;
-    let install = f.install_update(true, None, None);
+    let install = f.install_update(None, None);
     tokio::pin!(install);
     assert!(futures_util::poll!(&mut install).is_pending());
     f.core
@@ -1642,17 +1611,13 @@ async fn confirmation_pins_tag_and_digest_without_mutating_ready_on_mismatch() -
         (Some("v0.1.9"), Some(sha.as_str()), "tag"),
         (Some("v0.2.0"), Some(wrong.as_str()), "SHA-256"),
     ] {
-        let err = f.install_update(true, tag, hash).await.unwrap_err();
+        let err = f.install_update(tag, hash).await.unwrap_err();
         assert!(err.to_string().contains(reason));
         assert_eq!(f.core.updater.state(), ready);
     }
-    let second = Core::new(
-        f._root.path().into(),
-        f._root.path().into(),
-        Arc::new(|_, _| Ok(())),
-    )?;
+    let second = register_instance(f._root.path(), "0.1.0")?;
     assert!(
-        f.install_update(true, Some("v0.2.0"), Some(&sha))
+        f.install_update(Some("v0.2.0"), Some(&sha))
             .await?
             .blocked_by_other_instance
     );
@@ -1784,7 +1749,7 @@ async fn build_metadata_preserved_in_release_version_for_startup_guard() -> Resu
 }
 
 #[tokio::test]
-async fn install_restart_handoff_releases_web_host_port() -> Result<()> {
+async fn desktop_restart_preserves_web_host_port() -> Result<()> {
     use crate::web_host::{assets::Assets, EventHub, WebHostManager};
     let f = Fixture::new().await;
     let host = WebHostManager::with_credential_key(
@@ -1801,14 +1766,15 @@ async fn install_restart_handoff_releases_web_host_port() -> Result<()> {
         password: None,
     })
     .await?;
-    assert!(host.install_update(true, None, None).await.is_err());
+    assert!(f.install_update(None, None).await.is_err());
     assert!(host.status().running);
     f.check().await?;
     f.download().await?;
     *f.core.updater.installer_command.lock() = Some(harmless_command()?);
-    let result = host.install_update(true, None, None).await?;
+    let result = f.install_update(None, None).await?;
     assert!(result.started && result.will_restart);
-    assert!(!host.status().running);
-    let _released = tokio::net::TcpListener::bind(addr).await?;
+    assert!(host.status().running);
+    assert!(tokio::net::TcpListener::bind(addr).await.is_err());
+    host.shutdown().await;
     Ok(())
 }

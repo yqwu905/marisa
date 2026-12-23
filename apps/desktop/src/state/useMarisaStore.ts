@@ -63,6 +63,7 @@ import {
 import {
   hasLiveBackend,
   invokeCmd,
+  isTauriRuntime,
   isWebHostRuntime,
   listenEvent,
 } from "../lib/tauri";
@@ -264,7 +265,6 @@ export interface MarisaStore {
   downloadUpdate: () => Promise<UpdateState | null>;
   cancelUpdateDownload: () => Promise<UpdateState | null>;
   installUpdate: (options?: {
-    force?: boolean;
     expectedTag?: string;
     expectedSha256?: string;
   }) => Promise<InstallUpdateResult>;
@@ -381,6 +381,21 @@ export interface MarisaStore {
   steerSubagent: (sessionId: string, text: string) => Promise<boolean>;
 }
 
+const DESKTOP_SELECTION = "marisa.desktop.selection";
+
+function readDesktopSelection() {
+  if (!isTauriRuntime()) return null;
+  try {
+    const saved = JSON.parse(localStorage.getItem(DESKTOP_SELECTION) ?? "null");
+    if (typeof saved?.projectId === "string" && typeof saved.sessionId === "string") {
+      return { projectId: saved.projectId as string, sessionId: saved.sessionId as string };
+    }
+  } catch {
+    // Storage can be unavailable in a WebView.
+  }
+  return null;
+}
+
 export function useMarisaStore(): MarisaStore {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -406,6 +421,7 @@ export function useMarisaStore(): MarisaStore {
   }, []);
   useEffect(() => writeUnreadSessionIds(unreadSessionIds), [unreadSessionIds]);
 
+  const onDaemonResync = useRef<(() => void) | null>(null);
   const [messagesBySession, setMessagesBySession] = useState<
     Record<string, ChatMessageView[]>
   >({});
@@ -484,6 +500,22 @@ export function useMarisaStore(): MarisaStore {
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalRequest[]>([]);
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
   const [webHostStatus, setWebHostStatus] = useState<WebHostStatus | null>(null);
+
+  const didRestoreSelection = useRef(false);
+  useEffect(() => {
+    if (!isTauriRuntime() || !activeProjectId || loadedProjectId !== activeProjectId) return;
+    try {
+      if (activeSessionId) {
+        localStorage.setItem(DESKTOP_SELECTION, JSON.stringify({
+          projectId: activeProjectId, sessionId: activeSessionId,
+        }));
+      } else {
+        localStorage.removeItem(DESKTOP_SELECTION);
+      }
+    } catch {
+      // Selection persistence is optional.
+    }
+  }, [activeProjectId, activeSessionId, loadedProjectId]);
 
   const activeProjectRef = useRef<string | null>(null);
   activeProjectRef.current = activeProjectId;
@@ -1288,12 +1320,16 @@ export function useMarisaStore(): MarisaStore {
       });
       applyUpdateState(upd);
 
-      const nextProjId =
-        activeProjectRef.current &&
-        liveProjects.some((p) => p.id === activeProjectRef.current)
-          ? activeProjectRef.current
-          : liveProjects[0]?.id ?? null;
-
+      const saved = !didRestoreSelection.current && !activeProjectRef.current
+        ? readDesktopSelection()
+        : null;
+      didRestoreSelection.current = true;
+      const preferred = activeProjectRef.current ?? saved?.projectId;
+      const nextProjId = liveProjects.find((p) => p.id === preferred)?.id
+        ?? liveProjects[0]?.id ?? null;
+      if (saved && nextProjId === saved.projectId) {
+        pendingSessionSwitchRef.current = saved;
+      }
       activeProjectRef.current = nextProjId;
       setActiveProjectId(nextProjId);
       if (nextProjId) {
@@ -2789,6 +2825,36 @@ export function useMarisaStore(): MarisaStore {
 
     void Promise.allSettled([
       register(listenEvent(TAURI_EVENTS.SESSION_STREAM, applyStreamEvent)),
+      register(listenEvent(TAURI_EVENTS.DAEMON_SYNC, ({ messages }) => {
+        if (disposed) return;
+        onDaemonResync.current?.();
+        for (const [sid, partial] of Object.entries(messages)) {
+          if (isSessionDeleted(statusTrackerRef.current, sid)) continue;
+          const id = partial.messageId;
+          streamEpochGuardRef.current.invalidate(sid);
+          setStreamingMessageId(sid, id);
+          activeTurnAssistantIdsRef.current[sid] = [id];
+          setMessagesBySession((prev) => {
+            const list = prev[sid] ?? [];
+            const existing = list.find((m) => m.id === id);
+            const message: ChatMessageView = {
+              ...existing, id, role: "assistant", entryId: null, timestamp: partial.timestamp,
+              content: partial.content, thinking: partial.thinking,
+            };
+            return { ...prev, [sid]: [...list.filter((m) => m.id !== id), message] };
+          });
+          // Deltas keep arriving while persisted history is fetched. Merge
+          // the live tail at commit time and ignore replies for a later turn.
+          void invokeCmd("get_session_messages", { sessionId: sid }).then((history) => {
+            if (disposed || streamingMessageIdBySessionRef.current[sid] !== id) return;
+            setMessagesBySession((prev) => {
+              const tail = prev[sid]?.find((m) => m.id === id);
+              if (!tail || history.some((m) => m.id === id)) return prev;
+              return { ...prev, [sid]: [...history, tail] };
+            });
+          }).catch(() => {});
+        }
+      })),
       register(
         listenEvent(TAURI_EVENTS.SERVER_STATUS, (evt) => {
           setServers((prev) =>
@@ -2887,7 +2953,11 @@ export function useMarisaStore(): MarisaStore {
           queueStateSyncRef.current?.(evt.scope, evt.projectId ?? null);
         })
       ),
-    ]);
+    ]).then(() => {
+      if (!disposed && isTauriRuntime()) {
+        void invokeCmd("desktop_connect", {}).catch((error) => setError(String(error)));
+      }
+    });
 
     return () => {
       disposed = true;
@@ -3145,52 +3215,53 @@ export function useMarisaStore(): MarisaStore {
       }, 150);
     };
 
-    const unsubResync = isWebHostRuntime()
-      ? subscribeWebResync(() => {
-          if (disposed) return;
-          const resyncSeq = liveTurnSeqCounterRef.current;
-          const knownProjectIds = new Set<string>();
-          if (activeProjectRef.current) {
-            knownProjectIds.add(activeProjectRef.current);
+    const resync = () => {
+      if (disposed) return;
+      const resyncSeq = liveTurnSeqCounterRef.current;
+      const knownProjectIds = new Set<string>();
+      if (activeProjectRef.current) {
+        knownProjectIds.add(activeProjectRef.current);
+      }
+      for (const s of sessionsRef.current) {
+        if (s.projectId) {
+          sessionProjectByIdRef.current[s.id] = s.projectId;
+          knownProjectIds.add(s.projectId);
+        }
+      }
+      for (const [pid, list] of Object.entries(sessionsByProjectRef.current)) {
+        knownProjectIds.add(pid);
+        for (const s of list) {
+          sessionProjectByIdRef.current[s.id] = s.projectId || pid;
+        }
+      }
+      for (const list of Object.values(subagentsByParentRef.current)) {
+        for (const item of list) {
+          if (item.subSession.projectId) {
+            sessionProjectByIdRef.current[item.subSession.id] =
+              item.subSession.projectId;
+            knownProjectIds.add(item.subSession.projectId);
           }
-          for (const s of sessionsRef.current) {
-            if (s.projectId) {
-              sessionProjectByIdRef.current[s.id] = s.projectId;
-              knownProjectIds.add(s.projectId);
-            }
-          }
-          for (const [pid, list] of Object.entries(sessionsByProjectRef.current)) {
-            knownProjectIds.add(pid);
-            for (const s of list) {
-              sessionProjectByIdRef.current[s.id] = s.projectId || pid;
-            }
-          }
-          for (const list of Object.values(subagentsByParentRef.current)) {
-            for (const item of list) {
-              if (item.subSession.projectId) {
-                sessionProjectByIdRef.current[item.subSession.id] =
-                  item.subSession.projectId;
-                knownProjectIds.add(item.subSession.projectId);
-              }
-            }
-          }
-          // Invalidate pre-reconnect in-flight list_sessions requests so none can apply post-resync.
-          sessionSnapshotEpochRef.current.invalidateMany(knownProjectIds);
-          setSkillsRevision((r) => r + 1);
-          setMcpRevision((r) => r + 1);
-          historyLoadedBySessionRef.current.clear();
-          void refreshAllInternal().then((resyncResult) => {
-            if (disposed || !resyncResult.ok) return;
-            sweepDeletedProjectsTurnState(
-              resyncResult.confirmedDeletedAll ? [] : resyncResult.projectIds,
-              resyncSeq
-            );
-          });
-        })
-      : () => {};
+        }
+      }
+      // Invalidate pre-reconnect in-flight list_sessions requests so none can apply post-resync.
+      sessionSnapshotEpochRef.current.invalidateMany(knownProjectIds);
+      setSkillsRevision((r) => r + 1);
+      setMcpRevision((r) => r + 1);
+      historyLoadedBySessionRef.current.clear();
+      void refreshAllInternal().then((resyncResult) => {
+        if (disposed || !resyncResult.ok) return;
+        sweepDeletedProjectsTurnState(
+          resyncResult.confirmedDeletedAll ? [] : resyncResult.projectIds,
+          resyncSeq
+        );
+      });
+    };
+    onDaemonResync.current = resync;
+    const unsubResync = isWebHostRuntime() ? subscribeWebResync(resync) : () => {};
 
     return () => {
       disposed = true;
+      onDaemonResync.current = null;
       queueStateSyncRef.current = null;
       if (timer !== null) clearTimeout(timer);
       unsubResync();
@@ -3419,14 +3490,12 @@ export function useMarisaStore(): MarisaStore {
 
   const installUpdate = useCallback(
     (options?: {
-      force?: boolean;
       expectedTag?: string;
       expectedSha256?: string;
     }) =>
       wrapErr(async () => {
         try {
           return await invokeCmd("install_update", {
-            force: options?.force ?? false,
             expectedTag: options?.expectedTag,
             expectedSha256: options?.expectedSha256,
           });

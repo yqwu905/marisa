@@ -531,15 +531,7 @@ fn registers_the_entire_ipc_contract_once() {
             Some(k)
         })
         .collect();
-    let lib = include_str!("lib.rs");
-    let handlers: Vec<_> = lib
-        .lines()
-        .filter_map(|l| {
-            l.trim()
-                .strip_prefix("commands::")
-                .map(|s| s.trim_end_matches(','))
-        })
-        .collect();
+    let handlers = COMMANDS;
     let actual: BTreeSet<_> = handlers.iter().copied().collect();
     assert_eq!(handlers.len(), actual.len());
     assert_eq!(expected, actual);

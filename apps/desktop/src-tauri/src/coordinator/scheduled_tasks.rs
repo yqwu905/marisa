@@ -903,7 +903,7 @@ mod tests {
                 .boxed()
             }),
         );
-        core.nodes.lock().insert(
+        core.nodes.lock().current.insert(
             ("local".into(), false),
             Arc::new(Node {
                 peer: core_peer,
@@ -1168,7 +1168,7 @@ mod tests {
                 .boxed()
             }),
         );
-        core.nodes.lock().insert(
+        core.nodes.lock().current.insert(
             ("local".into(), false),
             Arc::new(Node {
                 peer: core_peer,

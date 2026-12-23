@@ -2365,7 +2365,7 @@ async fn config_reply_does_not_overwrite_newer_live_context_arriving_before_resu
         let (dr, dw) = tokio::io::split(desktop);
         let generation = db::id();
         let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-        core.nodes.lock().insert(
+        core.nodes.lock().current.insert(
             ("local".into(), false),
             Arc::new(Node {
                 side_chat: false,
@@ -2651,7 +2651,7 @@ async fn delayed_stats_read_cannot_overwrite_live_snapshot_after_config_reconcil
     let (dr, dw) = tokio::io::split(desktop);
     let generation = db::id();
     let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-    core.nodes.lock().insert(
+    core.nodes.lock().current.insert(
         ("local".into(), false),
         Arc::new(Node {
             side_chat: false,
@@ -2811,7 +2811,7 @@ async fn unsequenced_old_model_event_in_flight_does_not_suppress_new_model_confi
     let (dr, dw) = tokio::io::split(desktop);
     let generation = db::id();
     let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-    core.nodes.lock().insert(
+    core.nodes.lock().current.insert(
         ("local".into(), false),
         Arc::new(Node {
             side_chat: false,
@@ -2955,7 +2955,7 @@ async fn stats_reads_around_model_commit_cannot_displace_live_snapshot() -> Resu
     let (dr, dw) = tokio::io::split(desktop);
     let generation = db::id();
     let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-    core.nodes.lock().insert(
+    core.nodes.lock().current.insert(
         ("local".into(), false),
         Arc::new(Node {
             side_chat: false,
@@ -3135,7 +3135,7 @@ async fn config_reconciliation_preserves_newer_history_cursor() -> Result<()> {
         let (dr, dw) = tokio::io::split(desktop);
         let generation = db::id();
         let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-        core.nodes.lock().insert(
+        core.nodes.lock().current.insert(
             ("local".into(), false),
             Arc::new(Node {
                 side_chat: false,
@@ -3323,7 +3323,7 @@ async fn unsequenced_same_model_events_follow_rpc_receive_order() -> Result<()> 
         let (dr, dw) = tokio::io::split(desktop);
         let generation = db::id();
         let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-        core.nodes.lock().insert(
+        core.nodes.lock().current.insert(
             ("local".into(), false),
             Arc::new(Node {
                 side_chat: false,
@@ -6703,7 +6703,7 @@ async fn legacy_reopen_uses_reported_default_model_and_rejects_delayed_old_model
     let (dr, dw) = tokio::io::split(desktop);
     let generation = db::id();
     let peer = Peer::spawn(dr, dw, core.handler(generation.clone()));
-    core.nodes.lock().insert(
+    core.nodes.lock().current.insert(
         ("local".into(), false),
         Arc::new(Node {
             side_chat: false,

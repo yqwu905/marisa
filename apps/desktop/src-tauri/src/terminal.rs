@@ -31,7 +31,7 @@ enum Handle {
         tokio_util::sync::CancellationToken,
     ),
 }
-#[derive(Clone, Copy, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SubscriptionCli {
     Claude,

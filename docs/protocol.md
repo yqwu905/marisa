@@ -1,14 +1,22 @@
 # Marisa Cross-Layer Protocol Specification
 
-This document is the canonical contract between:
-1. **Desktop UI** (`apps/desktop/src`) ↔ **Tauri Rust Control Plane** (`apps/desktop/src-tauri`) via Tauri Commands & Events (`packages/shared/src/ipc.ts`).
-2. **Tauri Rust Control Plane** (`apps/desktop/src-tauri`) ↔ **Pi Agent Runtime** (`packages/agent-runtime`, running both as Local Sidecar and as deployed Remote SSH `marisa-agent`) via bidirectional JSON-RPC 2.0 over stdio (`packages/shared/src/rpc.ts`).
+## Desktop and daemon
 
----
+The React UI calls the native desktop through Tauri commands and events defined in `packages/shared/src/ipc.ts`. The native shell handles installation, system notifications and opening external URLs. It forwards work to the per-user Rust daemon. The daemon owns the database, Web Host, scheduler, pending decisions, terminals, SSH connections and Pi peers. The same executable runs in headless mode with `--marisa-daemon`.
+
+The shell stages the executable and packaged agents together under `~/.marisa/daemon/versions/<id>/`. Each desktop holds a shared lease on its copy. Only the holder of `owner.lock` opens the core. On startup it removes unused copies under the staging lock before accepting clients. A desktop exit closes its IPC sockets and leaves the daemon running.
+
+### Local IPC version 1
+
+- The daemon publishes an ephemeral loopback port, protocol version and per-launch secret in the private `daemon/endpoint.json`. Both peers authenticate a fresh challenge with HMAC-SHA256. The secret stays in native code. This channel is independent of Web Host and its browser credentials.
+- Requests are UTF-8 JSON with a four-byte big-endian length prefix. A socket serves one command or one subscription. The daemon acknowledges admission before reading a request. The client retries connection setup only and never repeats a submitted command.
+- The initial `Attach` selects the staged release. A `Subscribe` begins with `marisa://daemon-sync` and then delivers events in publication order. Reconnecting clients reload persisted sessions, approvals and questions. The snapshot contains partial assistant text and thinking. Desktop terminals reattach by ID with a sequence number and up to 256 KiB of recent output.
+- A new release routes new sessions to its local or SSH runtime. Busy sessions retain their existing peer generation for input, approvals, callbacks and cancellation. Once idle they can reopen from history on the new runtime. The daemon defers its own replacement during requests, active sessions, pending decisions, background work, open terminals and active IM connections. The successor waits for the owner lock before starting services.
+- Keep the desktop command and runtime contracts backward compatible while a previous daemon can serve new windows. A protocol mismatch rejects attachment and leaves the running service intact.
 
 ## 1. JSON-RPC 2.0 Framing (Rust Core ↔ Agent Runtime)
 
-- Transport: `stdin` / `stdout` of the child process (local Sidecar process or SSH Exec Channel running `~/.marisa/bin/marisa-agent --mode remote-agent`).
+- Transport: `stdin` / `stdout` of the child process (local Sidecar process or SSH Exec Channel running `~/.marisa/bin/marisa-agent-<id> --mode remote-agent` for a packaged release).
 - Framing: Strict LF (`\n`) delimited JSON lines (NDJSON). Never split on Unicode U+2028/U+2029.
 - A frame from the host to the runtime may contain up to 16 MiB of serialized UTF-8 JSON, excluding the LF. The host rejects an oversized request before enqueueing it and answers an oversized callback result with a JSON-RPC error carrying the original ID. The host accepts up to 32 MiB in the reverse direction.
 - Logging: Diagnostics/logs from `agent-runtime` MUST go strictly to `stderr` so `stdout` carries only valid JSON-RPC frames.
@@ -146,5 +154,5 @@ Local and SSH agents must advertise `approvalRecheck: true` in `runtime.ping`. T
 - `~/.marisa/marisa.db`: SQLite database (WAL mode, foreign keys enabled).
 - `~/.marisa/projects/<projectId>/memory/MEMORY.md` (+ topic `.md` files, strict relative path validation rejecting `..` or absolute paths).
 - `~/.marisa/sessions/<sessionId>.jsonl`: Appended in real time via `event.jsonlAppend` notifications from Local Sidecar & Remote SSH Agents.
-- `~/.marisa/cache/agents/marisa-agent-<os>-<arch>`: Cached standalone binaries pushed via SFTP to remote `~/.marisa/bin/marisa-agent`.
+- `~/.marisa/cache/agents/marisa-agent-<os>-<arch>`: Fallback binaries for targets without a staged runtime. SSH uses `~/.marisa/bin/marisa-agent` for these targets.
 - `~/.marisa/settings.json`: AppSettings JSON.

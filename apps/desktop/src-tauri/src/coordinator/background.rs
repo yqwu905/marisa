@@ -120,6 +120,9 @@ impl Job {
 #[derive(Default)]
 pub(super) struct Registry(VecDeque<Job>);
 impl Registry {
+    pub(super) fn running(&self) -> bool {
+        self.0.iter().any(|j| j.state == "running")
+    }
     pub(super) fn active(&self, generation: &str) -> bool {
         self.0
             .iter()

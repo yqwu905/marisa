@@ -74,6 +74,7 @@ import type {
  * Tauri Event names emitted from Rust Core -> Desktop WebView
  */
 export const TAURI_EVENTS = {
+  DAEMON_SYNC: "marisa://daemon-sync",
   SESSION_STREAM: "marisa://session-stream",
   SERVER_STATUS: "marisa://server-status",
   TASK_UPDATED: "marisa://task-updated",
@@ -370,6 +371,16 @@ export interface TauriCommandMap {
   import_mcp_json: { args: { input: ImportMcpJsonInput }; result: McpSettingsOverview };
   test_mcp_server: { args: { input: TestMcpServerInput }; result: McpConnectionTestResult };
 
+  desktop_connect: { args: Record<string, never>; result: boolean };
+  list_desktop_terminals: {
+    args: Record<string, never>;
+    result: { folder: ProjectFolder; info: TerminalSessionInfo }[];
+  };
+  attach_desktop_terminal: {
+    args: { terminalId: string };
+    result: { info: TerminalSessionInfo; output: string; sequence: number };
+  };
+
   // On-demand Embedded Terminal (Local or SSH PTY)
   open_terminal: {
     args: { folderId: string; cols: number; rows: number };
@@ -410,6 +421,10 @@ export interface TauriCommandMap {
 }
 
 export type TauriEventPayloadMap = {
+  [TAURI_EVENTS.DAEMON_SYNC]: {
+    messages: Record<string, { messageId: string; timestamp: string; content: string; thinking: string }>;
+    terminals: string[];
+  };
   [TAURI_EVENTS.SESSION_STREAM]: SessionStreamEvent;
   [TAURI_EVENTS.SERVER_STATUS]: ServerStatusEvent;
   [TAURI_EVENTS.TASK_UPDATED]: TaskUpdatedEvent;

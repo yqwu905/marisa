@@ -21,12 +21,21 @@
 
 如果 Exa 报 `Refused cross-origin MCP redirect`，Marisa 已拦截跳转。先确认当前网络已完成登录，再检查代理对 `mcp.exa.ai:443` 的分流规则和 `NO_PROXY` 列表。也可以临时切换到 You.com 或 Parallel。
 
+## 更新桌面端
+
+首次从 v0.7.11 或更早版本升级时，请先等当前任务完成。这些版本由桌面进程直接管理 Agent。
+
+启用后台服务后，关闭或更新桌面端时，本地和 SSH Agent、终端、定时任务以及已开启的 Web Host 会继续运行。重新打开桌面端后，可回到上次选中的会话，查看生成中的回复，处理待审批操作和待回答的问题。每个项目终端保留最近 256 KiB 输出。要结束终端，请关闭对应的终端标签页。
+
+新版桌面端连接后，新会话使用新版 Agent。进行中的任务与追加指令沿用原有进程。后台服务会等任务完成、终端关闭、IM 通道停止后再切换版本。主机关机、注销或手动结束后台进程仍会中断任务。
+
 ## 存储位置
 
-下表中的 `~` 表示桌面应用用户的主目录。Pi 用户目录默认为 `~/.pi/agent`，可由启动 Marisa 时的 `PI_CODING_AGENT_DIR` 指定。应用设置由桌面进程管理，使用设置界面修改可触发相应的运行时刷新。
+下表中的 `~` 表示桌面应用用户的主目录。Pi 用户目录默认为 `~/.pi/agent`，可由启动 Marisa 时的 `PI_CODING_AGENT_DIR` 指定。应用设置由后台服务管理，使用设置界面修改可触发相应的运行时刷新。
 
 | 路径 | 内容 |
 | --- | --- |
+| `~/.marisa/daemon/` | 后台服务的本机连接凭据和按版本保存的程序副本，连接凭据应保密 |
 | `~/.marisa/settings.json` | 全局偏好，如 `defaultApprovalMode`、`smartApprovalModel`、`webSearchProvider`、`defaultUpstreamProxyMode`、`proxyNoProxy`、`verifySsl` |
 | `~/.marisa/model-settings.json` | Marisa 模型提供商和模型配置 |
 | `~/.marisa/plugins/<id>/plugin.json` | 用户安装的插件清单 |

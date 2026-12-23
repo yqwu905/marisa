@@ -28,6 +28,33 @@ describe("MarkdownRenderer / LightweightMarkdown", () => {
     expect(LightweightMarkdown).toBe(MarkdownRenderer);
   });
 
+  it("renders named Markdown links and plain URLs together in Chinese prose", () => {
+    const content = "见[文档](docs.example.com/start)，或访问：https://example.com/a(b)?x=1，https://other.org/中文。";
+    const html = renderMd(content);
+    expect(stripTags(html)).toBe(content.replace("[文档](docs.example.com/start)", "文档"));
+    expect([...html.matchAll(/href="([^"]+)"/g)].map((m) => m[1])).toEqual([
+      "https://docs.example.com/start",
+      "https://example.com/a(b)?x=1",
+      "https://other.org/%E4%B8%AD%E6%96%87",
+    ]);
+    expect(html.match(/target="_blank" rel="noopener noreferrer"/g)).toHaveLength(3);
+  });
+
+  it("links bare domains and keeps explicit labels, code and filenames intact", () => {
+    const html = renderMd([
+      "example.dev/docs, [example.com，详情](https://other.org/文，档) and www.example.org。",
+      "",
+      "README.md ./local.md `example.com` [blocked](javascript:alert(1))",
+      "",
+      "```text\nhttps://example.com\n```",
+    ].join("\n"));
+    expect(html.match(/<a /g)).toHaveLength(3);
+    expect(html).toContain('href="https://example.dev/docs"');
+    expect(html).toContain('href="https://other.org/%E6%96%87%EF%BC%8C%E6%A1%A3"');
+    expect(html).toContain(">example.com，详情</a>");
+    expect(html).toContain(">www.example.org</a>。");
+  });
+
   it("renders thematic breaks for ---, ***, ___, block <hr>, and <hr> followed by text without invalid inline <hr>", () => {
     const html = renderMd(
       [

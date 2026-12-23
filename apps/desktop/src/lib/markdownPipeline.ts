@@ -1,3 +1,5 @@
+import LinkifyIt from "linkify-it";
+
 export interface SanitizedLink {
   href: string;
   kind: "external" | "hash";
@@ -147,6 +149,8 @@ interface MicromarkConstruct {
 }
 
 interface MdastNode {
+  url?: string;
+  position?: { start: { offset?: number } };
   type: string;
   value?: string;
   meta?: string | null;
@@ -1122,6 +1126,68 @@ export function remarkSafeHtml(this: { parse?: ParseFn }) {
     if (Array.isArray(tree.children)) {
       tree.children = transformChildren(tree.children, "root", parse, 0);
     }
+  };
+}
+
+const linkify = new LinkifyIt().tlds(["app", "dev", "tech", "online", "site", "xyz"], true);
+const PROSE_BOUNDARY = /[，。！？；：、（）【】《》“”‘’]/u;
+
+function bareDomainHref(raw: string, match = linkify.match(raw)?.[0]): string | undefined {
+  // Avoid treating common source filenames as domains in chat.
+  if (/^[^./]+\.(?:md|js|ts|py|sh|rs|go|cs|pl|rb|java|zip)$/i.test(raw)) return;
+  if (match?.schema === "" && match.raw === raw && !raw.startsWith("//")) {
+    return `https://${raw}`;
+  }
+}
+
+function linkifyText(value: string): MdastNode[] {
+  const nodes: MdastNode[] = [];
+  let cursor = 0;
+  let offset = 0;
+  for (const part of value.split(PROSE_BOUNDARY)) {
+    for (const match of linkify.match(part) ?? []) {
+      const url = match.schema ? match.url : bareDomainHref(match.raw, match);
+      if (!url || !sanitizeLinkHref(url)) continue;
+      const start = offset + match.index;
+      if (cursor < start) nodes.push({ type: "text", value: value.slice(cursor, start) });
+      nodes.push({ type: "link", url, children: [{ type: "text", value: match.raw }] });
+      cursor = offset + match.lastIndex;
+    }
+    offset += part.length + 1;
+  }
+  if (cursor < value.length) nodes.push({ type: "text", value: value.slice(cursor) });
+  return nodes;
+}
+
+function expandLinks(node: MdastNode): MdastNode[] {
+  if (node.type === "text" && node.value?.includes(".")) {
+    return linkifyText(node.value);
+  }
+  if (node.type === "linkReference") return [node];
+  if (node.type === "link" || node.type === "definition") {
+    const label = node.children?.[0];
+    // GFM literal links share their starting offset with their label. Explicit
+    // Markdown and angle links have a delimiter before the label.
+    if (
+      label?.type === "text" &&
+      label.value &&
+      PROSE_BOUNDARY.test(label.value) &&
+      node.position?.start.offset === label.position?.start.offset
+    ) {
+      return linkifyText(label.value);
+    }
+    if (node.url && !/^[a-z][\w+.-]*:/i.test(node.url)) {
+      node.url = bareDomainHref(node.url) ?? node.url;
+    }
+    return [node];
+  }
+  if (node.children) node.children = node.children.flatMap(expandLinks);
+  return [node];
+}
+
+export function remarkChatLinks() {
+  return (tree: MdastNode) => {
+    expandLinks(tree);
   };
 }
 

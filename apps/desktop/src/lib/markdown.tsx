@@ -18,6 +18,7 @@ import { invokeCmd } from "./tauri";
 import { copyText } from "./browserCompat";
 import {
   rehypeScopeFootnotes,
+  remarkChatLinks,
   remarkSafeHtml,
   remarkSafeMath,
   sanitizeImageSrc,
@@ -33,6 +34,7 @@ const REMARK_PLUGINS: RemarkPlugins = [
   [remarkMath, { singleDollarTextMath: false }],
   remarkSafeMath,
   remarkSafeHtml,
+  remarkChatLinks,
 ];
 
 function markdownUrlTransform(url: string, key: string): string {

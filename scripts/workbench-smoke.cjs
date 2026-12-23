@@ -275,20 +275,33 @@ async function test() {
     assert.equal(await field("记忆正文").inputValue(), "unsaved server note");
     await click("取消");
     await enter("定时任务");
-    for (const mode of ["interval", "cron"]) {
-      await field("重复方式").selectOption(mode);
-      await field("唤醒消息").fill("smoke-" + mode);
-      await click("创建");
-      await panel.getByText("smoke-" + mode).waitFor();
-      await shot(mode);
-      await click("暂停");
-      await panel.getByText("已暂停", { exact: true }).waitFor();
-      await click("恢复");
-      await button("暂停").waitFor();
+    const cancelSchedule = async (message) => {
+      await click(message);
       await click("取消任务");
-      await button("取消任务").waitFor({ state: "hidden" });
+      await click("确认取消");
+      await button(message).waitFor({ state: "hidden" });
+    };
+    const editor = page.getByRole("dialog", { name: "新建定时任务" });
+    for (const [mode, label] of [["interval", "固定间隔"], ["weekly", "按周"], ["cron", "Cron"]]) {
+      await click("新建");
+      await click(label, editor);
+      if (mode === "weekly") {
+        await click("周日", editor);
+        await field("主机时间", editor).fill("08:30");
+      }
+      await field("唤醒消息", editor).fill("smoke-" + mode);
+      await click("创建", editor);
+      await button("smoke-" + mode).waitFor();
+      if (mode === "weekly") await panel.getByText("每周一、二、三、四、五、日 08:30").waitFor();
+      await shot(mode);
+      const toggle = (checked) => panel.getByRole("switch", { name: "启用任务 smoke-" + mode, checked });
+      await toggle(true).click();
+      await panel.getByText("已暂停", { exact: true }).waitFor();
+      await toggle(false).click();
+      await toggle(true).waitFor();
+      await cancelSchedule("smoke-" + mode);
     }
-    await panel.getByLabel("显示历史").check();
+    await click("历史");
     await panel.getByText("smoke-cron").waitFor();
     await close();
     console.log("PASS topology, session search, scoped memory, scheduler");
@@ -661,8 +674,7 @@ async function test() {
     assert.match(recurring, /intervalSeconds/);
     await enter("定时任务");
     await panel.getByText("Scheduled by tool", { exact: true }).waitFor();
-    await click("取消任务");
-    await button("取消任务").waitFor({ state: "hidden" });
+    await cancelSchedule("Scheduled by tool");
     await close();
     await callTools("WriteCase", [
       { name: "write", args: { path: "created.md", content: "new material" } },

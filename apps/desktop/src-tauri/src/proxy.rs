@@ -121,6 +121,20 @@ enum Route {
     Global,
 }
 
+impl Route {
+    // Only the local sidecar's fixed HTTPS search endpoints may delegate DNS to
+    // an upstream proxy. SSH clients and arbitrary MCP hosts keep IP pinning.
+    fn search_authority(&self, dest: &Uri) -> Option<&'static str> {
+        if !matches!(self, Self::Global) || dest.scheme_str() != Some("https") {
+            return None;
+        }
+        let authority = dest.authority()?;
+        ["mcp.exa.ai:443", "api.you.com:443", "mcp.parallel.ai:443"]
+            .into_iter()
+            .find(|target| authority == *target)
+    }
+}
+
 fn system_proxy_url(intercept: Intercept) -> Option<Url> {
     let mut url = Url::parse(&intercept.uri().to_string()).ok()?;
     if let Some(auth) = intercept.basic_auth() {
@@ -385,6 +399,12 @@ impl Proxy {
         let port = dest.port_u16().unwrap_or(if tunnel { 443 } else { 80 });
         ensure!(!host.contains('@') && port > 0, "invalid destination");
         let upstream = self.upstream(&dest)?;
+        // Domain-based proxy rules need the hostname in both CONNECT and Host.
+        if upstream.is_some() {
+            if let Some(target) = self.route.search_authority(&dest) {
+                return self.forward_to(req, dest, target, upstream).await;
+            }
+        }
         let addr = if matches!(self.route, Route::Global) && upstream.is_none() {
             // Only the local sidecar's forward socket may access private destinations.
             tokio::net::lookup_host((host, port))
@@ -394,23 +414,24 @@ impl Proxy {
         } else {
             public_address(host, port).await?
         };
-        self.forward_to(req, dest, addr, upstream).await
+        self.forward_to(req, dest, &addr.to_string(), upstream)
+            .await
     }
     async fn forward_to(
         &self,
         mut req: Request<Incoming>,
         dest: Uri,
-        addr: SocketAddr,
+        target: &str,
         mut upstream: Option<(String, u16, Option<HeaderValue>)>,
     ) -> Result<Response<Body>> {
         let tunnel = req.method() == Method::CONNECT;
         let tcp = if let Some((h, p, _)) = &upstream {
             connect((h.as_str(), *p)).await?
         } else {
-            connect(addr).await?
+            connect(target).await?
         };
-        // An absolute-form URI containing a pinned IP would lose virtual-host routing
-        // at the upstream proxy. For DNS names, tunnel to the IP and preserve Host.
+        // Plain HTTP with a DNS name also needs a tunnel to preserve the
+        // original Host while connecting to the pinned IP.
         let needs_tunnel = tunnel
             || dest
                 .host()
@@ -421,8 +442,8 @@ impl Proxy {
             tokio::spawn(conn.with_upgrades());
             let mut r = Request::builder()
                 .method(Method::CONNECT)
-                .uri(addr.to_string())
-                .header(HOST, addr.to_string());
+                .uri(target)
+                .header(HOST, target);
             if let Some(h) = auth {
                 r = r.header(PROXY_AUTHORIZATION, h)
             }
@@ -461,7 +482,7 @@ impl Proxy {
             if let Some(h) = auth {
                 parts.headers.insert(PROXY_AUTHORIZATION, h);
             }
-            format!("http://{addr}{path}").parse()?
+            format!("http://{target}{path}").parse()?
         } else {
             path.parse()?
         };
@@ -1108,6 +1129,63 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn upstream_dns_requires_an_exact_local_search_authority() {
+        for uri in [
+            "https://mcp.exa.ai.other.test:443/",
+            "https://proxy@mcp.exa.ai:443/",
+            "https://mcp.exa.ai:8443/",
+            "http://mcp.exa.ai:443/",
+            "https://127.0.0.1:443/",
+        ] {
+            assert_eq!(Route::Global.search_authority(&Uri::from_static(uri)), None);
+        }
+        let exa = Uri::from_static("https://mcp.exa.ai:443/");
+        assert_eq!(Route::System.search_authority(&exa), None);
+        assert_eq!(Route::Direct.search_authority(&exa), None);
+    }
+
+    #[tokio::test]
+    async fn local_search_keeps_the_provider_hostname_in_upstream_connect() -> Result<()> {
+        let tmp = tempdir()?;
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let settings = Arc::new(Mutex::new(AppSettings {
+            default_upstream_proxy_mode: ProxyMode::Custom,
+            default_upstream_proxy_url: Some(format!("http://{}", upstream.local_addr()?)),
+            ..crate::coordinator::defaults()
+        }));
+        let proxy = Proxy::for_local_forward(settings.clone(), tmp.path(), Default::default())?;
+        let exa = Uri::from_static("https://mcp.exa.ai:443/");
+        settings.lock().proxy_no_proxy = ".exa.ai".into();
+        assert!(proxy.upstream(&exa)?.is_none());
+        settings.lock().proxy_no_proxy.clear();
+        let credential = base64::engine::general_purpose::STANDARD
+            .encode(format!("marisa:{}", proxy.forward_password));
+        let addr = serve(proxy, false).await?;
+        for target in ["mcp.exa.ai:443", "api.you.com:443", "mcp.parallel.ai:443"] {
+            let mut agent = BufReader::new(TcpStream::connect(addr).await?);
+            agent.get_mut().write_all(format!(
+                "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {credential}\r\n\r\n"
+            ).as_bytes()).await?;
+            let (socket, _) =
+                tokio::time::timeout(Duration::from_secs(3), upstream.accept()).await??;
+            let mut reader = BufReader::new(socket);
+            let head = headers(&mut reader).await?.to_ascii_lowercase();
+            assert!(
+                head.starts_with(&format!("connect {target} http/1.1\r\n")),
+                "{head}"
+            );
+            assert!(head.contains(&format!("\r\nhost: {target}\r\n")));
+            assert!(!head.contains("proxy-authorization"));
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await?;
+            assert!(headers(&mut agent).await?.starts_with("HTTP/1.1 200"));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn authenticated_sse_starts_before_upstream_finishes() -> Result<()> {
         let home = tempdir()?;
@@ -1421,7 +1499,7 @@ mod tests {
             let p = proxy.clone();
             async move {
                 let dest = Uri::from_static("http://example.test/page");
-                p.forward_to(req, dest, selected, None).await
+                p.forward_to(req, dest, &selected.to_string(), None).await
             }
         });
         tokio::spawn(

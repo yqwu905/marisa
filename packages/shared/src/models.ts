@@ -214,6 +214,8 @@ export interface ProjectTask {
   blockedBy: string[];
   folderIds: string[];
   sessionIds: string[];
+  mentionedSessionIds: string[];
+  updatedSessionIds: string[];
   notes: TaskNote[];
   createdAt: string;
   updatedAt: string;

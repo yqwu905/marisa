@@ -116,6 +116,107 @@ fn database_relations_survive_restart_and_cascade_atomically() -> Result<()> {
 }
 
 #[test]
+fn task_conversations_survive_upgrade_and_only_include_actual_activity() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("marisa.db");
+    let db = Db::open(&path)?;
+    let history = session_store::SessionStore::new(dir.path())?;
+    let project = db.project(None, &json!({"name":"app"}), &ApprovalMode::Auto)?;
+    let pid = db::field(&project, "id")?;
+    let other = db.project(None, &json!({"name":"other"}), &ApprovalMode::Auto)?;
+    let foreign = db.task(
+        None,
+        &json!({"projectId":other["id"],"title":"Other"}),
+        None,
+    )?;
+    let session = || db.session(&json!({"projectId":pid,"scope":"project"}), None);
+    let creator = session()?;
+    let editor = session()?;
+    let reader = session()?;
+    let task = db.task(
+        None,
+        &json!({"projectId":pid,"title":"Original"}),
+        Some(db::field(&creator, "id")?),
+    )?;
+    let tid = db::field(&task, "id")?;
+    let sid = db::field(&editor, "id")?;
+    assert_eq!(task["updatedSessionIds"], json!([]));
+    let changed = db.task(Some(tid), &json!({"status":"done"}), Some(sid))?;
+    assert_eq!(changed["updatedSessionIds"], json!([sid]));
+    let linked = db.session(
+        &json!({"projectId":pid,"scope":"project","linkedTaskId":tid}),
+        None,
+    )?;
+    let refs = json!({"refs":[
+        {"kind":"task","taskId":tid,"key":"TASK-1","title":"Original"},
+        {"kind":"task","taskId":foreign["id"],"key":"TASK-1","title":"Other"}
+    ]});
+    let prompt =
+        format!("<marisa_context>\n<!--marisa_refs:{refs}-->\n</marisa_context>\n\nReview");
+    let user = json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":prompt}]}}).to_string();
+    let result = |name: &str, error: bool| {
+        json!({"type":"message","message":{
+            "role":"toolResult","toolName":name,"isError":error,"details":{"task":{"id":tid}}
+        }})
+        .to_string()
+    };
+    history.append(sid, &[result("task_update", false)])?;
+    history.append(
+        db::field(&creator, "id")?,
+        &[
+            result("task_create", false),
+            result("task_get", false),
+            result("task_update", true),
+            json!({"type":"message","message":{"role":"user","content":"@TASK-1 Original"}})
+                .to_string(),
+            json!({"type":"message","message":{"role":"assistant","content":prompt}}).to_string(),
+        ],
+    )?;
+    let reader_id = db::field(&reader, "id")?;
+    history.append(reader_id, &[user.clone(), user.clone()])?;
+    let fork = session()?;
+    let fork_id = db::field(&fork, "id")?;
+    history.append(fork_id, std::slice::from_ref(&user))?;
+    db.0.lock().execute(
+        "INSERT INTO session_forks VALUES(?1,?2,'m',1)",
+        [fork_id, reader_id],
+    )?;
+    // Simulate the pre-upgrade table, which did not distinguish creates from updates.
+    db.0.lock().execute_batch(
+        "ALTER TABLE task_sessions DROP COLUMN mentioned;
+         ALTER TABLE task_sessions DROP COLUMN updated;",
+    )?;
+    drop(db);
+    let db = Db::open(&path)?;
+    for _ in 0..2 {
+        db.backfill_history(&history)?;
+        let saved = db.get(Tasks, tid)?;
+        assert_eq!(saved["mentionedSessionIds"], json!([reader_id]));
+        assert_eq!(saved["updatedSessionIds"], json!([sid]));
+        assert_eq!(saved["updatedAt"], changed["updatedAt"]);
+        assert!(saved["sessionIds"]
+            .as_array()
+            .unwrap()
+            .contains(&linked["id"]));
+        assert_eq!(
+            db.get(Tasks, db::field(&foreign, "id")?)?["mentionedSessionIds"],
+            json!([])
+        );
+    }
+
+    let entries = history.append(sid, &[user])?;
+    assert!(db.index_task_activity(sid, &entries)?);
+    assert!(!db.index_task_activity(sid, &entries)?);
+    db.delete(Sessions, reader_id)?;
+    let saved = db.task(Some(tid), &json!({"title":"Renamed"}), Some(sid))?;
+    assert_eq!(saved["mentionedSessionIds"], json!([sid]));
+    assert_eq!(saved["updatedSessionIds"], json!([sid]));
+    db.delete(Tasks, tid)?;
+    assert!(!db.index_task_activity(sid, &entries)?);
+    Ok(())
+}
+
+#[test]
 fn memory_is_confined_and_edits_are_exact() -> Result<()> {
     let tmp = tempdir()?;
     let m = memory::Memory::new(tmp.path())?;

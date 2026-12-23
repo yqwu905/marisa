@@ -8,6 +8,7 @@ import {
   GripVertical,
   Link2,
   Maximize2,
+  MessageSquare,
   MessageSquarePlus,
   Pencil,
   Plus,
@@ -108,6 +109,48 @@ const PRIORITY_META: Record<TaskPriority, { label: string; cls: string }> = {
   high: { label: "高", cls: "bg-[var(--warning-bg)] text-[var(--warning-text)]" },
   urgent: { label: "紧急", cls: "bg-[var(--danger-bg)] text-[var(--danger)] font-semibold" },
 };
+
+function RelatedConversations({ task }: { task: ProjectTask }) {
+  const { sessions, openSession } = React.useContext(TaskMentions);
+  const mentioned = new Set(task.mentionedSessionIds);
+  const updated = new Set(task.updatedSessionIds);
+  for (const note of task.notes) {
+    if (note.author === "agent" && note.sessionId) updated.add(note.sessionId);
+  }
+  const related = sessions
+    .filter((s) => s.projectId === task.projectId && (mentioned.has(s.id) || updated.has(s.id)))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  if (!related.length) return null;
+
+  return (
+    <section aria-label="关联对话" className="space-y-1.5">
+      <div className="text-[11px] font-medium text-[var(--fg-3)]">
+        关联对话 ({related.length})
+      </div>
+      <div className="max-h-48 overflow-y-auto rounded-[8px] border border-[var(--border)] bg-[var(--surface)]">
+        {related.map((session) => (
+          <button
+            key={session.id}
+            type="button"
+            title={session.title}
+            disabled={!openSession}
+            onClick={() => openSession?.(session.id)}
+            className="flex w-full items-center gap-1.5 border-b border-[var(--border)] px-2.5 py-2 text-left text-[12px] last:border-b-0 hover:bg-[var(--surface-hover)]"
+          >
+            <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--violet)]" />
+            <span className="flex-1 truncate text-[var(--fg)]">{session.title || "未命名对话"}</span>
+            {mentioned.has(session.id) && (
+              <span className="shrink-0 rounded bg-[var(--info-bg)] px-1.5 py-0.5 text-[10.5px] text-[var(--info)]">提及</span>
+            )}
+            {updated.has(session.id) && (
+              <span className="shrink-0 rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[10.5px] text-[var(--fg-2)]">更新</span>
+            )}
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
 
 function TaskContent({
   task,
@@ -1202,6 +1245,8 @@ const TaskBoardBody: React.FC<TaskBoardPanelProps> = ({
             ))}
           </div>
         )}
+
+        <RelatedConversations key={task.id} task={task} />
 
         {/* Notes */}
         <div className="space-y-2">

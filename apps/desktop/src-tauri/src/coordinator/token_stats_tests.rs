@@ -532,7 +532,7 @@ fn pending_equal_output_counts_follow_fifo_and_idless_history_keeps_line_keys() 
     append(&core, &s, &entries)?;
     append(&core, &s, &entries)?;
     assert_eq!(core.db.session_token_stats(id(&s))?.total_response_count, 2);
-    core.db.backfill_usage(&core.history)?;
+    core.db.backfill_history(&core.history)?;
     let mut messages = core.history.messages(id(&s))?;
     core.db.enrich_messages(id(&s), &mut messages)?;
     assert_eq!(messages[0].id, "line-1");
@@ -564,7 +564,7 @@ fn idless_usage_deduplicates_replays_by_batch_and_original_line_position() -> Re
         )?;
         assert_eq!(global(&core, json!({}))?.summary.event_count, expected);
     }
-    core.db.backfill_usage(&core.history)?;
+    core.db.backfill_history(&core.history)?;
     let conn = core.db.0.lock();
     let mut stmt = conn.prepare("SELECT id FROM token_usage_events ORDER BY rowid")?;
     let keys = stmt
@@ -702,7 +702,7 @@ fn timing_waits_for_exact_reply_despite_identical_recent_usage() -> Result<()> {
     let mut old = assistant("old", TIME, 10);
     old["message"]["timestamp"] = json!(ts);
     core.history.append(id(&s), &[old.to_string()])?;
-    core.db.backfill_usage(&core.history)?;
+    core.db.backfill_history(&core.history)?;
     let mut new = assistant("new", "2026-01-31T16:10:03.000Z", 10);
     new["message"]["timestamp"] = json!(ts + 3000);
     let mut event = end_params(&s, &new, 200, 80, None);
@@ -954,7 +954,7 @@ fn append_timing_targets_only_the_exact_entry_among_identical_replies() -> Resul
     let mut old = assistant("old", TIME, 10);
     old["message"]["timestamp"] = json!(DateTime::parse_from_rfc3339(TIME)?.timestamp_millis());
     core.history.append(id(&s), &[old.to_string()])?;
-    core.db.backfill_usage(&core.history)?;
+    core.db.backfill_history(&core.history)?;
     let mut other = old.clone();
     other["id"] = json!("other");
     let mut new = old.clone();
@@ -1200,7 +1200,7 @@ fn tool_durations_notify_without_usage_and_survive_replay_and_backfill() -> Resu
     let old = tool(json!(7)).to_string();
     core.history.append(id(&sub), &[old.clone(), old])?;
     for _ in 0..2 {
-        core.db.backfill_usage(&core.history)?;
+        core.db.backfill_history(&core.history)?;
         assert_eq!(core.db.session_token_stats(id(&sub))?.tool_duration_ms, 27);
     }
     let mut capped = tool(json!(1e40));

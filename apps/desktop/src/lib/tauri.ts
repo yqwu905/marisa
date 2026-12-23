@@ -236,6 +236,12 @@ function removeMockSessionsCascade(seedIds: Iterable<string>): string[] {
   }
   if (removed.size > 0) {
     mockState.sessions = mockState.sessions.filter((s) => !removed.has(s.id));
+    mockState.tasks = mockState.tasks.map((task) => ({
+      ...task,
+      sessionIds: task.sessionIds.filter((id) => !removed.has(id)),
+      mentionedSessionIds: task.mentionedSessionIds.filter((id) => !removed.has(id)),
+      updatedSessionIds: task.updatedSessionIds.filter((id) => !removed.has(id)),
+    }));
     for (const id of removed) {
       delete mockState.messages[id];
       delete mockState.todos[id];
@@ -492,6 +498,8 @@ const mockState: {
       blockedBy: [],
       folderIds: ["fld-local", "fld-remote"],
       sessionIds: [],
+      mentionedSessionIds: [],
+      updatedSessionIds: [],
       notes: [
         {
           id: "note-1",
@@ -1721,6 +1729,8 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         blockedBy: (input.blockedBy as string[]) ?? [],
         folderIds: (input.folderIds as string[]) ?? [],
         sessionIds: [],
+        mentionedSessionIds: [],
+        updatedSessionIds: [],
         notes: [],
         createdAt: nowIso(),
         updatedAt: nowIso(),
@@ -2311,6 +2321,18 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       });
       mockState.messages[sessionId] = list;
       if (session) {
+        const mentions = new Set(mockRefs.flatMap((ref) => ref.kind === "task" ? [ref.taskId] : []));
+        for (const [index, task] of mockState.tasks.entries()) {
+          if (task.projectId !== session.projectId || !mentions.has(task.id) ||
+              task.mentionedSessionIds.includes(sessionId)) continue;
+          const next = {
+            ...task,
+            sessionIds: [...new Set([...task.sessionIds, sessionId])],
+            mentionedSessionIds: [...task.mentionedSessionIds, sessionId],
+          };
+          mockState.tasks[index] = next;
+          emitMockEvent(TAURI_EVENTS.TASK_UPDATED, { projectId: task.projectId, task: next });
+        }
         mockState.tokenEvents.push({
           id: `${sessionId}:${msgId}`,
           sessionId,

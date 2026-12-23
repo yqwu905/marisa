@@ -296,6 +296,10 @@ pub struct ProjectTask {
     pub blocked_by: Vec<String>,
     pub folder_ids: Vec<String>,
     pub session_ids: Vec<String>,
+    #[serde(default)]
+    pub mentioned_session_ids: Vec<String>,
+    #[serde(default)]
+    pub updated_session_ids: Vec<String>,
     pub notes: Vec<TaskNote>,
     pub created_at: String,
     pub updated_at: String,

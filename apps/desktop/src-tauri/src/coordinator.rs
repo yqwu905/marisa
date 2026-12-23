@@ -655,8 +655,8 @@ impl Core {
         };
         let db = Db::open(&root.join("marisa.db"))?;
         let history = SessionStore::new(&root)?;
-        if let Err(e) = db.backfill_usage(&history) {
-            log::warn!("Could not backfill token usage: {e:#}");
+        if let Err(e) = db.backfill_history(&history) {
+            log::warn!("Could not backfill history: {e:#}");
         }
         let skills_settings = Arc::new(SkillsSettings::new(&root));
         Ok(Arc::new(Self {
@@ -6461,6 +6461,14 @@ impl Core {
             } else {
                 self.history.append(id, &lines)?
             };
+            match self.db.index_task_activity(id, &entries) {
+                Ok(true) => self.emit_state_changed(
+                    StateChangeScope::Tasks,
+                    Some(field(&s, "projectId")?.to_owned()),
+                ),
+                Ok(false) => {}
+                Err(error) => log::warn!("Could not index task activity for {id}: {error:#}"),
+            }
             for mail in &entries.team_mail_ids {
                 self.ack_team_mail(id, mail)?;
             }

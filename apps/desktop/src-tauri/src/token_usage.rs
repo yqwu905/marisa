@@ -370,14 +370,15 @@ pub struct ContextSnapshotMeta {
 }
 
 impl Db {
-    pub fn backfill_usage(&self, history: &SessionStore) -> Result<()> {
+    pub fn backfill_history(&self, history: &SessionStore) -> Result<()> {
         for s in self.list(Sessions, None)? {
             let result = field(&s, "id")
                 .and_then(|id| {
                     let inherited = self.inherited_history_lines(id)?;
-                    let mut entries = history.usage_entries(id)?;
-                    entries.usage.retain(|entry| entry.line_index >= inherited);
-                    entries.tools.retain(|entry| entry.line_index >= inherited);
+                    let entries = history.history_entries(id, inherited)?;
+                    if let Err(error) = self.index_task_activity(id, &entries) {
+                        log::warn!("Could not backfill task activity for {id}: {error:#}");
+                    }
                     Ok(entries)
                 })
                 .map(|entries| {
@@ -390,10 +391,7 @@ impl Db {
                     )
                 });
             if let Err(e) = result {
-                log::warn!(
-                    "Could not backfill token usage for session {}: {e:#}",
-                    s["id"]
-                );
+                log::warn!("Could not backfill history for session {}: {e:#}", s["id"]);
             }
         }
         Ok(())

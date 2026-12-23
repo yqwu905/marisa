@@ -20,6 +20,8 @@ pub(crate) use context_estimate::{matches_model, unsigned_assistant_reply_model}
 pub struct HistoryEntries {
     pub usage: Vec<UsageEntry>,
     pub tools: Vec<ToolDurationEntry>,
+    pub mentioned_tasks: HashSet<String>,
+    pub updated_tasks: HashSet<String>,
     pub assistant_ids: HashSet<String>,
     pub team_mail_ids: Vec<String>,
 }
@@ -33,9 +35,27 @@ fn team_mail_id(entry: &Value) -> Option<&str> {
 
 impl HistoryEntries {
     fn collect(&mut self, entry: &Value, idx: usize) {
-        if entry["type"] == "message" && entry["message"]["role"] == "assistant" {
-            if let Some(id) = entry["id"].as_str() {
-                self.assistant_ids.insert(id.to_owned());
+        if entry["type"] == "message" {
+            let message = &entry["message"];
+            match message["role"].as_str() {
+                Some("assistant") => {
+                    if let Some(id) = entry["id"].as_str() {
+                        self.assistant_ids.insert(id.to_owned());
+                    }
+                }
+                Some("user") => {
+                    let text = content(&message["content"], "text");
+                    self.mentioned_tasks
+                        .extend(crate::composer::mentioned_task_ids(&text));
+                }
+                Some("toolResult")
+                    if message["toolName"] == "task_update" && message["isError"] != true =>
+                {
+                    if let Some(id) = message["details"]["task"]["id"].as_str() {
+                        self.updated_tasks.insert(id.to_owned());
+                    }
+                }
+                _ => {}
             }
         }
         if let Some(id) = team_mail_id(entry) {
@@ -125,9 +145,13 @@ impl SessionStore {
         Ok(ids)
     }
 
-    pub fn usage_entries(&self, id: &str) -> Result<HistoryEntries> {
+    pub fn history_entries(&self, id: &str, inherited: usize) -> Result<HistoryEntries> {
         let mut entries = HistoryEntries::default();
-        self.visit_entries(id, |idx, value| entries.collect(&value, idx))?;
+        self.visit_entries(id, |idx, value| {
+            if idx >= inherited {
+                entries.collect(&value, idx);
+            }
+        })?;
         Ok(entries)
     }
 

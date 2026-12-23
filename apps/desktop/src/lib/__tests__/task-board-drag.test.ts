@@ -1,8 +1,15 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { ProjectFolder, ProjectTask, TaskStatus } from "@marisa/shared";
+import {
+  TAURI_EVENTS,
+  type AgentSessionRecord,
+  type ProjectFolder,
+  type ProjectTask,
+  type TaskStatus,
+} from "@marisa/shared";
 import { TaskBoardPanel } from "../../components/TaskBoardPanel";
+import { invokeCmd, listenEvent } from "../tauri";
 import {
   DRAG_ACTIVATION_DISTANCE,
   applyOptimisticTaskStatuses,
@@ -39,6 +46,8 @@ function makeTask(
     blockedBy: [],
     folderIds: [],
     sessionIds: [],
+    mentionedSessionIds: [],
+    updatedSessionIds: [],
     notes: [],
     createdAt: "2026-12-07T00:00:00Z",
     updatedAt: "2026-12-07T00:00:00Z",
@@ -322,6 +331,96 @@ describe("createTaskStatusCommitController", () => {
 });
 
 describe("TaskBoardPanel rendering", () => {
+  it("links a preview conversation once when a task reference is sent and removes it on deletion", async () => {
+    const [project] = await invokeCmd("list_projects", {});
+    const projectId = project.id;
+    const task = await invokeCmd("create_task", { input: { projectId, title: "关联测试" } });
+    const { id: sessionId } = await invokeCmd("create_session", {
+      input: { projectId, scope: "project", linkedTaskId: task.id },
+    });
+    const onUpdate = vi.fn();
+    const stop = await listenEvent(TAURI_EVENTS.TASK_UPDATED, onUpdate);
+    try {
+      await invokeCmd("send_session_prompt", { sessionId, text: "@" + task.key });
+      expect(onUpdate).not.toHaveBeenCalled();
+      for (let i = 0; i < 2; i++) {
+        await invokeCmd("send_session_prompt", {
+          sessionId,
+          text: "检查",
+          references: [{ kind: "task", taskId: task.id, title: task.title, key: task.key }],
+        });
+      }
+      expect(onUpdate).toHaveBeenCalledOnce();
+      expect(onUpdate.mock.calls[0][0].task.mentionedSessionIds).toEqual([sessionId]);
+      await invokeCmd("delete_session", { sessionId });
+      const tasks = await invokeCmd("list_tasks", { projectId });
+      expect(tasks.find((t) => t.id === task.id)?.mentionedSessionIds).toEqual([]);
+    } finally {
+      stop();
+      await invokeCmd("delete_task", { taskId: task.id });
+    }
+  });
+
+  it.each(["kanban", "drawer"] as const)(
+    "shows each available conversation with all its reasons in the %s detail",
+    (variant) => {
+      const task = makeTask("t", "todo", {
+        sessionIds: ["linked", "both", "edit", "mention"],
+        mentionedSessionIds: ["both", "mention", "missing", "elsewhere"],
+        updatedSessionIds: ["both", "edit"],
+        notes: [
+          { id: "n", taskId: "t", author: "agent", sessionId: "notes", content: "记录", createdAt: "2026-01-01" },
+        ],
+      });
+      const session = (id: string, title: string, day = 1): AgentSessionRecord => ({
+        id, title,
+        projectId: task.projectId,
+        scope: "project",
+        folderId: null,
+        parentSessionId: null,
+        linkedTaskId: null,
+        model: null,
+        thinkingLevel: null,
+        approvalMode: "auto",
+        status: "idle",
+        nodeHost: "local",
+        createdAt: "2026-01-01",
+        updatedAt: `2026-01-0${day}`,
+      });
+      const html = renderToStaticMarkup(
+        React.createElement(TaskBoardPanel, {
+          variant,
+          projectId: task.projectId,
+          tasks: [task],
+          sessions: [
+            { ...session("linked", "只绑定"), linkedTaskId: task.id },
+            { ...session("elsewhere", "其他项目"), projectId: "other" },
+            session("mention", "需求讨论"),
+            session("notes", "进展记录"),
+            session("edit", "调整优先级", 2),
+            session("both", "综合评审", 3),
+          ],
+          folders: [],
+          focusedTaskId: task.id,
+          onOpenSession: vi.fn(),
+          onSelectTask: vi.fn(),
+          onCreateTask: vi.fn(),
+          onUpdateTask: vi.fn(),
+          onDeleteTask: vi.fn(),
+          onLaunchTaskSession: vi.fn(),
+        })
+      );
+      expect(html).toContain("关联对话 (4)");
+      expect(html).not.toMatch(/只绑定|其他项目/);
+      expect(html.match(/>综合评审</g)).toHaveLength(1);
+      expect(html).toContain("进展记录");
+      expect(html.indexOf("综合评审")).toBeLessThan(html.indexOf("调整优先级"));
+      expect(html.indexOf("调整优先级")).toBeLessThan(html.indexOf("需求讨论"));
+      expect(html.match(/>提及</g)).toHaveLength(2);
+      expect(html.match(/>更新</g)).toHaveLength(3);
+    }
+  );
+
   it.each(["kanban", "drawer"] as const)(
     "offers editing in the %s task detail even without a description",
     (variant) => {
@@ -342,6 +441,7 @@ describe("TaskBoardPanel rendering", () => {
       );
 
       expect(html).toContain("编辑</button>");
+      expect(html).not.toContain("关联对话");
     }
   );
 

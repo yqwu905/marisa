@@ -184,6 +184,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
   const fetchedTodosRef = useRef<Set<string>>(new Set());
   const fetchedStatsRef = useRef<Set<string>>(new Set());
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const messagesRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<ComposerInputHandle | null>(null);
 
   const messages = messagesBySession[subId] ?? [];
@@ -505,7 +506,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
       </div>
 
       {/* Scrollable Content */}
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3">
+      <div ref={messagesRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3">
         <MiniTodoStrip todoState={todoState} />
 
         {messages.length === 0 ? (
@@ -784,6 +785,7 @@ export const SubagentDetailPanel: React.FC<SubagentDetailPanelProps> = ({
         <div className="rounded-[11px] border border-[var(--border-strong)] bg-[var(--surface)] p-2 shadow-[var(--shadow-card)] transition focus-within:border-[var(--fg-3)]">
           <ComposerInput
             ref={composerRef}
+            messagesRef={messagesRef}
             projectId={subSession.projectId}
             sessionId={subId}
             preferredFolderId={subSession.folderId}

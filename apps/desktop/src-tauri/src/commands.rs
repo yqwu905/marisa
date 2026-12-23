@@ -437,6 +437,20 @@ pub async fn send_session_prompt(
     )
 }
 #[tauri::command]
+pub async fn compact_session(
+    c: App<'_>,
+    session_id: String,
+    custom_instructions: Option<String>,
+    expected_session_kind: Option<SessionKind>,
+    request: JsonArgs<'_>,
+) -> Reply<bool> {
+    let role = expected_role(expected_session_kind, &request)?;
+    Ok(
+        c.compact_session(&session_id, custom_instructions.as_deref(), role)
+            .await?,
+    )
+}
+#[tauri::command]
 pub async fn browser_action(c: App<'_>, session_id: String, input: Value) -> Reply<Value> {
     Ok(c.browser_action(&session_id, input).await?)
 }

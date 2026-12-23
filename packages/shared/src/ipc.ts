@@ -277,6 +277,15 @@ export interface TauriCommandMap {
     };
     result: boolean;
   };
+  compact_session: {
+    args: {
+      sessionId: string;
+      customInstructions?: string;
+      expectedSessionKind?: SessionKind;
+      expectedParentSessionId?: string | null;
+    };
+    result: boolean;
+  };
   browser_action: { args: { sessionId: string; input: BrowserInput }; result: BrowserFrame };
   abort_session: { args: { sessionId: string }; result: boolean };
   rename_session: {

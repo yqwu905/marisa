@@ -2171,6 +2171,7 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const sessionId = String(a.sessionId);
       return [...(mockState.messages[sessionId] ?? [])] as TauriCommandMap[K]["result"];
     }
+    case "compact_session":
     case "send_session_prompt": {
       const sessionId = String(a.sessionId);
       const text = String(a.text);
@@ -2198,6 +2199,23 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         ) {
           throw new Error("Session parent changed; reload before sending");
         }
+      }
+      if (command === "compact_session") {
+        if (!session) throw new Error("Session not found");
+        if (session.scope === "subagent") throw new Error("子 Agent 不支持手动压缩");
+        if (isSessionActiveStatus(session.status)) throw new Error("会话运行中，暂时无法压缩");
+        emitMockEvent(TAURI_EVENTS.SESSION_STREAM, {
+          sessionId,
+          rootSessionId: session.parentSessionId ?? sessionId,
+          timestamp: nowIso(),
+          payload: {
+            kind: "status_changed",
+            status: "idle",
+            outcome: "completed",
+            detail: "当前上下文无需压缩",
+          },
+        });
+        return true as TauriCommandMap[K]["result"];
       }
       const mockRefs = Array.isArray(a.references)
         ? (a.references as PromptReference[])

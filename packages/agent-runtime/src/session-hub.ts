@@ -108,6 +108,7 @@ interface Live {
   browser: SessionBrowser;
   background: BackgroundTasks;
   pi: AgentSession;
+  manualCompaction?: { aborted: boolean; done: Promise<void> };
   acceptingQueue: boolean;
   queuedTeamMail: Set<string>;
   recordedTeamMail: Set<string>;
@@ -149,7 +150,7 @@ export class SessionHub {
       !this.codexLogin.active &&
       !this.operations.size &&
       !this.opening.size &&
-      [...this.sessions.values()].every((live) => live.pi.isIdle && !live.background.running)
+      [...this.sessions.values()].every((live) => live.pi.isIdle && !live.manualCompaction && !live.background.running)
     );
   }
 
@@ -175,6 +176,7 @@ export class SessionHub {
         sideChatHistory: true,
         historyChunks: true,
         contextUsage: true,
+        manualCompaction: true,
         turnIds: true,
         approvalRecheck: true,
         networkSettings: true,
@@ -203,17 +205,19 @@ export class SessionHub {
       "session.browser": async p => (await this.get(p.sessionId)).browser.display(p.input),
       "session.open": p => this.open(p),
       "session.prompt": p => this.withSession(p.sessionId, live => this.prompt(live, p)),
+      "session.compact": p => this.withSession(p.sessionId, live => this.compact(live, p)),
       "session.teamMessage": p => this.withSession(p.sessionId, live => this.teamMessage(live, p)),
       "session.steer": (p: QueueInput) => this.withSession(p.sessionId, async live => this.queue(live, p.text, "steer", p.turnId,p.images)),
       "session.followUp": (p: QueueInput) => this.withSession(p.sessionId, async live => this.queue(live, p.text, "followUp", p.turnId,p.images)),
       "session.backgroundStop": p => this.sessions.get(p.sessionId)?.background.stop(p.id) ?? {stopped: false},
-      "session.abort": p => this.withSession(p.sessionId, async ({ pi }) => {
-        if (pi.isIdle && !pi.agent.state.isStreaming &&
+      "session.abort": p => this.withSession(p.sessionId, async ({ pi, manualCompaction }) => {
+        if (!manualCompaction && pi.isIdle && !pi.agent.state.isStreaming &&
             !pi.agent.hasQueuedMessages() && pi.pendingMessageCount === 0) {
           return { aborted: false };
         }
         pi.clearQueue();
         await pi.abort();
+        await manualCompaction?.done;
         return { aborted: true };
       }),
       "session.updateConfig": p => this.withSession(p.sessionId, live => this.update(live, p)),
@@ -735,7 +739,7 @@ export class SessionHub {
         if (entry.type === "custom_message" && entry.customType === "marisa-team-message" &&
             isRecord(entry.details) && typeof entry.details.id === "string") recordedTeamMail.add(entry.details.id);
       }
-      const live = {
+      const live: Live = {
         browser,
         pi,
         background,
@@ -779,7 +783,10 @@ export class SessionHub {
           const result = questions.validationResult(event.toolCallId);
           if (result) return translate({ ...event, result, isError: false });
         }
-        if (event.type === "agent_settled") {
+        if (event.type === "compaction_end" && event.reason === "manual" && live.manualCompaction) {
+          // The compact RPC owns this result. A failure must not leak into the next agent turn.
+          live.manualCompaction.aborted = event.aborted;
+        } else if (event.type === "agent_settled") {
           live.queuedTeamMail.clear();
           if (promptFinished) pendingSettlement = event;
           else if (turnId !== undefined) settle(event);
@@ -848,6 +855,7 @@ export class SessionHub {
     if (!mail?.id || !mail.senderId || typeof mail.text !== "string") throw new RpcError(-32602, "Invalid team message");
     if (live.recordedTeamMail.has(mail.id)) return { accepted: true, recorded: true };
     if (live.queuedTeamMail.has(mail.id)) return { accepted: true };
+    if (live.manualCompaction) return { accepted: false };
     const prefix = mail.kind === "scheduled" ? "Scheduled self-message\n"
       : mail.kind === "hook" ? "Subscribed agent event (reminder from this session, text from source)\n"
       : "Agent team update\n";
@@ -919,7 +927,44 @@ export class SessionHub {
     live.approval.restartClassifiers();
   }
 
+  private async compact(live: Live, p: Methods["session.compact"]["params"]) {
+    const { pi } = live;
+    if (p.customInstructions !== undefined && typeof p.customInstructions !== "string") {
+      throw new RpcError(-32602, "Expected compaction instructions");
+    }
+    // Pi's manual entry point aborts any active run before it starts summarizing.
+    if (live.manualCompaction || !pi.isIdle || live.activeTurn() !== undefined ||
+        pi.agent.hasQueuedMessages() || pi.pendingMessageCount > 0) {
+      throw new RpcError(-32002, "会话运行中，暂时无法压缩");
+    }
+    await this.applyTurnSettings(live, p);
+    live.flush();
+    live.emitContext();
+
+    // Only serialize admission. session.abort and session.close must remain available
+    // while the provider is generating the summary.
+    const finish = (outcome: "completed" | "failed" | "aborted", detail: string) => {
+      live.manualCompaction = undefined;
+      if (outcome === "failed") live.emit({ kind: "error", message: detail });
+      live.emit({ kind: "status_changed", status: "idle", outcome, detail });
+    };
+    const done = pi.compact(p.customInstructions?.trim() || undefined).then(
+      () => finish("completed", "上下文已压缩"),
+      error => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (live.manualCompaction?.aborted) finish("aborted", "已取消压缩");
+        else if (message === "Already compacted" || message === "Nothing to compact (session too small)") {
+          finish("completed", "当前上下文无需压缩");
+        } else finish("failed", "压缩失败：" + message);
+      },
+    );
+    // Pi signals idle before its failure hooks finish. Drain them before releasing the host lock.
+    live.manualCompaction = { aborted: false, done };
+    return { accepted: true };
+  }
+
   private async prompt(live: Live, p: Methods["session.prompt"]["params"]) {
+    if (live.manualCompaction) throw new RpcError(-32002, "正在压缩上下文");
     if (typeof p.text !== "string") throw new RpcError(-32602, "Expected prompt text");
     if (p.streamingBehavior !== undefined && p.streamingBehavior !== "steer" && p.streamingBehavior !== "followUp") {
       throw new RpcError(-32602, "Invalid streaming behavior");
@@ -959,6 +1004,9 @@ export class SessionHub {
 
   private async update(live: Live, p: Update) {
     const { pi, params, approval, flush } = live;
+    if (live.manualCompaction && (p.model !== undefined || p.thinkingLevel !== undefined)) {
+      throw new RpcError(-32002, "正在压缩上下文");
+    }
     thinkingLevel(p.thinkingLevel);
     if (p.approvalMode !== undefined && !["ask", "smart", "auto"].includes(p.approvalMode)) throw new RpcError(-32602, "Invalid approval mode");
     if (p.customModelGateway !== undefined) syncCustomModels(pi.modelRuntime, p.customModelGateway);
@@ -1022,10 +1070,11 @@ export class SessionHub {
           // A failed creation has nothing left to close unless Pi disposal itself failed.
           if (this.disposalErrors.has(id)) throw this.disposalErrors.get(id);
         }).then(() => ({ closed: true }))
-      : this.withSession(id, async ({ pi, flush, emit, workspaceHandle }) => {
+      : this.withSession(id, async ({ pi, flush, emit, workspaceHandle, manualCompaction }) => {
           try {
             try { await pi.abort(); }
             catch (error) { console.error("Failed to abort session " + id + " during close", error); }
+            await manualCompaction?.done;
             flush();
             emit({ kind: "status_changed", status: "closed" });
           } finally { await this.dispose(id, pi, workspaceHandle); }

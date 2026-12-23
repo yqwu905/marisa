@@ -21,6 +21,7 @@ import {
   isComposerDraftEmpty,
   createEmptyComposerDraft,
   mergeRestoredComposerDraft,
+  parseCompactCommand,
   parseUserMessageDecorations,
   reconcileTrackedReferences,
   reconcileTrackedSkill,
@@ -349,6 +350,27 @@ describe("mention and slash selection lifecycle", () => {
     const cleared = removeTrackedSkill(applied.nextText, applied.nextSkill);
     expect(cleared.nextText).toBe("检查变更");
     expect(cleared.nextSkill).toBeNull();
+  });
+});
+
+describe("/compact", () => {
+  it("recognizes only a leading command with optional multiline focus", () => {
+    expect(parseCompactCommand("/compact")).toBe("");
+    expect(parseCompactCommand("  /COMPACT  保留决策\n和后续任务  ")).toBe("保留决策\n和后续任务");
+    for (const text of ["/compactly", "/compact/foo", "解释 /compact", "/skill:compact", "/btw /compact"]) {
+      expect(parseCompactCommand(text)).toBeNull();
+    }
+  });
+
+  it("completes the command separately from a skill of the same name", () => {
+    const skills = [{ ...SKILLS[0]!, name: "compact" }];
+    const base = { skills, query: "comp", allowBtw: false };
+    const options = buildSlashOptions({ ...base, allowCompact: true });
+    expect(options.map(o => o.command)).toEqual(["/compact", "/skill:compact"]);
+    expect(applySlashSelection("/comp", { start: 0, end: 5 }, options[0]!)).toMatchObject({
+      nextText: "/compact ", nextSkill: null,
+    });
+    expect(buildSlashOptions(base).map(o => o.command)).toEqual(["/skill:compact"]);
   });
 });
 

@@ -175,7 +175,7 @@ export interface RuntimeRpcMethods {
   };
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; sideChatHistory?: boolean; contextUsage?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; openVikingMemory?: boolean; historyChunks?: boolean; webFetch?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; sideChatHistory?: boolean; contextUsage?: boolean; manualCompaction?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; openVikingMemory?: boolean; historyChunks?: boolean; webFetch?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -254,6 +254,14 @@ export interface RuntimeRpcMethods {
       customModelGateway?: CustomModelGateway | null;
       smartApprovalModel?: string | null;
     };
+    result: { accepted: boolean };
+  };
+  "session.compact": {
+    params: Pick<RuntimeRpcMethods["session.prompt"]["params"],
+      "sessionId" | "effectiveModel" | "effectiveThinkingLevel" | "customModelGateway"> & {
+      customInstructions?: string;
+    };
+    /** Compaction settles through status_changed after its JSONL and context updates. */
     result: { accepted: boolean };
   };
   "session.teamMessage": {

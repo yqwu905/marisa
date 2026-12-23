@@ -522,7 +522,7 @@ async fn mutations_and_terminal_lifetime_follow_the_socket() -> Result<()> {
         &json!({"projectId":project["id"],"scope":"project","sessionKind":"side_chat"}),
         parent["id"].as_str(),
     )?;
-    for cmd in ["delete_session", "send_session_prompt"] {
+    for cmd in ["delete_session", "send_session_prompt", "compact_session"] {
         let r = f
             .invoke(
                 cmd,

@@ -22,7 +22,7 @@ Claude Code 的链接指向官方更新记录中可观察的产品行为，Codex
 | 10 | 网页抓取 | [Claude Code WebFetch 与代理](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L640) | `web_fetch` 由主机请求公开网页。会话卡片显示标题、来源、正文和截断状态 | 代理、地址与重定向校验、读取上限、HTML 提取、工具结果卡片 |
 | 11 | 记忆检索 | [Claude Code 记忆文件](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L1832)，[工作区与通道范围](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L4725) | 「记忆」分别查项目和关联服务器的文件名与正文，定位到行。Agent 共用范围校验 | 同路径不同内容、跨范围隔离、未关联服务器拒绝、过期写入 |
 | 12 | 周期性任务 | [Claude Code 周期菜单](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L1132)，[OpenClaw 持久化唤醒](https://github.com/openclaw/openclaw/blob/8ba0b71f66ecb3578da4e9795e1a108323efdb6a/docs/automation/cron-jobs.md#L12-L14) | `schedule_task` 支持单次、固定间隔、五段 Cron。SQLite 持久化，合并错过的触发点 | 时区、星期别名、组合日历字段、超期合并、归档会话与投递 |
-| 13 | 定时管理面板 | [Claude Code 自定义频率](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L1132) | 右面板「定时任务」选择目标会话、创建、查看下次运行、暂停与恢复周期、取消及查看历史 | 两种重复方式逐一创建、暂停、恢复、取消，核对历史 |
+| 13 | 定时管理面板 | [T3 Code 定时任务](https://github.com/pingdotgg/t3code/blob/036ef9b7f9ae0b6b762cb03bd2967b67cc7d25d9/apps/web/src/components/settings/ScheduledTasksSettings.tsx#L854)，[Claude Code 自定义频率](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L1132) | 右面板区分当前任务与历史记录，支持模板、按周多选、下次执行时间和启停开关 | 分别创建按周、固定间隔和 Cron 任务，暂停、恢复、确认取消并核对历史 |
 | 14 | 图片附件 | [Claude Code 粘贴图片](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L1374) | 主聊与侧聊输入区支持粘贴、拖放、选择、缩略图、移除和放大 | 剪贴板与拖放事件、图片单发与图文混发、网关图片数、刷新后历史 |
 | 15 | 产物版本 | [Claude Code 版本更新](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L4260) | 右面板「产物」保存和导入项目交付物，管理版本、恢复、导出、删除。在会话卡片打开交付时的版本 | 旧版本写入拒绝、重启读取、跨项目隔离、长内容分页、导出 |
 | 16 | HTML 交互预览 | [Claude Code 交互页面与文档](https://github.com/anthropics/claude-code/blob/ec74d79ab9a5dac3a50308dcb56ba69edcea78f1/CHANGELOG.md#L3920) | 文件或产物中切换源码与预览。沙箱允许内联脚本，限制连接、外部资源和父窗口访问 | Chromium 与原生 WebKit 均点击按钮并验证父文档隔离，Web Host 验证连接限制 |
@@ -30,7 +30,7 @@ Claude Code 的链接指向官方更新记录中可观察的产品行为，Codex
 
 ## 运行界面
 
-以下截图来自临时测试项目。产物预览在 Linux 原生窗口中运行，其他截图取自 Web Host。点击图片可查看原图。
+以下截图来自临时测试项目。定时任务截图使用浏览器预览和模拟任务数据，产物预览在 Linux 原生窗口中运行，其他截图取自 Web Host。点击图片可查看原图。
 
 | **右上角子 Agent · 拓扑** | **右面板子 Agent · 团队筛选** |
 | --- | --- |

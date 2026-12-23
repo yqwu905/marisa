@@ -69,6 +69,7 @@ import { parseBtwCommand } from "../lib/rightPanel";
 import { canArchiveSession, isArchivedSession } from "../lib/sessionArchive";
 import {
   EMPTY_COMPOSER_DRAFT,
+  parseCompactCommand,
   parseRecapCommand,
   reconcileTrackedReferences,
   reconcileTrackedSkill,
@@ -1071,6 +1072,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             }
 
             if (isSystem) {
+              if (msg.isNotice) {
+                return <div key={msg.id} role="status" className="text-center text-xs text-[var(--fg-3)]">{msg.content}</div>;
+              }
               return (
                 <div
                   key={msg.id} data-chat-session={session?.id} data-chat-message={msg.id}
@@ -1317,6 +1321,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         <div className="mx-auto w-full max-w-[780px] rounded-[14px] border border-[var(--border-strong)] bg-[var(--surface)] p-2.5 shadow-[var(--shadow-card)] transition focus-within:border-[var(--fg-3)]">
           <ComposerInput
             ref={composerRef}
+            messagesRef={messagesScrollRef}
             projectId={session.projectId}
             sessionId={session.id}
             preferredFolderId={session.folderId}
@@ -1328,6 +1333,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             onChangeDraft={(next) => setSessionDraft(session.id, next)}
             allowBtw={Boolean(onSendBtw)}
             allowRecap={Boolean(onRecapTitle)}
+            allowCompact
             rows={2}
             placeholder="输入消息"
             onSubmit={() => void handleSubmit(isRunning ? "steer" : undefined)}
@@ -1453,7 +1459,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               {/* Send / Active Controls */}
               {isRunning ? (
                 <div className="ml-1 flex items-center gap-1.5">
-                  {onRecapTitle && parseRecapCommand(input).isRecap ? (
+                  {parseCompactCommand(input) !== null ? (
+                    <button type="button" disabled className="orca-btn-primary h-7 px-2.5 text-[12px]">
+                      /compact
+                    </button>
+                  ) : onRecapTitle && parseRecapCommand(input).isRecap ? (
                     <button
                       type="button"
                       onClick={() => void handleSubmit()}

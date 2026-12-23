@@ -1,199 +1,273 @@
 import { useState } from "react";
-import { CalendarClock, Plus, RefreshCw } from "lucide-react";
+import {
+  ArrowUpRight,
+  CalendarClock,
+  ChevronDown,
+  GitPullRequest,
+  MessageSquare,
+  NotebookText,
+  Plus,
+  RefreshCw,
+  Sunrise,
+} from "lucide-react";
+import type { ScheduledTaskRecord } from "@marisa/shared";
+import { nextRunLabel, scheduleLabel, shortTime } from "../../lib/schedules";
 import { invokeCmd } from "../../lib/tauri";
-import { type Context, useQuery, useAction, Notice } from "./shared";
+import { ScheduleEditor, type ScheduleDraft } from "./ScheduleEditor";
+import { type Context, Notice, useAction, useQuery } from "./shared";
 
-const status = { pending: "待执行", paused: "已暂停", delivered: "已投递", cancelled: "已取消" };
+const templates = [
+  {
+    title: "每日项目简报",
+    icon: Sunrise,
+    color: "bg-[var(--warning-bg)] text-[var(--warning-text)]",
+    schedule: "工作日 09:00",
+    draft: { mode: "weekly", message: "汇总昨日的提交和任务进展，列出今天需要跟进的事项。" },
+  },
+  {
+    title: "检查拉取请求",
+    icon: GitPullRequest,
+    color: "bg-[var(--info-bg)] text-[var(--info)]",
+    schedule: "每小时",
+    draft: { mode: "interval", message: "检查当前项目的拉取请求，列出新增评论和未通过的检查。" },
+  },
+  {
+    title: "生成项目周报",
+    icon: NotebookText,
+    color: "bg-[var(--violet-bg)] text-[var(--violet)]",
+    schedule: "每周五 17:00",
+    draft: {
+      mode: "weekly",
+      days: [5],
+      time: "17:00",
+      message: "整理本周已合并的改动和已完成的任务，汇总遗留问题与下周计划。",
+    },
+  },
+] satisfies { title: string; icon: typeof Sunrise; color: string; schedule: string; draft: ScheduleDraft }[];
+
+function isCurrent(task: ScheduledTaskRecord) {
+  return task.status === "pending" || task.status === "paused";
+}
+
+function finishedAt(task: ScheduledTaskRecord) {
+  return task.cancelledAt ?? task.deliveredAt ?? task.updatedAt;
+}
+
+const statusDot = {
+  pending: "bg-[var(--info)]",
+  paused: "bg-[var(--warning)]",
+  delivered: "bg-[var(--success)]",
+  cancelled: "bg-[var(--fg-4)]",
+};
+
+function timestamp(value: string) {
+  return new Date(value).toLocaleString("zh-CN", { hour12: false });
+}
+
+function ScheduleRow({
+  task,
+  ctx,
+  reload,
+}: {
+  task: ScheduledTaskRecord;
+  ctx: Context;
+  reload: () => Promise<void>;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const action = useAction();
+  const session = ctx.sessions.find((s) => s.id === task.sessionId)?.title || task.sessionId;
+  const current = isCurrent(task);
+  const pending = task.status === "pending";
+  const label = scheduleLabel(task);
+  const change = (operation: "pause" | "resume" | "cancel") =>
+    action.run(async () => {
+      await invokeCmd("manage_schedules", {
+        input: { action: operation, sessionId: task.sessionId, taskId: task.id },
+      });
+      await reload();
+    });
+
+  return (
+    <li className="min-w-0 px-3 py-3.5">
+      <div className="flex items-start gap-2">
+        <button
+          className="group flex min-w-0 flex-1 items-start gap-2.5 rounded-md text-left"
+          aria-expanded={expanded}
+          onClick={() => {
+            setExpanded(!expanded);
+            setConfirming(false);
+          }}
+        >
+          <span className="relative mt-1 shrink-0 text-[var(--fg-3)]">
+            <CalendarClock size={15} />
+            <span className={`absolute -right-0.5 -top-0.5 size-2 rounded-full ring-2 ring-[var(--surface)] ${statusDot[task.status]}`} />
+          </span>
+          <span className={`text-[13px] font-medium ${expanded
+            ? "max-h-48 select-text overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]"
+            : "truncate"}`}>
+            {task.message}
+          </span>
+          <ChevronDown
+            size={13}
+            className="-ml-1 mt-1 shrink-0 text-[var(--fg-3)] transition-transform group-hover:text-[var(--fg)] group-aria-expanded:rotate-180"
+          />
+        </button>
+        {current && (task.cron || task.intervalSeconds) && (
+          <button
+            role="switch"
+            className="orca-switch disabled:opacity-50"
+            aria-label={`启用任务 ${task.message.slice(0, 60)}`}
+            title={pending ? "暂停" : "恢复"}
+            aria-checked={pending}
+            disabled={action.busy}
+            onClick={() => {
+              setConfirming(false);
+              void change(pending ? "pause" : "resume");
+            }}
+          />
+        )}
+      </div>
+      <div className="mt-1 space-y-1 pl-[24px] text-[11.5px] text-[var(--fg-3)]">
+        <div className="flex items-center gap-1.5">
+          <span className="truncate" title={task.cron ?? label}>{label}</span>
+          <span aria-hidden="true">·</span>
+          {pending && (
+            <time className="shrink-0" dateTime={task.runAt} title={`下次执行 ${timestamp(task.runAt)}`}>
+              {nextRunLabel(task.runAt, Date.now())}
+            </time>
+          )}
+          {task.status === "paused" && <span className="shrink-0 text-[var(--warning-text)]">已暂停</span>}
+          {task.status === "delivered" && <span className="shrink-0 text-[var(--success-text)]">已投递</span>}
+          {task.status === "cancelled" && <span className="shrink-0">已取消</span>}
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            className="inline-flex min-w-0 items-center gap-1.5 rounded hover:text-[var(--fg)] hover:underline"
+            title={session}
+            onClick={() => ctx.openSession(task.projectId, task.sessionId)}
+          >
+            <MessageSquare size={12} className="shrink-0" />
+            <span className="truncate">{session}</span>
+          </button>
+          {!current && (
+            <time className="ml-auto shrink-0" dateTime={finishedAt(task)} title={timestamp(finishedAt(task))}>
+              {shortTime(finishedAt(task), Date.now())}
+            </time>
+          )}
+        </div>
+      </div>
+      {expanded && (
+        <div className="mt-3 flex flex-col gap-2 border-t border-[var(--border)] pt-3">
+          <div className="space-y-1 text-[11.5px] text-[var(--fg-3)] [overflow-wrap:anywhere]">
+            {task.cron && <div className="font-mono-code select-text">Cron · {task.cron}</div>}
+            <div>{pending ? "下次执行" : "计划时间"} · {timestamp(task.runAt)}</div>
+            {task.deliveredAt && <div>上次投递 · {timestamp(task.deliveredAt)}</div>}
+            {task.cancelledAt && <div>取消时间 · {timestamp(task.cancelledAt)}</div>}
+          </div>
+          {current && (
+            <div className="flex items-center justify-end gap-2">
+              <button
+                className="h-8 rounded-md px-2 text-[var(--danger)] hover:bg-[var(--danger-bg)]"
+                disabled={action.busy}
+                onClick={() => {
+                  if (confirming) void change("cancel");
+                  else setConfirming(true);
+                }}
+              >
+                {confirming ? "确认取消" : "取消任务"}
+              </button>
+              {confirming && (
+                <button className="orca-btn-ghost h-8 px-2" disabled={action.busy} onClick={() => setConfirming(false)}>
+                  保留任务
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      <Notice error={action.error} />
+    </li>
+  );
+}
 
 export function Schedules({ ctx }: { ctx: Context }) {
   const projectId = ctx.project!.id;
-  const sessions = ctx.sessions.filter(
-    (s) => !s.archivedAt && s.status !== "closed"
-  );
-  const [sid, select] = useState(ctx.session?.id ?? "");
-  const sessionId = sessions.find((s) => s.id === sid)?.id ?? sessions[0]?.id ?? "";
-  const [mode, setMode] = useState("once");
-  const [message, setMessage] = useState("");
-  const [time, setTime] = useState("");
-  const [minutes, setMinutes] = useState(60);
-  const [cron, setCron] = useState("0 9 * * 1-5");
   const [history, setHistory] = useState(false);
+  const [draft, setDraft] = useState<ScheduleDraft | null>(null);
   const result = useQuery(
     () => invokeCmd("manage_schedules", { input: { projectId, action: "list" } }),
     projectId,
     0,
     5000
   );
-  const action = useAction();
-  const tasks =
-    result.data?.filter((t) => history || t.status === "pending" || t.status === "paused") ?? [];
+  const tasks = result.data ?? [];
+  const current = tasks.filter(isCurrent);
+  const visible = history
+    ? tasks.filter((t) => !isCurrent(t)).sort((a, b) => Date.parse(finishedAt(b)) - Date.parse(finishedAt(a)))
+    : current;
+
   return (
-    <div className="pane-stack">
-      <form
-        className="pane-stack pane-card"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void action.run(async () => {
-            const schedule =
-              mode === "cron"
-                ? { cron }
-                : mode === "interval"
-                  ? { delaySeconds: minutes * 60, intervalSeconds: minutes * 60 }
-                  : { runAt: new Date(time).toISOString() };
-            await invokeCmd("manage_schedules", {
-              input: { action: "create", sessionId, message, ...schedule },
-            });
-            setMessage("");
-            setHistory(false);
-            await result.reload();
-          });
-        }}
-      >
-        <div className="pane-row flex-wrap">
-          <CalendarClock size={16} />
-          <select
-            className="pane-input pr-7 pane-fill min-w-24"
-            aria-label="目标会话"
-            required
-            value={sessionId}
-            onChange={(e) => select(e.target.value)}
-          >
-            {sessions.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.title}
-              </option>
-            ))}
-          </select>
-          <select
-            className="pane-input pr-7"
-            aria-label="重复方式"
-            value={mode}
-            onChange={(e) => setMode(e.target.value)}
-          >
-            <option value="once">单次</option>
-            <option value="interval">固定间隔</option>
-            <option value="cron">Cron</option>
-          </select>
+    <div className="flex h-full min-w-0 flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <div className="panel-switch flex" role="group" aria-label="任务筛选">
+          <button aria-pressed={!history} onClick={() => setHistory(false)}>
+            当前 <span className="tabular-nums text-[var(--fg-3)]">{current.length}</span>
+          </button>
+          <button aria-pressed={history} onClick={() => setHistory(true)}>历史</button>
         </div>
-        <div className="pane-row">
-          {mode === "once" ? (
-            <input
-              type="datetime-local"
-              required
-              aria-label="执行时间"
-              className="pane-input pane-fill"
-              value={time}
-              onChange={(e) => setTime(e.target.value)}
-            />
-          ) : mode === "cron" ? (
-            <input
-              className="pane-input pane-fill font-mono-code"
-              required
-              aria-label="Cron 表达式"
-              value={cron}
-              onChange={(e) => setCron(e.target.value)}
-            />
-          ) : (
-            <label className="pane-row">
-              每
-              <input
-                className="pane-input w-24"
-                type="number"
-                required
-                min={1}
-                max={525600}
-                value={minutes}
-                onChange={(e) => setMinutes(Number(e.target.value))}
-              />
-              分钟
-            </label>
-          )}
-        </div>
-        <div className="pane-row">
-          <textarea
-            rows={2}
-            className="pane-fill pane-input"
-            placeholder="唤醒消息"
-            aria-label="唤醒消息"
-            maxLength={16000}
-            value={message}
-            onChange={(e) => setMessage(e.target.value)}
-          />
-          <button className="pane-btn primary" disabled={!message.trim() || !sessionId || action.busy}>
+        <div className="flex items-center gap-1.5">
+          <button className="orca-icon-btn size-8" onClick={result.reload} title="刷新" aria-label="刷新">
+            <RefreshCw size={13} />
+          </button>
+          <button className="orca-btn-primary h-8.5 px-2.5 text-[12px]" onClick={() => setDraft({})}>
             <Plus size={14} />
-            创建
+            新建
           </button>
         </div>
-      </form>
-      <div className="pane-row">
-        <b className="pane-fill">定时任务 · {tasks.length}</b>
-        <label className="pane-row">
-          <input type="checkbox" checked={history} onChange={(e) => setHistory(e.target.checked)} />
-          显示历史
-        </label>
-        <button className="pane-btn" onClick={result.reload} title="刷新">
-          <RefreshCw size={14} />
-        </button>
       </div>
-      <Notice error={action.error || result.error} loading={result.loading} empty={!tasks.length} />
-      {tasks.map((t) => (
-        <div className="pane-card" key={t.id}>
-          <div className="pane-row flex-wrap">
-            <span className="pane-tag">{status[t.status]}</span>
-            <button
-              className="pane-fill truncate text-left hover:underline"
-              onClick={() => ctx.openSession(projectId, t.sessionId)}
-            >
-              {ctx.sessions.find((s) => s.id === t.sessionId)?.title ?? t.sessionId}
-            </button>
-            <small>
-              {t.cron || (t.intervalSeconds ? "每 " + t.intervalSeconds / 60 + " 分钟" : "单次")}
-            </small>
-            {(t.cron || t.intervalSeconds) && (t.status === "pending" || t.status === "paused") && (
+      <div className="min-h-0 overflow-auto" key={history ? "history" : "current"}>
+        <Notice error={result.error} loading={result.loading} empty={history && !visible.length} />
+        {visible.length > 0 ? (
+          <ul className="divide-y divide-[var(--border)] rounded-[10px] border border-[var(--border-card)] bg-[var(--surface)]">
+            {visible.map((task) => (
+              <ScheduleRow key={task.id} task={task} ctx={ctx} reload={result.reload} />
+            ))}
+          </ul>
+        ) : !history && !result.loading && !result.error && (
+          <div className="flex flex-col gap-2.5 pt-2">
+            <h3 className="text-[12px] font-medium text-[var(--fg-3)]">常用模板</h3>
+            {templates.map(({ title, icon: Icon, color, schedule, draft }) => (
               <button
-                disabled={action.busy}
-                className="pane-btn"
-                onClick={() =>
-                  action.run(async () => {
-                    await invokeCmd("manage_schedules", {
-                      input: {
-                        action: t.status === "pending" ? "pause" : "resume",
-                        sessionId: t.sessionId,
-                        taskId: t.id,
-                      },
-                    });
-                    await result.reload();
-                  })
-                }
+                key={title}
+                onClick={() => setDraft(draft)}
+                className="group flex items-center gap-3 rounded-[10px] border border-[var(--border-card)] bg-[var(--surface)] p-3 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]"
               >
-                {t.status === "pending" ? "暂停" : "恢复"}
+                <span className={`flex size-10 shrink-0 items-center justify-center rounded-lg ${color}`}>
+                  <Icon size={17} />
+                </span>
+                <span className="flex-1">
+                  <span className="block font-medium">{title}</span>
+                  <span className="text-[11.5px] text-[var(--fg-3)]">{schedule}</span>
+                </span>
+                <ArrowUpRight size={15} className="text-[var(--fg-3)] group-hover:text-[var(--fg)]" />
               </button>
-            )}
-            {(t.status === "pending" || t.status === "paused") && (
-              <button
-                disabled={action.busy}
-                className="pane-btn"
-                onClick={() =>
-                  action.run(async () => {
-                    await invokeCmd("manage_schedules", {
-                      input: { action: "cancel", sessionId: t.sessionId, taskId: t.id },
-                    });
-                    await result.reload();
-                  })
-                }
-              >
-                取消任务
-              </button>
-            )}
+            ))}
           </div>
-          <p className="my-2 whitespace-pre-wrap">{t.message}</p>
-          <small>
-            {t.status === "pending" && "下次 "}
-            {new Date(t.runAt).toLocaleString()}
-            {t.deliveredAt && " · 已投递 " + new Date(t.deliveredAt).toLocaleString()}
-          </small>
-        </div>
-      ))}
+        )}
+      </div>
+      {draft && (
+        <ScheduleEditor
+          ctx={ctx}
+          initial={draft}
+          onClose={() => setDraft(null)}
+          onCreated={() => {
+            setDraft(null);
+            setHistory(false);
+            void result.reload();
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -656,6 +656,8 @@ export interface PromptImage {
 }
 
 export interface ChatMessageView {
+  /** Informational system notice in the live transcript. */
+  isNotice?: boolean;
   images?: PromptImage[];
   id: string;
   /** Stable persisted JSONL entry ID when known (live-streamed messages may have an ephemeral `id`). */

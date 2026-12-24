@@ -89,8 +89,10 @@ import {
   evaluateHistoryLoadGuard,
   isNewerProjectSessionSnapshot,
   isOptimisticUserMessage,
+  normalizeSessionHistory,
   resolvePersistedForkTarget,
   selectStaleTurnSessionsAfterResync,
+  sessionErrorMessage,
   type ForkFallbackHint,
 } from "../lib/messageActions";
 import {
@@ -1483,9 +1485,7 @@ export function useMarisaStore(): MarisaStore {
       if (!guard.isCurrent(sessionId, startEpoch) || postGuard.skipLoad) {
         return;
       }
-      const normalized = msgs.map((m) =>
-        m.entryId === undefined ? { ...m, entryId: m.id } : m
-      );
+      const normalized = normalizeSessionHistory(msgs);
       messagesBySessionRef.current = {
         ...messagesBySessionRef.current,
         [sessionId]: normalized,
@@ -2787,12 +2787,7 @@ export function useMarisaStore(): MarisaStore {
             ...prev,
             [sessionId]: [
               ...(prev[sessionId] ?? []),
-              {
-                id: `err-${timestamp}`,
-                role: "system",
-                content: `错误：${payload.message}`,
-                timestamp,
-              },
+              sessionErrorMessage(payload.message, timestamp),
             ],
           }));
           break;
@@ -2850,7 +2845,7 @@ export function useMarisaStore(): MarisaStore {
             setMessagesBySession((prev) => {
               const tail = prev[sid]?.find((m) => m.id === id);
               if (!tail || history.some((m) => m.id === id)) return prev;
-              return { ...prev, [sid]: [...history, tail] };
+              return { ...prev, [sid]: [...normalizeSessionHistory(history), tail] };
             });
           }).catch(() => {});
         }
@@ -3983,9 +3978,7 @@ export function useMarisaStore(): MarisaStore {
                     lastPersistedAssistant?.content ===
                       lastLiveAssistant.content)
                 ) {
-                  const normalized = persisted.map((m) =>
-                    m.entryId === undefined ? { ...m, entryId: m.id } : m
-                  );
+                  const normalized = normalizeSessionHistory(persisted);
                   messagesBySessionRef.current = {
                     ...messagesBySessionRef.current,
                     [request.sourceSessionId]: normalized,

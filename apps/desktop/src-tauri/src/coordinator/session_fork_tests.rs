@@ -436,21 +436,28 @@ async fn restart_backfill_counts_only_new_usage_at_each_fork_level() -> Result<(
 }
 
 #[tokio::test]
-async fn history_messages_preserve_assistant_stop_reason() -> Result<()> {
+async fn history_messages_preserve_assistant_stop_reason_and_model_error() -> Result<()> {
     let (_dir, core, source) = setup()?;
     let id = field(&source, "id")?;
     let mut failed = msg("failed", "assistant");
     failed["message"]["content"] = json!([]);
     failed["message"]["stopReason"] = json!("error");
+    failed["message"]["errorMessage"] = json!("429 rate limit");
     failed["message"]["usage"] = json!({"input":0,"output":0,"cost":{"total":0.0}});
     let mut stopped = msg("stopped", "assistant");
     stopped["message"]["stopReason"] = json!("stop");
-    append(&core, id, &[msg("u1", "user"), stopped, failed])?;
+    let mut aborted = msg("aborted", "assistant");
+    aborted["message"]["stopReason"] = json!("aborted");
+    aborted["message"]["errorMessage"] = json!("Request was aborted");
+    append(&core, id, &[msg("u1", "user"), stopped, failed, aborted])?;
     let messages = core.history.messages(id)?;
-    assert_eq!(messages.len(), 3);
+    assert_eq!(messages.len(), 4);
     assert_eq!(messages[0].stop_reason, None);
     assert_eq!(messages[1].stop_reason.as_deref(), Some("stop"));
     assert_eq!(messages[2].stop_reason.as_deref(), Some("error"));
+    assert!(messages[2].content.is_empty());
+    assert_eq!(json!(messages[2])["errorMessage"], "429 rate limit");
+    assert!(json!(messages[3]).get("errorMessage").is_none());
     Ok(())
 }
 

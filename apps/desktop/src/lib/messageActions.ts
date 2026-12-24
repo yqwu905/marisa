@@ -38,6 +38,36 @@ export interface ResolveAssistantMessageActionsOptions {
   allowFork?: boolean;
 }
 
+export function sessionErrorMessage(
+  message: string,
+  timestamp: string,
+  sourceId = timestamp
+): ChatMessageView {
+  return {
+    id: `err-${sourceId}`,
+    entryId: null,
+    role: "system",
+    content: `错误：${message}`,
+    timestamp,
+  };
+}
+
+export function normalizeSessionHistory(
+  history: readonly ChatMessageView[]
+): ChatMessageView[] {
+  const messages: ChatMessageView[] = [];
+  for (const m of history) {
+    messages.push(m.entryId === undefined ? { ...m, entryId: m.id } : m);
+    // Pi records the error on the assistant entry alongside any partial reply.
+    if (m.role === "assistant" && m.stopReason === "error") {
+      messages.push(
+        sessionErrorMessage(m.errorMessage || "Model request failed", m.timestamp, m.id)
+      );
+    }
+  }
+  return messages;
+}
+
 export interface HistoryLoadGuardState {
   hasStreamingMessage: boolean;
   hasActiveTurnAssistants: boolean;

@@ -708,6 +708,11 @@ fn parse_until(
             }
         }
         let thinking = content(body, "thinking");
+        let stop_reason = if role == ChatMessageViewRole::Assistant {
+            m["stopReason"].as_str()
+        } else {
+            None
+        };
         out.push(ChatMessageView {
             entry_id: None,
             id: e["id"]
@@ -719,8 +724,9 @@ fn parse_until(
             } else {
                 None
             },
-            stop_reason: if role == ChatMessageViewRole::Assistant {
-                m["stopReason"].as_str().map(str::to_owned)
+            stop_reason: stop_reason.map(str::to_owned),
+            error_message: if stop_reason == Some("error") {
+                m["errorMessage"].as_str().map(str::to_owned)
             } else {
                 None
             },

@@ -671,6 +671,8 @@ export interface ChatMessageView {
   usage?: MessageTokenUsage | null;
   /** Model stop reason when known (e.g. "stop", "length", "toolUse", "error", "aborted"). */
   stopReason?: string | null;
+  /** Provider error recorded in the failed assistant's JSONL entry. */
+  errorMessage?: string | null;
   timestamp: string;
 }
 

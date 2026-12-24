@@ -10,6 +10,7 @@ import {
   bindMessageEntryId,
   evaluateHistoryLoadGuard,
   isNewerProjectSessionSnapshot,
+  normalizeSessionHistory,
   resolveAssistantMessageActions,
   resolvePersistedForkTarget,
   selectStaleTurnSessionsAfterResync,
@@ -125,6 +126,37 @@ function renderChatPaneMarkup(
     })
   );
 }
+
+describe("normalizeSessionHistory", () => {
+  it("restores each model error after its original reply, including empty and partial replies", () => {
+    const history = [
+      makeMessage("u", "user", "提问"),
+      makeMessage("a1", "assistant", "", { stopReason: "error", errorMessage: "429 rate limit" }),
+      makeMessage("a2", "assistant", "部分回复", { stopReason: "error", errorMessage: "连接中断" }),
+      makeMessage("a3", "assistant", "重试成功", { stopReason: "stop" }),
+    ];
+    const messages = normalizeSessionHistory(history);
+    expect(messages.map((m) => m.content)).toEqual([
+      "提问", "", "错误：429 rate limit", "部分回复", "错误：连接中断", "重试成功",
+    ]);
+    expect(messages[1]).toMatchObject({ id: "a1", entryId: "a1", stopReason: "error" });
+    expect(messages[2]).toMatchObject({ role: "system", entryId: null, timestamp: history[1].timestamp });
+    expect(new Set(messages.map((m) => m.id)).size).toBe(messages.length);
+    const html = renderChatPaneMarkup(makeSession(), messages);
+    expect(html.match(/错误：429 rate limit/g)).toHaveLength(1);
+    expect(html.match(/错误：连接中断/g)).toHaveLength(1);
+    expect(html.match(/data-action="fork"/g)).toHaveLength(1);
+  });
+
+  it("matches the live fallback for missing error details and skips cancellations", () => {
+    const messages = normalizeSessionHistory([
+      makeMessage("failed", "assistant", "", { stopReason: "error" }),
+      makeMessage("cancelled", "assistant", "", { stopReason: "aborted", errorMessage: "Aborted" }),
+    ]);
+    expect(messages.filter((m) => m.role === "system").map((m) => m.content))
+      .toEqual(["错误：Model request failed"]);
+  });
+});
 
 describe("resolveAssistantMessageActions", () => {
   it("exposes copy and fork only on the final assistant message of each completed turn", () => {

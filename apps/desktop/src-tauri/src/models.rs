@@ -872,6 +872,8 @@ pub struct ChatMessageView {
     pub usage: Option<MessageTokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
     pub timestamp: String,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

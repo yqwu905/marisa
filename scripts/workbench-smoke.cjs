@@ -62,7 +62,6 @@ const model = http.createServer(async (req, res) => {
   if (req.url.startsWith("/api/v1/")) return vikingMemory(req, res, body);
   const input = JSON.parse(body);
   requests.push(input);
-  res.writeHead(200, { "Content-Type": "text/event-stream" });
   const last = input.messages.at(-1);
   const key =
     last?.role === "user"
@@ -70,6 +69,10 @@ const model = http.createServer(async (req, res) => {
       : undefined;
   const planned = scripted.get(key);
   scripted.delete(key);
+  if (planned?.error) {
+    return res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify(planned));
+  }
+  res.writeHead(200, { "Content-Type": "text/event-stream" });
   const choices = Array.isArray(planned)
     ? [
         {
@@ -999,6 +1002,23 @@ async function test() {
     await panel.getByText("已断开").waitFor();
     await close();
     console.log("PASS IM navigation, session creation, delivery and switching");
+
+    const errorSession = left.getByText("IM smoke", { exact: true }).first();
+    await errorSession.click();
+    scripted.set("ModelErrorCase", { error: { message: "Fixture model failure" } });
+    await input.fill("ModelErrorCase");
+    await input.press("Enter");
+    const failure = page.locator("[data-chat-message]").filter({ hasText: "Fixture model failure" });
+    const liveError = await failure.innerText({ timeout: 18000 });
+    assert.match(liveError, /^错误：/);
+    await left.getByText("Smoke main", { exact: true }).first().click();
+    await failure.waitFor({ state: "detached" });
+    await errorSession.click();
+    assert.equal(await failure.innerText(), liveError);
+    await page.reload();
+    await errorSession.click();
+    assert.equal(await failure.innerText(), liveError);
+    console.log("PASS model error survives session switching and page reload");
 
     await left.getByText("Smoke main", { exact: true }).first().click();
     const skills = path.join(dir, "app", "skills");

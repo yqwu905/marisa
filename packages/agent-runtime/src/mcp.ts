@@ -22,7 +22,7 @@ import { isRecord } from "./rpc-transport.js";
 export const mcpToolPatterns = ["tool_search", "mcp__*", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
 export const isExtensionTool = (name: string) => name === "tool_search" || isMcpToolName(name);
 
-function credentials(agentDir: string) {
+export function credentials(agentDir: string) {
   return new McpOAuthCredentialStore(new FileAuthStorageBackend(join(agentDir, "mcp-auth.json")), agentDir);
 }
 
@@ -80,7 +80,7 @@ export function redirectSafeFetch(base: McpFetch = fetch, { preservePost = false
 
 // Shutdown may race Pi's initialize handshake. Close the transport immediately and
 // let every caller await the same process-group cleanup, including its SIGKILL escalation.
-function abortableTransport(
+export function abortableTransport(
   signal: AbortSignal,
   fetchMcp: McpFetch,
   ...args: Parameters<typeof createDefaultTransport>

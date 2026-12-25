@@ -195,7 +195,14 @@ impl Peer {
         self.request_with_seq(m, p).await.map(|(v, _)| v)
     }
     pub async fn request_with_seq(&self, m: &str, p: Value) -> Result<(Value, u64)> {
-        let deadline = Instant::now() + self.0.request_timeout;
+        // Pi owns MCP cancellation and per-server timeouts (up to one hour).
+        // Allow its terminal result to reach SSH even for long-running tools.
+        let timeout = if m == "runtime.requestMcp" && p["request"]["method"] == "tools/call" {
+            Duration::from_secs(3610)
+        } else {
+            self.0.request_timeout
+        };
+        let deadline = Instant::now() + timeout;
         if !self.alive() {
             return Err(RpcUnsentError("runtime disconnected".into()).into());
         }

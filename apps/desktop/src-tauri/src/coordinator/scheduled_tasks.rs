@@ -1188,6 +1188,7 @@ mod tests {
         core.bindings.lock().insert(
             sid.clone(),
             Binding {
+                desktop_mcp: None,
                 owner: Arc::downgrade(&core),
                 runtime_skills_gen: None,
                 runtime_mcp_gen: None,

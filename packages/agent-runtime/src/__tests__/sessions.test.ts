@@ -36,6 +36,8 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
   const commands: HostCallbackRpcMethods["host.server.bash"]["params"][] = [];
   const jobs: HostCallbackRpcMethods["host.background"]["params"][] = [];
   const send = (frame: object) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+  type Relay = (request: HostCallbackRpcMethods["host.mcp"]["params"]["request"]) => Promise<unknown>;
+  let relay: Relay | undefined;
   const frames = createInterface({ input: child.stdout, crlfDelay: Infinity });
   frames.on("line", line => {
     const f = JSON.parse(line);
@@ -49,6 +51,9 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
     } else if (f.method === "event.session") {
       events.push(f.params);
       if (f.params.payload.kind === "agent_end") completed();
+    } else if (f.method === "host.mcp" && relay) {
+      void relay(f.params.request).then(result => send({ id: f.id, result }),
+        error => send({ id: f.id, error: { code: -32000, message: String(error) } }));
     } else if (f.method === "host.background") {
       jobs.push(f.params);
       send({ id: f.id, result: { id: "job-1" } });
@@ -80,6 +85,7 @@ function start(mode: string, home: string, extra: Record<string, string> = {}, a
   });
   let counter = 0;
   return {
+    relay(fn: Relay) { relay = fn; },
     events, lines, batches, inputTurns, commands, jobs, get approval() { return approval; }, get stderr() { return stderr; }, settled, exited, child,
     call<K extends keyof RuntimeRpcMethods>(method: K, params: RuntimeRpcMethods[K]["params"]): Promise<RuntimeRpcMethods[K]["result"]> {
       const id = "host-" + ++counter;
@@ -2200,6 +2206,95 @@ async function expectProcessesExited(record: string) {
     for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow();
   }, { timeout: 3000 });
 }
+
+it("keeps SSH child tools remote while relaying global stdio, plugin HTTP and OpenViking through the desktop", async () => {
+  const home = await mkdtemp(join(tmpdir(), "marisa-ssh-mcp-"));
+  const agent = join(home, "desktop"), cwd = join(home, "ssh"), record = join(home, "pids");
+  await Promise.all([mkdir(agent), mkdir(cwd)]);
+  await writeFile(join(agent, "fixture.mjs"), mockMcp);
+  await writeFile(join(cwd, "remote.txt"), "ssh-only");
+  await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
+    global: { command: process.execPath, args: ["fixture.mjs", record, "ok"], env: { KEY: "desktop-secret" },
+      toolExposure: { search_codemode: "hidden" } },
+    off: { command: "disabled", enabled: false },
+  } }));
+  const calls: string[] = [], prompts: any[] = [], auth: (string | undefined)[] = [];
+  const gateway = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    const body = JSON.parse(text || "{}");
+    const path = req.url!.split("?")[0];
+    if (path.startsWith("/ov/")) {
+      calls.push(path);
+      auth.push(req.headers.authorization);
+      if (path === "/ov/mcp") {
+        if (body.id == null) return res.writeHead(202).end();
+        const result = body.method === "initialize"
+          ? { protocolVersion: body.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "ov", version: "1" } }
+          : { tools: ["read", "search"].map(name => ({ name, inputSchema: { type: "object" } })) };
+        return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+      }
+      const result = path.endsWith("/search/search") ? { rendered: "<openviking-context>from desktop</openviking-context>" }
+        : path.endsWith("/fs/ls") ? [] : {};
+      return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ status: "ok", result }));
+    }
+    const actions = [
+      { name: "read", input: { path: "remote.txt" } },
+      { name: "tool_search", input: { query: "mcp__global__lookup" } },
+      { name: "mcp__global__lookup", input: {} },
+    ];
+    prompts.push(body);
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(anthropicStream(actions[prompts.length - 1]));
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const url = "http://127.0.0.1:" + (gateway.address() as AddressInfo).port;
+  const local = start("local-sidecar", agent, { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: agent });
+  const remote = start("remote-agent", cwd, { PI_OFFLINE: "1" });
+  const lease = "ssh-binding";
+  remote.relay(request => local.call("runtime.requestMcp", { lease, request }));
+  try {
+    const p = openParams("subagent");
+    p.cwd = cwd;
+    p.session.model = "anthropic/" + model;
+    p.session.approvalMode = "ask";
+    p.proxyConfig = { llmGatewayUrl: url, llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
+    p.session.role = { name: "worker", description: "", instructions: "", disallowedTools: ["mcp__global__search_deferred"] };
+    p.desktopMcp = await local.call("runtime.openMcp", { lease, sessionId: "s", cwd, role: p.session.role, config: { pluginSources: [{
+      baseDir: agent, builtinId: "builtin:openviking", mcpServers: {
+        openviking: { url: url + "/ov/mcp", headers: { Authorization: "Bearer desktop-secret" }, exposure: "direct" },
+      },
+    }] } });
+    expect(p.desktopMcp.servers.map(s => s.name)).toEqual(["global", "openviking"]);
+    for (const secret of [agent, "desktop-secret", "fixture.mjs", "/ov/mcp"]) expect(JSON.stringify(p.desktopMcp)).not.toContain(secret);
+    await remote.call("session.open", p);
+    await remote.call("session.prompt", { sessionId: "s", text: "Look up a fixture" });
+    await remote.settled;
+    await remote.call("session.close", { sessionId: "s" });
+    expect(prompts[0].tools.map((t: any) => t.name)).toContain("mcp__openviking__search");
+    expect(JSON.stringify(prompts[0])).toContain("from desktop");
+    expect(JSON.stringify(prompts[1])).toContain("ssh-only");
+    expect(JSON.stringify(prompts[3])).toContain("fixture lookup");
+    expect(remote.approval.toolName).toBe("mcp__global__lookup");
+    expect(calls).toContain("/ov/api/v1/sessions/pi-s/messages/batch");
+    expect(calls).toContain("/ov/api/v1/sessions/pi-s/commit");
+    expect(new Set(auth)).toEqual(new Set(["Bearer desktop-secret"]));
+    await expect(local.call("runtime.requestMcp", { lease, request: { id: "1", server: "global",
+      method: "tools/call", params: { name: "search_codemode" } } })).rejects.toThrow("Unavailable");
+    await expect(local.call("runtime.requestMcp", { lease, request: { id: "2", server: "global",
+      method: "tools/call", params: { name: "search_deferred" } } })).rejects.toThrow("Unavailable");
+    await local.call("runtime.closeMcp", { lease });
+    await expect(local.call("runtime.requestMcp", { lease, request: { id: "3", server: "global",
+      method: "tools/list" } })).rejects.toThrow("Unknown MCP lease");
+    await expectProcessesExited(record);
+  } finally {
+    await remote.end();
+    await local.end();
+    gateway.closeAllConnections();
+    gateway.close();
+    await rm(home, { recursive: true, force: true });
+  }
+}, 30000);
 
 it("tests an actual MCP stdio server, reports failures and reaps every test process", async () => {
   const home = await mkdtemp(join(tmpdir(), "marisa-mcp-test-"));

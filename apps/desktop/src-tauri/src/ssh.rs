@@ -952,7 +952,7 @@ impl Remote {
                     }
                 }
             }
-            bail!("Install an updated marisa-agent-{os}-{arch} with agentTools, teamMail, turnIds, approvalRecheck, networkSettings, marisaDocs, memoryPlugin, sideChatTools, sideChatHistory and historyChunks support in {} and check SSH execute/write access to {bin}. Attempts: {}",
+            bail!("Install an updated marisa-agent-{os}-{arch} with agentTools, teamMail, turnIds, approvalRecheck, networkSettings, marisaDocs, memoryPlugin, sideChatTools, sideChatHistory, desktopMcp and historyChunks support in {} and check SSH execute/write access to {bin}. Attempts: {}",
                 root.join("cache/agents").display(), attempts.failures.join(", "))
         }.await;
         if !matches!(result, Ok(Some(_))) {
@@ -1728,8 +1728,9 @@ async fn start_agent(
                 && v["memoryPlugin"] == true
                 && v["sideChatTools"] == true
                 && v["sideChatHistory"] == true
+                && v["desktopMcp"] == true
                 && v["historyChunks"] == true,
-            "remote agent lacks required tool, approval, network settings, memoryPlugin or historyChunks support"
+            "remote agent lacks required tool, approval, network settings, memoryPlugin, desktopMcp or historyChunks support"
         );
         Ok::<_, anyhow::Error>(v)
     })

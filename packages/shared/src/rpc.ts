@@ -169,14 +169,39 @@ export interface BrowserFrame {
   jpeg?: string;
 }
 
+/** Public discovery metadata only. Transport configuration remains in the desktop sidecar. */
+export interface DesktopMcpCatalog {
+  servers: Array<{
+    name: string;
+    description?: string;
+    timeout?: number;
+    exposure?: "direct" | "deferred" | "hidden" | "codemode";
+    toolExposure?: Record<string, "direct" | "deferred" | "hidden" | "codemode">;
+  }>;
+  openViking: boolean;
+}
+
+export interface DesktopMcpRequest {
+  id: string;
+  server?: string;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
 export interface RuntimeRpcMethods {
+  "runtime.openMcp": {
+    params: { lease: string; sessionId: string; cwd: string; role?: AgentSessionRecord["role"]; config: SessionMcpConfig; fetchProxyUrl?: string | null };
+    result: DesktopMcpCatalog;
+  };
+  "runtime.requestMcp": { params: { lease: string; request: DesktopMcpRequest }; result: unknown };
+  "runtime.closeMcp": { params: { lease: string }; result: { ok: true } };
   "session.browser": {
     params: { sessionId: string; input: BrowserInput };
     result: BrowserFrame;
   };
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; sideChatHistory?: boolean; contextUsage?: boolean; manualCompaction?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; memoryPlugin?: boolean; openVikingMemory?: boolean; historyChunks?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; sideChatHistory?: boolean; contextUsage?: boolean; manualCompaction?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; memoryPlugin?: boolean; openVikingMemory?: boolean; desktopMcp?: boolean; historyChunks?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -230,6 +255,7 @@ export interface RuntimeRpcMethods {
       customModelGateway?: CustomModelGateway | null;
       smartApprovalModel?: string | null;
       skillsConfig?: SessionSkillsConfig | null;
+      desktopMcp?: DesktopMcpCatalog;
       mcpConfig?: SessionMcpConfig | null;
       globalAgentsContent?: string;
       webSearchProvider?: WebSearchProvider;
@@ -320,6 +346,10 @@ type ServerBashTargetParams = {
 };
 
 export interface HostCallbackRpcMethods {
+  "host.mcp": {
+    params: { sessionId: string; projectId: string; request: DesktopMcpRequest };
+    result: unknown;
+  };
   "host.im.send": {
     params: { projectId: string; sessionId: string; channel: string; recipient: string; text: string };
     result: { id: string; queued: boolean };

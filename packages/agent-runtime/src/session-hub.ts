@@ -1,4 +1,6 @@
 import { BackgroundTasks } from "./background.js";
+import { DesktopMcp } from "./desktop-mcp.js";
+import { sshMcpExtensions } from "./ssh-mcp.js";
 import { permits } from "./role.js";
 import { fileWatch } from "./file-watch.js";
 import { randomUUID } from "node:crypto";
@@ -137,6 +139,7 @@ export class SessionHub {
   private localModels?: Promise<ModelRuntime>;
   private codexLogin = new CodexLogin(() => this.runtime());
   private stopped = false;
+  private desktopMcp = new Map<string, DesktopMcp>();
   private mcpShutdown = new AbortController();
   private mcpTests = new Set<Promise<unknown>>();
   private invocations = 0;
@@ -176,6 +179,7 @@ export class SessionHub {
         sideChatTools: true,
         sideChatHistory: true,
         historyChunks: true,
+        desktopMcp: true,
         contextUsage: true,
         manualCompaction: true,
         turnIds: true,
@@ -188,6 +192,23 @@ export class SessionHub {
       }),
       "runtime.configureNetwork": p => {
         configureRuntimeNetwork(p);
+        return { ok: true };
+      },
+      "runtime.openMcp": p => {
+        if (mode !== "local-sidecar" || this.desktopMcp.has(p.lease)) throw new RpcError(-32602, "Invalid MCP lease");
+        const bridge = new DesktopMcp(this.agentDir, p, () => this.runtime());
+        this.desktopMcp.set(p.lease, bridge);
+        return bridge.catalog;
+      },
+      "runtime.requestMcp": p => {
+        const bridge = this.desktopMcp.get(p.lease);
+        if (!bridge) throw new RpcError(-32602, "Unknown MCP lease");
+        return bridge.request(p.request);
+      },
+      "runtime.closeMcp": async p => {
+        const bridge = this.desktopMcp.get(p.lease);
+        this.desktopMcp.delete(p.lease);
+        await bridge?.close();
         return { ok: true };
       },
       "runtime.testMcpServer": p => {
@@ -529,15 +550,15 @@ export class SessionHub {
       };
       const workspaceSkills = new Map<string, WorkspaceSkillRef>();
       const userSkills = new Map<string, SessionSkillEntry>();
+      const desktop = remote && session.scope === "subagent" && session.sessionKind !== "side_chat" ? params.desktopMcp : undefined;
       const mcp =
-        !remote &&
+        (!remote || !!desktop) &&
         (!session.role?.tools ||
           session.role.tools.some((name) => isExtensionTool(name) && allowed(name)));
-      const extensions = mcp
-        ? mcpExtensions(this.agentDir, this.mcpShutdown.signal, params.mcpConfig, webFetch, {
-            manager, allowed, isImported: sideHistory?.isImported.bind(sideHistory),
-          })
-        : [];
+      const memory = { manager, allowed, isImported: sideHistory?.isImported.bind(sideHistory) };
+      const extensions = !mcp ? [] : desktop
+        ? sshMcpExtensions(this.host, session.id, session.projectId, desktop, memory)
+        : mcpExtensions(this.agentDir, this.mcpShutdown.signal, params.mcpConfig, webFetch, memory);
       const skillsConfig = !remote ? params.skillsConfig : undefined;
       const globalAgents = remote ? params.globalAgentsContent?.replace(/^\uFEFF/, "") : undefined;
       const projectPrompt = context.project.systemPrompt;
@@ -1086,7 +1107,7 @@ export class SessionHub {
   async shutdown() {
     this.stopped = true;
     this.mcpShutdown.abort();
-    await Promise.allSettled([this.codexLogin.shutdown(), ...this.mcpTests,
+    await Promise.allSettled([...Array.from(this.desktopMcp.values(), bridge => bridge.close()), this.codexLogin.shutdown(), ...this.mcpTests,
       ...[...this.sessions.keys(), ...this.opening.keys()].map(id => this.close(id)),
     ]);
     await (await this.localModels)?.settleCredentialWrites();

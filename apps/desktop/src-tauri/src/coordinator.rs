@@ -140,7 +140,27 @@ struct UnconfirmedExit {
     reason: NodeStop,
 }
 
+// Keep the local MCP sidecar alive until this specific SSH binding is gone.
+// A reopened session gets a fresh lease even when its session ID is reused.
+struct McpLease {
+    node: Arc<Node>,
+    id: String,
+}
+
+impl Drop for McpLease {
+    fn drop(&mut self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let node = self.node.clone();
+            let params = json!({"lease":self.id});
+            handle.spawn(async move {
+                let _ = node.peer.request("runtime.closeMcp", params).await;
+            });
+        }
+    }
+}
+
 struct Binding {
+    desktop_mcp: Option<McpLease>,
     owner: Weak<Core>,
     runtime_project_prompt_gen: u64,
     runtime_global_prompt_gen: u64,
@@ -819,7 +839,12 @@ impl Core {
         if binding.runtime_project_prompt_gen != self.project_prompt_gen(&binding.project) {
             return true;
         }
-        binding.runtime_global_prompt_gen != self.runtime_global_prompt_gen.load(Ordering::Acquire)
+        binding
+            .desktop_mcp
+            .as_ref()
+            .is_some_and(|lease| !lease.node.peer.alive())
+            || binding.runtime_global_prompt_gen
+                != self.runtime_global_prompt_gen.load(Ordering::Acquire)
             || binding
                 .runtime_skills_gen
                 .is_some_and(|gen| gen != self.runtime_skills_gen.load(Ordering::Acquire))
@@ -2603,8 +2628,9 @@ impl Core {
         let runtime_global_prompt_gen = self.runtime_global_prompt_gen.load(Ordering::Acquire);
         let runtime_skills_gen =
             (host == "local").then(|| self.runtime_skills_gen.load(Ordering::Acquire));
+        let ssh_child = host != "local" && !side_chat && s["scope"] == "subagent";
         let runtime_mcp_gen =
-            (host == "local").then(|| self.runtime_mcp_gen.load(Ordering::Acquire));
+            (host == "local" || ssh_child).then(|| self.runtime_mcp_gen.load(Ordering::Acquire));
         let mut refresh_turn = turn.cloned();
         let (node, _connected, contents) = loop {
             self.close_archived_binding(id).await?;
@@ -2787,6 +2813,7 @@ impl Core {
             "customModelGateway": custom_gateway,
             "effectiveModel": model, "effectiveThinkingLevel": thinking,
         });
+        let mut desktop_mcp = None;
         let memory_enabled = if host == "local" {
             let plugins = crate::plugins::contributions(&self.root, true);
             params["skillsConfig"] = json!(self
@@ -2798,6 +2825,39 @@ impl Core {
             });
             plugins.memory_enabled
         } else {
+            if ssh_child {
+                let sources = crate::plugins::contributions(&self.root, true).mcp_sources;
+                if !sources.is_empty() || self.mcp_settings.path.is_file() {
+                    let local = self.node("local", false).await?;
+                    let proxy = self.local_fetch_proxy(&local).await?;
+                    let lease = McpLease {
+                        node: local,
+                        id: uuid::Uuid::new_v4().to_string(),
+                    };
+                    let config = SessionMcpConfig {
+                        plugin_sources: sources,
+                        config_path: Some(self.mcp_settings.path.to_string_lossy().into_owned()),
+                    };
+                    let catalog = lease
+                        .node
+                        .peer
+                        .request(
+                            "runtime.openMcp",
+                            json!({
+                                "lease": lease.id, "sessionId": id, "role": s["role"],
+                                "cwd": params["cwd"], "config": config, "fetchProxyUrl": proxy,
+                            }),
+                        )
+                        .await?;
+                    if catalog["servers"]
+                        .as_array()
+                        .is_some_and(|servers| !servers.is_empty())
+                    {
+                        params["desktopMcp"] = catalog;
+                        desktop_mcp = Some(lease);
+                    }
+                }
+            }
             // The SSH agent cannot read the desktop's Pi profile.
             match global_agents::read(&self.global_agents_path()) {
                 Ok(content) if !content.trim().is_empty() => {
@@ -2857,6 +2917,7 @@ impl Core {
         self.bindings.lock().insert(
             id.into(),
             Binding {
+                desktop_mcp,
                 owner: Arc::downgrade(self),
                 runtime_project_prompt_gen,
                 runtime_global_prompt_gen,
@@ -6979,6 +7040,23 @@ impl Core {
         ) {
             self.ensure_accepting_work()?;
         }
+        if m == "host.mcp" {
+            let sid = field(&p, "sessionId")?;
+            let (peer, request) = {
+                let bindings = self.bindings.lock();
+                let binding = bindings.get(sid).context("unknown MCP session")?;
+                ensure!(
+                    binding.generation == gen && binding.project == field(&p, "projectId")?,
+                    "foreign MCP session"
+                );
+                let lease = binding.desktop_mcp.as_ref().context("MCP unavailable")?;
+                (
+                    lease.node.peer.clone(),
+                    json!({"lease":lease.id,"request":p["request"]}),
+                )
+            };
+            return peer.request("runtime.requestMcp", request).await;
+        }
         if m == "event.fileWrite" {
             let s = self.owned(gen, field(&p, "sessionId")?)?;
             let folder = self.folder(field(&s, "folderId")?)?;
@@ -8194,6 +8272,68 @@ pub(super) mod tests {
         let text = field(&prompt, "text")?;
         assert!(text.starts_with(r#"<skill name="fixture""#));
         assert!(text.ends_with("body\n</skill>\n\nrun it"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_mcp_is_bound_to_the_child_peer_project_and_binding_lifetime() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let parent = remote_child_fixture(&core)?;
+        let project = field(&parent, "projectId")?;
+        let folder = core.db.list(Folders, Some(project))?.remove(0);
+        let child = core.db.session(
+            &json!({"scope":"subagent","projectId":project,"folderId":folder["id"]}),
+            Some(field(&parent, "id")?),
+        )?;
+        let id = field(&child, "id")?;
+        crate::plugins::set_enabled(root.path(), crate::plugins::openviking::ID, true)?;
+        let (tx, mut calls) = mpsc::unbounded_channel();
+        let local = attach_with(
+            &core,
+            "local",
+            Arc::new(move |method, params| {
+                let tx = tx.clone();
+                async move {
+                    tx.send((method.clone(), params.clone()))?;
+                    Ok(match method.as_str() {
+                        "runtime.openMcp" => {
+                            json!({"servers":[{"name":"openviking"}],"openViking":true})
+                        }
+                        "runtime.requestMcp" => params["request"].clone(),
+                        "runtime.closeMcp" => json!({"ok":true}),
+                        _ => bail!("unexpected RPC {method}"),
+                    })
+                }
+                .boxed()
+            }),
+        );
+        let (remote, mut remote_calls) = attach(&core, "remote");
+        core.open(id).await?;
+        let (method, config) = calls.try_recv()?;
+        assert_eq!(method, "runtime.openMcp");
+        assert!(config["config"]["pluginSources"].is_array());
+        let (_, open) = remote_calls.try_recv()?;
+        assert_eq!(open["desktopMcp"]["openViking"], true);
+        assert!(open.get("mcpConfig").is_none());
+        assert!(open.get("lease").is_none());
+        let mut params = json!({"sessionId":id,"projectId":project,"lease":"forged","request":{"id":"r","method":"tools/list"}});
+        assert!(local.request("host.mcp", params.clone()).await.is_err());
+        assert_eq!(
+            remote.request("host.mcp", params.clone()).await?,
+            params["request"]
+        );
+        assert_eq!(calls.try_recv()?.1["lease"], config["lease"]);
+        params["projectId"] = json!("foreign");
+        assert!(remote.request("host.mcp", params.clone()).await.is_err());
+        core.release(id);
+        let (method, close) = tokio::time::timeout(Duration::from_secs(3), calls.recv())
+            .await?
+            .unwrap();
+        assert_eq!(method, "runtime.closeMcp");
+        assert_eq!(close["lease"], config["lease"]);
+        params["projectId"] = json!(project);
+        assert!(remote.request("host.mcp", params).await.is_err());
         Ok(())
     }
 

@@ -47,6 +47,7 @@ fn session(
     core.bindings.lock().insert(
         id(&s).into(),
         Binding {
+            desktop_mcp: None,
             owner: Weak::new(),
             runtime_project_prompt_gen: 0,
             runtime_global_prompt_gen: 1,

@@ -129,10 +129,16 @@ impl Totals {
         }
     }
     fn avg_speed(&self) -> Option<f64> {
-        (self.timed_ms > 0).then(|| self.timed_tokens as f64 * 1000. / self.timed_ms as f64)
+        if self.timed_ms <= 0 {
+            return None;
+        }
+        Some(self.timed_tokens as f64 * 1000. / self.timed_ms as f64)
     }
     fn avg_ttft(&self) -> Option<f64> {
-        (self.ttft_count > 0).then(|| self.ttft_sum as f64 / self.ttft_count as f64)
+        if self.ttft_count <= 0 {
+            return None;
+        }
+        Some(self.ttft_sum as f64 / self.ttft_count as f64)
     }
 }
 

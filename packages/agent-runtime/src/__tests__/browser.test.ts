@@ -6,29 +6,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { ApprovalPolicy, guardedTools } from "../approval.js";
-import { SessionBrowser, browserTool, proxySettings } from "../tools/browser.js";
+import { SessionBrowser, browserTool } from "../tools/browser.js";
 
 const guard = guardedTools({
   executeGuarded: (_id, _signal, _tool, run) => run({ mode: "auto", approvedByUser: false, turnId: 1 }),
 });
 
-it("separates the forwarding proxy endpoint from its decoded credentials", () => {
-  expect(proxySettings("http://marisa:pw@127.0.0.1:1234")).toEqual({
-    server: "http://127.0.0.1:1234", username: "marisa", password: "pw",
-  });
-  expect(proxySettings("http://user%40host:p%40ss%3A%25%2B@127.0.0.1:1234/")).toEqual({
-    server: "http://127.0.0.1:1234", username: "user@host", password: "p@ss:%+",
-  });
-});
-
-it("keeps anonymous proxies and direct connections free of credentials", () => {
-  expect(proxySettings("http://127.0.0.1:1234")).toStrictEqual({ server: "http://127.0.0.1:1234" });
-  for (const raw of [undefined, null, ""]) expect(proxySettings(raw)).toBeUndefined();
-});
-
 it("does not launch for previews, invalid navigation, or cancelled work", async () => {
   const start = vi.fn();
-  const session = new SessionBrowser(null, start);
+  const session = new SessionBrowser(start);
   expect(await session.display({ action: "preview" })).toEqual({ title: "", url: "" });
   for (const url of ["file:///tmp/page", "javascript:alert(1)", "https://me:pass@example.org"]) {
     await expect(session.perform({ action: "navigate", url })).rejects.toThrow();
@@ -82,7 +68,7 @@ it.runIf(process.env.MARISA_BROWSER_PATH)("shares a live Chromium page between t
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const url = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/";
-  const session = new SessionBrowser(null, () => chromium.launch({ executablePath: process.env.MARISA_BROWSER_PATH }));
+  const session = new SessionBrowser(() => chromium.launch({ executablePath: process.env.MARISA_BROWSER_PATH }));
   const tool = browserTool(session, guard, { cwd: null, canRead: true });
   const act = (input: Parameters<typeof tool.execute>[1]) =>
     tool.execute("b", input, undefined, undefined, {} as never);
@@ -117,7 +103,7 @@ it.runIf(process.env.MARISA_BROWSER_PATH)("evaluates page JS, clicks pixels, upl
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const url = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/";
-  const session = new SessionBrowser(null, () => chromium.launch({ executablePath: process.env.MARISA_BROWSER_PATH }));
+  const session = new SessionBrowser(() => chromium.launch({ executablePath: process.env.MARISA_BROWSER_PATH }));
   const tool = browserTool(session, guard, { cwd: dir, canRead: true });
   const act = async (input: Parameters<typeof tool.execute>[1]) => {
     const [block] = (await tool.execute("b", input, undefined, undefined, {} as never)).content;

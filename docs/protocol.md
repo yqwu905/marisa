@@ -34,7 +34,6 @@ When Rust Core connects to an SSH server with `proxyEnabled: true`:
    - `proxyBashEnabled`: boolean (if `true`, Agent Runtime injects `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` via `createBashTool` `spawnHook`).
    - `fetchProxyUrl` is `"http://marisa:<T_forward>@127.0.0.1:<P_proxy>"`. Local sidecar sessions also receive an authenticated loopback URL, including in direct mode. The desktop forwarder applies `proxyNoProxy` and selects the direct, system or custom upstream route.
      - For `web_search` and streamable-HTTP MCP, Bun passes this URL to `fetch` and Node installs an undici dispatcher.
-     - The built-in browser skips loopback destinations. It passes the proxy server and decoded credentials to Playwright separately. The Chromium patch restricts credentials to proxy authentication challenges from this forwarder (407). Website login challenges (401) are cancelled.
    - `llmGatewayUrl`: `"http://127.0.0.1:<P_gateway>"`
    - `llmGatewayToken`: `"<T_conn>"`
 4. In `remote-agent` mode:
@@ -80,7 +79,7 @@ Project sessions run on the local sidecar. Folder and subagent sessions run in t
 | `experiment_create`, `experiment_update` | Call `host.experiment.create` and `host.experiment.update` with the calling session and project IDs. Update sends `experimentIdOrKey` and a partial `patch`. A null `parentId` detaches the experiment. Passing `metrics` replaces the map. |
 | `memory_search` | `host.memory.search` searches file names and Markdown contents. `serverId` selects a server linked to the project and is also accepted by list, read, write and edit. |
 | `web_fetch` | `host.web.fetch` fetches public textual HTTP(S) responses through the desktop network policy. The runtime extracts the title and page text. |
-| `browser` | The guarded agent tool shares a page with the panel. Tool clicks use viewport pixels, while `session.browser` pointer events use fractions of the frame. Only the tool accepts page JavaScript and file uploads. The latter also require the role's `read` permission. See the [browser actions](agent/workbench.md#网页和图片). |
+| `browser` | The guarded agent tool shares a page with the panel. Chromium handles DNS and proxy selection on the session host (remote for SSH), independently of Marisa's forwarder and its credentials. Tool clicks use viewport pixels, while `session.browser` pointer events use fractions of the frame. Only the tool accepts page JavaScript and file uploads. The latter also require the role's `read` permission. See the [browser actions](agent/workbench.md#网页和图片). |
 | `background` | `host.background` tracks a session's detached commands and tool calls. `session.backgroundStop` aborts a runtime-owned job. Rust observes host command output directly. Pattern and exit wakes use the mailbox. |
 | `artifact` | `host.artifact` lists, reads, versions or deletes project deliverables. Updates and deletes check the latest version inside the transaction. |
 | `im_send` | `host.im.send` checks that the recipient is allowed and the calling root session is the fixed target or that contact’s current selection. The host handles navigation commands before mailbox delivery. See [IM protocol](agent/plugins.md). |

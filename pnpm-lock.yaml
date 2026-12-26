@@ -6,7 +6,7 @@ settings:
 
 patchedDependencies:
   '@earendil-works/pi-ai@1.8.0': 2ff714fe07eab99065b273cba568f7bb4da683cc6f74b7e287d8b1cf12dfdc7a
-  playwright-core@1.61.1: e5f7d3dbede3ca0fcdf4e9265a913562fafb0235d289e3d43c75aecdc4ff2380
+  playwright-core@1.61.1: 7616e083d0071f08c43850e918ad4419022aed409453af7d2d16319d9d4f8855
 
 importers:
 
@@ -162,7 +162,7 @@ importers:
         version: 12.0.0
       playwright-core:
         specifier: 1.61.1
-        version: 1.61.1(patch_hash=e5f7d3dbede3ca0fcdf4e9265a913562fafb0235d289e3d43c75aecdc4ff2380)
+        version: 1.61.1(patch_hash=7616e083d0071f08c43850e918ad4419022aed409453af7d2d16319d9d4f8855)
       typebox:
         specifier: ^1.1.38
         version: 1.4.7
@@ -4597,11 +4597,11 @@ snapshots:
 
   picomatch@4.0.7: {}
 
-  playwright-core@1.61.1(patch_hash=e5f7d3dbede3ca0fcdf4e9265a913562fafb0235d289e3d43c75aecdc4ff2380): {}
+  playwright-core@1.61.1(patch_hash=7616e083d0071f08c43850e918ad4419022aed409453af7d2d16319d9d4f8855): {}
 
   playwright@1.61.1:
     dependencies:
-      playwright-core: 1.61.1(patch_hash=e5f7d3dbede3ca0fcdf4e9265a913562fafb0235d289e3d43c75aecdc4ff2380)
+      playwright-core: 1.61.1(patch_hash=7616e083d0071f08c43850e918ad4419022aed409453af7d2d16319d9d4f8855)
     optionalDependencies:
       fsevents: 2.3.2
 

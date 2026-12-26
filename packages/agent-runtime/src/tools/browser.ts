@@ -2,9 +2,8 @@ import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type { BrowserFrame, BrowserInput } from "@marisa/shared";
-import type { Browser, LaunchOptions, Page } from "playwright-core";
+import type { Browser, Page } from "playwright-core";
 import { Type, type Static } from "typebox";
-import { LOOPBACK_BYPASS, runtimeProxyEnv } from "../net.js";
 import type { guardedTools } from "../approval.js";
 
 const parameters = Type.Object({
@@ -43,16 +42,7 @@ export function browserUrl(raw?: string) {
   return url.href;
 }
 
-// Playwright strips userinfo from proxy.server before Chromium answers a 407.
-export function proxySettings(raw?: string | null): LaunchOptions["proxy"] {
-  if (!raw) return undefined;
-  const url = new URL(raw);
-  const server = url.origin;
-  if (!url.username) return { server };
-  return { server, username: decodeURIComponent(url.username), password: decodeURIComponent(url.password) };
-}
-
-async function launch(proxyUrl?: string | null) {
+async function launch() {
   const playwright = await import("playwright-core");
   const chromium = playwright.chromium ?? playwright.default?.chromium;
   if (!chromium) throw new Error("playwright-core 未提供 Chromium 启动器");
@@ -68,12 +58,8 @@ async function launch(proxyUrl?: string | null) {
   ];
   const executablePath = candidates.find(path => path && existsSync(path));
   if (!executablePath) throw new Error("未找到 Chromium、Chrome 或 Edge，请设置 MARISA_BROWSER_PATH");
-  const proxy = proxySettings(proxyUrl || runtimeProxyEnv()?.http_proxy);
-  return chromium.launch({
-    executablePath, chromiumSandbox: true, timeout: 15000,
-    // The desktop forwarder applies system and user bypass rules for all other hosts.
-    proxy: proxy && { ...proxy, bypass: LOOPBACK_BYPASS },
-  });
+  // Let Chromium resolve proxy and DNS settings on the session host, including over SSH.
+  return chromium.launch({ executablePath, chromiumSandbox: true, timeout: 15000 });
 }
 
 const empty = { url: "", title: "" };
@@ -123,7 +109,7 @@ export class SessionBrowser {
   private tail = Promise.resolve();
   private disposed = false;
 
-  constructor(private readonly proxyUrl?: string | null, private readonly start = launch) {}
+  constructor(private readonly start = launch) {}
 
   private async reset() {
     const browser = this.browser;
@@ -138,7 +124,7 @@ export class SessionBrowser {
   }
 
   private async open() {
-    const browser = await this.start(this.proxyUrl);
+    const browser = await this.start();
     if (this.disposed) {
       await browser.close();
       throw new Error("Session closed");

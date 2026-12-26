@@ -90,7 +90,8 @@ disallowedTools: [write, edit, bash, server_bash]
 
 - `web_fetch` 读取公开 HTTP(S) 文本、HTML、JSON 或 XML。`url` 必填，`maxChars` 默认 20,000，上限 60,000。卡片显示地址、标题和截断信息。网页内容按外部数据处理，HTML 提取会跳过脚本和样式等元素。
 - 请求由桌面主机发起，沿用网络配置。每跳核查公开地址，直连固定解析结果。允许同源重定向和同主机 HTTP 升级 HTTPS，跨站重定向须另行请求。单次超时 30 秒，响应读取上限 2 MiB。配置上游代理时由该代理执行最终连接。
-- `browser` 在会话所在主机上运行 Playwright。主机需安装 Chromium、Chrome 或 Edge，也可通过 `MARISA_BROWSER_PATH` 指定可执行文件。SSH 会话使用远端浏览器。切换面板会保留页面，关闭浏览器或结束运行时会话会清除临时登录状态。
+- `browser` 在会话所在主机上运行 Playwright。主机需安装 Chromium、Chrome 或 Edge，也可通过 `MARISA_BROWSER_PATH` 指定可执行文件。浏览器自行处理 DNS 和系统代理，独立于 Marisa 的全局代理和 SSH 反向代理。SSH 会话使用远端主机的浏览器和网络。
+- 切换面板会保留页面，关闭浏览器或结束运行时会话会清除临时登录状态。
 - 使用 `navigate` 和 `url` 打开 HTTP(S) 页面。用 `selector` 定位元素执行 `click`、`wait`，配合 `value` 执行 `fill`、`select` 或 `press`。例如 `{"action":"fill","selector":"input[name=q]","value":"Marisa"}`。还可执行 `back`、`forward`、`reload` 和 `close`。工具受角色权限和会话审批模式控制。
 - `{"action":"snapshot"}` 默认返回完整无障碍树。可用 `selector` 只读一个区域，例如 `{"action":"snapshot","selector":"main","limit":8000}`。导航、点击等操作随附的页面预览较短。若返回 `truncated: true`，使用 `snapshot` 并将 `nextOffset` 作为 `offset` 继续读取，保持选择器和 `boxes` 设置一致。每次读取当前页面。
 - `{"action":"screenshot"}` 获取截图。`{"action":"click","x":320,"y":180}` 从截图左上角按 CSS 像素定位，横向向右、纵向向下。用 `{"action":"snapshot","boxes":true}` 可查看元素的左上角坐标和宽高。

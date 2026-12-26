@@ -2,7 +2,8 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, mkdir, realpath, rm, symlink, writeFile, readFile, readdir } from "node:fs/promises";
 import { createServer, type IncomingHttpHeaders } from "node:http";
-import { homedir, tmpdir } from "node:os";
+import { createServer as createTcpServer, type AddressInfo } from "node:net";
+import { homedir, networkInterfaces, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
@@ -10,9 +11,9 @@ import { AgentSession, DefaultResourceLoader, SessionManager } from "@earendil-w
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { estimateTextTokens } from "../context-usage.js";
 import { loadGlobalMcpConfig } from "../mcp.js";
+import * as network from "../net.js";
 import { SessionHub } from "../session-hub.js";
 import { RpcTransport } from "../rpc-transport.js";
-import type { AddressInfo } from "node:net";
 import { it, expect, vi } from "vitest";
 import { openParams } from "./fixtures.js";
 import type { HostCallbackRpcMethods, RuntimeRpcMethods, RuntimeToHostNotifications, SessionStreamEvent } from "@marisa/shared";
@@ -296,14 +297,50 @@ function anthropicStream(tool?: ToolUse | ToolUse[], text = "done", inputTokens 
   return events.map(([type, data]) => "event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n").join("");
 }
 
-it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser through an authenticated proxy between the agent and panel", async () => {
+it.each(["local-sidecar", "remote-agent"] as const)("leaves Chromium networking to the host in %s sessions", async mode => {
+  const { chromium } = await import("playwright-core");
+  const home = await mkdtemp(join(tmpdir(), "marisa-browser-network-"));
+  const input = new PassThrough(), output = new PassThrough();
+  const transport = new RpcTransport(input, output), host = new RpcTransport(output, input);
+  const hub = new SessionHub(mode, transport, home);
+  const fetchProxyUrl = "http://marisa:fixture@127.0.0.1:1234";
+  const proxy = vi.spyOn(network, "runtimeProxyEnv").mockReturnValue({ http_proxy: fetchProxyUrl });
+  const launch = vi.spyOn(chromium, "launch").mockRejectedValue(new Error("launch intercepted"));
+  vi.stubEnv("MARISA_BROWSER_PATH", process.execPath);
+  try {
+    const remote = mode === "remote-agent";
+    const p = openParams(remote ? "folder" : "project");
+    if (remote) p.cwd = home;
+    p.proxyConfig = { fetchProxyUrl, httpProxyUrl: remote ? fetchProxyUrl : null, proxyBashEnabled: remote,
+      llmGatewayUrl: null, llmGatewayToken: null };
+    await host.request("session.open", p);
+    await expect(host.request("session.browser", {
+      sessionId: p.session.id, input: { action: "navigate", url: "https://intranet.example.test/" },
+    })).rejects.toThrow("launch intercepted");
+    const [options] = launch.mock.calls[0];
+    expect(options?.proxy).toBeUndefined();
+    expect(options?.env).toBeUndefined();
+    expect(options?.args ?? []).not.toContainEqual(expect.stringMatching(/^--(?:no-)?proxy-/));
+  } finally {
+    launch.mockRestore();
+    proxy.mockRestore();
+    vi.unstubAllEnvs();
+    await hub.shutdown();
+    transport.close();
+    host.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser between the agent and panel independently of the runtime proxy", async () => {
   const home = await mkdtemp(join(tmpdir(), "marisa-packaged-browser-"));
   const actions: ToolUse[] = [];
   const originAuth: boolean[] = [];
   const server = createServer(async (req, res) => {
     if (req.url === "/private.js") {
-      originAuth.push(!!req.headers.authorization);
-      res.writeHead(401, { "WWW-Authenticate": 'Basic realm="website"' }).end();
+      originAuth.push(!!(req.headers.authorization || req.headers["proxy-authorization"]));
+      // A Basic challenge would wait for an interactive browser login in headless mode.
+      res.writeHead(401, { "WWW-Authenticate": 'Bearer realm="website"' }).end();
       return;
     }
     if (req.method === "GET") {
@@ -316,20 +353,25 @@ it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser through an
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const baseUrl = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
-  // A loopback page alone skips the desktop forwarder's 407 challenge.
-  const url = "http://browser.example.test/page";
-  const panelUrl = "http://panel.example.test/panel";
-  const expectedAuth = "Basic " + Buffer.from("marisa:fixture@pw").toString("base64");
-  const authenticated = new Set<string>();
-  const proxy = createServer((req, res) => {
-    if (req.url !== url && req.url !== panelUrl) return res.writeHead(404).end();
-    if (req.headers["proxy-authorization"] !== expectedAuth) {
-      return res.writeHead(407, { "Proxy-Authenticate": 'Basic realm="marisa"' }).end();
-    }
-    authenticated.add(req.url);
+  // Prefer a non-loopback site so Chromium's implicit localhost bypass cannot hide a proxy regression.
+  const address = Object.values(networkInterfaces()).flat()
+    .find(entry => entry?.family === "IPv4" && !entry.internal)?.address ?? "127.0.0.1";
+  const site = createServer((req, res) => {
+    if (req.url !== "/page" && req.url !== "/panel") return res.writeHead(404).end();
+    originAuth.push(!!(req.headers.authorization || req.headers["proxy-authorization"]));
     res.writeHead(200, { "content-type": "text/html" }).end(`<title>Fixture</title><h1>Marisa browser</h1>
       <button style="position:fixed;top:0;left:0;width:100px;height:50px" onclick="this.textContent='Clicked'">Click</button>
       <input type="file" hidden><p>${"test ".repeat(3400)}end of snapshot</p>`);
+  });
+  site.listen(0, address);
+  await once(site, "listening");
+  const origin = "http://" + address + ":" + (site.address() as AddressInfo).port;
+  const url = origin + "/page";
+  const panelUrl = origin + "/panel";
+  let proxyConnections = 0;
+  const proxy = createTcpServer(socket => {
+    proxyConnections++;
+    socket.destroy();
   });
   proxy.listen(0, "127.0.0.1");
   await once(proxy, "listening");
@@ -355,6 +397,7 @@ it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser through an
   }
   const rt = start("local-sidecar", home, env);
   try {
+    await rt.call("runtime.configureNetwork", { fetchProxyUrl, verifySsl: true });
     const p = openParams("project");
     p.session.model = "anthropic/" + model;
     p.session.approvalMode = "auto";
@@ -378,13 +421,14 @@ it.runIf(process.env.MARISA_TEST_BINARY)("shares the packaged browser through an
     expect(preview).toMatchObject({ url, title: "Fixture", jpeg: expect.stringMatching(/^\/9j\//) });
     const frame = await rt.call("session.browser", { sessionId, input: { action: "navigate", url: panelUrl } });
     expect(frame).toMatchObject({ url: panelUrl, title: "Fixture", jpeg: expect.stringMatching(/^\/9j\//) });
-    expect(authenticated).toEqual(new Set([url, panelUrl]));
     const direct = await rt.call("session.browser", { sessionId, input: { action: "navigate", url: baseUrl + "/local" } });
     expect(direct.title).toBe("Loopback");
-    expect(originAuth).toEqual([false]);
+    expect(originAuth).toEqual([false, false, false]);
+    expect(proxyConnections).toBe(0);
   } finally {
     await rt.end();
     proxy.close();
+    site.close();
     server.close();
     await rm(home, { recursive: true, force: true });
   }

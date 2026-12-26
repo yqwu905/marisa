@@ -6,7 +6,7 @@ type Dispatcher = { close(): Promise<void> };
 const bun = typeof (globalThis as { Bun?: unknown }).Bun === "object";
 const DISPATCHER_LIMIT = 16;
 const loopbackHosts = ["localhost", "127.0.0.1", "[::1]"];
-export const LOOPBACK_BYPASS = loopbackHosts.join(",");
+const LOOPBACK_BYPASS = loopbackHosts.join(",");
 const dispatchers = new Map<string, Promise<Dispatcher>>();
 let configuration: NetworkConfig | undefined;
 let nativeFetch: typeof fetch | undefined;

@@ -2,6 +2,7 @@ import { parseTaskText } from "./taskText";
 import type {
   AgentSessionRecord,
   FolderLocationType,
+  ProjectExperiment,
   ProjectFolder,
   ProjectTask,
   PromptReference,
@@ -14,7 +15,7 @@ import { isSideChatSession, mergeRestoredDraft } from "./rightPanel";
 
 export const MAX_PROMPT_REFERENCES = 20;
 
-export type MentionCategory = "all" | "file" | "folder" | "session" | "task";
+export type MentionCategory = "all" | PromptReference["kind"];
 
 export type ComposerTrigger =
   | {
@@ -140,6 +141,7 @@ export type ComposerMentionOption = {
   score: number;
 } & (
   | { category: "task"; status: ProjectTask["status"] }
+  | { category: "experiment" }
   | { category: "session"; status: AgentSessionRecord["status"] }
   | { category: "file" }
   | { category: "folder" }
@@ -301,6 +303,8 @@ export function promptReferenceKey(ref: PromptReference): string {
       return `session:${ref.sessionId}`;
     case "task":
       return `task:${ref.taskId}`;
+    case "experiment":
+      return `experiment:${ref.experimentId}`;
   }
 }
 
@@ -325,6 +329,7 @@ export function formatReferenceToken(
       return singleFolder
         ? `@${ref.path}/`
         : `@${ref.folderAlias}/${ref.path}/`;
+    case "experiment":
     case "task":
       return `@${ref.key}`;
     case "session":
@@ -342,6 +347,7 @@ export function formatReferenceChipLabel(
     case "folder":
       if (!ref.path) return ref.folderAlias;
       return singleFolder ? `${ref.path}/` : `${ref.folderAlias}/${ref.path}/`;
+    case "experiment":
     case "task":
       return `${ref.key} ${ref.title}`;
     case "session":
@@ -355,6 +361,7 @@ export function formatReferenceTitle(ref: PromptReference): string {
       return `${ref.folderAlias}/${ref.path}`;
     case "folder":
       return ref.path ? `${ref.folderAlias}/${ref.path}/` : `${ref.folderAlias}/`;
+    case "experiment":
     case "task":
       return `${ref.key}: ${ref.title}`;
     case "session":
@@ -576,6 +583,14 @@ function adjustMatchScore(score: number, delta: number): number {
   return score < 0 ? -1 : score + delta;
 }
 
+function scoreKeyAndTitle(key: string, title: string, query: string): number {
+  return Math.max(
+    adjustMatchScore(scoreFuzzyMatch(key, query), 40),
+    scoreFuzzyMatch(title, query),
+    adjustMatchScore(scoreFuzzyMatch(`${key} ${title}`, query), -20)
+  );
+}
+
 export interface BuildMentionOptionsParams {
   query: string;
   category: MentionCategory;
@@ -583,6 +598,7 @@ export interface BuildMentionOptionsParams {
   servers: readonly SshServer[];
   sessions: readonly AgentSessionRecord[];
   tasks: readonly ProjectTask[];
+  experiments?: readonly ProjectExperiment[] | null;
   currentSessionId: string | null;
   preferredFolderId: string | null;
   remotePaths: readonly WorkspacePathCandidate[];
@@ -595,6 +611,7 @@ export function buildMentionOptions({
   servers,
   sessions,
   tasks,
+  experiments,
   currentSessionId,
   preferredFolderId,
   remotePaths,
@@ -608,6 +625,7 @@ export function buildMentionOptions({
   const fileItems: ComposerMentionOption[] = [];
   const sessionItems: ComposerMentionOption[] = [];
   const taskItems: ComposerMentionOption[] = [];
+  const experimentItems: ComposerMentionOption[] = [];
 
   // 1. Project root folders (always instant from local store)
   if (category === "all" || category === "folder") {
@@ -735,13 +753,7 @@ export function buildMentionOptions({
     for (let idx = 0; idx < tasks.length; idx += 1) {
       const t = tasks[idx]!;
       const title = parseTaskText(t.title).text;
-      const keyScore = adjustMatchScore(scoreFuzzyMatch(t.key, q), 40);
-      const titleScore = scoreFuzzyMatch(title, q);
-      const comboScore = adjustMatchScore(
-        scoreFuzzyMatch(`${t.key} ${title}`, q),
-        -20
-      );
-      const best = Math.max(keyScore, titleScore, comboScore);
+      const best = scoreKeyAndTitle(t.key, title, q);
       if (q && best < 0) continue;
       const ref: PromptReference = {
         kind: "task",
@@ -762,6 +774,29 @@ export function buildMentionOptions({
     }
   }
 
+  if (experiments && (category === "all" || category === "experiment")) {
+    for (const [idx, experiment] of experiments.entries()) {
+      const { id, key, name, machine } = experiment;
+      const best = scoreKeyAndTitle(key, name, q);
+      if (q && best < 0) continue;
+      const ref: PromptReference = {
+        kind: "experiment",
+        experimentId: id,
+        key,
+        title: name,
+      };
+      experimentItems.push({
+        key: promptReferenceKey(ref),
+        category: "experiment",
+        label: formatReferenceChipLabel(ref, singleFolder),
+        subtitle: machine,
+        badge: "实验",
+        reference: ref,
+        score: q ? best : 430 - Math.min(idx * 4, 100),
+      });
+    }
+  }
+
   const isDone = (item: ComposerMentionOption) =>
     item.category === "task" && item.status === "done";
   const byScore = (a: ComposerMentionOption, b: ComposerMentionOption) =>
@@ -773,6 +808,7 @@ export function buildMentionOptions({
   if (category === "folder") return folderItems.sort(byScore).slice(0, 40);
   if (category === "session") return sessionItems.sort(byScore).slice(0, 40);
   if (category === "task") return taskItems.sort(byScore).slice(0, 40);
+  if (category === "experiment") return experimentItems.sort(byScore).slice(0, 40);
 
   if (!q) {
     // Keep the task quota on bare `@`, with completed tasks after sessions.
@@ -781,12 +817,13 @@ export function buildMentionOptions({
       ...fileItems.sort(byScore).slice(0, 8),
       ...folderItems.sort(byScore).slice(0, 6),
       ...visibleTasks.filter((item) => !isDone(item)),
+      ...experimentItems.sort(byScore).slice(0, 6),
       ...sessionItems.sort(byScore).slice(0, 6),
       ...visibleTasks.filter(isDone),
     ];
   }
 
-  return [...fileItems, ...folderItems, ...taskItems, ...sessionItems]
+  return [...fileItems, ...folderItems, ...taskItems, ...experimentItems, ...sessionItems]
     .sort(byScore)
     .slice(0, 40);
 }
@@ -888,8 +925,9 @@ function isValidPromptReference(value: unknown): value is PromptReference {
     case "session":
       return typeof r.sessionId === "string" && typeof r.title === "string";
     case "task":
+    case "experiment":
       return (
-        typeof r.taskId === "string" &&
+        typeof (r.kind === "task" ? r.taskId : r.experimentId) === "string" &&
         typeof r.key === "string" &&
         typeof r.title === "string"
       );

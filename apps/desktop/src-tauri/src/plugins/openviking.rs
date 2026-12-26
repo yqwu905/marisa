@@ -229,8 +229,10 @@ mod tests {
             r#"{"enabled":["openviking"]}"#,
         )?;
         let info = overview(root)?.plugins;
-        assert_eq!(info.len(), 3);
-        assert!(info.iter().any(|p| p.id == ID && !p.enabled));
+        assert!(info.iter().any(|p| p.id == ID && p.built_in && !p.enabled));
+        assert!(info
+            .iter()
+            .any(|p| p.id == "openviking" && !p.built_in && p.enabled));
         let sources = contributions(root, true).mcp_sources;
         assert_eq!(sources.len(), 1);
         assert!(json!(sources[0]).get("builtinId").is_none());

@@ -202,6 +202,32 @@ export interface TaskNote {
   createdAt: string;
 }
 
+export type ExperimentStatus = "planned" | "running" | "completed" | "failed";
+
+export interface ProjectExperiment {
+  id: string;
+  key: string;
+  projectId: string;
+  parentId: string | null;
+  name: string;
+  status: ExperimentStatus;
+  conclusion: string;
+  machine: string;
+  swanLabUrl: string;
+  metrics: Record<string, number | string>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type UpdateExperimentInput = Partial<Pick<ProjectExperiment,
+  "parentId" | "name" | "status" | "conclusion" | "machine" | "swanLabUrl" | "metrics"
+>>;
+
+export interface CreateExperimentInput extends UpdateExperimentInput {
+  projectId: string;
+  name: string;
+}
+
 export interface ProjectTask {
   id: string;
   key: string;
@@ -937,6 +963,7 @@ export type StateChangeScope =
   | "sessions"
   | "servers"
   | "tasks"
+  | "experiments"
   | "settings"
   | "models"
   | "skills"
@@ -1070,6 +1097,12 @@ export type PromptReference =
   | {
       kind: "task";
       taskId: string;
+      key: string;
+      title: string;
+    }
+  | {
+      kind: "experiment";
+      experimentId: string;
       key: string;
       title: string;
     };

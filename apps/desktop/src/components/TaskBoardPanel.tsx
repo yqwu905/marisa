@@ -1,5 +1,6 @@
 import { TaskMentions, TaskField, TaskText } from "./TaskMentions";
 import { parseTaskText } from "../lib/taskText";
+import { useExperiments } from "../lib/experiments";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -264,11 +265,14 @@ function TaskContent({
 }
 
 export function TaskBoardPanel(props: TaskBoardPanelProps) {
+  const { experiments, openExperiment } = useExperiments();
   return (
     <TaskMentions.Provider value={{
       sessions: props.sessions ?? [],
       servers: props.servers ?? [],
       tasks: props.tasks,
+      experiments,
+      openExperiment,
       folders: props.folders,
       openSession: props.onOpenSession,
       openTask: props.onSelectTask,

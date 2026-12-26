@@ -12,6 +12,8 @@ use std::{
 
 use crate::models::*;
 
+mod experiments;
+
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -103,6 +105,7 @@ pub enum Table {
     Projects,
     Folders,
     Tasks,
+    Experiments,
     Sessions,
 }
 use Table::*;
@@ -113,6 +116,7 @@ impl Table {
             Projects => "projects",
             Folders => "folders",
             Tasks => "tasks",
+            Experiments => "experiments",
             Sessions => "sessions",
         }
     }
@@ -135,6 +139,12 @@ impl Db {
  parent TEXT GENERATED ALWAYS AS (doc->>'parentTaskId') REFERENCES tasks(id) ON DELETE CASCADE,
  key TEXT GENERATED ALWAYS AS (doc->>'key'), UNIQUE(project,key));
  CREATE TABLE IF NOT EXISTS task_sequences(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,n INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS experiments(id TEXT PRIMARY KEY,doc TEXT NOT NULL,
+ project TEXT GENERATED ALWAYS AS (doc->>'projectId') REFERENCES projects(id) ON DELETE CASCADE,
+ parent TEXT GENERATED ALWAYS AS (doc->>'parentId') REFERENCES experiments(id),
+ key TEXT GENERATED ALWAYS AS (doc->>'key'), UNIQUE(project,key));
+ CREATE INDEX IF NOT EXISTS experiment_children ON experiments(parent);
+ CREATE TABLE IF NOT EXISTS experiment_sequences(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,n INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,doc TEXT NOT NULL,
  project TEXT GENERATED ALWAYS AS (doc->>'projectId') REFERENCES projects(id) ON DELETE CASCADE,
  folder TEXT GENERATED ALWAYS AS (doc->>'folderId') REFERENCES folders(id) ON DELETE CASCADE,

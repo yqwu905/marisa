@@ -1,0 +1,80 @@
+.experiment-board {
+  container-type: inline-size;
+}
+
+.experiment-canvas {
+  cursor: grab;
+  background-color: var(--bg-drawer);
+  background-image: radial-gradient(circle, color-mix(in srgb, var(--fg-4) 40%, transparent) 0.85px, transparent 1px);
+}
+
+.experiment-canvas:active {
+  cursor: grabbing;
+}
+
+.experiment-card {
+  position: absolute;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--surface);
+  box-shadow: var(--shadow-card);
+  transition: border-color 120ms, box-shadow 120ms;
+}
+
+.experiment-card:hover,
+.experiment-card:focus-within {
+  z-index: 1;
+  border-color: var(--fg-4);
+}
+
+.experiment-card[data-active="true"] {
+  z-index: 1;
+  border-color: var(--info);
+  box-shadow: 0 0 0 3px var(--info-bg), var(--shadow-card);
+}
+
+.experiment-branch {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translate(50%, -50%);
+  display: grid;
+  place-items: center;
+  height: 21px;
+  width: 21px;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  color: var(--fg-3);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.experiment-branch:hover {
+  color: var(--primary-fg);
+  background: var(--primary);
+}
+
+.experiment-editor {
+  width: clamp(320px, 32%, 400px);
+}
+
+.experiment-editor fieldset > * {
+  flex-shrink: 0;
+}
+
+.experiment-start {
+  position: relative;
+  width: 176px;
+  height: 92px;
+  display: grid;
+  place-items: center;
+}
+
+@container (max-width: 700px) {
+  .experiment-editor {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: min(100%, 350px);
+    box-shadow: var(--shadow-popover);
+  }
+}

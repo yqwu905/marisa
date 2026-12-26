@@ -5,6 +5,7 @@ import type {
   ApprovalDecision,
   ApprovalMode,
   ApprovalRequest,
+  CreateExperimentInput,
   CreateTaskInput,
   McpConnectionTestResult,
   MemoryFileEntry,
@@ -12,12 +13,14 @@ import type {
   ModelCatalogItem, CodexLoginRequest, CodexLoginStatus,
   CustomProvider,
   Project,
+  ProjectExperiment,
   ProjectFolder,
   ProjectTask,
   ScheduledTaskRecord,
   SessionEventPayload,
   SshServerPublicInfo, ServerBashResult, ServerBashTargetInfo,
   TaskStatus,
+  UpdateExperimentInput,
   UpdateTaskInput,
   WebSearchProvider,
 } from "./models.js";
@@ -147,6 +150,7 @@ export interface SessionInitContext {
   servers?: SshServerPublicInfo[];
   currentFolder: ProjectFolder | null;
   linkedTask: ProjectTask | null;
+  experimentsEnabled?: boolean;
   /** Omitted when the built-in Memory plugin is off. An empty index still enables its tools. */
   memoryIndexContent?: string;
 }
@@ -201,7 +205,7 @@ export interface RuntimeRpcMethods {
   };
   "runtime.ping": {
     params: Record<string, never>;
-    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; sideChatHistory?: boolean; contextUsage?: boolean; manualCompaction?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; memoryPlugin?: boolean; openVikingMemory?: boolean; desktopMcp?: boolean; historyChunks?: boolean };
+    result: { version: string; mode: "local-sidecar" | "remote-agent"; activeSessions: number; images?: boolean; roles?: boolean; customModels?: boolean; modelProxy?: boolean; agentTools?: boolean; teamMail?: boolean; turnIds?: boolean; serverBash?: boolean; sideChat?: boolean; sideChatTools?: boolean; sideChatHistory?: boolean; contextUsage?: boolean; manualCompaction?: boolean; approvalRecheck?: boolean; networkSettings?: boolean; codexLogin?: boolean; sessionTitle?: boolean; mcp?: boolean; skillsConfig?: boolean; marisaDocs?: boolean; pluginMcp?: boolean; memoryPlugin?: boolean; experimentsPlugin?: boolean; openVikingMemory?: boolean; desktopMcp?: boolean; historyChunks?: boolean };
   };
   "runtime.codexLogin": { params: CodexLoginRequest; result: CodexLoginStatus };
   "runtime.listModels": {
@@ -476,6 +480,27 @@ export interface HostCallbackRpcMethods {
       patch: UpdateTaskInput;
     };
     result: { task: ProjectTask };
+  };
+  "host.experiment.list": {
+    params: { projectId: string };
+    result: { experiments: ProjectExperiment[] };
+  };
+  "host.experiment.get": {
+    params: { projectId: string; experimentIdOrKey: string };
+    result: { experiment: ProjectExperiment | null };
+  };
+  "host.experiment.create": {
+    params: CreateExperimentInput & { sessionId: string };
+    result: { experiment: ProjectExperiment };
+  };
+  "host.experiment.update": {
+    params: {
+      projectId: string;
+      sessionId: string;
+      experimentIdOrKey: string;
+      patch: UpdateExperimentInput;
+    };
+    result: { experiment: ProjectExperiment };
   };
   "host.web.fetch": {
     params: {projectId: string;sessionId: string;url:string};

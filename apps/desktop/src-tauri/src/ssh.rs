@@ -594,6 +594,7 @@ pub struct Remote {
     pub proxy: Option<RemoteProxyConfig>,
     pub custom_models: bool,
     pub context_usage: bool,
+    pub experiments: bool,
     pub version: String,
     pub os: String,
     pub arch: String,
@@ -913,12 +914,13 @@ impl Remote {
             } else {
                 None
             };
+            let experiments = crate::plugins::experiments_enabled(root);
             while let Some(artifact) = attempts.remaining.pop_front() {
                 let attempt = async {
                     if let Some(path) = &artifact {
                         install_agent(client, &sftp, &bin, path, stop).await?;
                     }
-                    start_agent(client, handler.clone(), stop, &agent_name).await
+                    start_agent(client, handler.clone(), stop, &agent_name, experiments).await
                 }
                 .await;
                 match attempt {
@@ -936,6 +938,7 @@ impl Remote {
                             proxy,
                             custom_models: ping["customModels"] == true,
                             context_usage: ping["contextUsage"] == true,
+                            experiments: ping["experimentsPlugin"] == true,
                             version: ping["version"].as_str().unwrap().to_owned(),
                             os,
                             arch,
@@ -999,14 +1002,20 @@ impl Remote {
         handler: Handler,
         stop: &CancellationToken,
     ) -> Result<(Peer, SetupChannel, bool)> {
-        let (peer, channel, ping) = start_agent(&self.client, handler, stop, &self.agent_name)
-            .await
-            .inspect_err(|error| {
-                if error.is::<UnconfirmedChannel>() {
-                    // A channel may still be running. Retire the connection that owns it.
-                    self.peer.close();
-                }
-            })?;
+        let (peer, channel, ping) = start_agent(
+            &self.client,
+            handler,
+            stop,
+            &self.agent_name,
+            self.experiments,
+        )
+        .await
+        .inspect_err(|error| {
+            if error.is::<UnconfirmedChannel>() {
+                // A channel may still be running. Retire the connection that owns it.
+                self.peer.close();
+            }
+        })?;
         Ok((peer, channel, ping["contextUsage"] == true))
     }
 
@@ -1690,6 +1699,7 @@ async fn start_agent(
     handler: Handler,
     stop: &CancellationToken,
     agent_name: &str,
+    require_experiments: bool,
 ) -> Result<(Peer, SetupChannel, serde_json::Value)> {
     let ch = open_setup_channel(client, stop, COMMAND_TIMEOUT).await?;
     if let Err(error) = during_setup(
@@ -1731,6 +1741,10 @@ async fn start_agent(
                 && v["desktopMcp"] == true
                 && v["historyChunks"] == true,
             "remote agent lacks required tool, approval, network settings, memoryPlugin, desktopMcp or historyChunks support"
+        );
+        ensure!(
+            !require_experiments || v["experimentsPlugin"] == true,
+            "The enabled Experiments plugin requires a remote marisa-agent with experimentsPlugin support"
         );
         Ok::<_, anyhow::Error>(v)
     })

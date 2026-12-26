@@ -11,6 +11,7 @@ const groups = [
   ],
   ["网络", ["web_search", "web_fetch", "browser"]],
   ["记忆", ["memory_search", "memory_list", "memory_read", "memory_write", "memory_edit"]],
+  ["实验", ["experiment_list", "experiment_get", "experiment_create", "experiment_update"]],
   [
     "项目",
     [

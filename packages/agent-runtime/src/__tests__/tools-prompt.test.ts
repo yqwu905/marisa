@@ -1,4 +1,5 @@
 import { it, expect, vi } from "vitest";
+import { type ToolCall, validateToolArguments } from "@earendil-works/pi-ai";
 import { guardedTools } from "../approval.js";
 import type { HostClient } from "../host-client.js";
 import { marisaTools, registerTools } from "../tools/index.js";
@@ -13,11 +14,14 @@ const guard = guardedTools({
 
 it("routes every tool through its typed host callback and supplies session-owned IDs", async () => {
   const { session, context } = openParams("project");
+  context.experimentsEnabled = true;
   const call = vi.fn(async () => ({ reply: true }));
   const tools = marisaTools({ call } as unknown as HostClient, session, turn, guard, context);
   const project = { projectId: "p" }, owner = { ...project, sessionId: "s" };
   const fields = { parentTaskId: "t1", blockedBy: ["t2"], folderIds: ["f"] };
   const note = { author: "agent", sessionId: "s", content: "progress" };
+  const run = { name: "Ablation", parentId: "EXP-1", status: "running", machine: "gpu-1", swanLabUrl: "https://swanlab.cn/run/1" };
+  const results = { parentId: null, status: "completed", conclusion: "Faster", metrics: { accuracy: 0.92, latency: "18ms" } };
   const cases: [string, object, string, object][] = [
     ["marisa_docs", { topic: "plugins" }, "docs.read", project],
     ["server_list", {}, "server.list", project], ["server_get", { serverIdOrName: "server" }, "server.get", project],
@@ -30,6 +34,11 @@ it("routes every tool through its typed host callback and supplies session-owned
     ["task_get", { taskIdOrKey: "t1" }, "task.get", project], ["task_create", { ...fields, title: "t" }, "task.create", owner],
     ["task_update", { taskIdOrKey: "t", appendNote: "progress", status: "done" }, "task.update",
       { ...owner, taskIdOrKey: "t", patch: { status: "done", appendNote: note } }],
+    ["experiment_list", {}, "experiment.list", project],
+    ["experiment_get", { experimentIdOrKey: "EXP-1" }, "experiment.get", project],
+    ["experiment_create", run, "experiment.create", owner],
+    ["experiment_update", { experimentIdOrKey: "e", ...results }, "experiment.update",
+      { ...owner, experimentIdOrKey: "e", patch: results }],
     ["memory_search", {query:"测试",serverId:"ssh-1"}, "memory.search", project],
     ["memory_list", {}, "memory.list", project], ["memory_read", { path: "MEMORY.md" }, "memory.read", project],
     ["memory_write", { path: "x", content: "y" }, "memory.write", owner],
@@ -45,7 +54,8 @@ it("routes every tool through its typed host callback and supplies session-owned
       ? { ...args, unknown: "discard", callerSessionId: "wrong", projectId: "wrong" }
       : { ...args, unknown: "discard", sessionId: "wrong", projectId: "wrong" };
     expect((await tool.execute("tc", input, undefined, undefined, {} as never)).details).toEqual({ reply: true });
-    expect(call).toHaveBeenLastCalledWith("host." + method, name === "task_update" || name === "session_read" ? expected : { ...args, ...expected }, undefined);
+    const separateArgs = name === "task_update" || name === "experiment_update" || name === "session_read";
+    expect(call).toHaveBeenLastCalledWith("host." + method, separateArgs ? expected : { ...args, ...expected }, undefined);
   }
   const sessionListTool = tools.find(t => t.name === "session_list")!;
   await sessionListTool.execute("tc", { includeArchived: true }, undefined, undefined, {} as never);
@@ -57,6 +67,7 @@ it("routes every tool through its typed host callback and supplies session-owned
   expect(tools.find(t => t.name === "subagent")?.executionMode).toBe("parallel");
   for (const scope of ["folder", "subagent"] as const) {
     const { session, context } = openParams(scope);
+    context.experimentsEnabled = true;
     const names = (nodeHost: string) => marisaTools({} as HostClient, { ...session, nodeHost }, turn, guard, context).map(t => t.name);
     expect(names("local")).toEqual([...cases.map(c => c[0]), "server_bash", "subagent", "schedule_task"]);
     expect(names("ssh-1")).toEqual([...cases.map(c => c[0]), "subagent", "schedule_task"]);
@@ -65,6 +76,33 @@ it("routes every tool through its typed host callback and supplies session-owned
       expect(marisaTools({} as HostClient, side, turn, guard, context).map(t => t.name)).toEqual(names("local"));
     }
   }
+});
+
+it("publishes experiment tools and task reference guidance only when enabled", () => {
+  const { session, context } = openParams("project");
+  const names = () => marisaTools({} as HostClient, session, turn, guard, context)
+    .map(t => t.name).filter(name => name.startsWith("experiment_"));
+  expect(names()).toEqual([]);
+  expect(orientation(session, context)).not.toContain("experiment_get");
+  context.experimentsEnabled = true;
+  expect(names()).toEqual(["experiment_list", "experiment_get", "experiment_create", "experiment_update"]);
+  expect(orientation(session, context)).toContain("experiment_get");
+  const role = { name: "restricted", description: "", instructions: "", disallowedTools: ["experiment_get"] };
+  expect(orientation({ ...session, role }, context)).not.toContain("experiment_get");
+  context.experimentsEnabled = false;
+  expect(names()).toEqual([]);
+});
+
+it("preserves null parents and numeric or textual metrics through Pi argument validation", () => {
+  const { session, context } = openParams("project");
+  const tools = marisaTools({} as HostClient, session, turn, guard, { ...context, experimentsEnabled: true });
+  const update = tools.find(tool => tool.name === "experiment_update")!;
+  const validate = (args: ToolCall["arguments"]) =>
+    validateToolArguments(update, { type: "toolCall", id: "call", name: update.name, arguments: args });
+  const input = { experimentIdOrKey: "EXP-1", parentId: null, metrics: { accuracy: 0.93, loss: "0.0400", latency: "20ms" } };
+  expect(validate(input)).toEqual(input);
+  expect(() => validate({ ...input, metrics: { loss: { value: 1 } } })).toThrow("metrics.loss");
+  expect(() => validate({ ...input, status: "unknown" })).toThrow("status");
 });
 
 it("orients every role with linked task, folder info and at most 200 memory lines", () => {

@@ -168,6 +168,7 @@ export class SessionHub {
         roles: true,
         marisaDocs: true,
         memoryPlugin: true,
+        experimentsPlugin: true,
         pluginMcp: mode === "local-sidecar",
         openVikingMemory: mode === "local-sidecar",
         customModels: true,

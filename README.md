@@ -34,6 +34,8 @@ The [feature guide](docs/agent/workbench.md) covers tool permissions, isolated w
 
 In **设置 → 插件**, switch [Memory](docs/agent/plugins.md#内置-memory) and OpenViking on or off independently. Memory is on by default. Turning it off hides the **记忆** panel and removes the project `MEMORY.md` section and `memory_*` tools from local and SSH sessions. Existing notes stay on disk.
 
+Enable [Experiments](docs/agent/plugins.md#内置-experiments) in **设置 → 插件** to open each project's **实验** board. Branch from a baseline, compare metrics, and record conclusions, machines and SwanLab links. Type `@` in chat or tasks to reference a run. Local and SSH agents can list, read, create and update experiments according to their role permissions.
+
 Marisa ships with an [OpenViking plugin](docs/agent/plugins.md#内置-openviking). In **设置 → 插件 → OpenViking**, test the default local server at `http://127.0.0.1:1933/mcp` or save your server URL and user API key. Enabling the plugin also enables the bundled official Pi extension. It recalls context before model requests, sends new messages and tool activity from local sessions (including Side Chats) and SSH subagents to the configured service, and commits on compaction and session close. Marisa project memory stays separate.
 
 SSH subagents inherit global and plugin MCP servers over the existing SSH channel. The desktop owns MCP transports and credentials. Native tools, including shell and filesystem operations, run on the SSH host.

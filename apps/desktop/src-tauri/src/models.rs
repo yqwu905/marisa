@@ -238,6 +238,30 @@ pub struct ProjectFolderInput {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum ExperimentStatus {
+    Planned,
+    Running,
+    Completed,
+    Failed,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectExperiment {
+    pub id: String,
+    pub key: String,
+    pub project_id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub status: ExperimentStatus,
+    pub conclusion: String,
+    pub machine: String,
+    pub swan_lab_url: String,
+    pub metrics: Map<String, Value>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum TaskStatus {
     #[serde(rename = "todo")]
     Todo,
@@ -1341,6 +1365,8 @@ pub struct SessionInitContext {
     pub linked_task: Option<ProjectTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_index_content: Option<String>,
+    #[serde(default)]
+    pub experiments_enabled: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1512,6 +1538,11 @@ pub enum PromptReference {
         key: String,
         title: String,
     },
+    Experiment {
+        experiment_id: String,
+        key: String,
+        title: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1560,6 +1591,7 @@ pub enum StateChangeScope {
     Sessions,
     Servers,
     Tasks,
+    Experiments,
     Settings,
     Models,
     Skills,

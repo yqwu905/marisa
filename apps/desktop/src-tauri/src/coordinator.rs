@@ -95,6 +95,7 @@ pub struct Node {
     local_model_gateway: OnceCell<(String, String)>,
     local_fetch_proxy: OnceCell<Option<String>>,
     supports_network_settings: bool,
+    supports_experiments: bool,
 }
 // Even the worst-case JSON escape (six bytes) leaves room for the RPC envelope.
 const HISTORY_CHUNK_BYTES: usize = 2 * 1024 * 1024;
@@ -907,6 +908,10 @@ impl Core {
 
     pub fn emit_state_changed(&self, scope: StateChangeScope, project_id: Option<String>) {
         let generation = match scope {
+            // Plugin toggles affect the tools of all open sessions. Row changes only refresh the project UI.
+            StateChangeScope::Experiments if project_id.is_none() => {
+                Some(&self.runtime_global_prompt_gen)
+            }
             StateChangeScope::Memory => Some(&self.runtime_global_prompt_gen),
             StateChangeScope::Skills => Some(&self.runtime_skills_gen),
             StateChangeScope::Mcp => Some(&self.runtime_mcp_gen),
@@ -1049,6 +1054,21 @@ impl Core {
         Ok(())
     }
 
+    pub async fn experiments_changed(&self, enabled: bool) {
+        if enabled {
+            // Finish any handshakes started before the switch. As with a runtime
+            // update, keep existing work on its peer and start new sessions on
+            // a compatible binary. Side Chats share their SSH host's binary.
+            let _transport = self.transport_admission.write().await;
+            let mut nodes = self.nodes.lock();
+            let Nodes { current, draining } = &mut *nodes;
+            for ((host, _), node) in current.extract_if(|_, n| !n.supports_experiments) {
+                draining.insert(node.generation.clone(), (host, node));
+            }
+        }
+        self.emit_state_changed(StateChangeScope::Experiments, None);
+    }
+
     pub async fn node(self: &Arc<Self>, host: &str, force: bool) -> Result<Arc<Node>> {
         self.node_unless_cancelled(host, false, force, &CancellationToken::new())
             .await
@@ -1114,6 +1134,7 @@ impl Core {
         let resources = self.resources.lock().clone();
         let generation = db::id();
         let handler = self.handler(generation.clone());
+        let supports_experiments;
         let (peer, remote, remote_channel, exited, supports_session_title, supports_context_usage) =
             if host == "local" {
                 let (peer, exited, caps) =
@@ -1123,6 +1144,7 @@ impl Core {
                         list.push(started_exit);
                     })
                     .await?;
+                supports_experiments = caps.experiments;
                 (
                     peer,
                     None,
@@ -1135,6 +1157,7 @@ impl Core {
                 let remote = primary.remote.as_ref().context("Missing SSH connection")?;
                 let (peer, channel, supports_context_usage) =
                     remote.start_side_chat_agent(handler, stop).await?;
+                supports_experiments = remote.experiments;
                 (
                     peer,
                     Some(remote.clone()),
@@ -1176,6 +1199,7 @@ impl Core {
                 self.close_sftp_browser(host).await;
                 self.server_state(host,json!({"status":"connected","os":r.os,"arch":r.arch,"deployedAgentVersion":r.version,"lastError":null}))?;
                 let supports_context_usage = r.context_usage;
+                supports_experiments = r.experiments;
                 (
                     r.peer.clone(),
                     Some(Arc::new(r)),
@@ -1198,6 +1222,7 @@ impl Core {
             local_model_gateway: OnceCell::new(),
             local_fetch_proxy: OnceCell::new(),
             supports_network_settings: true,
+            supports_experiments,
         });
         let _network = self.lock("runtime-network".into()).lock_owned().await;
         if let Err(error) = self.configure_node_network(&n).await {
@@ -2814,7 +2839,7 @@ impl Core {
             "effectiveModel": model, "effectiveThinkingLevel": thinking,
         });
         let mut desktop_mcp = None;
-        let memory_enabled = if host == "local" {
+        let (memory_enabled, experiments_enabled) = if host == "local" {
             let plugins = crate::plugins::contributions(&self.root, true);
             params["skillsConfig"] = json!(self
                 .skills_settings
@@ -2823,7 +2848,7 @@ impl Core {
                 plugin_sources: plugins.mcp_sources,
                 config_path: Some(self.mcp_settings.path.to_string_lossy().into_owned())
             });
-            plugins.memory_enabled
+            (plugins.memory_enabled, plugins.experiments_enabled)
         } else {
             if ssh_child {
                 let sources = crate::plugins::contributions(&self.root, true).mcp_sources;
@@ -2866,8 +2891,12 @@ impl Core {
                 Err(error) => log::warn!("Could not load global AGENTS.md: {error:#}"),
                 _ => {}
             }
-            crate::plugins::memory_enabled(&self.root)
+            (
+                crate::plugins::memory_enabled(&self.root),
+                crate::plugins::experiments_enabled(&self.root),
+            )
         };
+        params["context"]["experimentsEnabled"] = json!(experiments_enabled);
         if memory_enabled {
             params["context"]["memoryIndexContent"] =
                 json!(self.memory.read(project, "MEMORY.md")?.unwrap_or_default());
@@ -4887,6 +4916,22 @@ impl Core {
             json!({"projectId":task["projectId"],"task":task}),
         )?;
         Ok(task)
+    }
+    pub fn create_experiment(&self, mut input: Value) -> Result<Value> {
+        let project = field(&input, "projectId")?.to_owned();
+        input.as_object_mut().unwrap().remove("projectId");
+        self.save_experiment(&project, None, &input)
+    }
+    pub fn save_experiment(
+        &self,
+        project: &str,
+        existing: Option<&str>,
+        changes: &Value,
+    ) -> Result<Value> {
+        crate::plugins::require_experiments(&self.root)?;
+        let experiment = self.db.save_experiment(project, existing, changes)?;
+        self.emit_state_changed(StateChangeScope::Experiments, Some(project.into()));
+        Ok(experiment)
     }
     pub fn memory_event(&self, project: &str, path: &str) -> Result<()> {
         self.emit(
@@ -7362,6 +7407,32 @@ impl Core {
                     json!({"task":self.task(Some(field(&t,"id")?),patch,Some(&sid))?})
                 }
             }
+            "host.experiment.list" => {
+                crate::plugins::require_experiments(&self.root)?;
+                json!({"experiments":self.db.experiments(project)?})
+            }
+            "host.experiment.get" => {
+                crate::plugins::require_experiments(&self.root)?;
+                let experiment = self
+                    .db
+                    .experiment(project, field(&p, "experimentIdOrKey")?)?;
+                json!({"experiment": experiment})
+            }
+            "host.experiment.create" | "host.experiment.update" => {
+                let session = self.owned(gen, field(&p, "sessionId")?)?;
+                ensure!(session["projectId"] == project, "foreign session");
+                let experiment = if m == "host.experiment.create" {
+                    p.as_object_mut().unwrap().remove("sessionId");
+                    self.create_experiment(p)?
+                } else {
+                    self.save_experiment(
+                        project,
+                        Some(field(&p, "experimentIdOrKey")?),
+                        &p["patch"],
+                    )?
+                };
+                json!({"experiment": experiment})
+            }
             method @ ("host.memory.list" | "host.memory.search" | "host.memory.read"
             | "host.memory.write" | "host.memory.edit") => {
                 p["action"] = json!(&method["host.memory.".len()..]);
@@ -7599,6 +7670,7 @@ pub(super) mod tests {
                 local_model_gateway: OnceCell::new(),
                 local_fetch_proxy: OnceCell::new(),
                 supports_network_settings: false,
+                supports_experiments: true,
             }),
         );
         let (r, w) = tokio::io::split(runtime);
@@ -8338,6 +8410,29 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn enabling_experiments_drains_only_incompatible_peers() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let core = shared_instance(root.path())?;
+        let (_local, _) = attach(&core, "local");
+        let (_remote, _) = attach(&core, "remote");
+        let key = ("remote".into(), false);
+        let generation = {
+            let mut nodes = core.nodes.lock();
+            let node = Arc::get_mut(nodes.current.get_mut(&key).unwrap()).unwrap();
+            node.supports_experiments = false;
+            node.generation.clone()
+        };
+        core.experiments_changed(false).await;
+        assert_eq!(core.nodes.lock().current.len(), 2);
+        core.experiments_changed(true).await;
+        let nodes = core.nodes.lock();
+        assert!(nodes.current.contains_key(&("local".into(), false)));
+        assert!(!nodes.current.contains_key(&key));
+        assert!(nodes.draining[&generation].1.peer.alive());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn memory_toggle_refreshes_local_and_ssh_sessions_and_preserves_notes() -> Result<()> {
         use crate::commands::{self, App};
         use crate::plugins::{openviking, set_enabled, MEMORY_ID};
@@ -8567,6 +8662,7 @@ pub(super) mod tests {
                     local_model_gateway: OnceCell::new(),
                     local_fetch_proxy: OnceCell::new(),
                     supports_network_settings: false,
+                    supports_experiments: true,
                 }),
             );
             let observe = async {

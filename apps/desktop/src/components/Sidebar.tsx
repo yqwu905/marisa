@@ -10,6 +10,7 @@ import {
   Columns3,
   Edit3,
   Eye,
+  FlaskConical,
   Folder,
   FolderPlus,
   Globe,
@@ -80,6 +81,7 @@ interface SidebarProps {
   onOpenTasksBoard: () => void;
   tasksBoardActive: boolean;
   activeProjectTaskCount: number;
+  experimentBoard?: { count: number; active: boolean; open: () => void } | null;
   onOpenTokenStats: () => void;
   tokenStatsActive: boolean;
   onOpenSettings: (tab?: "general" | "models" | "ssh") => void;
@@ -161,6 +163,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenTasksBoard,
   tasksBoardActive,
   activeProjectTaskCount,
+  experimentBoard,
   onOpenTokenStats,
   tokenStatsActive,
   onOpenSettings,
@@ -1032,6 +1035,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </span>
               )}
             </button>
+
+            {experimentBoard && (
+              <button
+                type="button"
+                onClick={experimentBoard.open}
+                className={`flex h-8 w-full items-center justify-between rounded-[7px] px-2 text-[12.5px] transition ${
+                  experimentBoard.active
+                    ? "bg-[var(--sidebar-active)] font-medium text-[var(--fg)]"
+                    : "text-[var(--fg-2)] hover:bg-[var(--sidebar-hover)] hover:text-[var(--fg)]"
+                }`}
+              >
+                <span className="inline-flex items-center gap-2">
+                  <FlaskConical className="h-4 w-4 text-[var(--fg-3)]" />
+                  <span>实验</span>
+                </span>
+                {experimentBoard.count > 0 && (
+                  <span className="font-mono-code text-[11px] text-[var(--fg-3)]">{experimentBoard.count}</span>
+                )}
+              </button>
+            )}
 
             <button
               type="button"

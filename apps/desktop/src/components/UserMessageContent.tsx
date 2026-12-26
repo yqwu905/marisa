@@ -2,6 +2,7 @@ import React, { useMemo } from "react";
 import {
   CheckSquare,
   FileText,
+  FlaskConical,
   Folder,
   MessageSquare,
   Sparkles,
@@ -15,6 +16,7 @@ import {
   promptReferenceKey,
 } from "../lib/composer";
 import { copyMenuItem, offerContextMenu } from "../lib/contextMenu";
+import { useExperiments } from "../lib/experiments";
 
 import { ImageStrip } from "./ImageAttachments";
 
@@ -41,7 +43,36 @@ export function ReferenceKindIcon({
       return <MessageSquare className={`${className} text-[var(--violet)]`} />;
     case "task":
       return <CheckSquare className={`${className} text-[var(--success)]`} />;
+    case "experiment":
+      return <FlaskConical className={`${className} text-[var(--info)]`} />;
   }
+}
+
+export function ReferenceLabel({
+  reference,
+  singleFolder = false,
+}: {
+  reference: PromptReference;
+  singleFolder?: boolean;
+}) {
+  const label = formatReferenceChipLabel(reference, singleFolder);
+  const { experiments, openExperiment } = useExperiments();
+  if (reference.kind === "experiment" && experiments?.some((e) => e.id === reference.experimentId)) {
+    return (
+      <button
+        type="button"
+        className="font-mono-code truncate hover:text-[var(--info)] hover:underline"
+        onClick={() => openExperiment(reference.experimentId)}
+      >
+        {label}
+      </button>
+    );
+  }
+  return (
+    <span className={reference.kind === "session" ? "truncate" : "font-mono-code truncate"}>
+      {label}
+    </span>
+  );
 }
 
 export const UserMessageContent: React.FC<UserMessageContentProps> = ({
@@ -84,15 +115,7 @@ export const UserMessageContent: React.FC<UserMessageContentProps> = ({
               className={`inline-flex max-w-[240px] items-center gap-1 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 py-0.5 text-[var(--fg-2)] ${chipTextClass}`}
             >
               <ReferenceKindIcon kind={ref.kind} className="h-3 w-3 shrink-0" />
-              <span
-                className={`truncate ${
-                  ref.kind === "file" || ref.kind === "folder" || ref.kind === "task"
-                    ? "font-mono-code"
-                    : ""
-                }`}
-              >
-                {formatReferenceChipLabel(ref, false)}
-              </span>
+              <ReferenceLabel reference={ref} />
             </span>
           ))}
         </div>

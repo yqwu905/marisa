@@ -14,6 +14,7 @@ import type {
   CreateSessionInput, CreateSideChatInput, CreateSkillInput, ForkSessionInput, GitDiffSummary, GitFileDiff,
   DeleteCascadeResult,
   CreateTaskInput,
+  CreateExperimentInput,
   FileContentPreview,
   FileEntry,
   GlobalAgentsFile,
@@ -39,6 +40,7 @@ import type {
   ProjectFolderInput,
   ProjectInput,
   ProjectTask,
+  ProjectExperiment,
   PromptReference,
   PromptSkillInvocation,
   SessionKind,
@@ -64,6 +66,7 @@ import type {
   UpdateSkillInput,
   UpdateState,
   UpdateTaskInput,
+  UpdateExperimentInput,
   UpdateWebHostConfigInput,
   WebHostStatus,
   WorkspacePathSearchKind,
@@ -236,6 +239,16 @@ export interface TauriCommandMap {
   create_task: { args: { input: CreateTaskInput }; result: ProjectTask };
   update_task: { args: { taskId: string; patch: UpdateTaskInput }; result: ProjectTask };
   delete_task: { args: { taskId: string }; result: boolean };
+
+  // Project experiments
+  /** null while the built-in plugin is disabled. */
+  list_experiments: { args: { projectId: string }; result: ProjectExperiment[] | null };
+  create_experiment: { args: { input: CreateExperimentInput }; result: ProjectExperiment };
+  update_experiment: {
+    args: { projectId: string; experimentIdOrKey: string; patch: UpdateExperimentInput };
+    result: ProjectExperiment;
+  };
+  delete_experiment: { args: { projectId: string; experimentIdOrKey: string }; result: boolean };
 
   // Project Memory
   /** null while Memory is disabled, [] for an enabled but empty project. */

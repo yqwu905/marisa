@@ -403,6 +403,7 @@ mod tests {
                 local_model_gateway: OnceCell::new(),
                 local_fetch_proxy: tokio::sync::OnceCell::new(),
                 supports_network_settings: false,
+                supports_experiments: true,
             }),
         );
         let (r, w) = tokio::io::split(runtime);

@@ -918,6 +918,7 @@ mod tests {
                 local_model_gateway: OnceCell::new(),
                 local_fetch_proxy: tokio::sync::OnceCell::new(),
                 supports_network_settings: false,
+                supports_experiments: true,
             }),
         );
 
@@ -1183,6 +1184,7 @@ mod tests {
                 local_model_gateway: OnceCell::new(),
                 local_fetch_proxy: tokio::sync::OnceCell::new(),
                 supports_network_settings: false,
+                supports_experiments: true,
             }),
         );
         core.bindings.lock().insert(

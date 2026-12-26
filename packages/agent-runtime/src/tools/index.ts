@@ -10,6 +10,7 @@ import { scheduleTaskTool } from "./schedule-task.js";
 import { sessionTools } from "./sessions.js";
 import { subagentTool } from "./subagent.js";
 import { memoryTools } from "./memory.js";
+import { experimentTools } from "./experiments.js";
 import { taskTools } from "./tasks.js";
 import { withToolIntent } from "./intent.js";
 
@@ -53,6 +54,7 @@ export function marisaTools(
     ),
     ...sessionTools(host, session),
     ...taskTools(host, session),
+    ...(context.experimentsEnabled ? experimentTools(host, session) : []),
     ...(context.memoryIndexContent === undefined ? [] : memoryTools(host, session)),
   ];
   return [

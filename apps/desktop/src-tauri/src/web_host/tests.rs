@@ -1403,14 +1403,131 @@ async fn global_agents_settings_create_update_and_clear_the_pi_file() -> Result<
     Ok(())
 }
 
+async fn invoke(f: &Fixture, command: &str, args: Value) -> Result<Value> {
+    let response = parse(f.invoke(command, args).send().await?).await?;
+    assert_eq!(response["ok"], true, "{command}: {response}");
+    Ok(response["data"].clone())
+}
+
+#[tokio::test]
+async fn experiments_share_project_data_and_plugin_gating_with_agent_tools() -> Result<()> {
+    let f = Fixture::new(None).await?;
+    let core = &f.host.core;
+    let project = invoke(&f, "create_project", json!({"input":{"name":"Research"}})).await?;
+    let pid = &project["id"];
+    let session = core
+        .db
+        .session(&json!({"scope":"project","projectId":pid}), None)?;
+    let sid = crate::db::field(&session, "id")?;
+    let (peer, mut calls) = crate::coordinator::tests::attach(core, "local");
+    let list = json!({"projectId":pid});
+    let create = json!({"projectId":pid,"sessionId":sid,"name":"Baseline"});
+    let toggle = |enabled: bool| {
+        invoke(
+            &f,
+            "set_plugin_enabled",
+            json!({
+                "id":crate::plugins::EXPERIMENTS_ID,"enabled":enabled
+            }),
+        )
+    };
+
+    core.open(sid).await?;
+    assert_eq!(calls.try_recv()?.1["context"]["experimentsEnabled"], false);
+    assert!(peer
+        .request("host.experiment.create", create.clone())
+        .await
+        .is_err());
+    assert!(invoke(&f, "list_experiments", list.clone())
+        .await?
+        .is_null());
+
+    toggle(true).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(3), calls.recv())
+            .await?
+            .unwrap()
+            .0,
+        "session.close"
+    );
+    core.open(sid).await?;
+    assert_eq!(calls.try_recv()?.1["context"]["experimentsEnabled"], true);
+    let mut events = f.host.hub.0.subscribe();
+    let root = peer
+        .request("host.experiment.create", create.clone())
+        .await?["experiment"]
+        .clone();
+    let event = events.try_recv()?;
+    assert_eq!(event.name, "marisa://state-changed");
+    assert_eq!(
+        event.payload,
+        json!({"scope":"experiments","projectId":pid})
+    );
+    assert_eq!(
+        invoke(&f, "list_experiments", list.clone()).await?,
+        json!([root])
+    );
+    let child = invoke(
+        &f,
+        "create_experiment",
+        json!({"input":{
+            "projectId":pid,"name":"Ablation","parentId":root["id"]
+        }}),
+    )
+    .await?;
+    let updated = peer
+        .request(
+            "host.experiment.update",
+            json!({
+                "projectId":pid, "sessionId":sid, "experimentIdOrKey":child["key"],
+                "patch":{"status":"completed","metrics":{"acc":0.91}}
+            }),
+        )
+        .await?;
+    assert_eq!(updated["experiment"]["status"], "completed");
+    let query = json!({"projectId":pid,"experimentIdOrKey":child["id"]});
+    let edited = invoke(
+        &f,
+        "update_experiment",
+        json!({
+            "projectId":pid, "experimentIdOrKey":child["id"], "patch":{"conclusion":"better"}
+        }),
+    )
+    .await?;
+    assert_eq!(edited["metrics"]["acc"], 0.91);
+    assert_eq!(
+        peer.request("host.experiment.get", query.clone()).await?["experiment"],
+        edited
+    );
+    assert_eq!(
+        peer.request("host.experiment.list", list.clone()).await?["experiments"],
+        json!([root, edited])
+    );
+    let mut forged = create;
+    forged["sessionId"] = json!("unknown");
+    assert!(peer
+        .request("host.experiment.create", forged)
+        .await
+        .is_err());
+
+    toggle(false).await?;
+    assert!(invoke(&f, "list_experiments", list.clone())
+        .await?
+        .is_null());
+    assert_eq!(
+        parse(f.invoke("delete_experiment", query.clone()).send().await?).await?["ok"],
+        false
+    );
+    toggle(true).await?;
+    assert_eq!(invoke(&f, "delete_experiment", query).await?, true);
+    assert_eq!(invoke(&f, "list_experiments", list).await?, json!([root]));
+    f.host.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn plugins_skills_and_mcp_settings_are_available_over_web_ipc() -> Result<()> {
     let f = Fixture::new(None).await?;
-    async fn invoke(f: &Fixture, command: &str, args: Value) -> Result<Value> {
-        let response = parse(f.invoke(command, args).send().await?).await?;
-        assert_eq!(response["ok"], true, "{command}: {response}");
-        Ok(response["data"].clone())
-    }
     let plugins = invoke(&f, "get_plugins", json!({})).await?;
     let package = std::path::Path::new(plugins["directory"].as_str().unwrap()).join("sample");
     std::fs::create_dir_all(&package)?;

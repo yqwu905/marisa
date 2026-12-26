@@ -50,7 +50,7 @@ export const RIGHT_PANEL_STORAGE_KEYS = {
   active: "marisa.rightPanel.active",
 } as const;
 
-const BLOCKED_CENTER_TABS = new Set(["tasks", "settings", "token-stats"]);
+const BLOCKED_CENTER_TABS = new Set(["tasks", "experiments", "settings", "token-stats"]);
 
 export function isRightPanelId(value: unknown): value is RightPanelId {
   return (

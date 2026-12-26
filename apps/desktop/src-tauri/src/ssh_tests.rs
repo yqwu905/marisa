@@ -524,7 +524,7 @@ impl server::Handler for Host {
                                 _ => anyhow::bail!("unknown mock method {m}"),
                             }
                             let mut result = json!({"mode":"remote-agent","version":"fixture","activeSessions":0,"customModels":true,"agentTools":true,"turnIds":true});
-                            if !legacy { result["memoryPlugin"] = json!(true); result["marisaDocs"] = json!(true); result["networkSettings"] = json!(true); result["teamMail"] = json!(true); result["approvalRecheck"] = json!(true); result["sideChatTools"] = json!(true); result["sideChatHistory"] = json!(true); result["desktopMcp"] = json!(true); result["historyChunks"] = json!(true); }
+                            if !legacy { result["memoryPlugin"] = json!(true); result["experimentsPlugin"] = json!(true); result["marisaDocs"] = json!(true); result["networkSettings"] = json!(true); result["teamMail"] = json!(true); result["approvalRecheck"] = json!(true); result["sideChatTools"] = json!(true); result["sideChatHistory"] = json!(true); result["desktopMcp"] = json!(true); result["historyChunks"] = json!(true); }
                             Ok(result)
                         }.boxed()
                     }),
@@ -1193,8 +1193,12 @@ async fn run_inner(method: &str, fault: SetupFault) -> Result<()> {
         assert!(obs.bash_scripts[0].contains("export HTTP_PROXY="));
         return Ok(());
     }
+    if reuse_legacy && fault == SetupFault::None {
+        crate::plugins::set_enabled(root.path(), crate::plugins::EXPERIMENTS_ID, true)?;
+    }
     let node = core.node(id, false).await?;
     let remote = node.remote.as_deref().unwrap();
+    assert!(remote.experiments);
     assert_eq!(remote.version, "fixture");
     if matches!(
         fault,

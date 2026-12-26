@@ -10,6 +10,27 @@ Memory 在桌面主机上保存项目和服务器的 Markdown 记忆。开启后
 
 关闭后，右面板隐藏「记忆」，主机停止提供记忆读写。主会话、侧聊和子 Agent 在下一轮移除记忆工具和整个 `MEMORY.md` 提示段。切换时正在执行的轮次会先完成。重新开启后可继续使用已有文件。
 
+## 内置 Experiments
+
+在「设置 → 插件」开启 Experiments 后，每个项目都有独立的「实验」白板。插件默认关闭，停用后保留已有实验。
+
+在「实验白板」新建基线实验，点击卡片右侧的「+」创建子实验。点击卡片可编辑记录或调整父实验。相同名称和单位的指标会显示相对父实验的差值，百分比指标用百分点（pp）表示。删除实验后，子实验会移到上一级。
+
+拖动空白区域平移，滚轮或双指缩放。点击实验编号旁的箭头折叠分支。拖动卡片后，当前位置会保存在本机。点击「自动布局」恢复树状排列。
+
+对话和任务中输入 `@`，按名称或编号选择当前项目的实验。点击引用可回到白板。发送对话时会读取实验的最新记录。
+
+本地和 SSH 会话、侧聊及子 Agent 按角色权限使用以下工具。
+
+| 工具 | 用法 |
+| --- | --- |
+| `experiment_list` | 查看当前项目的实验和父子关系。 |
+| `experiment_get` | 将实验 ID 或编号（如 `EXP-1`）传给 `experimentIdOrKey`，读取最新记录。 |
+| `experiment_create` | 提供名称 `name`。填写 `parentId` 可从已有实验分支。 |
+| `experiment_update` | 提供 `experimentIdOrKey` 和要修改的字段。将 `parentId` 设为 `null` 可移到根层。 |
+
+创建和更新都支持机器 `machine`、SwanLab 链接 `swanLabUrl`、结论 `conclusion`、指标 `metrics` 和状态 `status`（`planned`、`running`、`completed`、`failed`）。`metrics` 接受数字或字符串，如 `{"accuracy":0.92,"latency":"18ms"}`。更新时传入的指标会覆盖原有指标，追加前先用 `experiment_get` 读取并合并。
+
 ## 内置 OpenViking
 
 Marisa 随应用打包 [OpenViking 官方 Pi 扩展](https://github.com/volcengine/OpenViking/tree/4bd1721df2f5dec9b64b9df5859a9da3e07b7dfa/examples/pi-coding-agent-extension)，默认关闭。启用后，本地会话、本地侧聊和 SSH 子 Agent 自动召回、捕获并提交上下文。已有用户沿用原开关、地址和密钥。启用前请确认所选服务可以接收对话和工具内容。

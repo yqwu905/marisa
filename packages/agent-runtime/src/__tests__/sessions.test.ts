@@ -1666,7 +1666,8 @@ it.each(["folder", "project"] as const)("projects fresh %s Side Chat context and
     if (!project) p.proxyConfig = { llmGatewayUrl: url,
       llmGatewayToken: "fixture", httpProxyUrl: null, proxyBashEnabled: false };
     p.mainSessionContext = "parent snapshot one";
-    expect(await rt.call("runtime.ping", {})).toMatchObject({ sideChatTools: true, contextUsage: true, memoryPlugin: true });
+    p.context.experimentsEnabled = true;
+    expect(await rt.call("runtime.ping", {})).toMatchObject({ sideChatTools: true, contextUsage: true, memoryPlugin: true, experimentsPlugin: true });
     p.emitContextUpdates = true;
     await expect(rt.call("session.open", { ...p, readOnly: true })).rejects.toThrow("Update Marisa");
     await rt.call("session.open", p);
@@ -1694,6 +1695,7 @@ it.each(["folder", "project"] as const)("projects fresh %s Side Chat context and
       ...(project ? ["server_bash"] : ["read", "grep", "find", "ls", "write", "edit", "bash"]),
       "server_list", "server_get", "project_get", "folder_list", "folder_get", "session_list", "session_read",
       "task_list", "task_get", "task_create", "task_update", "memory_list", "memory_search", "memory_read",
+      "experiment_list", "experiment_get", "experiment_create", "experiment_update",
       "memory_write", "memory_edit", "marisa_docs", "background", "subagent", "schedule_task", "todo",
       "ask_user_question", "artifact", "browser", "web_fetch",
     ];
@@ -1771,8 +1773,8 @@ it.each(["folder", "project"] as const)("projects fresh %s Side Chat context and
       name: "review",
       description: "Read only",
       instructions: "Inspect in review mode",
-      tools: ["read", "project_get", "write"],
-      disallowedTools: ["write"],
+      tools: ["read", "project_get", "write", "experiment_get", "experiment_update"],
+      disallowedTools: ["write", "experiment_update"],
     };
     const scoped = {
       ...p,
@@ -1792,7 +1794,7 @@ it.each(["folder", "project"] as const)("projects fresh %s Side Chat context and
     await rt.call("session.prompt", { sessionId: "review", text: "check permissions" });
     await vi.waitFor(() => expect(requests).toHaveLength(5));
     expect(requests[4].tools.map((t: { name: string }) => t.name).sort()).toEqual(
-      project ? ["project_get"] : ["project_get", "read"]
+      project ? ["experiment_get", "project_get"] : ["experiment_get", "project_get", "read"]
     );
     expect(JSON.stringify(requests[4].system)).toContain(role.instructions);
 

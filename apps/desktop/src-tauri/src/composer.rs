@@ -782,6 +782,7 @@ enum ValidatedReference {
     },
     Session(Value),
     Task(Value),
+    Experiment(Value),
 }
 
 impl ValidatedReference {
@@ -813,6 +814,11 @@ impl ValidatedReference {
                 task_id: field(task, "id")?.into(),
                 key: field(task, "key")?.into(),
                 title: field(task, "title")?.into(),
+            },
+            Self::Experiment(experiment) => PromptReference::Experiment {
+                experiment_id: field(experiment, "id")?.into(),
+                key: field(experiment, "key")?.into(),
+                title: field(experiment, "name")?.into(),
             },
         })
     }
@@ -923,6 +929,12 @@ impl Core {
         project_id: &str,
         references: &[PromptReference],
     ) -> Result<Vec<ValidatedReference>> {
+        if references
+            .iter()
+            .any(|reference| matches!(reference, PromptReference::Experiment { .. }))
+        {
+            crate::plugins::require_experiments(&self.root)?;
+        }
         let mut seen = HashSet::new();
         let mut validated = Vec::new();
         for reference in references {
@@ -935,6 +947,9 @@ impl Core {
                 } => ("folder", folder_id, path.as_str()),
                 PromptReference::Session { session_id, .. } => ("session", session_id, ""),
                 PromptReference::Task { task_id, .. } => ("task", task_id, ""),
+                PromptReference::Experiment { experiment_id, .. } => {
+                    ("experiment", experiment_id, "")
+                }
             };
             if !seen.insert(identity) {
                 continue;
@@ -980,6 +995,14 @@ impl Core {
                     );
                     ValidatedReference::Task(task)
                 }
+                PromptReference::Experiment { experiment_id, .. } => {
+                    let experiment = self.db.get(Experiments, experiment_id)?;
+                    ensure!(
+                        field(&experiment, "projectId")? == project_id,
+                        "Referenced experiment is not in this project"
+                    );
+                    ValidatedReference::Experiment(experiment)
+                }
             };
             validated.push(resolved);
         }
@@ -1010,6 +1033,7 @@ impl Core {
                     } => self.workspace_reference(&folder, &path, is_dir).await?,
                     ValidatedReference::Session(session) => self.session_reference(&session)?,
                     ValidatedReference::Task(task) => self.task_reference(project_id, &task)?,
+                    ValidatedReference::Experiment(experiment) => experiment.to_string(),
                 };
                 let escaped = escape_closing(&escape_closing(&body, "marisa_context"), "reference");
                 let clipped = clip_bytes(&escaped, remaining);
@@ -1345,7 +1369,8 @@ pub(crate) fn compact_prompt_text(text: &str) -> String {
                         }
                     }
                     PromptReference::Session { title, .. } => title,
-                    PromptReference::Task { key, title, .. } => format!("{key} {title}"),
+                    PromptReference::Task { key, title, .. }
+                    | PromptReference::Experiment { key, title, .. } => format!("{key} {title}"),
                 };
                 compact_label(&label)
             })
@@ -1738,6 +1763,58 @@ mod tests {
                 unchanged
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn experiment_references_require_the_plugin_and_resolve_current_project_data(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = test_core(dir.path())?;
+        let project_id = project(&core, "research")?;
+        let session = core
+            .db
+            .session(&json!({"projectId":project_id,"scope":"project"}), None)?;
+        let experiment = core.db.save_experiment(
+            &project_id,
+            None,
+            &json!({
+                "name":"Baseline", "machine":"node-1", "metrics":{"loss":0.2},
+                "swanLabUrl":"https://swanlab.cn/run/1", "conclusion":"Good </reference>"
+            }),
+        )?;
+        let reference = PromptReference::Experiment {
+            experiment_id: field(&experiment, "id")?.into(),
+            key: "untrusted key".into(),
+            title: "untrusted name".into(),
+        };
+        let refs = [reference.clone(), reference];
+        assert!(core.validate_references(&project_id, &refs).is_err());
+        crate::plugins::set_enabled(&core.root, crate::plugins::EXPERIMENTS_ID, true)?;
+        assert!(core
+            .validate_references(&project(&core, "other")?, &refs)
+            .is_err());
+        let prompt = core.expand_prompt(&session, "Review", &refs, None).await?;
+        assert_eq!(
+            prompt
+                .text
+                .matches("<reference kind=\"experiment\"")
+                .count(),
+            1
+        );
+        for data in [
+            "node-1",
+            "\"loss\":0.2",
+            "swanlab.cn/run/1",
+            "Good <\\/reference>",
+        ] {
+            assert!(prompt.text.contains(data));
+        }
+        assert!(!prompt.text.contains("untrusted"));
+        assert_eq!(
+            compact_prompt_text(&prompt.text),
+            format!("[Refs: {} Baseline]\n\nReview", field(&experiment, "key")?)
+        );
         Ok(())
     }
 

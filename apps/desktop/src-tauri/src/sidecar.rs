@@ -21,6 +21,7 @@ impl Drop for CloseOnDrop {
 pub struct SidecarCapabilities {
     pub session_title: bool,
     pub context_usage: bool,
+    pub experiments: bool,
 }
 
 pub async fn spawn(
@@ -46,8 +47,9 @@ async fn spawn_candidates(
     handler: Handler,
     mut on_started: impl FnMut(watch::Receiver<bool>),
 ) -> Result<(Peer, watch::Receiver<bool>, SidecarCapabilities)> {
+    let experiments = crate::plugins::experiments_enabled(root);
     if let Some(bin) = override_bin {
-        return start(Command::new(&bin), handler, &mut on_started)
+        return start(Command::new(&bin), handler, experiments, &mut on_started)
             .await
             .map_err(|error| {
                 anyhow::anyhow!(
@@ -92,7 +94,7 @@ async fn spawn_candidates(
     let mut failures = Vec::new();
     for cmd in commands {
         let name = format!("{:?}", cmd.as_std());
-        match start(cmd, handler.clone(), &mut on_started).await {
+        match start(cmd, handler.clone(), experiments, &mut on_started).await {
             Ok(node) => return Ok(node),
             Err(error) => failures.push(format!("{name}: {error:#}")),
         }
@@ -106,6 +108,7 @@ async fn spawn_candidates(
 async fn start(
     mut cmd: Command,
     handler: Handler,
+    require_experiments: bool,
     on_started: &mut impl FnMut(watch::Receiver<bool>),
 ) -> Result<(Peer, watch::Receiver<bool>, SidecarCapabilities)> {
     #[cfg(windows)]
@@ -158,6 +161,9 @@ async fn start(
     )
     .await;
     let error = match health {
+        Ok(Ok(r)) if require_experiments && r["experimentsPlugin"] != true => {
+            "The enabled Experiments plugin requires a marisa-agent with experimentsPlugin support"
+        }
         Ok(Ok(r)) if r["mode"] == "local-sidecar" => {
             if r["agentTools"] == true
                 && r["teamMail"] == true
@@ -181,6 +187,7 @@ async fn start(
                 let capabilities = SidecarCapabilities {
                     session_title: r["sessionTitle"] == true,
                     context_usage: r["contextUsage"] == true,
+                    experiments: r["experimentsPlugin"] == true,
                 };
                 return Ok((guard.0.take().unwrap(), exited, capabilities));
             }
@@ -214,12 +221,14 @@ mod tests {
         let missing_recheck = root.path().join("missing-recheck");
         let missing_skills = root.path().join("missing-skills");
         let missing_memory = root.path().join("missing-memory-plugin");
+        let missing_experiments = root.path().join("missing-experiments-plugin");
         let missing_viking = root.path().join("missing-openviking-memory");
         let missing_chunks = root.path().join("missing-history-chunks");
         let missing_side_chat = root.path().join("missing-side-chat-tools");
         for (path, server_bash, codex_login, recheck) in [
             (&cached, true, true, true),
             (&missing_memory, true, true, true),
+            (&missing_experiments, true, true, true),
             (&missing_viking, true, true, true),
             (&missing_chunks, true, true, true),
             (&missing_side_chat, true, true, true),
@@ -236,6 +245,9 @@ mod tests {
             }
             if path != &missing_memory {
                 reply["result"]["memoryPlugin"] = json!(true);
+            }
+            if path != &missing_experiments {
+                reply["result"]["experimentsPlugin"] = json!(true);
             }
             if path != &missing_viking {
                 reply["result"]["openVikingMemory"] = json!(true);
@@ -269,12 +281,25 @@ mod tests {
         assert!(*exits[0].borrow() && peer.alive());
         peer.close();
         exited.wait_for(|done| *done).await?;
+        let (legacy, mut exited, caps) = spawn_candidates(
+            root.path(),
+            root.path(),
+            Some(missing_experiments.clone()),
+            handler.clone(),
+            |_| {},
+        )
+        .await?;
+        assert!(!caps.experiments);
+        legacy.close();
+        exited.wait_for(|done| *done).await?;
+        crate::plugins::set_enabled(root.path(), crate::plugins::EXPERIMENTS_ID, true)?;
         for (bin, expected_processes) in [
             (cached, 1),
             (missing_login, 1),
             (missing_skills, 1),
             (missing_side_chat, 1),
             (missing_memory, 1),
+            (missing_experiments, 1),
             (missing_viking, 1),
             (missing_chunks, 1),
             (missing_recheck, 1),

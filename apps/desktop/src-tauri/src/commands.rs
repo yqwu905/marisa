@@ -224,6 +224,39 @@ pub async fn delete_task(c: App<'_>, task_id: String) -> Reply<bool> {
     c.emit_state_changed(StateChangeScope::Tasks, project_id);
     Ok(result)
 }
+pub async fn list_experiments(
+    c: App<'_>,
+    project_id: String,
+) -> Reply<Option<Vec<ProjectExperiment>>> {
+    c.db.get(Projects, &project_id)?;
+    if !plugins::experiments_enabled(&c.root) {
+        return Ok(None);
+    }
+    Ok(Some(c.db.experiments(&project_id)?))
+}
+pub async fn create_experiment(c: App<'_>, input: Value) -> Reply<ProjectExperiment> {
+    take(c.create_experiment(input)?)
+}
+pub async fn update_experiment(
+    c: App<'_>,
+    project_id: String,
+    experiment_id_or_key: String,
+    patch: Value,
+) -> Reply<ProjectExperiment> {
+    take(c.save_experiment(&project_id, Some(&experiment_id_or_key), &patch)?)
+}
+pub async fn delete_experiment(
+    c: App<'_>,
+    project_id: String,
+    experiment_id_or_key: String,
+) -> Reply<bool> {
+    plugins::require_experiments(&c.root)?;
+    let deleted = c.db.delete_experiment(&project_id, &experiment_id_or_key)?;
+    if deleted {
+        c.emit_state_changed(StateChangeScope::Experiments, Some(project_id));
+    }
+    Ok(deleted)
+}
 pub async fn list_memory_files(
     c: App<'_>,
     project_id: String,
@@ -591,6 +624,10 @@ pub async fn set_plugin_enabled(c: App<'_>, id: String, enabled: bool) -> Reply<
         tokio::task::spawn_blocking(move || crate::plugins::set_enabled(&root, &id, enabled))
             .await
             .context("Plugin settings task failed")??;
+    if plugin == plugins::EXPERIMENTS_ID {
+        c.experiments_changed(enabled).await;
+        return Ok(result);
+    }
     if plugin == plugins::MEMORY_ID {
         c.emit_state_changed(StateChangeScope::Memory, None);
         return Ok(result);

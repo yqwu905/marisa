@@ -5,9 +5,10 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { MessageSquare, Server } from "lucide-react";
+import { FlaskConical, MessageSquare, Server } from "lucide-react";
 import type {
   AgentSessionRecord,
+  ProjectExperiment,
   ProjectTask,
   SshServer,
   ProjectFolder,
@@ -30,6 +31,8 @@ interface Sources {
   sessions: AgentSessionRecord[];
   servers: SshServer[];
   tasks: ProjectTask[];
+  experiments?: ProjectExperiment[] | null;
+  openExperiment?: (id: string) => void;
   folders: ProjectFolder[];
   openSession?: (id: string) => void;
   openTask: (id: string) => void;
@@ -41,7 +44,13 @@ export const TaskMentions = createContext<Sources>({
   folders: [],
   openTask: () => {},
 });
-const labels = { all: "全部", session: "会话", server: "服务器", task: "任务" };
+const labels = {
+  all: "全部",
+  session: "会话",
+  server: "服务器",
+  task: "任务",
+  experiment: "实验",
+};
 type Tab = keyof typeof labels;
 type Option = {
   kind: TaskLinkKind;
@@ -68,8 +77,10 @@ export function taskOptions(
     preferredFolderId: null,
     remotePaths: [],
     tasks: sources.tasks.filter((t) => t.id !== exclude),
+    experiments: sources.experiments,
   };
-  for (const category of ["session", "task"] as const) {
+  for (const category of ["session", "task", "experiment"] as const) {
+    if (category === "experiment" && !sources.experiments) continue;
     if (tab !== "all" && tab !== category) continue;
     for (const item of buildMentionOptions({ ...params, category })) {
       const ref = item.reference;
@@ -89,6 +100,14 @@ export function taskOptions(
           detail: ref.title,
           score: item.score,
           status: item.status,
+        });
+      if (ref.kind === "experiment")
+        options.push({
+          kind: "experiment",
+          id: ref.experimentId,
+          name: ref.key,
+          detail: ref.title,
+          score: item.score,
         });
     }
   }
@@ -111,7 +130,7 @@ export function taskOptions(
   }
   // Interleave categories on bare @ so each is visible in the compact list.
   if (!query && tab === "all") {
-    const ranks = { session: 0, server: 0, task: 0 };
+    const ranks = { session: 0, server: 0, task: 0, experiment: 0 };
     for (const item of options) item.score = -ranks[item.kind]++;
   }
   return options.sort(
@@ -135,7 +154,9 @@ export function TaskText({ value }: { value: string }) {
       kind === "session" && sources.sessions.find((s) => s.id === id);
     const server =
       kind === "server" && sources.servers.find((s) => s.id === id);
-    if (!task && !session && !server) {
+    const experiment =
+      kind === "experiment" && sources.experiments?.find((e) => e.id === id);
+    if (!task && !session && !server && !experiment) {
       parts.push(text.slice(start, end));
       continue;
     }
@@ -144,19 +165,19 @@ export function TaskText({ value }: { value: string }) {
         type="button"
         key={start}
         className="inline rounded bg-[var(--info-bg)] px-1 text-[var(--info)] hover:underline"
-        title={task ? parseTaskText(task.title).text : labels[kind]}
+        title={task ? parseTaskText(task.title).text : experiment ? experiment.name : labels[kind]}
         onClick={() => {
           if (task) sources.openTask(id);
+          if (experiment) sources.openExperiment?.(id);
           if (session) sources.openSession?.(id);
           if (server) setExpanded(expanded === id ? null : id);
         }}
       >
         @
-        {task
-          ? task.key
-          : session
-            ? session.title
-            : server && (server.name || server.host)}
+        {(task && task.key) ||
+          (experiment && experiment.key) ||
+          (session && session.title) ||
+          (server && (server.name || server.host))}
         {server &&
           expanded === id &&
           ` · ${server.username}@${server.host}:${server.port}`}
@@ -195,7 +216,8 @@ export function TaskField({
   const sources = useContext(TaskMentions);
   const parsed = parseTaskText(value);
   const [caret, setCaret] = useState<number | null>(null);
-  const [tab, setTab] = useState<Tab>("all");
+  const [activeTab, setTab] = useState<Tab>("all");
+  const tab = activeTab === "experiment" && !sources.experiments ? "all" : activeTab;
   const [index, setIndex] = useState(0);
   const field = useRef<Field | null>(null);
   const active = useRef<HTMLButtonElement>(null);
@@ -299,13 +321,14 @@ export function TaskField({
           className="mt-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-1 text-[12px]"
           onMouseDown={(e) => e.preventDefault()}
         >
-          <div className="flex gap-1">
+          <div className="flex flex-wrap items-center gap-0.5">
             {(Object.keys(labels) as Tab[]).map((t) => (
+              (t !== "experiment" || sources.experiments) &&
               <button
                 type="button"
                 key={t}
                 aria-pressed={tab === t}
-                className="rounded px-2 py-1 aria-pressed:bg-[var(--surface-2)] aria-pressed:text-[var(--info)]"
+                className="rounded px-1.5 py-1 text-[11.5px] aria-pressed:bg-[var(--surface-2)] aria-pressed:text-[var(--info)]"
                 onClick={() => {
                   setTab(t);
                   setIndex(0);
@@ -335,6 +358,8 @@ export function TaskField({
               >
                 {item.status ? (
                   <TaskMentionIcon status={item.status} />
+                ) : item.kind === "experiment" ? (
+                  <FlaskConical size={14} className="shrink-0 text-[var(--info)]" />
                 ) : item.kind === "server" ? (
                   <Server size={14} className="shrink-0 text-[var(--info)]" />
                 ) : (

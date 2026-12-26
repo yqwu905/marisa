@@ -36,6 +36,7 @@ import {
   type ProjectFolder,
   type ProjectFolderInput,
   type ProjectTask,
+  type ProjectExperiment,
   type PromptReference,
   type PromptSkillInvocation,
   type SaveMcpServerInput,
@@ -315,6 +316,8 @@ const mockState: {
   projects: Project[];
   folders: ProjectFolder[];
   tasks: ProjectTask[];
+  experiments: ProjectExperiment[];
+  experimentsPlugin: PluginInfo;
   memory: Record<string, Record<string, string>>;
   sessions: AgentSessionRecord[];
   messages: Record<string, ChatMessageView[]>;
@@ -375,6 +378,11 @@ const mockState: {
   ],
   globalAgentsContent: "",
   skillExtraPaths: [],
+  experiments: [],
+  experimentsPlugin: {
+    id: "builtin:experiments", name: "Experiments", version: "dev", description: "",
+    builtIn: true, enabled: false, skills: false, serverNames: [], error: null,
+  },
   memoryPlugin: {
     id: "builtin:memory", name: "Memory", version: "dev", description: "",
     builtIn: true, enabled: true, skills: false, serverNames: [], error: null,
@@ -643,6 +651,7 @@ const mockState: {
   ],
 };
 
+const experimentCounters = new Map<string, number>();
 let taskCounter = 2;
 let folderCounter = 1;
 
@@ -1650,6 +1659,8 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       );
       mockState.folders = mockState.folders.filter((f) => f.projectId !== id);
       mockState.tasks = mockState.tasks.filter((t) => t.projectId !== id);
+      mockState.experiments = mockState.experiments.filter(e => e.projectId !== id);
+      experimentCounters.delete(id);
       mockState.projects = mockState.projects.filter((p) => p.id !== id);
       return {
         deleted: existed,
@@ -1713,6 +1724,57 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
         deleted: existed,
         deletedSessionIds,
       } as TauriCommandMap[K]["result"];
+    }
+    case "list_experiments":
+    case "create_experiment":
+    case "update_experiment":
+    case "delete_experiment": {
+      const input = a.input as TauriCommandMap["create_experiment"]["args"]["input"] | undefined;
+      const projectId = input?.projectId ?? String(a.projectId);
+      const enabled = mockState.experimentsPlugin.enabled;
+      const rows = mockState.experiments.filter(e => e.projectId === projectId);
+      if (command === "list_experiments") return (enabled ? rows : null) as TauriCommandMap[K]["result"];
+      if (!enabled) throw new Error("Experiments 插件未启用");
+      if (!mockState.projects.some(p => p.id === projectId)) throw new Error("项目不存在");
+      const find = (id: string) => rows.find(e => e.id === id || e.key === id);
+      const current = find(String(a.experimentIdOrKey));
+      if (!current && command === "delete_experiment") return false as TauriCommandMap[K]["result"];
+      if (!input && !current) throw new Error("实验不存在");
+      const notify = () => emitMockEvent(TAURI_EVENTS.STATE_CHANGED, { scope: "experiments", projectId });
+      if (command === "delete_experiment" && current) {
+        mockState.experiments = mockState.experiments.filter(e => e.id !== current.id)
+          .map(e => e.parentId === current.id ? { ...e, parentId: current.parentId, updatedAt: nowIso() } : e);
+        notify();
+        return true as TauriCommandMap[K]["result"];
+      }
+      const seq = (experimentCounters.get(projectId) ?? 0) + 1;
+      const next: ProjectExperiment = {
+        ...(current ?? {
+          id: crypto.randomUUID(), key: `EXP-${seq}`, projectId, name: "", parentId: null,
+          status: "planned", machine: "", swanLabUrl: "", conclusion: "", metrics: {}, createdAt: nowIso(),
+        }),
+        ...(input ?? a.patch as TauriCommandMap["update_experiment"]["args"]["patch"]),
+        updatedAt: nowIso(),
+      };
+      next.name = next.name.trim();
+      if (!next.name) throw new Error("请输入实验名称");
+      if (next.swanLabUrl && !/^https?:\/\//i.test(new URL(next.swanLabUrl).href)) throw new Error("无效的 SwanLab 链接");
+      if (next.parentId !== null) {
+        const parent = find(next.parentId);
+        if (!parent) throw new Error("父实验不存在");
+        next.parentId = parent.id;
+        for (let node: ProjectExperiment | undefined = parent; node; node = node.parentId ? find(node.parentId) : undefined) {
+          if (node.id === next.id) throw new Error("实验关系不能成环");
+        }
+      }
+      if (current) {
+        mockState.experiments = mockState.experiments.map(e => e.id === current.id ? next : e);
+      } else {
+        experimentCounters.set(projectId, seq);
+        mockState.experiments.push(next);
+      }
+      notify();
+      return next as TauriCommandMap[K]["result"];
     }
     case "list_tasks": {
       const projectId = String(a.projectId);
@@ -2240,6 +2302,13 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
       const mockRefs = Array.isArray(a.references)
         ? (a.references as PromptReference[])
         : [];
+      for (const ref of mockRefs) {
+        if (ref.kind !== "experiment") continue;
+        if (!mockState.experimentsPlugin.enabled) throw new Error("Experiments 插件未启用");
+        if (!mockState.experiments.some(e => e.projectId === session?.projectId && e.id === ref.experimentId)) {
+          throw new Error("找不到实验");
+        }
+      }
       const mockSkill =
         a.skill && typeof a.skill === "object"
           ? (a.skill as PromptSkillInvocation)
@@ -2746,12 +2815,12 @@ async function mockInvoke<K extends keyof TauriCommandMap>(
     case "set_plugin_enabled":
     case "save_openviking":
     case "test_openviking": {
-      const plugins = [mockState.memoryPlugin, mockState.openViking];
+      const plugins = [mockState.memoryPlugin, mockState.openViking, mockState.experimentsPlugin];
       if (command === "set_plugin_enabled") {
         const plugin = plugins.find(p => p.id === a.id);
         if (!plugin) throw new Error("未找到插件");
         plugin.enabled = Boolean(a.enabled);
-        emitMockEvent(TAURI_EVENTS.STATE_CHANGED, { scope: plugin === mockState.memoryPlugin ? "memory" : "mcp" });
+        emitMockEvent(TAURI_EVENTS.STATE_CHANGED, { scope: plugin === mockState.memoryPlugin ? "memory" : plugin === mockState.experimentsPlugin ? "experiments" : "mcp" });
       } else if (command === "save_openviking" || command === "test_openviking") {
         const plugin = mockState.openViking;
         const { url, apiKey } = a.input as OpenVikingInput;

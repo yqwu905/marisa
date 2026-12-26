@@ -1,9 +1,12 @@
-import { taskOptions } from "../../components/TaskMentions";
+import { TaskMentions, TaskText, taskOptions } from "../../components/TaskMentions";
+import { ExperimentContext } from "../experiments";
+import { parseTaskText, taskLink, updateTaskText } from "../taskText";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type {
   AgentSessionRecord,
+  ProjectExperiment,
   ProjectFolder,
   ProjectTask,
   PromptReference,
@@ -749,6 +752,65 @@ it("retains image-only drafts and merges failed submissions ahead of new images"
   expect(isComposerDraftEmpty(first)).toBe(false);
   expect(mergeRestoredComposerDraft(undefined, first).images).toEqual([image]);
   expect(mergeRestoredComposerDraft(second, first).images).toEqual([image, second.images[0]]);
+});
+
+describe("experiment mentions", () => {
+  const experiment: ProjectExperiment = {
+    id: "experiment-7", key: "EXP-7", name: "消融实验", projectId: "proj-1",
+    status: "completed", parentId: null, machine: "gpu1", conclusion: "有效",
+    swanLabUrl: "", metrics: { loss: 0.2 },
+    createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+  };
+  const sources = {
+    sessions: SESSIONS, servers: SERVERS, folders: FOLDERS, tasks: TASKS,
+    experiments: [experiment], openTask: () => {}, openExperiment: () => {},
+  };
+
+  it("searches by key or name and retains IDs through chat selection and history", () => {
+    const params = {
+      ...sources, currentSessionId: null, preferredFolderId: null, remotePaths: [],
+      category: "all" as const, query: "exp-7",
+    };
+    expect(buildMentionOptions({ ...params, experiments: null })).toEqual([]);
+    const [option] = buildMentionOptions(params);
+    expect(option?.key).toBe("experiment:experiment-7");
+    expect(buildMentionOptions({ ...params, category: "experiment", query: "消融" })[0]?.reference)
+      .toEqual(option?.reference);
+    const input = "查看 @消融";
+    const selected = applyMentionSelection(
+      input, detectComposerTrigger(input, input.length)!, option!.reference, true, []
+    );
+    expect(selected.nextText).toBe("查看 @EXP-7 ");
+    const refs = selected.nextReferences.map((item) => item.reference);
+    const wire = `<marisa_context>\n<!--marisa_refs:${JSON.stringify({ refs })}-->\nprivate\n</marisa_context>\n\n${selected.nextText}`;
+    expect(parseUserMessageDecorations(wire).references).toEqual([
+      { kind: "experiment", experimentId: experiment.id, key: "EXP-7", title: "消融实验" },
+    ]);
+    const html = renderToStaticMarkup(
+      React.createElement(ExperimentContext.Provider, { value: sources },
+        React.createElement(UserMessageContent, { content: wire }))
+    );
+    expect(html).toContain("<button");
+    expect(html).toContain("EXP-7 消融实验");
+    expect(html).not.toContain("private");
+  });
+
+  it("keeps a task link across edits and renders it as text when disabled", () => {
+    const disabled = { ...sources, experiments: null };
+    expect(taskOptions(disabled, "", "experiment")).toEqual([]);
+    const [item] = taskOptions(sources, "消融", "all");
+    expect(item).toMatchObject({ kind: "experiment", id: experiment.id, name: "EXP-7" });
+    const raw = taskLink(item!.kind, item!.id, item!.name);
+    const parsed = parseTaskText(raw);
+    expect(parsed.text).toBe("@EXP-7");
+    expect(updateTaskText(parsed, "复现 @EXP-7", 3)).toBe("复现 " + raw);
+    const render = (experiments: ProjectExperiment[] | null) => renderToStaticMarkup(
+      React.createElement(TaskMentions.Provider, { value: { ...sources, experiments } },
+        React.createElement(TaskText, { value: raw }))
+    );
+    expect(render([experiment])).toContain('title="消融实验"');
+    expect(render(null)).toBe("@EXP-7");
+  });
 });
 
 describe("task field mentions", () => {

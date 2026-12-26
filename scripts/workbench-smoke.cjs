@@ -573,6 +573,48 @@ async function test() {
       assert.equal(request.tools.filter(t => t.function.name.startsWith("memory_")).length, active ? 5 : 0);
     };
     await enter("插件");
+    const experiments = field("启用 Experiments");
+    assert.equal(await experiments.isChecked(), false);
+    await experiments.click();
+    await verify(() => experiments.isChecked());
+    await button("实验白板", page).waitFor();
+    await close();
+    const baseline = await callTools("ExperimentCreation", [
+      { name: "experiment_create", args: {
+        name: "Control", machine: "gpu-01", metrics: { loss: 0.25 }, status: "completed",
+      } },
+    ]);
+    assert.match(baseline, /EXP-1/);
+    await click("实验白板", page);
+    const board = page.getByRole("region", { name: "实验白板" });
+    await click("从 EXP-1 新建子实验", board);
+    await field("实验名称", board).fill("Variant");
+    await click("添加指标", board);
+    await field("指标名称", board).fill("loss");
+    await field("指标值", board).fill("0.15");
+    await click("创建", board);
+    await button("EXP-2 Variant", board).waitFor();
+    await click("折叠 EXP-1 的分支", board);
+    await button("EXP-2 Variant", board).waitFor({ state: "hidden" });
+    await click("展开 EXP-1 的分支", board);
+    await click("EXP-2 Variant", board);
+    await board.getByText("-0.1", { exact: true }).waitFor();
+    await field("结论", board).fill("Improved loss");
+    await click("保存", board);
+    await board.getByText("Improved loss", { exact: true }).waitFor();
+    await shot("experiments");
+    await left.getByText("Smoke main", { exact: true }).first().click();
+    const beforeExperiment = await replies();
+    await input.fill("Compare @EXP-2");
+    await page.getByRole("option", { name: /EXP-2/ }).click();
+    await input.press("Enter");
+    await verify(async () => (await replies()) > beforeExperiment, "experiment prompt", 30000);
+    assert.match(JSON.stringify(requests.at(-1).messages.at(-1)), /Improved loss/);
+    await enter("插件");
+    await experiments.click();
+    await verify(async () => !(await experiments.isChecked()));
+    await button("实验白板", page).waitFor({ state: "hidden" });
+    console.log("PASS agent-created experiment, branch edits and live reference expansion");
     const memory = field("启用 Memory");
     const enabled = field("启用 OpenViking");
     assert.equal(await memory.isChecked(), true);

@@ -14,6 +14,7 @@ use std::{
 };
 
 pub mod openviking;
+pub const EXPERIMENTS_ID: &str = "builtin:experiments";
 pub const MEMORY_ID: &str = "builtin:memory";
 
 #[derive(Deserialize)]
@@ -69,6 +70,7 @@ pub struct PluginsOverview {
 #[derive(Default)]
 pub struct Contributions {
     pub memory_enabled: bool,
+    pub experiments_enabled: bool,
     pub skill_dirs: Vec<PathBuf>,
     pub mcp_sources: Vec<PluginMcpSource>,
 }
@@ -157,15 +159,31 @@ fn settings(root: &Path) -> Result<Settings> {
     }
 }
 
-pub fn memory_enabled(root: &Path) -> bool {
-    // SSH sessions and memory commands only need the switch, never MCP credentials.
+fn builtin_enabled(root: &Path, id: &str) -> bool {
+    // SSH sessions and builtin commands only need the switch, never MCP credentials.
     credentials::settings_lock(&root.join("plugin-settings.lock"), false)
         .and_then(|_lock| settings(root))
-        .map(|settings| settings.memory_enabled)
+        .map(|settings| match id {
+            MEMORY_ID => settings.memory_enabled,
+            _ => settings.enabled.contains(id),
+        })
         .unwrap_or_else(|error| {
-            log::warn!("Skipping Memory: {error:#}");
+            log::warn!("Skipping {id}: {error:#}");
             false
         })
+}
+
+pub fn memory_enabled(root: &Path) -> bool {
+    builtin_enabled(root, MEMORY_ID)
+}
+
+pub fn experiments_enabled(root: &Path) -> bool {
+    builtin_enabled(root, EXPERIMENTS_ID)
+}
+
+pub fn require_experiments(root: &Path) -> Result<()> {
+    ensure!(experiments_enabled(root), "Experiments 插件未启用");
+    Ok(())
 }
 
 pub fn require_memory(root: &Path) -> Result<()> {
@@ -186,10 +204,11 @@ fn load_contributions(root: &Path, include_mcp: bool) -> Result<Contributions> {
     let settings = settings(root)?;
     let mut result = Contributions {
         memory_enabled: settings.memory_enabled,
+        experiments_enabled: settings.enabled.contains(EXPERIMENTS_ID),
         ..Contributions::default()
     };
     for id in settings.enabled {
-        if id == MEMORY_ID {
+        if id == MEMORY_ID || id == EXPERIMENTS_ID {
             continue;
         }
         if id == openviking::ID {
@@ -246,6 +265,20 @@ fn overview_with(root: &Path, settings: &Settings) -> Result<PluginsOverview> {
     }
     ids.remove(openviking::ID);
     ids.remove(MEMORY_ID);
+    ids.remove(EXPERIMENTS_ID);
+    let builtin = |id: &str, name: &str, enabled| PluginInfo {
+        id: id.into(),
+        name: name.into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        description: String::new(),
+        built_in: true,
+        enabled,
+        skills: false,
+        server_names: vec![],
+        im_channels: vec![],
+        error: None,
+        open_viking: None,
+    };
     let plugins = ids
         .into_iter()
         .map(|id| {
@@ -280,22 +313,15 @@ fn overview_with(root: &Path, settings: &Settings) -> Result<PluginsOverview> {
             }
         })
         .chain([
-            PluginInfo {
-                id: MEMORY_ID.into(),
-                name: "Memory".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-                description: String::new(),
-                built_in: true,
-                enabled: settings.memory_enabled,
-                skills: false,
-                server_names: vec![],
-                im_channels: vec![],
-                error: None,
-                open_viking: None,
-            },
+            builtin(MEMORY_ID, "Memory", settings.memory_enabled),
             settings
                 .open_viking
                 .info(settings.enabled.contains(openviking::ID)),
+            builtin(
+                EXPERIMENTS_ID,
+                "Experiments",
+                settings.enabled.contains(EXPERIMENTS_ID),
+            ),
         ])
         .collect();
     Ok(PluginsOverview { directory, plugins })
@@ -325,7 +351,7 @@ pub fn set_enabled(root: &Path, id: &str, enabled: bool) -> Result<PluginsOvervi
     } else if enabled {
         if id == openviking::ID {
             settings.open_viking.source(root)?;
-        } else {
+        } else if id != EXPERIMENTS_ID {
             manifest(&directory(root)?, id)?;
         }
         settings.enabled.insert(id.to_owned());
@@ -349,6 +375,27 @@ mod tests {
     use super::*;
     use crate::{models::SkillSourceKind, skills_settings::SkillsSettings};
     use serde_json::json;
+
+    #[test]
+    fn experiments_are_opt_in_and_independent_of_directory_plugins() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for enabled in [false, true, false] {
+            let info = overview(root)?;
+            let builtin = info
+                .plugins
+                .iter()
+                .find(|p| p.id == EXPERIMENTS_ID)
+                .unwrap();
+            assert!(builtin.built_in);
+            assert_eq!(builtin.enabled, enabled);
+            assert_eq!(experiments_enabled(root), enabled);
+            assert_eq!(contributions(root, true).experiments_enabled, enabled);
+            assert!(memory_enabled(root));
+            set_enabled(root, EXPERIMENTS_ID, !enabled)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn memory_is_on_for_legacy_settings_and_independent_of_openviking() -> Result<()> {

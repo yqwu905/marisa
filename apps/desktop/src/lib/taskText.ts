@@ -1,5 +1,5 @@
 // Store links inline so task text survives the existing task and note APIs.
-export type TaskLinkKind = "session" | "server" | "task";
+export type TaskLinkKind = "session" | "server" | "task" | "experiment";
 
 export function taskLink(kind: TaskLinkKind, id: string, label: string) {
   const name = label.replace(/[\r\n]+/g, " ").replace(/[\\\]]/g, "\\$&");
@@ -16,7 +16,7 @@ export function parseTaskText(raw: string) {
   }[] = [];
   let removed = 0;
   const text = raw.replace(
-    /@\[((?:\\.|[^\]\\\r\n])*)\]\((session|server|task):([^\s)]+)\)/g,
+    /@\[((?:\\.|[^\]\\\r\n])*)\]\((session|server|task|experiment):([^\s)]+)\)/g,
     (
       token,
       name: string,

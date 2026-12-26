@@ -13,12 +13,9 @@ import { ImageStrip, imageTypes, readImages } from "./ImageAttachments";
 import { createPortal } from "react-dom";
 import {
   CornerDownRight,
-  FileText,
-  Folder,
   Laptop,
   ImagePlus,
   Loader2,
-  MessageSquare,
   Minimize2,
   RefreshCw,
   Server,
@@ -42,7 +39,6 @@ import {
   buildSlashOptions,
   btwPrefixLength,
   detectComposerTrigger,
-  formatReferenceChipLabel,
   formatReferenceTitle,
   reconcileTrackedReferences,
   reconcileTrackedSkill,
@@ -55,7 +51,8 @@ import {
   type MentionCategory,
 } from "../lib/composer";
 import { useComposerResize } from "../lib/useComposerResize";
-import { ReferenceKindIcon } from "./UserMessageContent";
+import { useExperiments } from "../lib/experiments";
+import { ReferenceKindIcon, ReferenceLabel } from "./UserMessageContent";
 
 export interface ComposerInputHandle {
   readingImages: () => boolean;
@@ -111,6 +108,7 @@ const MENTION_TABS: Array<{ id: MentionCategory; label: string }> = [
   { id: "folder", label: "文件夹" },
   { id: "session", label: "对话" },
   { id: "task", label: "任务" },
+  { id: "experiment", label: "实验" },
 ];
 
 export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>(
@@ -141,6 +139,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     ref
   ) {
     const { text: value, references, activeSkill } = draft;
+    const { experiments } = useExperiments();
 
     const anchorRef = useRef<HTMLDivElement | null>(null);
     const imagePicker = useRef<HTMLInputElement>(null);
@@ -200,8 +199,10 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
     const [focused, setFocused] = useState(false);
     const [isComposing, setIsComposing] = useState(false);
     const [dismissedKey, setDismissedKey] = useState<string | null>(null);
-    const [mentionCategory, setMentionCategory] =
+    const [activeCategory, setMentionCategory] =
       useState<MentionCategory>("all");
+    const mentionCategory =
+      activeCategory === "experiment" && !experiments ? "all" : activeCategory;
     const [activeIndex, setActiveIndex] = useState(0);
 
     const [remotePathsState, setRemotePathsState] =
@@ -259,12 +260,10 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
       prevTriggerKindRef.current = nextKind;
     }, [trigger?.kind]);
 
-    const desiredPathKind: WorkspacePathSearchKind =
-      mentionCategory === "file"
-        ? "file"
-        : mentionCategory === "folder"
-        ? "folder"
-        : "all";
+    const desiredPathKind: WorkspacePathSearchKind | null =
+      mentionCategory === "all" || mentionCategory === "file" || mentionCategory === "folder"
+        ? mentionCategory
+        : null;
 
     const activeMentionQuery = trigger?.kind === "mention" ? trigger.query : null;
 
@@ -279,8 +278,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
         !projectId ||
         !onSearchPaths ||
         folders.length === 0 ||
-        mentionCategory === "session" ||
-        mentionCategory === "task"
+        !desiredPathKind
       ) {
         pathReqSeqRef.current += 1;
         setPathsLoading(false);
@@ -341,7 +339,6 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
       preferredFolderId,
       pathScopeKey,
       folders.length,
-      mentionCategory,
       desiredPathKind,
       onSearchPaths,
     ]);
@@ -403,6 +400,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
         servers,
         sessions,
         tasks,
+        experiments,
         currentSessionId: sessionId,
         preferredFolderId,
         remotePaths: freshRemotePaths,
@@ -414,6 +412,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
       servers,
       sessions,
       tasks,
+      experiments,
       sessionId,
       preferredFolderId,
       freshRemotePaths,
@@ -820,17 +819,7 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
                   kind={item.reference.kind}
                   className="h-3 w-3 shrink-0"
                 />
-                <span
-                  className={`truncate ${
-                    item.reference.kind === "file" ||
-                    item.reference.kind === "folder" ||
-                    item.reference.kind === "task"
-                      ? "font-mono-code"
-                      : ""
-                  }`}
-                >
-                  {formatReferenceChipLabel(item.reference, singleFolder)}
-                </span>
+                <ReferenceLabel reference={item.reference} singleFolder={singleFolder} />
                 <button
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
@@ -914,8 +903,9 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
             >
               {trigger.kind === "mention" && (
                 <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg-drawer)] px-2 py-1.5">
-                  <div className="flex items-center gap-0.5">
+                  <div className="flex flex-wrap items-center gap-0.5">
                     {MENTION_TABS.map((tab) => {
+                      if (tab.id === "experiment" && !experiments) return null;
                       const active = mentionCategory === tab.id;
                       return (
                         <button
@@ -979,22 +969,16 @@ export const ComposerInput = forwardRef<ComposerInputHandle, ComposerInputProps>
                           }`}
                         >
                           <div className="flex min-w-0 items-center gap-2">
-                            {item.category === "file" ? (
-                              <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--info)]" />
-                            ) : item.category === "folder" ? (
-                              item.isRootFolder ? (
-                                item.locationType === "ssh" ? (
-                                  <Server className="h-3.5 w-3.5 shrink-0 text-[var(--info)]" />
-                                ) : (
-                                  <Laptop className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" />
-                                )
-                              ) : (
-                                <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]" />
-                              )
-                            ) : item.category === "session" ? (
-                              <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--violet)]" />
-                            ) : (
+                            {item.category === "task" ? (
                               <TaskMentionIcon status={item.status} />
+                            ) : item.isRootFolder ? (
+                              item.locationType === "ssh" ? (
+                                <Server className="h-3.5 w-3.5 shrink-0 text-[var(--info)]" />
+                              ) : (
+                                <Laptop className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" />
+                              )
+                            ) : (
+                              <ReferenceKindIcon kind={item.category} className="h-3.5 w-3.5 shrink-0" />
                             )}
 
                             <div className="flex min-w-0 flex-col">

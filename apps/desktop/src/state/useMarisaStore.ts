@@ -33,6 +33,7 @@ import {
   type ProjectFolderInput,
   type ProjectInput,
   type ProjectTask,
+  type ProjectExperiment,
   type PromptReference,
   type PromptSkillInvocation,
   type SessionContextUsage,
@@ -211,6 +212,8 @@ export interface MarisaStore {
   folders: ProjectFolder[];
   foldersByProject: Record<string, ProjectFolder[]>;
   tasks: ProjectTask[];
+  experiments: ProjectExperiment[] | null;
+  refreshExperiments: (projectId: string) => Promise<void>;
   memoryFiles: MemoryFileEntry[] | null;
   sessions: AgentSessionRecord[];
   sessionsByProject: Record<string, AgentSessionRecord[]>;
@@ -412,6 +415,7 @@ export function useMarisaStore(): MarisaStore {
   const [projectDataError, setProjectDataError] = useState<string | null>(null);
   const [folders, setFolders] = useState<ProjectFolder[]>([]);
   const [foldersByProject, setFoldersByProject] = useState<Record<string, ProjectFolder[]>>({});
+  const [experiments, setExperiments] = useState<ProjectExperiment[] | null>(null);
   const [tasks, setTasks] = useState<ProjectTask[]>([]);
   const [memoryFiles, setMemoryFiles] = useState<MemoryFileEntry[] | null>(null);
   const [sessions, setSessions] = useState<AgentSessionRecord[]>([]);
@@ -615,6 +619,16 @@ export function useMarisaStore(): MarisaStore {
     }
   }, []);
 
+  const experimentsRefreshSeq = useRef(0);
+  const refreshExperiments = useCallback(async (projectId: string) => {
+    if (activeProjectRef.current !== projectId) return;
+    const seq = ++experimentsRefreshSeq.current;
+    const rows = await invokeCmd("list_experiments", { projectId });
+    if (activeProjectRef.current === projectId && experimentsRefreshSeq.current === seq) {
+      setExperiments(rows);
+    }
+  }, []);
+
   const memoryRefreshSeq = useRef(0);
   const refreshMemoryFiles = useCallback(async (projectId: string) => {
     if (activeProjectRef.current !== projectId) return;
@@ -639,9 +653,10 @@ export function useMarisaStore(): MarisaStore {
       let releaseDeferred = false;
       setProjectDataError(null);
       try {
-        const [fldsRes, tksRes, memsRes, sessRes] = await Promise.allSettled([
+        const [fldsRes, tksRes, experimentsRes, memsRes, sessRes] = await Promise.allSettled([
           invokeCmd("list_folders", { projectId }),
           invokeCmd("list_tasks", { projectId }),
+          refreshExperiments(projectId),
           refreshMemoryFiles(projectId),
           invokeCmd("list_sessions", { projectId }).then((sessions) => ({
             sessions,
@@ -702,6 +717,9 @@ export function useMarisaStore(): MarisaStore {
           );
         }
 
+        if (experimentsRes.status === "rejected") {
+          errors.push(String(experimentsRes.reason));
+        }
         if (memsRes.status === "rejected") {
           errors.push(
             memsRes.reason instanceof Error
@@ -853,7 +871,7 @@ export function useMarisaStore(): MarisaStore {
         endSessionSnapshot(statusTrackerRef.current, statusSnap.token);
       }
     }
-  }, [refreshMemoryFiles, scheduleCommitBoundRelease]);
+  }, [refreshExperiments, refreshMemoryFiles, scheduleCommitBoundRelease]);
 
   const refreshAllProjectsTree = useCallback(
     async (projs: Project[], sharedBatchSeq?: number) => {
@@ -1357,6 +1375,7 @@ export function useMarisaStore(): MarisaStore {
         setFolders([]);
         setFoldersByProject({});
         setTasks([]);
+        setExperiments(null);
         setMemoryFiles(null);
         sessionsRef.current = [];
         setSessions([]);
@@ -1408,6 +1427,7 @@ export function useMarisaStore(): MarisaStore {
       setProjectDataError(null);
       setFolders([]);
       setTasks([]);
+      setExperiments(null);
       setMemoryFiles(null);
       setSessions([]);
       setSubagentsByParent({});
@@ -1423,6 +1443,7 @@ export function useMarisaStore(): MarisaStore {
     setProjectDataError(null);
     setFolders(foldersByProjectRef.current[activeProjectId] ?? []);
     setTasks([]);
+    setExperiments(null);
     setMemoryFiles(null);
     setSessions(sessionsByProjectRef.current[activeProjectId] ?? []);
     setSubagentsByParent({});
@@ -2977,6 +2998,7 @@ export function useMarisaStore(): MarisaStore {
     let allFoldersDirty = false;
     let allSessionsDirty = false;
     let allTasksDirty = false;
+    let experimentsToggled = false;
 
     const flush = async () => {
       if (disposed) return;
@@ -2987,6 +3009,8 @@ export function useMarisaStore(): MarisaStore {
       const foldersAll = allFoldersDirty;
       const sessionsAll = allSessionsDirty;
       const tasksAll = allTasksDirty;
+      const pluginsChanged = experimentsToggled;
+      experimentsToggled = false;
       pendingScopes.clear();
       pendingFolderProjects.clear();
       pendingSessionProjects.clear();
@@ -3033,6 +3057,7 @@ export function useMarisaStore(): MarisaStore {
             setFolders([]);
             setFoldersByProject({});
             setTasks([]);
+            setExperiments(null);
             setMemoryFiles(null);
             sessionsRef.current = [];
             setSessions([]);
@@ -3184,14 +3209,22 @@ export function useMarisaStore(): MarisaStore {
         void refreshMemoryFiles(activeProjectRef.current).catch(() => {});
       }
 
+      if (scopes.has("experiments") && activeProjectRef.current) {
+        void refreshExperiments(activeProjectRef.current).catch(e => setError(String(e)));
+      }
+
       // The plugin panel shares the MCP revision for cross-client updates.
-      if (scopes.has("mcp") || scopes.has("memory")) {
+      if (scopes.has("mcp") || scopes.has("memory") || pluginsChanged) {
         setMcpRevision((r) => r + 1);
       }
     };
 
     queueStateSyncRef.current = (scope, projectId) => {
       if (disposed) return;
+      if (scope === "experiments") {
+        if (projectId && projectId !== activeProjectRef.current) return;
+        if (!projectId) experimentsToggled = true;
+      }
       pendingScopes.add(scope);
       if (scope === "folders") {
         if (projectId) pendingFolderProjects.add(projectId);
@@ -3266,6 +3299,7 @@ export function useMarisaStore(): MarisaStore {
     refreshAllInternal,
     refreshAllProjectsTree,
     refreshProjectData,
+    refreshExperiments,
     refreshMemoryFiles,
     sweepDeletedProjectsTurnState,
   ]);
@@ -4836,6 +4870,8 @@ export function useMarisaStore(): MarisaStore {
     folders,
     foldersByProject,
     tasks,
+    experiments,
+    refreshExperiments,
     memoryFiles,
     sessions,
     sessionsByProject,

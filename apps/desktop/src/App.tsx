@@ -5,6 +5,7 @@ import {
   BarChart3,
   Columns3,
   FileText,
+  FlaskConical,
   GitBranch,
   Loader2,
   LogOut,
@@ -48,6 +49,8 @@ import "./components/panels/panels.css";
 import { Sidebar, type SidebarSessionFilter } from "./components/Sidebar";
 import { SidebarResizeHandle } from "./components/SidebarResizeHandle";
 import { ChatPane } from "./components/ChatPane";
+import { ExperimentBoard } from "./components/ExperimentBoard";
+import { ExperimentContext } from "./lib/experiments";
 import { TaskBoardPanel } from "./components/TaskBoardPanel";
 import { RightPanelTriggerBar } from "./components/RightPanelTriggerBar";
 import { RightPanelShell } from "./components/RightPanelShell";
@@ -58,6 +61,7 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateModal } from "./components/UpdateModal";
 import {
   folderCacheKey,
+  isBlockedRightPanelCenterTab,
   isSideChatDetachedError,
   isSideChatSession,
   isStandardSession,
@@ -96,7 +100,7 @@ import { copyMenuItem, offerContextMenu } from "./lib/contextMenu";
 const LazyFileViewerTab = React.lazy(() => import("./components/FileViewerTab"));
 const LazyGitDiffTab = React.lazy(() => import("./components/GitDiffTab"));
 
-type CenterTabId = "chat" | "tasks" | "settings" | "token-stats" | string;
+type CenterTabId = "chat" | "tasks" | "experiments" | "settings" | "token-stats" | string;
 
 export const App: React.FC = () => {
   const webMode = isWebHostRuntime();
@@ -725,11 +729,7 @@ export const App: React.FC = () => {
     uiNavGenRef.current += 1;
     setAgentView("list");
     setSelectedSubagentId(subSessionId);
-    if (
-      activeTabId === "tasks" ||
-      activeTabId === "settings" ||
-      activeTabId === "token-stats"
-    ) {
+    if (isBlockedRightPanelCenterTab(activeTabId)) {
       setActiveTabId("chat");
     }
     setRightPanelState({ open: true, panel: "subagent" });
@@ -1008,11 +1008,7 @@ export const App: React.FC = () => {
       store.setActiveProjectId(folder.projectId);
     }
     setManualFolderId(folder.id);
-    if (
-      activeTabId === "tasks" ||
-      activeTabId === "settings" ||
-      activeTabId === "token-stats"
-    ) {
+    if (isBlockedRightPanelCenterTab(activeTabId)) {
       setActiveTabId("chat");
     }
     if (panel === "terminal") setJobTarget(null);
@@ -1103,11 +1099,7 @@ export const App: React.FC = () => {
     activeSkill: TrackedSkillInvocation | null = null
   ): Promise<boolean> => {
     if (!activeSession) return false;
-    if (
-      activeTabId === "tasks" ||
-      activeTabId === "settings" ||
-      activeTabId === "token-stats"
-    ) {
+    if (isBlockedRightPanelCenterTab(activeTabId)) {
       setActiveTabId("chat");
     }
     const mainId = activeSession.id;
@@ -1339,16 +1331,28 @@ export const App: React.FC = () => {
 
   const activePopoutTab =
     activeTabId === "chat" ||
-    activeTabId === "tasks" ||
-    activeTabId === "settings" ||
-    activeTabId === "token-stats"
+    isBlockedRightPanelCenterTab(activeTabId)
       ? null
       : popoutTabs.find((t) => t.id === activeTabId) ?? null;
   const showTokenStats = tokenStatsTabOpen && activeTabId === "token-stats";
   const showSettings = settingsTabOpen && activeTabId === "settings";
   const showTasksBoard = activeTabId === "tasks";
+  const [experimentTarget, setExperimentTarget] = useState<string | null>(null);
+  const experimentContext = useMemo(() => ({
+    experiments: activeProject && store.experiments?.every(e => e.projectId === activeProject.id)
+      ? store.experiments : null,
+    openExperiment: (id: string | null) => {
+      setExperimentTarget(id);
+      setActiveTabId("experiments");
+    },
+  }), [activeProject, store.experiments]);
+  const { experiments, openExperiment } = experimentContext;
+  const showExperiments = activeTabId === "experiments" && experiments !== null;
+  useEffect(() => {
+    if (activeTabId === "experiments" && experiments === null) setActiveTabId("chat");
+  }, [activeTabId, experiments]);
   const showChat =
-    !activePopoutTab && !showTokenStats && !showSettings && !showTasksBoard;
+    !activePopoutTab && !showTokenStats && !showSettings && !showTasksBoard && !showExperiments;
   const { unreadSessionIds, markSessionRead } = store;
   const visibleSessionId = showChat && activeSession ? activeSession.id : null;
   const visibleSessionUnread = visibleSessionId !== null && unreadSessionIds.has(visibleSessionId);
@@ -1407,6 +1411,7 @@ export const App: React.FC = () => {
 
   return (
     <SessionDisplayStatus.Provider value={displayStatus}>
+    <ExperimentContext.Provider value={experimentContext}>
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left Sidebar */}
@@ -1441,6 +1446,9 @@ export const App: React.FC = () => {
           onOpenTasksBoard={() => setActiveTabId("tasks")}
           tasksBoardActive={showTasksBoard}
           activeProjectTaskCount={activeProjectTasks.length}
+          experimentBoard={experiments && {
+            count: experiments.length, active: showExperiments, open: () => openExperiment(null),
+          }}
           onOpenTokenStats={() => openTokenStats(null)}
           tokenStatsActive={showTokenStats}
           onOpenSettings={(tab) => openSettings(tab ?? "general")}
@@ -1532,7 +1540,7 @@ export const App: React.FC = () => {
 
           {/* Orca Flat Top Tab Bar */}
           <div className="flex h-10 shrink-0 items-stretch justify-between border-b border-[var(--border)] bg-[var(--bg-tabbar)]">
-            <div className="flex min-w-0 items-stretch overflow-x-auto">
+            <div className="flex min-w-0 items-stretch overflow-x-auto whitespace-nowrap">
               <button
                 type="button"
                 onClick={() => setActiveTabId("chat")}
@@ -1580,7 +1588,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setActiveTabId("tasks")}
-                className={`relative inline-flex items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
+                className={`relative inline-flex shrink-0 items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
                   showTasksBoard
                     ? "bg-[var(--bg)] font-medium text-[var(--fg)]"
                     : "text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg-2)]"
@@ -1589,6 +1597,21 @@ export const App: React.FC = () => {
                 <Columns3 className="h-3.5 w-3.5 shrink-0 text-[var(--fg-3)]" />
                 <span>任务看板</span>
               </button>
+
+              {experiments && (
+                <button
+                  type="button"
+                  onClick={() => openExperiment(null)}
+                  className={`relative inline-flex shrink-0 items-center gap-2 border-r border-[var(--border)] px-3.5 text-[12.5px] transition ${
+                    showExperiments
+                      ? "bg-[var(--bg)] font-medium text-[var(--fg)]"
+                      : "text-[var(--fg-3)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg-2)]"
+                  }`}
+                >
+                  <FlaskConical className="h-3.5 w-3.5 text-[var(--fg-3)]" />
+                  <span>实验白板</span>
+                </button>
+              )}
 
               {settingsTabOpen && (
                 <div
@@ -1872,6 +1895,16 @@ export const App: React.FC = () => {
                     </div>
                   )}
                 </div>
+              )}
+
+              {showExperiments && activeProject && (
+                <ExperimentBoard
+                  key={activeProject.id}
+                  project={activeProject}
+                  experiments={experiments}
+                  focusId={experimentTarget}
+                  refresh={store.refreshExperiments}
+                />
               )}
 
               {/* Unified Full-Page Settings View */}
@@ -2333,6 +2366,7 @@ export const App: React.FC = () => {
         />
       )}
     </div>
+    </ExperimentContext.Provider>
     </SessionDisplayStatus.Provider>
   );
 };
